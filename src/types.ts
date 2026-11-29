@@ -37,7 +37,10 @@ export interface AppendEntriesReply {
   type: 'AppendEntriesReply';
   term: number;
   success: boolean;
-  /** Highest index the follower now knows matches the leader (valid when success). */
+  /**
+   * On success: the highest index now known to match the leader.
+   * On failure: the follower's last log index, a hint for backing off nextIndex.
+   */
   matchIndex: number;
 }
 
@@ -69,4 +72,6 @@ export interface NodeView {
   votedFor: NodeId | null;
   leaderId: NodeId | null;
   lastLogIndex: number;
+  commitIndex: number;
+  lastApplied: number;
 }

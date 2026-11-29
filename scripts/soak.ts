@@ -1,46 +1,66 @@
 // Run many seeds and report safety violations and liveness failures.
-// Usage: node scripts/soak.ts [--seeds N] [--from S] [--save]
+// Usage: node scripts/soak.ts [--seeds N] [--from S] [--profile default|sparse|all] [--save]
 import { readFileSync, writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
-import { soak, type SoakResult } from '../sim/scenario.ts';
+import { profiles, soak, type ProfileName, type SoakResult } from '../sim/scenario.ts';
 
 const { values } = parseArgs({
   options: {
     seeds: { type: 'string', default: '1000' },
     from: { type: 'string', default: '1' },
+    profile: { type: 'string', default: 'all' },
     save: { type: 'boolean', default: false },
   },
 });
 const count = Number(values.seeds);
 const from = Number(values.from);
-
-const started = performance.now();
-const bad: SoakResult[] = [];
-let steps = 0;
-let terms = 0;
-for (let seed = from; seed < from + count; seed++) {
-  const r = soak(seed);
-  steps += r.steps;
-  terms += r.termsWithLeader;
-  if (r.violation || !r.settled) {
-    bad.push(r);
-    console.log(`FAIL seed ${seed}: ${r.violation ?? 'no stable leader after healing'}`);
+const names = (values.profile === 'all' ? Object.keys(profiles) : [values.profile]) as ProfileName[];
+for (const n of names) {
+  if (!(n in profiles)) {
+    console.error(`unknown profile ${n}; known: ${Object.keys(profiles).join(', ')}`);
+    process.exit(2);
   }
 }
-const secs = ((performance.now() - started) / 1000).toFixed(1);
-console.log(
-  `${count} seeds (${from}..${from + count - 1}), ${steps.toLocaleString()} events, ` +
-    `${terms.toLocaleString()} elected terms checked, ${secs}s: ` +
-    `${bad.filter((r) => r.violation).length} safety violations, ` +
-    `${bad.filter((r) => !r.violation && !r.settled).length} liveness failures`,
-);
+
+const bad: Array<SoakResult & { profile: ProfileName }> = [];
+for (const profile of names) {
+  const started = performance.now();
+  let steps = 0;
+  let terms = 0;
+  let writes = 0;
+  let crashes = 0;
+  let failures = 0;
+  for (let seed = from; seed < from + count; seed++) {
+    const r = soak(seed, profiles[profile]);
+    steps += r.steps;
+    terms += r.termsWithLeader;
+    writes += r.committedWrites;
+    crashes += r.crashes;
+    if (r.violation || !r.settled) {
+      failures++;
+      bad.push({ ...r, profile });
+      console.log(`FAIL ${profile} seed ${seed}: ${r.violation ?? 'did not settle after healing'}`);
+    }
+  }
+  const secs = ((performance.now() - started) / 1000).toFixed(1);
+  console.log(
+    `[${profile}] ${count} seeds (${from}..${from + count - 1}) in ${secs}s: ` +
+      `${steps.toLocaleString()} events, ${terms.toLocaleString()} elected terms, ` +
+      `${writes.toLocaleString()} committed writes, ${crashes.toLocaleString()} crashes; ` +
+      `${failures} failing seed(s)`,
+  );
+}
 
 if (values.save && bad.length > 0) {
   const file = new URL('../test/regressions/seeds.json', import.meta.url);
-  const data = JSON.parse(readFileSync(file, 'utf8')) as { seeds: { seed: number; failure: string }[] };
-  const known = new Set(data.seeds.map((s) => s.seed));
+  const data = JSON.parse(readFileSync(file, 'utf8')) as {
+    seeds: { seed: number; profile?: ProfileName; failure: string }[];
+  };
+  const known = new Set(data.seeds.map((s) => `${s.profile ?? 'default'}:${s.seed}`));
   for (const r of bad) {
-    if (!known.has(r.seed)) data.seeds.push({ seed: r.seed, failure: r.violation ?? 'did not settle' });
+    if (!known.has(`${r.profile}:${r.seed}`)) {
+      data.seeds.push({ seed: r.seed, profile: r.profile, failure: r.violation ?? 'did not settle' });
+    }
   }
   writeFileSync(file, JSON.stringify(data, null, 2) + '\n');
   console.log(`saved ${bad.length} seed(s) to test/regressions/seeds.json`);

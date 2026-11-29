@@ -1,26 +1,50 @@
+import type { NodeView } from '../src/types.ts';
 import { InvariantViolation, Simulator, type SimOptions } from './simulator.ts';
 
 export interface SoakOptions extends Omit<SimOptions, 'seed'> {
   /** Simulated time with faults running. */
   faultMs?: number;
-  /** After faults stop, how long the cluster gets to agree on a leader. */
+  /** After faults stop, how long the cluster gets to elect a leader and catch everyone up. */
   settleMs?: number;
 }
 
+/**
+ * Fault and traffic mixes the soak runs. `sparse` exists because steady traffic hides commit-rule
+ * bugs: with a write in nearly every batch, a new leader's first commit almost always includes an
+ * entry of its own term. Sparse writes and frequent faults open the figure 8 window.
+ */
+export const profiles = {
+  default: {},
+  sparse: {
+    workload: { minIntervalMs: 50, maxIntervalMs: 600 },
+    nemesis: { minIntervalMs: 50, maxIntervalMs: 600 },
+  },
+} as const satisfies Record<string, SoakOptions>;
+
+export type ProfileName = keyof typeof profiles;
+
 export interface SoakResult {
   seed: number;
-  /** Safety: an invariant broke. */
+  /** Safety: an invariant broke, or replicas ended up disagreeing or missing a committed write. */
   violation: string | null;
-  /** Liveness: after healing, did every node agree on one leader in time? */
+  /** Liveness: after healing, did every node agree on a leader and apply the whole log in time? */
   settled: boolean;
   steps: number;
   messages: number;
+  proposals: number;
+  committedWrites: number;
+  crashes: number;
   termsWithLeader: number;
   finalTerm: number;
   traceHash: number;
 }
 
-/** Faults for `faultMs`, then heal and require a stable leader within `settleMs`. */
+/**
+ * Faults and client writes for `faultMs`; then heal, restart everyone, and require within
+ * `settleMs` that one leader is agreed, a barrier write commits, and every replica applies
+ * the whole log. Then compare replicas: identical stores, and every write that was ever
+ * applied anywhere (so could have been acknowledged to a client) is present on all of them.
+ */
 export function soak(seed: number, opts: SoakOptions = {}): SoakResult {
   const { faultMs = 20_000, settleMs = 5_000, ...simOpts } = opts;
   const sim = new Simulator({ ...simOpts, seed });
@@ -29,14 +53,8 @@ export function soak(seed: number, opts: SoakOptions = {}): SoakResult {
   try {
     sim.runUntil(faultMs);
     sim.quiesce();
-    const deadline = sim.now + settleMs;
-    while (sim.now < deadline) {
-      sim.runFor(10);
-      if (sim.stableLeader() !== null) {
-        settled = true;
-        break;
-      }
-    }
+    settled = settle(sim, settleMs);
+    if (settled) violation = compareReplicas(sim);
   } catch (err) {
     if (!(err instanceof InvariantViolation)) throw err;
     violation = err.message;
@@ -47,8 +65,48 @@ export function soak(seed: number, opts: SoakOptions = {}): SoakResult {
     settled,
     steps: sim.steps,
     messages: sim.messagesSent,
+    proposals: sim.proposals,
+    committedWrites: sim.committedIds.size,
+    crashes: sim.crashes,
     termsWithLeader: sim.checker.electionSafety.termsWithLeader,
     finalTerm: Math.max(...sim.views().map((v) => v.term)),
     traceHash: sim.traceHash,
   };
+}
+
+function settle(sim: Simulator, settleMs: number): boolean {
+  const deadline = sim.now + settleMs;
+  // A leader only commits entries from earlier terms once one of its own term commits
+  // (section 5.4.2), so the cluster needs a fresh write before its whole log can commit.
+  // Messages delayed from before the heal can still force an election that overwrites an
+  // uncommitted barrier, so propose a new one whenever the leader's term changes.
+  let barrierTerm = -1;
+  while (sim.now < deadline) {
+    sim.runFor(10);
+    const leader = sim.stableLeader();
+    if (leader === null) continue;
+    const lv = sim.views()[leader] as NodeView;
+    if (barrierTerm !== lv.term) {
+      const id = `barrier.${lv.term}`;
+      if (sim.propose(leader, { id, op: 'put', key: 'barrier', value: id })) barrierTerm = lv.term;
+      continue;
+    }
+    if (lv.commitIndex !== lv.lastLogIndex) continue;
+    if (sim.views().every((v) => v.lastApplied === lv.lastLogIndex)) return true;
+  }
+  return false;
+}
+
+function compareReplicas(sim: Simulator): string | null {
+  const reference = sim.kv[0]?.snapshot();
+  for (const id of sim.ids) {
+    if (sim.kv[id]?.snapshot() !== reference) {
+      return `replica divergence: node ${id}'s store differs from node 0's after settling`;
+    }
+    const applied = sim.appliedIds[id] as Set<string>;
+    for (const w of sim.committedIds) {
+      if (!applied.has(w)) return `lost write: ${w} was applied somewhere but node ${id} never applied it`;
+    }
+  }
+  return null;
 }

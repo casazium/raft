@@ -1,10 +1,19 @@
+import { KvStore, isKvCommand, type KvCommand } from '../src/kv.ts';
 import { RaftNode, defaultTimings, type PlantedBugs, type RaftConfig } from '../src/node.ts';
 import { Rng } from '../src/rng.ts';
-import type { LogEntry, Message, NodeId, NodeView, PersistentState, TimerKind } from '../src/types.ts';
+import type { Host, LogEntry, Message, NodeId, NodeView, PersistentState, TimerKind } from '../src/types.ts';
 import { InvariantChecker } from './invariants.ts';
-import { Nemesis, defaultNemesis, type NemesisOptions } from './nemesis.ts';
+import { Nemesis, defaultNemesis, type FaultTarget, type NemesisOptions } from './nemesis.ts';
 import { Network, defaultNetwork, type NetworkOptions } from './network.ts';
 import { EventQueue } from './queue.ts';
+
+export interface WorkloadOptions {
+  minIntervalMs: number;
+  maxIntervalMs: number;
+  keys: number;
+}
+
+export const defaultWorkload: WorkloadOptions = { minIntervalMs: 5, maxIntervalMs: 40, keys: 5 };
 
 export interface SimOptions {
   seed: number;
@@ -13,6 +22,8 @@ export interface SimOptions {
   network?: Partial<NetworkOptions>;
   /** Random faults on a random schedule. Off when false. */
   nemesis?: Partial<NemesisOptions> | false;
+  /** Random client writes sent to random nodes. Off when false. */
+  workload?: Partial<WorkloadOptions> | false;
   plantedBugs?: PlantedBugs;
   /** Keep a human-readable line per event (slower; for replaying a failing seed). */
   traceLog?: boolean;
@@ -21,7 +32,8 @@ export interface SimOptions {
 type SimEvent =
   | { kind: 'deliver'; from: NodeId; to: NodeId; msg: Message }
   | { kind: 'timer'; node: NodeId; timer: TimerKind; gen: number }
-  | { kind: 'nemesis' };
+  | { kind: 'nemesis' }
+  | { kind: 'client' };
 
 export class InvariantViolation extends Error {
   readonly seed: number;
@@ -41,26 +53,38 @@ export class InvariantViolation extends Error {
  * Deterministic cluster simulator. A run is a pure function of its options: same seed,
  * same event order, same trace hash. Invariants are checked after every event.
  */
-export class Simulator {
+export class Simulator implements FaultTarget {
   readonly seed: number;
   readonly ids: readonly NodeId[];
-  readonly nodes: readonly RaftNode[];
   readonly network: Network;
   readonly checker = new InvariantChecker();
-  /** Last state each node persisted. Phase 3 replaces this with a lossy disk. */
+  /** Last state each node persisted. Every persist is durable until Phase 3's lossy disk. */
   readonly disk: (PersistentState | null)[];
-  readonly applied: Array<Array<{ index: number; entry: LogEntry }>>;
+  /** Each node's state machine. Volatile: rebuilt from index 1 after a restart. */
+  readonly kv: KvStore[];
+  /** Ids of the client commands each node has applied since it last started. */
+  readonly appliedIds: Set<string>[];
+  /** Every client command any node has applied, i.e. every write a client could be told succeeded. */
+  readonly committedIds = new Set<string>();
   readonly trace: string[] | null;
 
   now = 0;
   steps = 0;
   messagesSent = 0;
+  proposals = 0;
+  crashes = 0;
   traceHash = 0x811c9dc5;
 
+  private nodeList: RaftNode[];
+  private readonly up: boolean[];
   private readonly queue = new EventQueue<SimEvent>();
   private readonly timerGen: Array<Record<TimerKind, number>>;
+  private readonly configs: RaftConfig[];
   private readonly nemesis: Nemesis | null;
   private nemesisActive: boolean;
+  private readonly workload: WorkloadOptions | null;
+  private readonly workloadRng: Rng;
+  private workloadActive: boolean;
 
   constructor(opts: SimOptions) {
     this.seed = opts.seed;
@@ -68,7 +92,9 @@ export class Simulator {
     this.ids = Array.from({ length: n }, (_, i) => i);
     this.trace = opts.traceLog ? [] : null;
     this.disk = this.ids.map(() => null);
-    this.applied = this.ids.map(() => []);
+    this.kv = this.ids.map(() => new KvStore());
+    this.appliedIds = this.ids.map(() => new Set());
+    this.up = this.ids.map(() => true);
     this.timerGen = this.ids.map(() => ({ election: 0, heartbeat: 0 }));
 
     const root = new Rng(opts.seed);
@@ -77,23 +103,72 @@ export class Simulator {
     this.nemesis = opts.nemesis === false ? null : new Nemesis(nemesisRng, { ...defaultNemesis, ...opts.nemesis });
     this.nemesisActive = this.nemesis !== null;
 
-    this.nodes = this.ids.map((id) => {
+    this.configs = this.ids.map(() => {
       const rng = root.fork();
-      const config: RaftConfig = {
+      return {
         ...defaultTimings,
         ...opts.timings,
         random: () => rng.float(),
         ...(opts.plantedBugs ? { plantedBugs: opts.plantedBugs } : {}),
       };
-      return new RaftNode(id, this.ids, this.hostFor(id), config);
     });
+    this.workloadRng = root.fork();
+    this.workload = opts.workload === false ? null : { ...defaultWorkload, ...opts.workload };
+    this.workloadActive = this.workload !== null;
 
-    for (const node of this.nodes) node.start();
+    this.nodeList = this.ids.map((id) => this.makeNode(id));
+    for (const node of this.nodeList) node.start();
     if (this.nemesis) this.queue.push(this.nemesis.nextDelay(), { kind: 'nemesis' });
+    if (this.workload) this.queue.push(this.nextClientDelay(), { kind: 'client' });
   }
 
+  get nodes(): readonly RaftNode[] {
+    return this.nodeList;
+  }
+
+  /** Views of every node, including crashed ones (frozen as they were when they crashed). */
   views(): NodeView[] {
-    return this.nodes.map((n) => n.view());
+    return this.nodeList.map((n) => n.view());
+  }
+
+  isUp(id: NodeId): boolean {
+    return this.up[id] === true;
+  }
+
+  leaders(): NodeId[] {
+    return this.ids.filter((id) => this.isUp(id) && this.node(id).view().role === 'leader');
+  }
+
+  /** Stop a node: its timers and incoming messages are dropped until it restarts. */
+  crash(id: NodeId): void {
+    if (!this.isUp(id)) return;
+    this.up[id] = false;
+    this.crashes++;
+    this.cancelTimers(id);
+  }
+
+  /** Restart a crashed node from its persisted state, with empty volatile state. */
+  restart(id: NodeId): void {
+    if (this.isUp(id)) return;
+    this.up[id] = true;
+    this.cancelTimers(id);
+    this.kv[id] = new KvStore();
+    this.appliedIds[id] = new Set();
+    this.checker.onRestart(id);
+    const node = this.makeNode(id, this.disk[id]);
+    this.nodeList[id] = node;
+    node.start();
+  }
+
+  /** Client request to one node. Returns the placement, or null if it is down or not leader. */
+  propose(id: NodeId, command: KvCommand): { index: number; term: number } | null {
+    if (!this.isUp(id)) return null;
+    const placed = this.node(id).propose(command);
+    if (placed) {
+      this.proposals++;
+      this.record(`propose ${id} ${command.id} -> ${placed.index}@${placed.term}`);
+    }
+    return placed;
   }
 
   /** Process one event. Returns false when nothing is left to do. */
@@ -106,12 +181,16 @@ export class Simulator {
 
     switch (ev.kind) {
       case 'timer': {
-        if (ev.gen !== this.timerGen[ev.node]?.[ev.timer]) return true; // superseded
+        if (ev.gen !== this.timerGen[ev.node]?.[ev.timer]) return true; // superseded or crashed
         line = `timer ${ev.node} ${ev.timer}`;
         this.node(ev.node).onTimer(ev.timer);
         break;
       }
       case 'deliver': {
+        if (!this.isUp(ev.to)) {
+          line = `lost ${ev.from}>${ev.to} ${ev.msg.type} (down)`;
+          break;
+        }
         if (!this.network.linkUp(ev.from, ev.to)) {
           line = `lost ${ev.from}>${ev.to} ${ev.msg.type}`;
           break;
@@ -122,15 +201,30 @@ export class Simulator {
       }
       case 'nemesis': {
         if (!this.nemesis || !this.nemesisActive) return true;
-        line = `nemesis ${this.nemesis.act(this.network, this.ids)}`;
+        line = `nemesis ${this.nemesis.act(this)}`;
         this.queue.push(this.now + this.nemesis.nextDelay(), { kind: 'nemesis' });
+        break;
+      }
+      case 'client': {
+        if (!this.workload || !this.workloadActive) return true;
+        const target = this.workloadRng.pick(this.ids);
+        const n = this.proposals + 1;
+        const command: KvCommand = {
+          id: `c${this.seed}.${this.steps}`,
+          op: this.workloadRng.chance(0.5) ? 'put' : 'append',
+          key: `k${this.workloadRng.int(0, this.workload.keys - 1)}`,
+          value: `${n},`,
+        };
+        const placed = this.propose(target, command);
+        line = `client -> ${target} ${placed ? 'accepted' : 'rejected'}`;
+        this.queue.push(this.now + this.nextClientDelay(), { kind: 'client' });
         break;
       }
     }
 
     this.steps++;
     this.record(line);
-    const violation = this.checker.check(this.views());
+    const violation = this.checker.check(this.nodeList);
     if (violation) throw new InvariantViolation(this.seed, this.now, this.steps, violation);
     return true;
   }
@@ -149,21 +243,24 @@ export class Simulator {
     this.runUntil(this.now + ms);
   }
 
-  /** Stop injecting faults, heal every link and stop dropping messages. */
+  /** Stop faults and client traffic, heal every link, restart every crashed node. */
   quiesce(): void {
     this.nemesisActive = false;
+    this.workloadActive = false;
     this.network.heal();
     this.network.options.dropRate = 0;
     this.network.options.duplicateRate = 0;
     this.network.options.longDelayRate = 0;
+    for (const id of this.ids) this.restart(id);
     this.record('quiesce');
   }
 
   /**
-   * The leader every node agrees on, or null. Agreement means one leader, everyone on its
-   * term, and every follower naming it.
+   * The leader every node agrees on, or null. Agreement means every node is up, there is one
+   * leader, everyone is on its term, and every follower names it.
    */
   stableLeader(): NodeId | null {
+    if (!this.ids.every((id) => this.isUp(id))) return null;
     const views = this.views();
     const leaders = views.filter((v) => v.role === 'leader');
     if (leaders.length !== 1) return null;
@@ -174,13 +271,28 @@ export class Simulator {
     return agreed ? leader.id : null;
   }
 
+  private nextClientDelay(): number {
+    const w = this.workload ?? defaultWorkload;
+    return this.workloadRng.int(w.minIntervalMs, w.maxIntervalMs);
+  }
+
+  private makeNode(id: NodeId, persisted?: PersistentState | null): RaftNode {
+    return new RaftNode(id, this.ids, this.hostFor(id), this.configs[id] as RaftConfig, persisted);
+  }
+
+  private cancelTimers(id: NodeId): void {
+    const gens = this.timerGen[id] as Record<TimerKind, number>;
+    gens.election += 1;
+    gens.heartbeat += 1;
+  }
+
   private node(id: NodeId): RaftNode {
-    const n = this.nodes[id];
+    const n = this.nodeList[id];
     if (!n) throw new Error(`no node ${id}`);
     return n;
   }
 
-  private hostFor(id: NodeId) {
+  private hostFor(id: NodeId): Host {
     return {
       send: (to: NodeId, msg: Message): void => {
         this.messagesSent++;
@@ -194,10 +306,15 @@ export class Simulator {
         this.queue.push(this.now + ms, { kind: 'timer', node: id, timer: kind, gen: gens[kind] });
       },
       persist: (state: PersistentState): void => {
-        this.disk[id] = structuredClone(state);
+        // The node hands over a fresh log array and never mutates entries, so no deep copy.
+        this.disk[id] = { currentTerm: state.currentTerm, votedFor: state.votedFor, log: state.log };
       },
       apply: (index: number, entry: LogEntry): void => {
-        this.applied[id]?.push({ index, entry: structuredClone(entry) });
+        this.checker.onApply(id, index, entry);
+        if (!isKvCommand(entry.command)) return;
+        (this.kv[id] as KvStore).apply(entry.command);
+        this.appliedIds[id]?.add(entry.command.id);
+        this.committedIds.add(entry.command.id);
       },
     };
   }

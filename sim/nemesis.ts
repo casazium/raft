@@ -8,6 +8,20 @@ export interface NemesisOptions {
   maxDropRate: number;
   /** Upper bound for a latency spike: the share of messages sent down the slow path. */
   maxLongDelayRate: number;
+  /** Crash and restart nodes. */
+  crashes: boolean;
+  /** Most nodes down at once; defaults to a minority. */
+  maxDown?: number;
+}
+
+/** What the nemesis can break. The simulator implements it. */
+export interface FaultTarget {
+  readonly network: Network;
+  readonly ids: readonly NodeId[];
+  isUp(id: NodeId): boolean;
+  leaders(): NodeId[];
+  crash(id: NodeId): void;
+  restart(id: NodeId): void;
 }
 
 export const defaultNemesis: NemesisOptions = {
@@ -15,6 +29,7 @@ export const defaultNemesis: NemesisOptions = {
   maxIntervalMs: 2000,
   maxDropRate: 0.3,
   maxLongDelayRate: 0.5,
+  crashes: true,
 };
 
 /** Picks a random fault and applies it to the network. Returns a description for the trace. */
@@ -31,8 +46,9 @@ export class Nemesis {
     return this.rng.int(this.options.minIntervalMs, this.options.maxIntervalMs);
   }
 
-  act(network: Network, ids: readonly NodeId[]): string {
-    const roll = this.rng.int(0, 10);
+  act(target: FaultTarget): string {
+    const { network, ids } = target;
+    const roll = this.rng.int(0, this.options.crashes ? 14 : 10);
     if (roll < 3) {
       network.heal();
       return 'heal';
@@ -65,7 +81,23 @@ export class Nemesis {
       network.options.dropRate = this.rng.float() * this.options.maxDropRate;
       return `drop ${network.options.dropRate.toFixed(2)}`;
     }
-    network.options.longDelayRate = this.rng.float() * this.options.maxLongDelayRate;
-    return `latency ${network.options.longDelayRate.toFixed(2)}`;
+    if (roll < 11) {
+      network.options.longDelayRate = this.rng.float() * this.options.maxLongDelayRate;
+      return `latency ${network.options.longDelayRate.toFixed(2)}`;
+    }
+    const down = ids.filter((i) => !target.isUp(i));
+    const maxDown = this.options.maxDown ?? Math.floor((ids.length - 1) / 2);
+    if (roll < 13 && down.length < maxDown) {
+      // Half the time go for the leader: leader crashes are where replication bugs hide.
+      const leaders = target.leaders();
+      const live = ids.filter((i) => target.isUp(i));
+      const victim = leaders.length > 0 && this.rng.chance(0.5) ? this.rng.pick(leaders) : this.rng.pick(live);
+      target.crash(victim);
+      return `crash ${victim}${leaders.includes(victim) ? ' (leader)' : ''}`;
+    }
+    if (down.length === 0) return 'noop';
+    const back = this.rng.pick(down);
+    target.restart(back);
+    return `restart ${back}`;
   }
 }

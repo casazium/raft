@@ -1,0 +1,139 @@
+// Each checker against hand-built logs: it must fire on the violation and stay quiet otherwise.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { KvStore } from '../src/kv.ts';
+import type { LogEntry, NodeId, NodeView, Role } from '../src/types.ts';
+import { InvariantChecker, type CheckedNode } from '../sim/invariants.ts';
+
+class FakeNode implements CheckedNode {
+  id: NodeId;
+  role: Role = 'follower';
+  term = 1;
+  commitIndex = 0;
+  log: LogEntry[] = [];
+  private dirty: number | null = 1;
+
+  constructor(id: NodeId) {
+    this.id = id;
+  }
+
+  setLog(entries: Array<[term: number, cmd: string]>): this {
+    this.log = entries.map(([term, command]) => ({ term, command }));
+    this.dirty = 1;
+    return this;
+  }
+
+  view(): NodeView {
+    return {
+      id: this.id,
+      role: this.role,
+      term: this.term,
+      votedFor: null,
+      leaderId: null,
+      lastLogIndex: this.log.length,
+      commitIndex: this.commitIndex,
+      lastApplied: 0,
+    };
+  }
+
+  logEntries(): readonly LogEntry[] {
+    return this.log;
+  }
+
+  drainLogChanges(): number | null {
+    const d = this.dirty;
+    this.dirty = null;
+    return d;
+  }
+}
+
+test('consistent logs pass', () => {
+  const c = new InvariantChecker();
+  const a = new FakeNode(0).setLog([[1, 'x'], [1, 'y'], [2, 'z']]);
+  const b = new FakeNode(1).setLog([[1, 'x'], [1, 'y']]);
+  a.role = 'leader';
+  a.term = 2;
+  a.commitIndex = 3;
+  assert.equal(c.check([a, b]), null);
+});
+
+test('log matching: same index and term with a different history is caught', () => {
+  const c = new InvariantChecker();
+  const a = new FakeNode(0).setLog([[1, 'x'], [2, 'y']]);
+  const b = new FakeNode(1).setLog([[1, 'DIFFERENT'], [2, 'y']]);
+  assert.match(c.check([a, b]) ?? '', /log matching/);
+});
+
+test('log matching: caught across time, not just between logs that exist together', () => {
+  const c = new InvariantChecker();
+  const a = new FakeNode(0).setLog([[1, 'x'], [2, 'y']]);
+  assert.equal(c.check([a]), null);
+  a.setLog([[1, 'other'], [2, 'y']]);
+  assert.match(c.check([a]) ?? '', /log matching/);
+});
+
+test('leader completeness: a later leader missing a committed entry is caught', () => {
+  const c = new InvariantChecker();
+  const a = new FakeNode(0).setLog([[1, 'x']]);
+  a.role = 'leader';
+  a.commitIndex = 1;
+  const b = new FakeNode(1).setLog([]);
+  assert.equal(c.check([a, b]), null);
+
+  a.role = 'follower';
+  b.role = 'leader';
+  b.term = 2;
+  assert.match(c.check([a, b]) ?? '', /leader completeness: leader 1 of term 2 lacks index 1/);
+});
+
+test('leader completeness: a stale leader of an earlier term is not held to later commits', () => {
+  const c = new InvariantChecker();
+  const stale = new FakeNode(0).setLog([[1, 'x']]);
+  stale.role = 'leader';
+  stale.term = 1;
+  const current = new FakeNode(1).setLog([[1, 'x'], [3, 'y']]);
+  current.term = 3;
+  current.commitIndex = 2;
+  assert.equal(c.check([stale, current]), null);
+});
+
+test('committed entries that disagree between nodes are caught', () => {
+  const c = new InvariantChecker();
+  const a = new FakeNode(0).setLog([[1, 'x']]);
+  a.commitIndex = 1;
+  const b = new FakeNode(1).setLog([[1, 'y']]);
+  b.commitIndex = 1;
+  // Log matching fires first here; either way the disagreement does not pass.
+  assert.match(c.check([a, b]) ?? '', /log matching|committed entries disagree/);
+});
+
+test('state machine safety: different entries applied at one index are caught', () => {
+  const c = new InvariantChecker();
+  c.onApply(0, 1, { term: 1, command: 'x' });
+  c.onApply(1, 1, { term: 1, command: 'x' });
+  assert.equal(c.check([]), null);
+  c.onApply(2, 1, { term: 2, command: 'y' });
+  assert.match(c.check([]) ?? '', /state machine safety/);
+});
+
+test('commitIndex beyond the log is caught', () => {
+  const c = new InvariantChecker();
+  const a = new FakeNode(0).setLog([[1, 'x']]);
+  a.commitIndex = 2;
+  assert.match(c.check([a]) ?? '', /beyond its log/);
+});
+
+test('kv: append keeps order, put overwrites, snapshots compare', () => {
+  const a = new KvStore();
+  const b = new KvStore();
+  for (const s of [a, b]) {
+    s.apply({ id: '1', op: 'append', key: 'k', value: 'a' });
+    s.apply({ id: '2', op: 'append', key: 'k', value: 'b' });
+    s.apply({ id: '3', op: 'put', key: 'j', value: 'z' });
+  }
+  assert.equal(a.get('k'), 'ab');
+  assert.equal(a.snapshot(), b.snapshot());
+  b.apply({ id: '4', op: 'put', key: 'k', value: 'c' });
+  assert.notEqual(a.snapshot(), b.snapshot());
+  assert.throws(() => a.apply({ nope: true }));
+});

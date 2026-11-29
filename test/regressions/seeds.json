@@ -1,1 +1,10 @@
-{ "comment": "Seeds that once failed a soak run. Each is replayed by test/regressions.test.ts.", "seeds": [] }
+{
+  "comment": "Seeds that once failed a soak run. Each is replayed by test/regressions.test.ts.",
+  "seeds": [
+    {
+      "seed": 114,
+      "profile": "default",
+      "failure": "did not settle: a post-heal election overwrote the settle barrier, which was never re-proposed (harness bug, fixed in sim/scenario.ts)"
+    }
+  ]
+}

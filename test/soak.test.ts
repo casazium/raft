@@ -1,0 +1,21 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { profiles, soak, type ProfileName } from '../sim/scenario.ts';
+
+// A short soak on every test run. The phase gate runs thousands more with `npm run soak`.
+for (const profile of Object.keys(profiles) as ProfileName[]) {
+  test(`all invariants hold and replicas converge across 200 seeds (${profile} profile)`, () => {
+    const failures: string[] = [];
+    let writes = 0;
+    let crashes = 0;
+    for (let seed = 1; seed <= 200; seed++) {
+      const r = soak(seed, profiles[profile]);
+      if (r.violation) failures.push(r.violation);
+      else if (!r.settled) failures.push(`seed ${seed}: did not settle after healing`);
+      writes += r.committedWrites;
+      crashes += r.crashes;
+    }
+    assert.deepEqual(failures, []);
+    assert.ok(writes > 0 && crashes > 0, 'the soak should actually exercise writes and crashes');
+  });
+}

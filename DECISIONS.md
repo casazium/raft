@@ -32,3 +32,26 @@ Settled with the owner on 2026-11-28, before any code was written.
   of its seed and options.
 - **Planted bugs live behind `RaftConfig.plantedBugs`**, off by default, so the test suite
   can prove each invariant checker catches the bug it exists for.
+
+## Phase 2
+
+- **No no-op entry on election.** Figure 2 does not have one (it appears in section 8, for
+  reads). So a leader cannot commit earlier-term entries until a write of its own term
+  commits; the soak's settle step proposes a barrier write for exactly that reason.
+- **Crash and restart arrive in Phase 2, on a perfect disk.** The gate is "consistent through
+  leader crashes", and a crashed node that never returns caps a run at two crashes. A crashed
+  node loses its timers, messages and volatile state, and restarts from its last `persist`,
+  which in Phase 2 is always complete. Phase 3 makes the disk lose unsynced writes.
+- **At most a minority is down at once** (`maxDown`, default 2 of 5), so the cluster can
+  always make progress once the network heals.
+- **`AppendEntriesReply.matchIndex` doubles as a back-off hint on failure** (the follower's
+  last index), so a leader skips straight past a short log instead of stepping back one entry
+  per round trip. `nextIndex` never drops below `matchIndex + 1`.
+- **`RaftNode.drainLogChanges()` is an observability hook**, not protocol: it reports the
+  lowest log index changed since the last call, so the checker can maintain prefix hashes
+  incrementally and still check log matching after every event.
+- **Two soak profiles.** `default` is steady writes; `sparse` is infrequent writes with
+  frequent faults. Steady writes hide the figure 8 commit bug (a new leader's first commit
+  nearly always includes an entry of its own term); `sparse` exposes it.
+- **A write counts as acknowledged once any node applies it.** That is the earliest moment a
+  client could be told it succeeded, so the no-lost-writes check is as strict as possible.

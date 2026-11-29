@@ -1,43 +1,47 @@
 // Replay one seed with a full event trace.
-// Usage: node scripts/replay.ts <seed> [--tail N] [--bug voteTwicePerTerm|countStaleVotes]
+// Usage: node scripts/replay.ts <seed> [--profile default|sparse] [--bug name] [--tail N]
 import { parseArgs } from 'node:util';
-import { InvariantViolation, Simulator } from '../sim/simulator.ts';
+import type { PlantedBugs } from '../src/node.ts';
+import { profiles, soak, type ProfileName } from '../sim/scenario.ts';
+import { Simulator } from '../sim/simulator.ts';
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
   options: {
     tail: { type: 'string', default: '40' },
+    profile: { type: 'string', default: 'default' },
     bug: { type: 'string' },
-    'fault-ms': { type: 'string', default: '20000' },
   },
 });
 const seed = Number(positionals[0]);
-if (!Number.isInteger(seed)) {
-  console.error('usage: node scripts/replay.ts <seed> [--tail N] [--bug name]');
+const profile = values.profile as ProfileName;
+if (!Number.isInteger(seed) || !(profile in profiles)) {
+  console.error('usage: node scripts/replay.ts <seed> [--profile default|sparse] [--bug name] [--tail N]');
   process.exit(2);
 }
+const plantedBugs: PlantedBugs | undefined = values.bug ? { [values.bug]: true } : undefined;
+const opts = { ...profiles[profile], ...(plantedBugs ? { plantedBugs } : {}) };
 
-const sim = new Simulator({
-  seed,
-  traceLog: true,
-  ...(values.bug ? { plantedBugs: { [values.bug]: true } } : {}),
-});
-let outcome = 'no violation';
+// The soak gives the verdict; a second, traced simulator with identical options gives the
+// events. Same seed and options means the same run, which the trace hashes confirm.
+const result = soak(seed, opts);
+const sim = new Simulator({ ...opts, seed, traceLog: true });
 try {
-  sim.runUntil(Number(values['fault-ms']));
+  sim.runUntil(20_000);
   sim.quiesce();
   sim.runFor(5_000);
-  outcome = `no violation; stable leader: ${sim.stableLeader() ?? 'none'}`;
-} catch (err) {
-  if (!(err instanceof InvariantViolation)) throw err;
-  outcome = err.message;
+} catch {
+  // The violation is reported from the soak result below.
 }
 
 const trace = sim.trace ?? [];
 const tail = Number(values.tail);
 console.log(trace.slice(-tail).join('\n'));
 console.log(`\n${trace.length} events; showing last ${Math.min(tail, trace.length)}`);
-console.log(outcome);
+console.log(result.violation ?? (result.settled ? 'no violation; settled' : 'no violation; DID NOT SETTLE'));
 for (const v of sim.views()) {
-  console.log(`  node ${v.id}: ${v.role.padEnd(9)} term ${v.term} votedFor ${v.votedFor} leader ${v.leaderId}`);
+  console.log(
+    `  node ${v.id}: ${sim.isUp(v.id) ? 'up  ' : 'DOWN'} ${v.role.padEnd(9)} term ${v.term} ` +
+      `log ${v.lastLogIndex} commit ${v.commitIndex} applied ${v.lastApplied} leader ${v.leaderId}`,
+  );
 }
