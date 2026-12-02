@@ -2,6 +2,8 @@ import type {
   AppendEntries,
   AppendEntriesReply,
   Host,
+  InstallSnapshot,
+  InstallSnapshotReply,
   LogEntry,
   Message,
   NodeId,
@@ -10,6 +12,7 @@ import type {
   RequestVote,
   RequestVoteReply,
   Role,
+  Snapshot,
   TimerKind,
 } from './types.ts';
 
@@ -27,6 +30,12 @@ export interface PlantedBugs {
   lazySync?: boolean;
   /** Never record votedFor on disk, so a restarted node forgets who it voted for. */
   forgetVoteOnRestart?: boolean;
+  /** Install a snapshot even when it is older than what this node has already committed. */
+  installStaleSnapshot?: boolean;
+  /** On InstallSnapshot, discard the whole log even when it holds the snapshot's last entry. */
+  discardLogOnInstall?: boolean;
+  /** Label a new snapshot with the current term instead of the term of its last entry. */
+  snapshotWrongTerm?: boolean;
 }
 
 export interface RaftConfig {
@@ -35,6 +44,8 @@ export interface RaftConfig {
   heartbeatIntervalMs: number;
   /** Most entries carried by one AppendEntries. */
   maxEntriesPerMessage: number;
+  /** Compact once this many applied entries sit in the log past the snapshot. 0: never. */
+  snapshotThreshold: number;
   /** Uniform in [0, 1). Seeded in the simulator. */
   random: () => number;
   plantedBugs?: PlantedBugs;
@@ -45,12 +56,14 @@ export const defaultTimings = {
   electionTimeoutMaxMs: 300,
   heartbeatIntervalMs: 50,
   maxEntriesPerMessage: 64,
+  snapshotThreshold: 32,
 } as const;
 
 /**
  * One Raft server as a pure state machine. Inputs: start(), propose(), onMessage(), onTimer().
  * Outputs: calls on the Host. Rule references are to figure 2 of the Raft paper.
- * Log indices are 1-based, as in the paper; log[i - 1] holds index i.
+ * Log indices are 1-based, as in the paper. Entries up to snapshot.lastIncludedIndex are
+ * compacted away (section 7); log[i - snapshotIndex - 1] holds index i.
  */
 export class RaftNode {
   readonly id: NodeId;
@@ -63,6 +76,7 @@ export class RaftNode {
   private currentTerm = 0;
   private votedFor: NodeId | null = null;
   private log: LogEntry[] = [];
+  private snapshot: Snapshot | null = null;
 
   // Volatile state on all servers.
   private commitIndex = 0;
@@ -96,10 +110,15 @@ export class RaftNode {
       this.currentTerm = persisted.currentTerm;
       this.votedFor = persisted.votedFor;
       this.log = persisted.log.slice();
+      this.snapshot = persisted.snapshot;
     }
+    // Everything in the snapshot was committed and applied before it was taken.
+    this.commitIndex = this.snapIndex;
+    this.lastApplied = this.snapIndex;
   }
 
   start(): void {
+    if (this.snapshot) this.host.restore(this.snapshot);
     this.resetElectionTimer();
   }
 
@@ -110,15 +129,21 @@ export class RaftNode {
       term: this.currentTerm,
       votedFor: this.votedFor,
       leaderId: this.leaderId,
-      lastLogIndex: this.log.length,
+      lastLogIndex: this.lastLogIndex(),
+      snapshotIndex: this.snapIndex,
       commitIndex: this.commitIndex,
       lastApplied: this.lastApplied,
     };
   }
 
-  /** The log, read-only. For invariant checkers and visualizers. */
+  /** The log after the snapshot, read-only. For invariant checkers and visualizers. */
   logEntries(): readonly LogEntry[] {
     return this.log;
+  }
+
+  /** The current snapshot, read-only, or null. For invariant checkers and visualizers. */
+  snapshotInfo(): Snapshot | null {
+    return this.snapshot;
   }
 
   /**
@@ -138,13 +163,14 @@ export class RaftNode {
   propose(command: unknown): { index: number; term: number } | null {
     if (this.role !== 'leader') return null;
     this.log.push({ term: this.currentTerm, command });
-    this.markDirty(this.log.length);
+    const index = this.lastLogIndex();
+    this.markDirty(index);
     this.persist();
     // The leader counts itself toward a majority, so its copy must be durable first.
     this.flush();
     this.advanceCommitIndex(); // a single-node cluster commits immediately
     for (const p of this.peers) this.sendAppendEntries(p);
-    return { index: this.log.length, term: this.currentTerm };
+    return { index, term: this.currentTerm };
   }
 
   onTimer(kind: TimerKind): void {
@@ -173,6 +199,10 @@ export class RaftNode {
         return this.handleAppendEntries(msg);
       case 'AppendEntriesReply':
         return this.handleAppendEntriesReply(from, msg);
+      case 'InstallSnapshot':
+        return this.handleInstallSnapshot(msg);
+      case 'InstallSnapshotReply':
+        return this.handleInstallSnapshotReply(from, msg);
     }
   }
 
@@ -249,19 +279,39 @@ export class RaftNode {
 
   // --- Replication -----------------------------------------------------------
 
+  /** AppendEntries from nextIndex, or the snapshot if the entries there are compacted away. */
   private sendAppendEntries(peer: NodeId): void {
     const next = this.nextIndex.get(peer) ?? this.lastLogIndex() + 1;
+    if (next <= this.snapIndex) {
+      const msg: InstallSnapshot = {
+        type: 'InstallSnapshot',
+        term: this.currentTerm,
+        leaderId: this.id,
+        snapshot: this.snapshot as Snapshot,
+      };
+      return this.send(peer, msg);
+    }
     const prevLogIndex = next - 1;
+    const from = prevLogIndex - this.snapIndex;
     const msg: AppendEntries = {
       type: 'AppendEntries',
       term: this.currentTerm,
       leaderId: this.id,
       prevLogIndex,
       prevLogTerm: this.termAt(prevLogIndex),
-      entries: this.log.slice(prevLogIndex, prevLogIndex + this.config.maxEntriesPerMessage),
+      entries: this.log.slice(from, from + this.config.maxEntriesPerMessage),
       leaderCommit: this.commitIndex,
     };
     this.send(peer, msg);
+  }
+
+  /** Steps shared by AppendEntries and InstallSnapshot from a leader of our term or newer. */
+  private followLeader(leaderId: NodeId): void {
+    // Candidates: if AppendEntries is received from the new leader, convert to follower.
+    this.role = 'follower';
+    this.votes.clear();
+    this.leaderId = leaderId;
+    this.resetElectionTimer();
   }
 
   private handleAppendEntries(m: AppendEntries): void {
@@ -270,15 +320,24 @@ export class RaftNode {
     // Same term from here on. A leader can only see this if election safety is already broken;
     // leave its role alone so the invariant checker sees the violation rather than hiding it.
     if (this.role === 'leader') return;
-    // Candidates: if AppendEntries is received from the new leader, convert to follower.
-    this.role = 'follower';
-    this.votes.clear();
-    this.leaderId = m.leaderId;
-    this.resetElectionTimer();
+    this.followLeader(m.leaderId);
+
+    // Entries at or below our snapshot are committed, so they already match the leader's:
+    // skip past them and check consistency at the snapshot point instead.
+    let prevLogIndex = m.prevLogIndex;
+    let prevLogTerm = m.prevLogTerm;
+    let entries = m.entries;
+    if (prevLogIndex < this.snapIndex) {
+      const skip = this.snapIndex - prevLogIndex;
+      if (skip >= entries.length) return this.replyAppend(m.leaderId, true, prevLogIndex + entries.length);
+      entries = entries.slice(skip);
+      prevLogIndex = this.snapIndex;
+      prevLogTerm = this.snapTerm;
+    }
 
     // 2. Reply false if the log has no entry at prevLogIndex whose term matches prevLogTerm.
     if (!this.bugs.skipPrevLogCheck) {
-      if (m.prevLogIndex > this.log.length || this.termAt(m.prevLogIndex) !== m.prevLogTerm) {
+      if (prevLogIndex > this.lastLogIndex() || this.termAt(prevLogIndex) !== prevLogTerm) {
         return this.replyAppend(m.leaderId, false);
       }
     }
@@ -287,24 +346,24 @@ export class RaftNode {
     //    and all that follow. 4. Append any new entries not already in the log.
     //    Entries that already match are left alone, so a stale or reordered request can never
     //    truncate entries a newer request appended.
-    const base = this.bugs.skipPrevLogCheck ? Math.min(m.prevLogIndex, this.log.length) : m.prevLogIndex;
+    const base = this.bugs.skipPrevLogCheck ? Math.min(prevLogIndex, this.lastLogIndex()) : prevLogIndex;
     let changed = false;
-    for (let k = 0; k < m.entries.length; k++) {
+    for (let k = 0; k < entries.length; k++) {
       const index = base + 1 + k;
-      const incoming = m.entries[k] as LogEntry;
-      if (index <= this.log.length) {
+      const incoming = entries[k] as LogEntry;
+      if (index <= this.lastLogIndex()) {
         if (this.termAt(index) === incoming.term) continue;
-        this.log.length = index - 1;
+        this.log.length = index - this.snapIndex - 1;
       }
       this.markDirty(index);
-      for (let j = k; j < m.entries.length; j++) this.log.push(m.entries[j] as LogEntry);
+      for (let j = k; j < entries.length; j++) this.log.push(entries[j] as LogEntry);
       changed = true;
       break;
     }
     if (changed) this.persist();
 
     // 5. If leaderCommit > commitIndex, set commitIndex = min(leaderCommit, index of last new entry).
-    const lastNew = base + m.entries.length;
+    const lastNew = base + entries.length;
     if (m.leaderCommit > this.commitIndex) {
       this.commitIndex = Math.max(this.commitIndex, Math.min(m.leaderCommit, lastNew));
       this.applyCommitted();
@@ -318,9 +377,58 @@ export class RaftNode {
       term: this.currentTerm,
       success,
       // On failure, our last index: a hint so the leader can skip straight past a short log.
-      matchIndex: success ? matchIndex : this.log.length,
+      matchIndex: success ? matchIndex : this.lastLogIndex(),
     };
     this.send(to, reply);
+  }
+
+  /**
+   * Figure 13, receiver. A snapshot no newer than our commitIndex tells us nothing: we already
+   * hold that prefix, so reply without touching the log (installing it would move commitIndex
+   * and the state machine backwards). Otherwise: 6. if the log has an entry with the snapshot's
+   * last index and term, keep the entries after it; 7. else discard the whole log; 8. reset the
+   * state machine from the snapshot. Figure 13 leaves the state machine alone in case 6, but its
+   * commit point has moved past lastApplied and the entries in between are gone, so this resets
+   * it in both cases.
+   */
+  private handleInstallSnapshot(m: InstallSnapshot): void {
+    // 1. Reply immediately if term < currentTerm.
+    if (m.term < this.currentTerm) return this.replySnapshot(m.leaderId, 0);
+    if (this.role === 'leader') return;
+    this.followLeader(m.leaderId);
+
+    const snap = m.snapshot;
+    const index = snap.lastIncludedIndex;
+    if (index <= this.commitIndex && !this.bugs.installStaleSnapshot) return this.replySnapshot(m.leaderId, index);
+
+    const keep =
+      !this.bugs.discardLogOnInstall &&
+      index > this.snapIndex &&
+      index <= this.lastLogIndex() &&
+      this.termAt(index) === snap.lastIncludedTerm;
+    // Mark from just past what we had committed: entries after it may be discarded or relabelled.
+    this.markDirty(Math.min(this.commitIndex, index) + 1);
+    this.log = keep ? this.log.slice(index - this.snapIndex) : [];
+    this.snapshot = snap;
+    this.commitIndex = index;
+    this.lastApplied = index;
+    this.persist();
+    this.host.restore(snap);
+    this.replySnapshot(m.leaderId, index);
+  }
+
+  private replySnapshot(to: NodeId, matchIndex: number): void {
+    const reply: InstallSnapshotReply = { type: 'InstallSnapshotReply', term: this.currentTerm, matchIndex };
+    this.send(to, reply);
+  }
+
+  private handleInstallSnapshotReply(from: NodeId, m: InstallSnapshotReply): void {
+    if (this.role !== 'leader' || m.term !== this.currentTerm) return;
+    const match = Math.max(this.matchIndex.get(from) ?? 0, m.matchIndex);
+    this.matchIndex.set(from, match);
+    this.nextIndex.set(from, Math.max(this.nextIndex.get(from) ?? 1, match + 1));
+    this.advanceCommitIndex();
+    if ((this.nextIndex.get(from) ?? 1) <= this.lastLogIndex()) this.sendAppendEntries(from);
   }
 
   private handleAppendEntriesReply(from: NodeId, m: AppendEntriesReply): void {
@@ -366,8 +474,23 @@ export class RaftNode {
   private applyCommitted(): void {
     while (this.lastApplied < this.commitIndex) {
       this.lastApplied += 1;
-      this.host.apply(this.lastApplied, this.log[this.lastApplied - 1] as LogEntry);
+      this.host.apply(this.lastApplied, this.log[this.lastApplied - this.snapIndex - 1] as LogEntry);
     }
+    this.maybeCompact();
+  }
+
+  /**
+   * Section 7: each server snapshots independently, covering only applied (so committed)
+   * entries. The snapshot and the shortened log are written together in one persist().
+   */
+  private maybeCompact(): void {
+    const threshold = this.config.snapshotThreshold;
+    if (threshold <= 0 || this.lastApplied - this.snapIndex < threshold) return;
+    const index = this.lastApplied;
+    const term = this.bugs.snapshotWrongTerm ? this.currentTerm : this.termAt(index);
+    this.log = this.log.slice(index - this.snapIndex);
+    this.snapshot = { lastIncludedIndex: index, lastIncludedTerm: term, data: this.host.snapshot() };
+    this.persist();
   }
 
   // --- Helpers ---------------------------------------------------------------
@@ -391,7 +514,7 @@ export class RaftNode {
 
   private persist(): void {
     const votedFor = this.bugs.forgetVoteOnRestart ? null : this.votedFor;
-    this.host.persist({ currentTerm: this.currentTerm, votedFor, log: this.log.slice() });
+    this.host.persist({ currentTerm: this.currentTerm, votedFor, log: this.log.slice(), snapshot: this.snapshot });
     this.unsynced = true;
   }
 
@@ -420,15 +543,27 @@ export class RaftNode {
     return Math.floor((this.peers.length + 1) / 2) + 1;
   }
 
+  private get snapIndex(): number {
+    return this.snapshot?.lastIncludedIndex ?? 0;
+  }
+
+  private get snapTerm(): number {
+    return this.snapshot?.lastIncludedTerm ?? 0;
+  }
+
+  /** Term of the entry at index; 0 past the end. A compacted index has no term to give. */
   private termAt(index: number): number {
-    return index === 0 ? 0 : (this.log[index - 1]?.term ?? 0);
+    const base = this.snapIndex;
+    if (index === base) return this.snapTerm;
+    if (index < base) throw new Error(`node ${this.id}: term of index ${index} asked for, compacted into snapshot ${base}`);
+    return this.log[index - base - 1]?.term ?? 0;
   }
 
   private lastLogIndex(): number {
-    return this.log.length;
+    return this.snapIndex + this.log.length;
   }
 
   private lastLogTerm(): number {
-    return this.termAt(this.log.length);
+    return this.termAt(this.lastLogIndex());
   }
 }

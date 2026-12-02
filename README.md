@@ -16,7 +16,7 @@ npm run replay -- 238 --profile sparse --bug commitOldTermEntries   # trace one 
 ## Layout
 
 - `src/` — the consensus core. `RaftNode` is a pure state machine; it talks to the world
-  only through `Host` (`send`, `setTimer`, `persist`, `sync`, `apply`). `KvStore` is the demo state machine.
+  only through `Host` (`send`, `setTimer`, `persist`, `sync`, `apply`, `snapshot`, `restore`). `KvStore` is the demo state machine.
 - `sim/` — event queue, network, lossy disk, nemesis (random faults and crashes), client workload,
   invariant checkers, simulator, and the soak scenario with its fault profiles.
 - `test/` — `node:test` suites; `test/regressions/seeds.json` holds seeds that once failed.
@@ -29,4 +29,4 @@ npm run replay -- 238 --profile sparse --bug commitOldTermEntries   # trace one 
 | 1. Election | Done: election safety checked after every event |
 | 2. Replication | Done: log matching, leader completeness, state machine safety, replica convergence, no lost writes |
 | 3. Persistence | Done: state synced before every send; disks lose unsynced writes on power failure; whole-cluster blackouts |
-| 4. Snapshots | Not started |
+| 4. Snapshots | Done: log compaction and InstallSnapshot; every snapshot checked against the committed log; lagging nodes catch up from snapshots |

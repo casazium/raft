@@ -17,7 +17,7 @@ Settled with the owner on 2026-11-28, before any code was written.
 - **Test runner is `node:test`.** It needs no dependencies; TypeScript and `@types/node`
   are the only dev dependencies.
 - **Randomness comes from the configuration, not the host.** The handoff's host interface
-  is `send`, `setTimer`, `persist` and `apply` (Phase 3 adds `sync`). Election timeouts also need randomness, so
+  is `send`, `setTimer`, `persist` and `apply` (Phase 3 adds `sync`, Phase 4 `snapshot` and `restore`). Election timeouts also need randomness, so
   `RaftConfig` carries a `random()` function. In the simulator that is a seeded stream
   per node; in the demo it can be `Math.random`.
 - **`apply(index, entry)`** rather than `apply(entry)`, so the state machine sees the log
@@ -75,3 +75,36 @@ Settled with the owner on 2026-11-28, before any code was written.
 - **Phase 2's perfect disk is now the `process` mode**, and `nemesis.powerFailures: false`
   restores it. The planted-bug tests use that as a control: `lazySync` is caught with power
   failures and never without them, which shows the disk model is what catches it.
+
+## Phase 4
+
+- **`Host` gains `snapshot()` and `restore(snapshot)`.** The node decides when to compact and
+  what the snapshot covers; the state machine supplies and reloads the contents, which stay opaque
+  to Raft. A restarted node with a snapshot restores it in `start()` and begins with
+  `commitIndex = lastApplied = lastIncludedIndex`.
+- **Each node compacts on its own** once `snapshotThreshold` applied entries sit in its log past
+  the snapshot (section 7). The soak picks a threshold per seed between 4 and 64, so some runs have
+  snapshots constantly in flight and others rarely; `snapshotThreshold: 0` turns compaction off.
+- **The snapshot and the shortened log are one `persist()`.** The disk model already writes whole
+  states atomically, so a power failure leaves either the old log or the new snapshot, never a
+  snapshot without its log or the reverse.
+- **InstallSnapshot is sent whole**: no `offset`/`done` chunking, as the simulator has no message
+  size limit. The reply echoes `lastIncludedIndex` as `matchIndex`, so duplicated and reordered
+  replies are safe; figure 13's reply carries only the term.
+- **A snapshot no newer than the receiver's `commitIndex` is acknowledged and ignored.** Installing
+  it would move the state machine and `commitIndex` backwards.
+- **Rule 6 resets the state machine too.** Figure 13 replies straight after keeping the log's tail,
+  but the entries between `lastApplied` and the snapshot are gone by then, so the state machine is
+  reloaded from the snapshot in both cases.
+- **AppendEntries that reaches back into a follower's snapshot is trimmed**, not refused: those
+  entries are committed, so they already match, and consistency is checked at the snapshot point.
+- **The checker validates every snapshot against the committed log.** The simulator's state
+  machine stores, in each snapshot, the prefix hash of the entries it had applied. A snapshot must
+  sit at a committed index, hash the same as the committed log there, and carry that entry's term.
+  The checker's mirror of each log keeps the hashes of compacted entries, so log matching and
+  commit agreement still see indices a node has since compacted.
+- **Three planted bugs.** `installStaleSnapshot` (caught as commitIndex going backwards),
+  `snapshotWrongTerm` (caught by the snapshot check) and `discardLogOnInstall`, which ignores rule 6.
+  The last is caught as a **liveness** failure, not a safety one: a late duplicate snapshot wipes
+  entries the follower had acknowledged, the leader never moves `nextIndex` back below
+  `matchIndex + 1`, and the follower refuses every AppendEntries from then on.

@@ -31,6 +31,7 @@ class FakeNode implements CheckedNode {
       votedFor: null,
       leaderId: null,
       lastLogIndex: this.log.length,
+      snapshotIndex: 0,
       commitIndex: this.commitIndex,
       lastApplied: 0,
     };
@@ -38,6 +39,10 @@ class FakeNode implements CheckedNode {
 
   logEntries(): readonly LogEntry[] {
     return this.log;
+  }
+
+  snapshotInfo(): null {
+    return null;
   }
 
   drainLogChanges(): number | null {
@@ -123,7 +128,7 @@ test('commitIndex beyond the log is caught', () => {
   assert.match(c.check([a]) ?? '', /beyond its log/);
 });
 
-test('kv: append keeps order, put overwrites, snapshots compare', () => {
+test('kv: append keeps order, put overwrites, fingerprints compare', () => {
   const a = new KvStore();
   const b = new KvStore();
   for (const s of [a, b]) {
@@ -132,8 +137,8 @@ test('kv: append keeps order, put overwrites, snapshots compare', () => {
     s.apply({ id: '3', op: 'put', key: 'j', value: 'z' });
   }
   assert.equal(a.get('k'), 'ab');
-  assert.equal(a.snapshot(), b.snapshot());
+  assert.equal(a.fingerprint(), b.fingerprint());
   b.apply({ id: '4', op: 'put', key: 'k', value: 'c' });
-  assert.notEqual(a.snapshot(), b.snapshot());
+  assert.notEqual(a.fingerprint(), b.fingerprint());
   assert.throws(() => a.apply({ nope: true }));
 });

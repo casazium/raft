@@ -10,6 +10,7 @@ for (const profile of Object.keys(profiles) as ProfileName[]) {
     let crashes = 0;
     let powerFailures = 0;
     let blackouts = 0;
+    let installs = 0;
     for (let seed = 1; seed <= 200; seed++) {
       const r = soak(seed, profiles[profile]);
       if (r.violation) failures.push(r.violation);
@@ -18,11 +19,12 @@ for (const profile of Object.keys(profiles) as ProfileName[]) {
       crashes += r.crashes;
       powerFailures += r.powerFailures;
       blackouts += r.blackouts;
+      installs += r.snapshotsInstalled;
     }
     assert.deepEqual(failures, []);
     assert.ok(
-      writes > 0 && crashes > 0 && powerFailures > 0 && blackouts > 0,
-      'the soak should actually exercise writes, crashes, power failures and blackouts',
+      writes > 0 && crashes > 0 && powerFailures > 0 && blackouts > 0 && installs > 0,
+      'the soak should actually exercise writes, crashes, power failures, blackouts and snapshot installs',
     );
   });
 }

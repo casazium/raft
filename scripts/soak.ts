@@ -31,6 +31,8 @@ for (const profile of names) {
   let crashes = 0;
   let powerFailures = 0;
   let blackouts = 0;
+  let snapshots = 0;
+  let installs = 0;
   let failures = 0;
   for (let seed = from; seed < from + count; seed++) {
     const r = soak(seed, profiles[profile]);
@@ -40,6 +42,8 @@ for (const profile of names) {
     crashes += r.crashes;
     powerFailures += r.powerFailures;
     blackouts += r.blackouts;
+    snapshots += r.snapshotsTaken;
+    installs += r.snapshotsInstalled;
     if (r.violation || !r.settled) {
       failures++;
       bad.push({ ...r, profile });
@@ -51,7 +55,8 @@ for (const profile of names) {
     `[${profile}] ${count} seeds (${from}..${from + count - 1}) in ${secs}s: ` +
       `${steps.toLocaleString()} events, ${terms.toLocaleString()} elected terms, ` +
       `${writes.toLocaleString()} committed writes, ${crashes.toLocaleString()} crashes ` +
-      `(${powerFailures.toLocaleString()} power failures), ${blackouts.toLocaleString()} blackouts; ` +
+      `(${powerFailures.toLocaleString()} power failures), ${blackouts.toLocaleString()} blackouts, ` +
+      `${snapshots.toLocaleString()} snapshots taken, ${installs.toLocaleString()} installed; ` +
       `${failures} failing seed(s)`,
   );
 }

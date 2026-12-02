@@ -8,6 +8,8 @@ const quiet = {
   nemesis: false,
   workload: false,
   network: { dropRate: 0, duplicateRate: 0, longDelayRate: 0 },
+  // These tests inspect whole logs, so nothing is compacted; test/snapshots.test.ts covers that.
+  timings: { snapshotThreshold: 0 },
 } as const;
 
 let counter = 0;

@@ -1,3 +1,4 @@
+import type { KvStore } from '../src/kv.ts';
 import type { NodeView } from '../src/types.ts';
 import { InvariantViolation, Simulator, type SimOptions } from './simulator.ts';
 
@@ -36,6 +37,8 @@ export interface SoakResult {
   crashes: number;
   powerFailures: number;
   blackouts: number;
+  snapshotsTaken: number;
+  snapshotsInstalled: number;
   termsWithLeader: number;
   finalTerm: number;
   traceHash: number;
@@ -72,6 +75,8 @@ export function soak(seed: number, opts: SoakOptions = {}): SoakResult {
     crashes: sim.crashes,
     powerFailures: sim.powerFailures,
     blackouts: sim.blackouts,
+    snapshotsTaken: sim.snapshotsTaken,
+    snapshotsInstalled: sim.snapshotsInstalled,
     termsWithLeader: sim.checker.electionSafety.termsWithLeader,
     finalTerm: Math.max(...sim.views().map((v) => v.term)),
     traceHash: sim.traceHash,
@@ -102,12 +107,13 @@ function settle(sim: Simulator, settleMs: number): boolean {
 }
 
 function compareReplicas(sim: Simulator): string | null {
-  const reference = sim.kv[0]?.snapshot();
+  const reference = sim.kv[0]?.fingerprint();
   for (const id of sim.ids) {
-    if (sim.kv[id]?.snapshot() !== reference) {
+    if (sim.kv[id]?.fingerprint() !== reference) {
       return `replica divergence: node ${id}'s store differs from node 0's after settling`;
     }
-    const applied = sim.appliedIds[id] as Set<string>;
+    // Includes writes that reached the store through a snapshot rather than one by one.
+    const applied = (sim.kv[id] as KvStore).appliedIds;
     for (const w of sim.committedIds) {
       if (!applied.has(w)) return `lost write: ${w} was applied somewhere but node ${id} never applied it`;
     }

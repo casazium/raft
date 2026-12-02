@@ -9,7 +9,7 @@ import { Simulator } from '../sim/simulator.ts';
 
 // --- The disk model ----------------------------------------------------------
 
-const state = (term: number): PersistentState => ({ currentTerm: term, votedFor: null, log: [] });
+const state = (term: number): PersistentState => ({ currentTerm: term, votedFor: null, log: [], snapshot: null });
 
 test('disk: synced writes survive a power failure, unsynced ones may not', () => {
   const d = new SimDisk();
@@ -58,6 +58,8 @@ function recordingHost(): { host: Host; calls: string[]; disk: SimDisk } {
       disk.sync();
     },
     apply: () => {},
+    snapshot: () => null,
+    restore: () => {},
   };
   return { host, calls, disk };
 }
@@ -153,7 +155,7 @@ test('every committed write survives a blackout of the whole cluster', () => {
     sim.propose(l, { id: 'after', op: 'put', key: 'after', value: '1' });
     sim.runFor(1_000);
     for (const id of sim.ids) {
-      for (const w of committedBefore) assert.ok(sim.appliedIds[id]?.has(w), `seed ${seed}: node ${id} lost ${w}`);
+      for (const w of committedBefore) assert.ok(sim.kv[id]?.appliedIds.has(w), `seed ${seed}: node ${id} lost ${w}`);
     }
   }
 });

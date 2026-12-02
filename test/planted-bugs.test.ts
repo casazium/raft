@@ -50,3 +50,28 @@ test('forgetting votedFor across a restart breaks election safety', () => {
   // Needs a node to vote, restart, and be asked again in the same term: rare per seed.
   assert.match(firstViolation({ forgetVoteOnRestart: true }, 'sparse'), /election safety/);
 });
+
+// --- Phase 4: snapshots ---------------------------------------------------------
+
+test('installing a snapshot older than the commit point rolls commitIndex back', () => {
+  assert.match(firstViolation({ installStaleSnapshot: true }), /commitIndex went backwards/);
+});
+
+test('labelling a snapshot with the wrong term is caught against the committed log', () => {
+  assert.match(firstViolation({ snapshotWrongTerm: true }), /snapshot: .* labels its snapshot/);
+});
+
+test('discarding acknowledged entries on InstallSnapshot strands the follower', () => {
+  // Figure 13 rule 6 exists for this. A late, duplicated snapshot wipes entries the follower already
+  // acknowledged; the leader's matchIndex says it has them, nextIndex never goes back, and the
+  // follower refuses every AppendEntries from then on. It shows as a liveness failure, not a safety
+  // one: first at default seed 467, where node 0 lost index 124 and the leader kept sending from 125.
+  let found: string | null = null;
+  for (let seed = 1; seed <= 2_000 && found === null; seed++) {
+    const r = soak(seed, { plantedBugs: { discardLogOnInstall: true } });
+    if (r.violation) found = r.violation;
+    else if (!r.settled) found = 'did not settle';
+  }
+  assert.ok(found !== null, 'planted bug survived 2000 seeds');
+  assert.match(found, /did not settle|leader completeness|committed/);
+});

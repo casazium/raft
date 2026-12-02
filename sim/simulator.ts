@@ -1,9 +1,9 @@
-import { KvStore, isKvCommand, type KvCommand } from '../src/kv.ts';
+import { KvStore, isKvCommand, type KvCommand, type KvState } from '../src/kv.ts';
 import { RaftNode, defaultTimings, type PlantedBugs, type RaftConfig } from '../src/node.ts';
 import { Rng } from '../src/rng.ts';
-import type { Host, LogEntry, Message, NodeId, NodeView, PersistentState, TimerKind } from '../src/types.ts';
+import type { Host, LogEntry, Message, NodeId, NodeView, PersistentState, Snapshot, TimerKind } from '../src/types.ts';
 import { SimDisk, type CrashMode } from './disk.ts';
-import { InvariantChecker } from './invariants.ts';
+import { EMPTY, InvariantChecker, entryUid, extend, type Chain } from './invariants.ts';
 import { Nemesis, defaultNemesis, type FaultTarget, type NemesisOptions } from './nemesis.ts';
 import { Network, defaultNetwork, type NetworkOptions } from './network.ts';
 import { EventQueue } from './queue.ts';
@@ -19,7 +19,7 @@ export const defaultWorkload: WorkloadOptions = { minIntervalMs: 5, maxIntervalM
 export interface SimOptions {
   seed: number;
   nodeCount?: number;
-  timings?: Partial<typeof defaultTimings>;
+  timings?: Partial<Record<keyof typeof defaultTimings, number>>;
   network?: Partial<NetworkOptions>;
   /** Random faults on a random schedule. Off when false. */
   nemesis?: Partial<NemesisOptions> | false;
@@ -28,6 +28,15 @@ export interface SimOptions {
   plantedBugs?: PlantedBugs;
   /** Keep a human-readable line per event (slower; for replaying a failing seed). */
   traceLog?: boolean;
+}
+
+/**
+ * What the simulator's state machine puts in a snapshot: the store, plus the prefix chain of the
+ * entries it had applied, which lets the checker compare a snapshot with the committed log.
+ */
+export interface SimSnapshotData {
+  kv: KvState;
+  chain: Chain;
 }
 
 type SimEvent =
@@ -58,13 +67,13 @@ export class Simulator implements FaultTarget {
   readonly seed: number;
   readonly ids: readonly NodeId[];
   readonly network: Network;
-  readonly checker = new InvariantChecker();
+  readonly checker = new InvariantChecker((data) => (data as SimSnapshotData).chain);
   /** Each node's stable storage. Unsynced writes may be lost in a power failure. */
   readonly disks: SimDisk[];
-  /** Each node's state machine. Volatile: rebuilt from index 1 after a restart. */
+  /** Each node's state machine. Volatile: rebuilt from the node's snapshot after a restart. */
   readonly kv: KvStore[];
-  /** Ids of the client commands each node has applied since it last started. */
-  readonly appliedIds: Set<string>[];
+  /** Per node, the prefix chain of every entry its state machine reflects. */
+  private readonly appliedChain: Chain[];
   /** Every client command any node has applied, i.e. every write a client could be told succeeded. */
   readonly committedIds = new Set<string>();
   readonly trace: string[] | null;
@@ -76,6 +85,8 @@ export class Simulator implements FaultTarget {
   crashes = 0;
   powerFailures = 0;
   blackouts = 0;
+  snapshotsTaken = 0;
+  snapshotsInstalled = 0;
   traceHash = 0x811c9dc5;
 
   private nodeList: RaftNode[];
@@ -97,7 +108,7 @@ export class Simulator implements FaultTarget {
     this.trace = opts.traceLog ? [] : null;
     this.disks = this.ids.map(() => new SimDisk());
     this.kv = this.ids.map(() => new KvStore());
-    this.appliedIds = this.ids.map(() => new Set());
+    this.appliedChain = this.ids.map(() => EMPTY);
     this.up = this.ids.map(() => true);
     this.timerGen = this.ids.map(() => ({ election: 0, heartbeat: 0 }));
 
@@ -120,6 +131,11 @@ export class Simulator implements FaultTarget {
     this.workload = opts.workload === false ? null : { ...defaultWorkload, ...opts.workload };
     this.workloadActive = this.workload !== null;
     this.diskRng = root.fork();
+    // Unless fixed by the caller, each seed compacts at its own threshold, from every few
+    // entries (snapshots constantly in flight) to rarely.
+    const thresholdRng = root.fork();
+    const threshold = opts.timings?.snapshotThreshold ?? thresholdRng.int(4, 64);
+    for (const c of this.configs) c.snapshotThreshold = threshold;
 
     this.nodeList = this.ids.map((id) => this.makeNode(id));
     for (const node of this.nodeList) node.start();
@@ -170,7 +186,7 @@ export class Simulator implements FaultTarget {
     this.up[id] = true;
     this.cancelTimers(id);
     this.kv[id] = new KvStore();
-    this.appliedIds[id] = new Set();
+    this.appliedChain[id] = EMPTY;
     this.checker.onRestart(id);
     const node = this.makeNode(id, (this.disks[id] as SimDisk).read());
     this.nodeList[id] = node;
@@ -212,8 +228,13 @@ export class Simulator implements FaultTarget {
           line = `lost ${ev.from}>${ev.to} ${ev.msg.type}`;
           break;
         }
-        line = `recv ${ev.from}>${ev.to} ${JSON.stringify(ev.msg)}`;
-        this.node(ev.to).onMessage(ev.from, ev.msg);
+        line = `recv ${ev.from}>${ev.to} ${describe(ev.msg)}`;
+        const target = this.node(ev.to);
+        const before = target.snapshotInfo();
+        target.onMessage(ev.from, ev.msg);
+        if (target.snapshotInfo() !== before) {
+          if (ev.msg.type === 'InstallSnapshot') this.snapshotsInstalled++;
+        }
         break;
       }
       case 'nemesis': {
@@ -324,17 +345,29 @@ export class Simulator implements FaultTarget {
       },
       persist: (state: PersistentState): void => {
         // The node hands over a fresh log array and never mutates entries, so no deep copy.
-        (this.disks[id] as SimDisk).write({ currentTerm: state.currentTerm, votedFor: state.votedFor, log: state.log });
+        // Snapshots are never mutated once taken, so sharing the reference is safe too.
+        (this.disks[id] as SimDisk).write({ ...state });
       },
       sync: (): void => {
         (this.disks[id] as SimDisk).sync();
       },
       apply: (index: number, entry: LogEntry): void => {
         this.checker.onApply(id, index, entry);
+        this.appliedChain[id] = extend(this.appliedChain[id] as Chain, entryUid(entry));
         if (!isKvCommand(entry.command)) return;
         (this.kv[id] as KvStore).apply(entry.command);
-        this.appliedIds[id]?.add(entry.command.id);
         this.committedIds.add(entry.command.id);
+      },
+      snapshot: (): SimSnapshotData => {
+        this.snapshotsTaken++;
+        this.record(`snapshot ${id}`);
+        return { kv: (this.kv[id] as KvStore).capture(), chain: this.appliedChain[id] as Chain };
+      },
+      restore: (snap: Snapshot): void => {
+        const data = snap.data as SimSnapshotData;
+        this.kv[id] = KvStore.restore(data.kv);
+        this.appliedChain[id] = data.chain;
+        this.record(`restore ${id} ${snap.lastIncludedIndex}@${snap.lastIncludedTerm}`);
       },
     };
   }
@@ -349,4 +382,11 @@ export class Simulator implements FaultTarget {
     this.traceHash = h >>> 0;
     this.trace?.push(full);
   }
+}
+
+/** A message as one trace line. Snapshot payloads are summarized, not dumped. */
+function describe(msg: Message): string {
+  if (msg.type !== 'InstallSnapshot') return JSON.stringify(msg);
+  const s = msg.snapshot;
+  return `{"type":"InstallSnapshot","term":${msg.term},"leaderId":${msg.leaderId},"lastIncludedIndex":${s.lastIncludedIndex},"lastIncludedTerm":${s.lastIncludedTerm}}`;
 }
