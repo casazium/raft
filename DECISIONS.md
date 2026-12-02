@@ -136,3 +136,21 @@ Settled with the owner on 2026-11-28, before any code was written.
   not when committed) and `ackByIndex` (a client is answered when its index is applied, without
   checking whose entry is there). Each is caught under faults, and each is harmless in a
   fault-free control run, which also shows the checker does not flag correct histories.
+
+## Browser visualizer (second extra)
+
+- **The page runs the simulator itself**, not a recorded trace. Showing event k means re-running
+  the seed from the start and halting after event k (`SimOptions.haltAtStep`). A run is a pure
+  function of its seed, so this is exact, and it takes about 11 ms at event 3,000. Nothing is
+  recorded, so any seed, profile or bug can be explored, not just ones exported ahead of time.
+- **One self-contained HTML file, no bundler.** `scripts/build-viz.ts` strips types with Node's
+  built-in `stripTypeScriptTypes`, rewrites relative imports to bare specifiers, and inlines each
+  module as a `data:` URL under an import map. The page works from `file://`; `npm run viz:serve`
+  serves the same file for browsers that restrict local pages. Only the viewer itself (`viz/app.js`)
+  is plain JavaScript; it uses no dependencies.
+- **Hooks added to the simulator for it**, all inert unless used: `haltAtStep` and `SimHalt`,
+  `inFlight()` (each queued message with its send and delivery times), `traceSteps` (the event
+  number of each trace line, for timeline markers), `soak()`'s `onSim` callback, and
+  `SoakResult.violationStep` (the "jump to violation" target).
+- **Each direction of a link is its own lane**, so a one-way cut shows as one red lane beside a
+  live one, and a message's dot moves along the lane in proportion to its delivery delay.

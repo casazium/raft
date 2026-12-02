@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Raft Replay</title>
+<style>
+  :root {
+    --bg: #f6f5f1; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6a64; --line: #dcdad3;
+    --follower: #c9c7bf; --candidate: #e0a526; --leader: #2f9e62; --down: #8a8880;
+    --bad: #c8382e; --ok: #2f9e62; --warn: #c27c0e;
+    --m-vote: #7b5cc4; --m-vote-reply: #b9a6e6; --m-append: #2f6fd1; --m-heartbeat: #9dbbe9;
+    --m-append-reply: #24a3a0; --m-snap: #e07a1f; --m-snap-reply: #f0b37a;
+    --snap-a: #d6d3ca; --snap-b: #ebe9e2;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #151513; --panel: #1e1e1b; --ink: #eceae3; --muted: #9a988f; --line: #34332f;
+      --follower: #5a5953; --down: #4a4944; --snap-a: #3a3934; --snap-b: #2b2a26;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #151513; --panel: #1e1e1b; --ink: #eceae3; --muted: #9a988f; --line: #34332f;
+    --follower: #5a5953; --down: #4a4944; --snap-a: #3a3934; --snap-b: #2b2a26;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+    font: 14px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; padding: 12px 16px;
+    border-bottom: 1px solid var(--line); background: var(--panel); }
+  header h1 { font-size: 16px; margin: 0 8px 0 0; }
+  label { color: var(--muted); font-size: 12px; display: inline-flex; gap: 6px; align-items: center; }
+  input, select, button { font: inherit; color: var(--ink); background: var(--bg);
+    border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
+  input[type=number] { width: 80px; }
+  button { cursor: pointer; }
+  button.primary { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+  main { display: grid; grid-template-columns: minmax(300px, 520px) 1fr; gap: 16px; padding: 16px; }
+  @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; min-width: 0; }
+  .panel h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 8px; }
+  svg { width: 100%; height: auto; display: block; }
+  .verdict { padding: 8px 10px; border-radius: 8px; margin-bottom: 10px; font-size: 13px; border: 1px solid var(--line); }
+  .verdict.bad { border-color: var(--bad); color: var(--bad); }
+  .verdict.ok { border-color: var(--ok); color: var(--ok); }
+  .verdict.warn { border-color: var(--warn); color: var(--warn); }
+  .verdict button { margin-left: 8px; font-size: 12px; }
+  .stats { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 13px; color: var(--muted); margin-bottom: 10px; }
+  .stats b { color: var(--ink); font-variant-numeric: tabular-nums; }
+  .logs { overflow-x: auto; }
+  .logrow { display: flex; align-items: center; gap: 6px; margin: 3px 0; }
+  .logrow .who { width: 56px; flex: none; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .cells { display: grid; grid-auto-flow: column; grid-auto-columns: 14px; gap: 1px; }
+  .cell { height: 22px; border-radius: 2px; font-size: 9px; line-height: 22px; text-align: center; color: #fff; }
+  .cell.empty { background: transparent; }
+  .cell.snap { background: repeating-linear-gradient(45deg, var(--snap-a) 0 3px, var(--snap-b) 3px 6px); }
+  .cell.open { opacity: .45; outline: 1px dashed var(--muted); outline-offset: -1px; }
+  .ruler { display: grid; grid-auto-flow: column; grid-auto-columns: 14px; gap: 1px; margin-left: 62px; font-size: 9px; color: var(--muted); }
+  .trace { font: 11.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre; overflow-x: auto;
+    max-height: 260px; overflow-y: auto; color: var(--muted); }
+  .trace .now { color: var(--ink); }
+  .timeline { grid-column: 1 / -1; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
+  .controls .pos { font-variant-numeric: tabular-nums; color: var(--muted); margin-left: auto; font-size: 13px; }
+  input[type=range] { width: 100%; }
+  .marks { position: relative; height: 18px; margin: 2px 8px 0; }
+  .mark { position: absolute; top: 0; width: 2px; height: 10px; transform: translateX(-1px); cursor: pointer; }
+  .mark.violation { height: 18px; width: 3px; background: var(--bad); }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; color: var(--muted); margin-top: 8px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 4px; vertical-align: -1px; }
+  .examples { display: flex; flex-wrap: wrap; gap: 6px; }
+  .examples button { font-size: 12px; padding: 2px 8px; }
+  .err { color: var(--bad); padding: 16px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Raft replay</h1>
+  <label>Seed <input id="seed" type="number" min="1" value="1"></label>
+  <label>Profile <select id="profile"></select></label>
+  <label>Planted bug <select id="bug"></select></label>
+  <button id="load" class="primary">Run</button>
+  <div class="examples" id="examples"></div>
+</header>
+<main>
+  <section class="panel">
+    <h2>Cluster</h2>
+    <svg id="cluster" viewBox="0 0 520 440" role="img" aria-label="Cluster state"></svg>
+    <div class="legend" id="legend"></div>
+  </section>
+  <section class="panel">
+    <div id="verdict" class="verdict"></div>
+    <div class="stats" id="stats"></div>
+    <h2>Logs</h2>
+    <div class="logs" id="logs"></div>
+    <h2 style="margin-top:12px">Events</h2>
+    <div class="trace" id="trace"></div>
+  </section>
+  <section class="panel timeline">
+    <div class="controls">
+      <button id="first" title="First event (Home)">⏮</button>
+      <button id="back" title="Back one event (←, Shift+← for 50)">◀</button>
+      <button id="play" title="Play / pause (Space)">▶ Play</button>
+      <button id="fwd" title="Forward one event (→, Shift+→ for 50)">▶</button>
+      <label>Speed <select id="speed">
+        <option value="10">10 events/s</option>
+        <option value="50" selected>50 events/s</option>
+        <option value="250">250 events/s</option>
+        <option value="1000">1000 events/s</option>
+      </select></label>
+      <span class="pos" id="pos"></span>
+    </div>
+    <input id="scrub" type="range" min="1" value="1" aria-label="Event">
+    <div class="marks" id="marks"></div>
+    <div class="legend" id="markLegend"></div>
+  </section>
+</main>
+<!--IMPORTMAP-->
+<!--APP-->
+</body>
+</html>

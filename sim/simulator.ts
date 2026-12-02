@@ -43,6 +43,25 @@ export interface SimOptions {
   serviceBugs?: ServiceBugs;
   /** Keep a human-readable line per event (slower; for replaying a failing seed). */
   traceLog?: boolean;
+  /** Stop by throwing SimHalt once this many events have run. For visualizers scrubbing a run. */
+  haltAtStep?: number;
+}
+
+/** Thrown by step() when SimOptions.haltAtStep is reached. Not a failure. */
+export class SimHalt extends Error {
+  constructor(step: number) {
+    super(`halted at step ${step}`);
+    this.name = 'SimHalt';
+  }
+}
+
+/** A message on the wire, for drawing. */
+export interface InFlight {
+  from: NodeId;
+  to: NodeId;
+  msg: Message;
+  sentAt: number;
+  deliverAt: number;
 }
 
 /**
@@ -55,7 +74,7 @@ export interface SimSnapshotData {
 }
 
 type SimEvent =
-  | { kind: 'deliver'; from: NodeId; to: NodeId; msg: Message }
+  | { kind: 'deliver'; from: NodeId; to: NodeId; msg: Message; sentAt: number }
   | { kind: 'timer'; node: NodeId; timer: TimerKind; gen: number }
   | { kind: 'nemesis' }
   | { kind: 'client' };
@@ -104,7 +123,10 @@ export class Simulator implements FaultTarget {
   /** Orders history calls and returns; finer than `now`, which many events share. */
   private historyClock = 0;
   private readonly serviceBugs: ServiceBugs;
+  private readonly haltAtStep: number;
   readonly trace: string[] | null;
+  /** With traceLog: the number of events run when each trace line was written. */
+  readonly traceSteps: number[] | null;
 
   now = 0;
   steps = 0;
@@ -134,6 +156,8 @@ export class Simulator implements FaultTarget {
     const n = opts.nodeCount ?? 5;
     this.ids = Array.from({ length: n }, (_, i) => i);
     this.trace = opts.traceLog ? [] : null;
+    this.traceSteps = opts.traceLog ? [] : null;
+    this.haltAtStep = opts.haltAtStep ?? Infinity;
     this.disks = this.ids.map(() => new SimDisk());
     this.kv = this.ids.map(() => new KvStore());
     this.appliedChain = this.ids.map(() => EMPTY);
@@ -314,7 +338,18 @@ export class Simulator implements FaultTarget {
     this.record(line);
     const violation = this.checker.check(this.nodeList);
     if (violation) throw new InvariantViolation(this.seed, this.now, this.steps, violation);
+    if (this.steps >= this.haltAtStep) throw new SimHalt(this.steps);
     return true;
+  }
+
+  /** Messages scheduled for delivery, including ones a cut link or down node will drop. */
+  inFlight(): InFlight[] {
+    const out: InFlight[] = [];
+    for (const s of this.queue.items()) {
+      const ev = s.item;
+      if (ev.kind === 'deliver') out.push({ from: ev.from, to: ev.to, msg: ev.msg, sentAt: ev.sentAt, deliverAt: s.time });
+    }
+    return out;
   }
 
   /** Run every event scheduled at or before `time`, then advance the clock to it. */
@@ -385,7 +420,7 @@ export class Simulator implements FaultTarget {
       send: (to: NodeId, msg: Message): void => {
         this.messagesSent++;
         for (const delay of this.network.plan(id, to)) {
-          this.queue.push(this.now + delay, { kind: 'deliver', from: id, to, msg: structuredClone(msg) });
+          this.queue.push(this.now + delay, { kind: 'deliver', from: id, to, msg: structuredClone(msg), sentAt: this.now });
         }
       },
       setTimer: (kind: TimerKind, ms: number): void => {
@@ -462,6 +497,7 @@ export class Simulator implements FaultTarget {
     }
     this.traceHash = h >>> 0;
     this.trace?.push(full);
+    this.traceSteps?.push(this.steps);
   }
 }
 

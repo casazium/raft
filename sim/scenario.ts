@@ -29,6 +29,8 @@ export interface SoakResult {
   seed: number;
   /** Safety: an invariant broke, or replicas ended up disagreeing or missing a committed write. */
   violation: string | null;
+  /** Event at which an invariant broke; null for no violation or one found after the run. */
+  violationStep: number | null;
   /** Liveness: after healing, did every node agree on a leader and apply the whole log in time? */
   settled: boolean;
   steps: number;
@@ -57,10 +59,12 @@ export interface SoakResult {
  * the whole log. Then compare replicas: identical stores, and every write that was ever
  * applied anywhere (so could have been acknowledged to a client) is present on all of them.
  */
-export function soak(seed: number, opts: SoakOptions = {}): SoakResult {
+export function soak(seed: number, opts: SoakOptions = {}, onSim?: (sim: Simulator) => void): SoakResult {
   const { faultMs = 20_000, settleMs = 5_000, ...simOpts } = opts;
   const sim = new Simulator({ ...simOpts, seed });
+  onSim?.(sim);
   let violation: string | null = null;
+  let violationStep: number | null = null;
   let settled = false;
   try {
     sim.runUntil(faultMs);
@@ -70,6 +74,7 @@ export function soak(seed: number, opts: SoakOptions = {}): SoakResult {
   } catch (err) {
     if (!(err instanceof InvariantViolation)) throw err;
     violation = err.message;
+    violationStep = err.step;
   }
   const history = sim.clientHistory();
   const lin = checkHistory(history);
@@ -80,6 +85,7 @@ export function soak(seed: number, opts: SoakOptions = {}): SoakResult {
   return {
     seed,
     violation,
+    violationStep,
     settled,
     steps: sim.steps,
     messages: sim.messagesSent,

@@ -18,6 +18,11 @@ export class EventQueue<T> {
     this.up(this.heap.length - 1);
   }
 
+  /** Everything still scheduled, in heap order (not sorted). For visualizers. */
+  items(): readonly Scheduled<T>[] {
+    return this.heap;
+  }
+
   peekTime(): number | undefined {
     return this.heap[0]?.time;
   }

@@ -12,7 +12,9 @@
     "typecheck": "tsc",
     "check": "npm run typecheck && npm test",
     "soak": "node scripts/soak.ts",
-    "replay": "node scripts/replay.ts"
+    "replay": "node scripts/replay.ts",
+    "viz": "node --no-warnings scripts/build-viz.ts",
+    "viz:serve": "node --no-warnings scripts/serve-viz.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
