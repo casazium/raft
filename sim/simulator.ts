@@ -1,4 +1,4 @@
-import { KvStore, isKvCommand, type KvCommand, type KvState } from '../src/kv.ts';
+import { KvStore, isKvCommand, type KvCommand, type KvOptions, type KvState } from '../src/kv.ts';
 import { RaftNode, defaultTimings, type PlantedBugs, type RaftConfig } from '../src/node.ts';
 import { Rng } from '../src/rng.ts';
 import type { Host, LogEntry, Message, NodeId, NodeView, PersistentState, Snapshot, TimerKind } from '../src/types.ts';
@@ -10,16 +10,21 @@ import { Network, defaultNetwork, type NetworkOptions } from './network.ts';
 import { EventQueue } from './queue.ts';
 
 export interface WorkloadOptions {
+  /** Each client's think time between one operation's answer and its next operation. */
   minIntervalMs: number;
   maxIntervalMs: number;
   keys: number;
+  /** Clients, each with one operation outstanding at a time. */
+  clients: number;
+  /** How long a client waits for an answer before retrying the same operation elsewhere. */
+  timeoutMs: number;
 }
 
 /**
  * Deliberately broken client-facing behaviour: the layer between clients and Raft. RaftNode is
  * untouched by these, so every Raft invariant still holds; only the client history shows them.
  */
-export interface ServiceBugs {
+export interface ServiceBugs extends KvOptions {
   /** A node that believes it is leader answers reads from its own state machine, skipping the log. */
   localReads?: boolean;
   /** Acknowledge a write as soon as the leader places it in its log, before it commits. */
@@ -28,7 +33,35 @@ export interface ServiceBugs {
   ackByIndex?: boolean;
 }
 
-export const defaultWorkload: WorkloadOptions = { minIntervalMs: 5, maxIntervalMs: 40, keys: 5 };
+export const defaultWorkload: WorkloadOptions = { minIntervalMs: 20, maxIntervalMs: 100, keys: 5, clients: 3, timeoutMs: 250 };
+
+/** Pause before retrying after a rejection or a lost entry. */
+const RETRY_MIN_MS = 10;
+const RETRY_MAX_MS = 50;
+
+/**
+ * A client (dissertation section 6.3): one operation outstanding at a time, numbered by `seq`,
+ * retried with the same (client, seq) until some node answers. It sends to the node it believes
+ * is leader, follows the leader hint in a rejection, and on a timeout tries a random node.
+ */
+interface Client {
+  index: number;
+  name: string;
+  seq: number;
+  op: HistoryOp | null;
+  command: KvCommand | null;
+  guess: NodeId;
+  /** The attempt it is waiting on: a node and the index its entry was placed at. */
+  waiting: { node: NodeId; index: number } | null;
+  /** Invalidates scheduled retries and timeouts. */
+  gen: number;
+}
+
+/** Someone waiting for an index to be applied on a node: a client, or a direct propose() caller. */
+interface Waiter {
+  op: HistoryOp;
+  client: Client | null;
+}
 
 export interface SimOptions {
   seed: number;
@@ -37,7 +70,7 @@ export interface SimOptions {
   network?: Partial<NetworkOptions>;
   /** Random faults on a random schedule. Off when false. */
   nemesis?: Partial<NemesisOptions> | false;
-  /** Random client writes sent to random nodes. Off when false. */
+  /** Clients sending reads and writes, with retries. Off when false. */
   workload?: Partial<WorkloadOptions> | false;
   plantedBugs?: PlantedBugs;
   serviceBugs?: ServiceBugs;
@@ -77,7 +110,7 @@ type SimEvent =
   | { kind: 'deliver'; from: NodeId; to: NodeId; msg: Message; sentAt: number }
   | { kind: 'timer'; node: NodeId; timer: TimerKind; gen: number }
   | { kind: 'nemesis' }
-  | { kind: 'client' };
+  | { kind: 'client'; client: number; gen: number };
 
 export class InvariantViolation extends Error {
   readonly seed: number;
@@ -111,15 +144,20 @@ export class Simulator implements FaultTarget {
   /** Every client write any node has applied, i.e. every write a client could be told succeeded. */
   readonly committedIds = new Set<string>();
   /**
-   * Every accepted client operation, with when it was called and when (if ever) the client heard
-   * back. The client hears back when the node it asked applies the entry it was given. If that node
-   * crashes first, the operation stays open: it may or may not have happened.
+   * Every client operation, with when it was called and when (if ever) the client heard back. A
+   * client hears back when the node it is waiting on applies its entry; it retries until then, so
+   * an operation is open only if the run ended first.
    */
   private readonly history: HistoryOp[] = [];
-  /** Operations that definitely failed: the index they were given came to hold another entry. */
+  /**
+   * Direct propose() calls (tests, the soak's barrier) that definitely failed: their index came to
+   * hold another entry and they are not retried. Clients retry instead, so never land here.
+   */
   private readonly failedOps = new Set<HistoryOp>();
-  /** Per node, open operations by the log index they were placed at. Cleared when the node crashes. */
-  private readonly pending: Map<number, HistoryOp>[];
+  /** Per node, who is waiting on which log index. Cleared when the node crashes. */
+  private readonly pending: Map<number, Waiter>[];
+  private readonly clients: Client[];
+  private writeCounter = 0;
   /** Orders history calls and returns; finer than `now`, which many events share. */
   private historyClock = 0;
   private readonly serviceBugs: ServiceBugs;
@@ -137,6 +175,9 @@ export class Simulator implements FaultTarget {
   blackouts = 0;
   snapshotsTaken = 0;
   snapshotsInstalled = 0;
+  /** Client attempts after the first, and log entries a replica skipped as repeats. */
+  retries = 0;
+  duplicatesSkipped = 0;
   traceHash = 0x811c9dc5;
 
   private nodeList: RaftNode[];
@@ -159,10 +200,10 @@ export class Simulator implements FaultTarget {
     this.traceSteps = opts.traceLog ? [] : null;
     this.haltAtStep = opts.haltAtStep ?? Infinity;
     this.disks = this.ids.map(() => new SimDisk());
-    this.kv = this.ids.map(() => new KvStore());
+    this.serviceBugs = opts.serviceBugs ?? {};
+    this.kv = this.ids.map(() => new KvStore(this.serviceBugs));
     this.appliedChain = this.ids.map(() => EMPTY);
     this.pending = this.ids.map(() => new Map());
-    this.serviceBugs = opts.serviceBugs ?? {};
     this.up = this.ids.map(() => true);
     this.timerGen = this.ids.map(() => ({ election: 0, heartbeat: 0 }));
 
@@ -184,6 +225,16 @@ export class Simulator implements FaultTarget {
     this.workloadRng = root.fork();
     this.workload = opts.workload === false ? null : { ...defaultWorkload, ...opts.workload };
     this.workloadActive = this.workload !== null;
+    this.clients = Array.from({ length: this.workload?.clients ?? 0 }, (_, i) => ({
+      index: i,
+      name: `c${i}`,
+      seq: 0,
+      op: null,
+      command: null,
+      guess: this.workloadRng.pick(this.ids),
+      waiting: null,
+      gen: 0,
+    }));
     this.diskRng = root.fork();
     // Unless fixed by the caller, each seed compacts at its own threshold, from every few
     // entries (snapshots constantly in flight) to rarely.
@@ -194,7 +245,7 @@ export class Simulator implements FaultTarget {
     this.nodeList = this.ids.map((id) => this.makeNode(id));
     for (const node of this.nodeList) node.start();
     if (this.nemesis) this.queue.push(this.nemesis.nextDelay(), { kind: 'nemesis' });
-    if (this.workload) this.queue.push(this.nextClientDelay(), { kind: 'client' });
+    for (const c of this.clients) this.scheduleClient(c, this.nextClientDelay());
   }
 
   get nodes(): readonly RaftNode[] {
@@ -241,7 +292,7 @@ export class Simulator implements FaultTarget {
     if (this.isUp(id)) return;
     this.up[id] = true;
     this.cancelTimers(id);
-    this.kv[id] = new KvStore();
+    this.kv[id] = new KvStore(this.serviceBugs);
     this.appliedChain[id] = EMPTY;
     this.checker.onRestart(id);
     const node = this.makeNode(id, (this.disks[id] as SimDisk).read());
@@ -249,7 +300,10 @@ export class Simulator implements FaultTarget {
     node.start();
   }
 
-  /** Client request to one node. Returns the placement, or null if it is down or not leader. */
+  /**
+   * One request to one node, with no retry: for tests and the soak's barrier. Returns the
+   * placement, or null if the node is down or not leader.
+   */
   propose(id: NodeId, command: KvCommand): { index: number; term: number } | null {
     if (!this.isUp(id)) return null;
     const node = this.node(id);
@@ -267,7 +321,7 @@ export class Simulator implements FaultTarget {
       this.record(`propose ${id} ${command.id} -> ${placed.index}@${placed.term}`);
       const op = this.openOp(command);
       if (this.serviceBugs.ackOnPlacement && command.op !== 'get') this.closeOp(op, null);
-      else this.pending[id]?.set(placed.index, op);
+      else this.pending[id]?.set(placed.index, { op, client: null });
     }
     return placed;
   }
@@ -317,19 +371,11 @@ export class Simulator implements FaultTarget {
         break;
       }
       case 'client': {
-        if (!this.workload || !this.workloadActive) return true;
-        const target = this.workloadRng.pick(this.ids);
-        const n = this.proposals + 1;
-        const op = this.workloadRng.pick(['put', 'append', 'get'] as const);
-        const command: KvCommand = {
-          id: `c${this.seed}.${this.steps}`,
-          op,
-          key: `k${this.workloadRng.int(0, this.workload.keys - 1)}`,
-          value: op === 'get' ? '' : `${n},`,
-        };
-        const placed = this.propose(target, command);
-        line = `client -> ${target} ${placed ? 'accepted' : 'rejected'}`;
-        this.queue.push(this.now + this.nextClientDelay(), { kind: 'client' });
+        const c = this.clients[ev.client];
+        if (!c || ev.gen !== c.gen) return true; // superseded by an answer or a newer attempt
+        const acted = this.clientAct(c);
+        if (acted === null) return true;
+        line = acted;
         break;
       }
     }
@@ -399,6 +445,93 @@ export class Simulator implements FaultTarget {
     return this.workloadRng.int(w.minIntervalMs, w.maxIntervalMs);
   }
 
+  // --- Clients -------------------------------------------------------------------
+
+  private scheduleClient(c: Client, ms: number): void {
+    c.gen++;
+    this.queue.push(this.now + ms, { kind: 'client', client: c.index, gen: c.gen });
+  }
+
+  /** A client's turn: start its next operation, or retry the outstanding one. Null: nothing to do. */
+  private clientAct(c: Client): string | null {
+    const w = this.workload as WorkloadOptions;
+    if (c.op === null) {
+      if (!this.workloadActive) return null; // faults are over: finish what is open, start nothing
+      const kind = this.workloadRng.pick(['put', 'append', 'get'] as const);
+      c.seq++;
+      c.command = {
+        id: `c${this.seed}.${c.name}.${c.seq}`,
+        op: kind,
+        key: `k${this.workloadRng.int(0, w.keys - 1)}`,
+        value: kind === 'get' ? '' : `${++this.writeCounter},`,
+        client: c.name,
+        seq: c.seq,
+      };
+      c.op = this.openOp(c.command);
+    } else {
+      this.retries++;
+      // A timeout: the node may be partitioned, slow or deposed. Try somewhere else.
+      if (c.waiting) c.guess = this.workloadRng.pick(this.ids);
+    }
+    return this.attempt(c);
+  }
+
+  private attempt(c: Client): string {
+    this.unwait(c);
+    const cmd = c.command as KvCommand;
+    const target = c.guess;
+    const tag = `client ${c.name} ${cmd.op} ${cmd.key} #${cmd.seq} -> ${target}`;
+    const retry = (): void => this.scheduleClient(c, this.workloadRng.int(RETRY_MIN_MS, RETRY_MAX_MS));
+    if (!this.isUp(target)) {
+      c.guess = this.workloadRng.pick(this.ids);
+      retry();
+      return `${tag} down`;
+    }
+    const node = this.node(target);
+    const redirect = (): void => {
+      const hint = node.view().leaderId;
+      c.guess = hint !== null && hint !== target ? hint : this.workloadRng.pick(this.ids);
+      retry();
+    };
+    if (cmd.op === 'get' && this.serviceBugs.localReads) {
+      if (node.view().role !== 'leader') {
+        redirect();
+        return `${tag} rejected`;
+      }
+      this.respond(c, (this.kv[target] as KvStore).get(cmd.key) ?? null);
+      return `${tag} answered locally`;
+    }
+    const placed = node.propose(cmd);
+    if (!placed) {
+      redirect();
+      return `${tag} rejected`;
+    }
+    this.proposals++;
+    if (this.serviceBugs.ackOnPlacement && cmd.op !== 'get') {
+      this.respond(c, null);
+      return `${tag} placed ${placed.index}@${placed.term}, acknowledged`;
+    }
+    this.pending[target]?.set(placed.index, { op: c.op as HistoryOp, client: c });
+    c.waiting = { node: target, index: placed.index };
+    this.scheduleClient(c, (this.workload as WorkloadOptions).timeoutMs);
+    return `${tag} placed ${placed.index}@${placed.term}`;
+  }
+
+  private unwait(c: Client): void {
+    if (!c.waiting) return;
+    const map = this.pending[c.waiting.node];
+    if (map?.get(c.waiting.index)?.client === c) map.delete(c.waiting.index);
+    c.waiting = null;
+  }
+
+  private respond(c: Client, result: string | null): void {
+    this.closeOp(c.op as HistoryOp, result);
+    this.unwait(c);
+    c.op = null;
+    c.command = null;
+    this.scheduleClient(c, this.nextClientDelay());
+  }
+
   private makeNode(id: NodeId, persisted?: PersistentState | null): RaftNode {
     return new RaftNode(id, this.ids, this.hostFor(id), this.configs[id] as RaftConfig, persisted);
   }
@@ -440,16 +573,27 @@ export class Simulator implements FaultTarget {
         this.checker.onApply(id, index, entry);
         this.appliedChain[id] = extend(this.appliedChain[id] as Chain, entryUid(entry));
         const cmd = isKvCommand(entry.command) ? entry.command : null;
-        const result = cmd ? (this.kv[id] as KvStore).apply(cmd) : null;
+        const kv = this.kv[id] as KvStore;
+        const dupsBefore = kv.duplicates;
+        const result = cmd ? kv.apply(cmd) : null;
+        if (kv.duplicates > dupsBefore) this.duplicatesSkipped++;
         if (cmd && cmd.op !== 'get') this.committedIds.add(cmd.id);
         const waiting = this.pending[id];
-        const op = waiting?.get(index);
-        if (!op || !waiting) return;
+        const w = waiting?.get(index);
+        if (!w || !waiting) return;
         waiting.delete(index);
-        if (cmd?.id === op.id) this.closeOp(op, result);
-        else if (this.serviceBugs.ackByIndex) this.closeOp(op, (this.kv[id] as KvStore).get(op.key) ?? null);
-        // Another entry holds the index, and commands are never re-proposed: this one never happens.
-        else this.failedOps.add(op);
+        if (w.client) w.client.waiting = null;
+        const answer = cmd?.id === w.op.id ? result : this.serviceBugs.ackByIndex ? (kv.get(w.op.key) ?? null) : undefined;
+        if (answer !== undefined) {
+          if (w.client) this.respond(w.client, answer);
+          else this.closeOp(w.op, answer);
+        } else if (w.client) {
+          // Another entry took the index: this attempt is lost, so try again.
+          this.scheduleClient(w.client, this.workloadRng.int(RETRY_MIN_MS, RETRY_MAX_MS));
+        } else {
+          // A direct proposal is never retried, so it never happens.
+          this.failedOps.add(w.op);
+        }
       },
       snapshot: (): SimSnapshotData => {
         this.snapshotsTaken++;
@@ -458,12 +602,17 @@ export class Simulator implements FaultTarget {
       },
       restore: (snap: Snapshot): void => {
         const data = snap.data as SimSnapshotData;
-        this.kv[id] = KvStore.restore(data.kv);
+        this.kv[id] = KvStore.restore(data.kv, this.serviceBugs);
         this.appliedChain[id] = data.chain;
         // Indices inside the snapshot are never applied here one by one, so their clients get no
         // answer from this node: those operations stay open.
-        const waiting = this.pending[id] as Map<number, HistoryOp>;
-        for (const index of [...waiting.keys()]) if (index <= snap.lastIncludedIndex) waiting.delete(index);
+        // Those clients time out and retry.
+        const waiting = this.pending[id] as Map<number, Waiter>;
+        for (const [index, w] of [...waiting]) {
+          if (index > snap.lastIncludedIndex) continue;
+          waiting.delete(index);
+          if (w.client) w.client.waiting = null;
+        }
         this.record(`restore ${id} ${snap.lastIncludedIndex}@${snap.lastIncludedTerm}`);
       },
     };

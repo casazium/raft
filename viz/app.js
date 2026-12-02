@@ -7,15 +7,16 @@ const RAFT_BUGS = [
   'voteTwicePerTerm', 'countStaleVotes', 'commitOldTermEntries', 'skipPrevLogCheck', 'lazySync',
   'forgetVoteOnRestart', 'installStaleSnapshot', 'discardLogOnInstall', 'snapshotWrongTerm',
 ];
-const SERVICE_BUGS = ['localReads', 'ackOnPlacement', 'ackByIndex'];
+const SERVICE_BUGS = ['localReads', 'ackOnPlacement', 'ackByIndex', 'noDedup', 'sessionsNotInSnapshot'];
 const EXAMPLES = [
   { label: 'Clean run', seed: 1, profile: 'default', bug: '' },
-  { label: 'Figure 8', seed: 238, profile: 'sparse', bug: 'commitOldTermEntries' },
-  { label: 'Stale votes', seed: 15, profile: 'default', bug: 'countStaleVotes' },
+  { label: 'Figure 8', seed: 438, profile: 'sparse', bug: 'commitOldTermEntries' },
+  { label: 'Stale votes', seed: 36, profile: 'sparse', bug: 'countStaleVotes' },
   { label: 'Reply before sync', seed: 5, profile: 'default', bug: 'lazySync' },
-  { label: 'Forgotten vote', seed: 60, profile: 'sparse', bug: 'forgetVoteOnRestart' },
-  { label: 'Snapshot wipes acked entries', seed: 467, profile: 'default', bug: 'discardLogOnInstall' },
-  { label: 'Stale local read', seed: 8, profile: 'sparse', bug: 'localReads' },
+  { label: 'Forgotten vote', seed: 43, profile: 'sparse', bug: 'forgetVoteOnRestart' },
+  { label: 'Snapshot wipes acked entries', seed: 23, profile: 'default', bug: 'discardLogOnInstall' },
+  { label: 'Stale local read', seed: 1, profile: 'sparse', bug: 'localReads' },
+  { label: 'Retry applied twice', seed: 4, profile: 'sparse', bug: 'noDedup' },
 ];
 const MESSAGE_COLORS = {
   RequestVote: 'var(--m-vote)', RequestVoteReply: 'var(--m-vote-reply)',

@@ -10,7 +10,7 @@ Requires Node 24+ (runs `.ts` directly; no build step).
 npm install
 npm run check                          # type-check + tests
 npm run soak -- --seeds 10000          # both fault profiles; --save records failures as regressions
-npm run replay -- 238 --profile sparse --bug commitOldTermEntries   # trace one seed
+npm run replay -- 438 --profile sparse --bug commitOldTermEntries   # trace one seed
 npm run viz                            # build viz/dist/raft-viz.html; open it in a browser
 npm run viz:serve                      # or build and serve it at http://localhost:4180/
 ```
@@ -19,7 +19,7 @@ The visualizer runs the real simulator in the page. Pick a seed, profile and pla
 one of the example buttons), then scrub, step or play through the run: node roles and terms,
 messages in flight on each directed link, cut links, every node's log with its snapshot and
 commit point, and the event trace. Faults and any violation are marked on the timeline. Links
-carry the run in the hash, e.g. `#seed=238&profile=sparse&bug=commitOldTermEntries`.
+carry the run in the hash, e.g. `#seed=438&profile=sparse&bug=commitOldTermEntries`.
 
 ## Layout
 
@@ -45,4 +45,5 @@ carry the run in the hash, e.g. `#seed=238&profile=sparse&bug=commitOldTermEntri
 | Soak runs that save failing seeds | Done: `npm run soak -- --save` |
 | Planted bugs | Done: each invariant has a bug it catches, plus controls |
 | Linearizability check | Done: every soak's client history of reads and writes is checked per key |
+| Client sessions | Done: clients retry until answered; the state machine drops repeats by (client, seq) |
 | Browser visualizer | Done: `npm run viz` |

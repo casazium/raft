@@ -18,7 +18,7 @@ export interface SoakOptions extends Omit<SimOptions, 'seed'> {
 export const profiles = {
   default: {},
   sparse: {
-    workload: { minIntervalMs: 50, maxIntervalMs: 600 },
+    workload: { minIntervalMs: 50, maxIntervalMs: 600, clients: 1 },
     nemesis: { minIntervalMs: 50, maxIntervalMs: 600 },
   },
 } as const satisfies Record<string, SoakOptions>;
@@ -48,6 +48,9 @@ export interface SoakResult {
   reads: number;
   /** The linearizability search ran out of budget on some key (not a pass, not a failure). */
   linearizabilityInconclusive: boolean;
+  /** Client attempts after the first, and log entries a replica skipped as repeats. */
+  retries: number;
+  duplicatesSkipped: number;
   termsWithLeader: number;
   finalTerm: number;
   traceHash: number;
@@ -100,6 +103,8 @@ export function soak(seed: number, opts: SoakOptions = {}, onSim?: (sim: Simulat
     openOps: lin.open,
     reads: history.filter((o) => o.kind === 'get' && o.ret !== null).length,
     linearizabilityInconclusive: lin.inconclusive,
+    retries: sim.retries,
+    duplicatesSkipped: sim.duplicatesSkipped,
     termsWithLeader: sim.checker.electionSafety.termsWithLeader,
     finalTerm: Math.max(...sim.views().map((v) => v.term)),
     traceHash: sim.traceHash,

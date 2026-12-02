@@ -154,3 +154,35 @@ Settled with the owner on 2026-11-28, before any code was written.
   `SoakResult.violationStep` (the "jump to violation" target).
 - **Each direction of a link is its own lane**, so a one-way cut shows as one red lane beside a
   live one, and a message's dot moves along the lane in proportion to its delivery delay.
+
+## Client sessions, retries and dedup (dissertation section 6.3)
+
+- **Clients replace the open-loop workload.** Each client has one operation outstanding, numbered
+  by a per-client `seq`, and retries it with the same (client, seq) until a node answers. Default:
+  3 clients, 20–100 ms of think time, a 250 ms timeout. Sparse: 1 client, 50–600 ms.
+- **Routing.** A client sends to the node it believes is leader. On a rejection it follows the
+  rejecting node's `leaderId` hint, or picks a random node if there is none. On a timeout it picks a
+  random node, because the one it asked may be partitioned, deposed or down. Retries after a
+  rejection or a lost entry wait 10–50 ms. If another entry takes a client's index, that attempt is
+  lost and retried at once.
+- **Dedup lives in the state machine.** `KvStore` keeps a session per client: the latest seq
+  applied and its result. A repeat of that seq returns the stored result without applying. An older
+  seq returns nothing, because that client has already moved on. Reads are deduplicated the same
+  way: the stored read happened between the operation's call and its answer, so it stays
+  linearizable.
+- **Sessions are part of the snapshot.** Without them, a replica restored from a snapshot would
+  apply a repeat that every other replica skipped.
+- **Sessions never expire.** The dissertation discusses expiry; with a few clients per run it is not
+  needed, and it would bring its own subtle bugs.
+- **Operations are rarely left open now.** A client keeps retrying after faults stop, so an
+  operation is open only if the run ends first: 918 of 5.7 million over 10,000 default seeds,
+  against 102,962 of 1.5 million under the old fire-and-forget workload. `propose()` remains as a single,
+  unretried request for tests and the soak's barrier.
+- **Two planted state-machine bugs.** `noDedup` applies every copy of a retried command; it is
+  caught by linearizability, because a retried append shows up twice. `sessionsNotInSnapshot`
+  leaves sessions out of snapshots; it is caught as replica divergence. Both are harmless in
+  fault-free runs, where nothing is retried.
+- **Seeds moved.** The client model changes every run, so first-catch seeds changed: figure 8 is
+  sparse 438, stale votes sparse 36 (default 423), forgotten vote sparse 43, discardLogOnInstall
+  default 23. `ackByIndex` is caught only under default, because sparse has one client, so the
+  entry at a client's index is always one of its own attempts.

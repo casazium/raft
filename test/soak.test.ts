@@ -12,6 +12,8 @@ for (const profile of Object.keys(profiles) as ProfileName[]) {
     let blackouts = 0;
     let installs = 0;
     let reads = 0;
+    let retries = 0;
+    let duplicates = 0;
     let inconclusive = 0;
     for (let seed = 1; seed <= 200; seed++) {
       const r = soak(seed, profiles[profile]);
@@ -23,13 +25,15 @@ for (const profile of Object.keys(profiles) as ProfileName[]) {
       blackouts += r.blackouts;
       installs += r.snapshotsInstalled;
       reads += r.reads;
+      retries += r.retries;
+      duplicates += r.duplicatesSkipped;
       if (r.linearizabilityInconclusive) inconclusive++;
     }
     assert.equal(inconclusive, 0, 'every client history was checked to completion');
     assert.deepEqual(failures, []);
     assert.ok(
-      writes > 0 && crashes > 0 && powerFailures > 0 && blackouts > 0 && installs > 0 && reads > 0,
-      'the soak should actually exercise writes, reads, crashes, power failures, blackouts and snapshot installs',
+      writes > 0 && crashes > 0 && powerFailures > 0 && blackouts > 0 && installs > 0 && reads > 0 && retries > 0 && duplicates > 0,
+      'the soak should exercise writes, reads, crashes, power failures, blackouts, snapshot installs, retries and dedup',
     );
   });
 }

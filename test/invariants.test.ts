@@ -142,3 +142,36 @@ test('kv: append keeps order, put overwrites, fingerprints compare', () => {
   assert.notEqual(a.fingerprint(), b.fingerprint());
   assert.throws(() => a.apply({ nope: true }));
 });
+
+test('kv sessions: a repeated (client, seq) is answered from the session, not applied again', () => {
+  const kv = new KvStore();
+  const w = { id: 'a1', op: 'append', key: 'k', value: 'x,', client: 'a', seq: 1 } as const;
+  kv.apply(w);
+  kv.apply(w); // the retry landed in the log too
+  assert.equal(kv.get('k'), 'x,');
+  assert.equal(kv.duplicates, 1);
+  const r = { id: 'a2', op: 'get', key: 'k', value: '', client: 'a', seq: 2 } as const;
+  assert.equal(kv.apply(r), 'x,');
+  kv.apply({ id: 'b1', op: 'append', key: 'k', value: 'y,', client: 'b', seq: 1 });
+  assert.equal(kv.apply(r), 'x,', 'a repeated read returns what the first copy read');
+  assert.equal(kv.apply(w), null, 'an older seq is ignored');
+  assert.equal(kv.get('k'), 'x,y,');
+});
+
+test('kv sessions survive a snapshot, unless the planted bug drops them', () => {
+  const w = { id: 'a1', op: 'append', key: 'k', value: 'x,', client: 'a', seq: 1 } as const;
+  const kv = new KvStore();
+  kv.apply(w);
+  const restored = KvStore.restore(kv.capture());
+  restored.apply(w);
+  assert.equal(restored.get('k'), 'x,');
+  const buggy = new KvStore({ sessionsNotInSnapshot: true });
+  buggy.apply(w);
+  const forgot = KvStore.restore(buggy.capture());
+  forgot.apply(w);
+  assert.equal(forgot.get('k'), 'x,x,');
+  const noDedup = new KvStore({ noDedup: true });
+  noDedup.apply(w);
+  noDedup.apply(w);
+  assert.equal(noDedup.get('k'), 'x,x,');
+});

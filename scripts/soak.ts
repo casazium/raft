@@ -37,6 +37,8 @@ for (const profile of names) {
   let open = 0;
   let reads = 0;
   let inconclusive = 0;
+  let retries = 0;
+  let duplicates = 0;
   let failures = 0;
   for (let seed = from; seed < from + count; seed++) {
     const r = soak(seed, profiles[profile]);
@@ -51,6 +53,8 @@ for (const profile of names) {
     ops += r.clientOps;
     open += r.openOps;
     reads += r.reads;
+    retries += r.retries;
+    duplicates += r.duplicatesSkipped;
     if (r.linearizabilityInconclusive) {
       inconclusive++;
       console.log(`INCONCLUSIVE ${profile} seed ${seed}: linearizability search ran out of budget`);
@@ -68,7 +72,8 @@ for (const profile of names) {
       `${writes.toLocaleString()} committed writes, ${crashes.toLocaleString()} crashes ` +
       `(${powerFailures.toLocaleString()} power failures), ${blackouts.toLocaleString()} blackouts, ` +
       `${snapshots.toLocaleString()} snapshots taken, ${installs.toLocaleString()} installed, ` +
-      `${ops.toLocaleString()} client ops (${reads.toLocaleString()} reads answered, ${open.toLocaleString()} never answered), ` +
+      `${ops.toLocaleString()} client ops (${reads.toLocaleString()} reads answered, ${open.toLocaleString()} never answered, ` +
+      `${retries.toLocaleString()} retries, ${duplicates.toLocaleString()} repeats skipped), ` +
       `${inconclusive} inconclusive; ` +
       `${failures} failing seed(s)`,
   );

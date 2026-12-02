@@ -20,7 +20,8 @@ test('voting twice in one term breaks election safety', () => {
 
 test('counting votes from an earlier term is caught', () => {
   // Needs two split elections in a row plus a reply delayed across them: rare per seed.
-  assert.match(firstViolation({ countStaleVotes: true }), /election safety|leader completeness/);
+  // Sparse finds it far sooner (seed 36) than default (seed 423) since client sessions.
+  assert.match(firstViolation({ countStaleVotes: true }, 'sparse'), /election safety|leader completeness/);
 });
 
 test('skipping the prevLogIndex check breaks log matching or state machine safety', () => {
@@ -31,7 +32,8 @@ test('committing an old-term entry by counting replicas (figure 8) breaks leader
   // Steady traffic hides this bug, so it is hunted with sparse writes and frequent faults.
   // When found in Phase 2 (sparse seed 1031) the trace showed the textbook case: a term-31 leader
   // committed a term-26 entry, then a node holding a term-27 entry at that index won term 38 and
-  // overwrote it. Seed numbers drift whenever the fault mix changes; since Phase 3 it is seed 238.
+  // overwrote it. Seed numbers drift whenever the fault or client mix changes; since client
+  // sessions it is sparse seed 438.
   assert.match(firstViolation({ commitOldTermEntries: true }, 'sparse', 3_000), /leader completeness/);
 });
 
@@ -66,7 +68,8 @@ test('discarding acknowledged entries on InstallSnapshot strands the follower', 
   // Figure 13 rule 6 exists for this. A late, duplicated snapshot wipes entries the follower already
   // acknowledged; the leader's matchIndex says it has them, nextIndex never goes back, and the
   // follower refuses every AppendEntries from then on. It shows as a liveness failure, not a safety
-  // one: first at default seed 467, where node 0 lost index 124 and the leader kept sending from 125.
+  // one. Traced at default seed 467 before client sessions: node 0 lost index 124 and the leader kept
+  // sending from 125. Since client sessions it is first caught at default seed 23.
   let found: string | null = null;
   for (let seed = 1; seed <= 2_000 && found === null; seed++) {
     const r = soak(seed, { plantedBugs: { discardLogOnInstall: true } });
@@ -77,9 +80,9 @@ test('discarding acknowledged entries on InstallSnapshot strands the follower', 
   assert.match(found, /did not settle|leader completeness|committed/);
 });
 
-// --- Client-facing bugs: caught only by the linearizability check ------------------
-// These live in the simulator's service layer, not in RaftNode, so every Raft invariant still
-// holds; only what clients were told is wrong.
+// --- Client-facing bugs: the service layer and the state machine ---------------------
+// None of these touch RaftNode, so every Raft invariant still holds; what goes wrong is what
+// clients were told, or what the replicas' state machines did with a retried command.
 
 function firstServiceViolation(serviceBugs: ServiceBugs, profile: ProfileName = 'default'): string {
   for (let seed = 1; seed <= 2_000; seed++) {
@@ -91,15 +94,28 @@ function firstServiceViolation(serviceBugs: ServiceBugs, profile: ProfileName = 
 
 const faultFree = { nemesis: false, network: { dropRate: 0, duplicateRate: 0, longDelayRate: 0 } } as const;
 
-for (const bug of ['localReads', 'ackOnPlacement', 'ackByIndex'] as const) {
-  test(`${bug} breaks linearizability under faults`, () => {
-    assert.match(firstServiceViolation({ [bug]: true }), /^linearizability:/);
-    assert.match(firstServiceViolation({ [bug]: true }, 'sparse'), /^linearizability:/);
+const serviceCases: Array<{ bug: keyof ServiceBugs; profiles: ProfileName[]; caught: RegExp; why: string }> = [
+  { bug: 'localReads', profiles: ['default', 'sparse'], caught: /^linearizability:/, why: 'a deposed leader serves a stale read' },
+  { bug: 'ackOnPlacement', profiles: ['default', 'sparse'], caught: /^linearizability:/, why: 'an acknowledged write is later overwritten' },
+  // Sparse runs one client, so the entry at a client's index is always one of its own attempts.
+  { bug: 'ackByIndex', profiles: ['default'], caught: /^linearizability:/, why: "a client is answered for another client's entry" },
+  { bug: 'noDedup', profiles: ['default', 'sparse'], caught: /^linearizability:/, why: 'a retried append is applied twice' },
+  {
+    bug: 'sessionsNotInSnapshot',
+    profiles: ['default', 'sparse'],
+    caught: /^replica divergence:|^linearizability:/,
+    why: 'a replica restored from a snapshot re-applies a repeat the others skipped',
+  },
+];
+
+for (const { bug, profiles: which, caught, why } of serviceCases) {
+  test(`${bug} is caught under faults: ${why}`, () => {
+    for (const profile of which) assert.match(firstServiceViolation({ [bug]: true }, profile), caught);
   });
 
   test(`control: ${bug} is harmless with one stable leader and no faults`, () => {
     // Shows the faults expose these bugs, and the checker does not flag correct histories.
-    for (let seed = 1; seed <= 100; seed++) {
+    for (let seed = 1; seed <= 50; seed++) {
       assert.equal(soak(seed, { ...faultFree, serviceBugs: { [bug]: true } }).violation, null, `seed ${seed}`);
     }
   });

@@ -19,7 +19,7 @@ if (!Number.isInteger(seed) || !(profile in profiles)) {
   console.error('usage: node scripts/replay.ts <seed> [--profile default|sparse] [--bug name] [--tail N]');
   process.exit(2);
 }
-const serviceBugNames = ['localReads', 'ackOnPlacement', 'ackByIndex'];
+const serviceBugNames = ['localReads', 'ackOnPlacement', 'ackByIndex', 'noDedup', 'sessionsNotInSnapshot'];
 const bug = values.bug ? { [values.bug]: true } : undefined;
 const isService = values.bug !== undefined && serviceBugNames.includes(values.bug);
 const opts = {
