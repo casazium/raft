@@ -1,11 +1,12 @@
 /**
  * The demo state machine: a string key-value store. `append` makes ordering visible:
- * applying the same commands in a different order gives a different value.
+ * applying the same commands in a different order gives a different value. `get` goes through
+ * the log like a write, so a read is ordered with every write and cannot be stale.
  */
 export interface KvCommand {
   /** Unique per command, so checkers can tell commands apart. */
   id: string;
-  op: 'put' | 'append';
+  op: 'put' | 'append' | 'get';
   key: string;
   value: string;
 }
@@ -15,7 +16,7 @@ export function isKvCommand(c: unknown): c is KvCommand {
   const k = c as Record<string, unknown>;
   return (
     typeof k.id === 'string' &&
-    (k.op === 'put' || k.op === 'append') &&
+    (k.op === 'put' || k.op === 'append' || k.op === 'get') &&
     typeof k.key === 'string' &&
     typeof k.value === 'string'
   );
@@ -40,11 +41,14 @@ export class KvStore {
     return kv;
   }
 
-  apply(command: unknown): void {
+  /** Apply one command. Returns what a `get` read (null for a missing key); writes return null. */
+  apply(command: unknown): string | null {
     if (!isKvCommand(command)) throw new Error(`not a KV command: ${JSON.stringify(command)}`);
+    this.appliedIds.add(command.id);
+    if (command.op === 'get') return this.data.get(command.key) ?? null;
     if (command.op === 'put') this.data.set(command.key, command.value);
     else this.data.set(command.key, (this.data.get(command.key) ?? '') + command.value);
-    this.appliedIds.add(command.id);
+    return null;
   }
 
   get(key: string): string | undefined {

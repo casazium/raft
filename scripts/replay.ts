@@ -3,7 +3,7 @@
 import { parseArgs } from 'node:util';
 import type { PlantedBugs } from '../src/node.ts';
 import { profiles, soak, type ProfileName } from '../sim/scenario.ts';
-import { Simulator } from '../sim/simulator.ts';
+import { Simulator, type ServiceBugs } from '../sim/simulator.ts';
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
@@ -19,8 +19,14 @@ if (!Number.isInteger(seed) || !(profile in profiles)) {
   console.error('usage: node scripts/replay.ts <seed> [--profile default|sparse] [--bug name] [--tail N]');
   process.exit(2);
 }
-const plantedBugs: PlantedBugs | undefined = values.bug ? { [values.bug]: true } : undefined;
-const opts = { ...profiles[profile], ...(plantedBugs ? { plantedBugs } : {}) };
+const serviceBugNames = ['localReads', 'ackOnPlacement', 'ackByIndex'];
+const bug = values.bug ? { [values.bug]: true } : undefined;
+const isService = values.bug !== undefined && serviceBugNames.includes(values.bug);
+const opts = {
+  ...profiles[profile],
+  ...(bug && !isService ? { plantedBugs: bug as PlantedBugs } : {}),
+  ...(bug && isService ? { serviceBugs: bug as ServiceBugs } : {}),
+};
 
 // The soak gives the verdict; a second, traced simulator with identical options gives the
 // events. Same seed and options means the same run, which the trace hashes confirm.

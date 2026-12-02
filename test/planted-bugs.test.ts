@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { PlantedBugs } from '../src/node.ts';
 import { profiles, soak, type ProfileName } from '../sim/scenario.ts';
+import type { ServiceBugs } from '../sim/simulator.ts';
 
 function firstViolation(plantedBugs: PlantedBugs, profile: ProfileName = 'default', maxSeeds = 2_000): string {
   for (let seed = 1; seed <= maxSeeds; seed++) {
@@ -75,3 +76,31 @@ test('discarding acknowledged entries on InstallSnapshot strands the follower', 
   assert.ok(found !== null, 'planted bug survived 2000 seeds');
   assert.match(found, /did not settle|leader completeness|committed/);
 });
+
+// --- Client-facing bugs: caught only by the linearizability check ------------------
+// These live in the simulator's service layer, not in RaftNode, so every Raft invariant still
+// holds; only what clients were told is wrong.
+
+function firstServiceViolation(serviceBugs: ServiceBugs, profile: ProfileName = 'default'): string {
+  for (let seed = 1; seed <= 2_000; seed++) {
+    const r = soak(seed, { ...profiles[profile], serviceBugs });
+    if (r.violation) return r.violation;
+  }
+  assert.fail(`service bug survived 2000 seeds (${profile} profile)`);
+}
+
+const faultFree = { nemesis: false, network: { dropRate: 0, duplicateRate: 0, longDelayRate: 0 } } as const;
+
+for (const bug of ['localReads', 'ackOnPlacement', 'ackByIndex'] as const) {
+  test(`${bug} breaks linearizability under faults`, () => {
+    assert.match(firstServiceViolation({ [bug]: true }), /^linearizability:/);
+    assert.match(firstServiceViolation({ [bug]: true }, 'sparse'), /^linearizability:/);
+  });
+
+  test(`control: ${bug} is harmless with one stable leader and no faults`, () => {
+    // Shows the faults expose these bugs, and the checker does not flag correct histories.
+    for (let seed = 1; seed <= 100; seed++) {
+      assert.equal(soak(seed, { ...faultFree, serviceBugs: { [bug]: true } }).violation, null, `seed ${seed}`);
+    }
+  });
+}

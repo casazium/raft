@@ -1,5 +1,6 @@
 import type { KvStore } from '../src/kv.ts';
 import type { NodeView } from '../src/types.ts';
+import { checkHistory } from './linearizability.ts';
 import { InvariantViolation, Simulator, type SimOptions } from './simulator.ts';
 
 export interface SoakOptions extends Omit<SimOptions, 'seed'> {
@@ -39,6 +40,12 @@ export interface SoakResult {
   blackouts: number;
   snapshotsTaken: number;
   snapshotsInstalled: number;
+  /** Client operations in the history, those never answered, and reads answered. */
+  clientOps: number;
+  openOps: number;
+  reads: number;
+  /** The linearizability search ran out of budget on some key (not a pass, not a failure). */
+  linearizabilityInconclusive: boolean;
   termsWithLeader: number;
   finalTerm: number;
   traceHash: number;
@@ -64,6 +71,12 @@ export function soak(seed: number, opts: SoakOptions = {}): SoakResult {
     if (!(err instanceof InvariantViolation)) throw err;
     violation = err.message;
   }
+  const history = sim.clientHistory();
+  const lin = checkHistory(history);
+  if (violation === null && !lin.ok) {
+    const n = history.filter((o) => o.key === lin.key).length;
+    violation = `linearizability: no order of the ${n} operations on key ${lin.key} explains what clients saw`;
+  }
   return {
     seed,
     violation,
@@ -77,6 +90,10 @@ export function soak(seed: number, opts: SoakOptions = {}): SoakResult {
     blackouts: sim.blackouts,
     snapshotsTaken: sim.snapshotsTaken,
     snapshotsInstalled: sim.snapshotsInstalled,
+    clientOps: lin.ops,
+    openOps: lin.open,
+    reads: history.filter((o) => o.kind === 'get' && o.ret !== null).length,
+    linearizabilityInconclusive: lin.inconclusive,
     termsWithLeader: sim.checker.electionSafety.termsWithLeader,
     finalTerm: Math.max(...sim.views().map((v) => v.term)),
     traceHash: sim.traceHash,

@@ -108,3 +108,31 @@ Settled with the owner on 2026-11-28, before any code was written.
   The last is caught as a **liveness** failure, not a safety one: a late duplicate snapshot wipes
   entries the follower had acknowledged, the leader never moves `nextIndex` back below
   `matchIndex + 1`, and the follower refuses every AppendEntries from then on.
+
+## Linearizability check (first extra)
+
+- **Reads go through the log.** A `get` is a log entry like a write, so it is ordered with every
+  write. Figure 2 has no read path; section 8's read-index and lease reads are not implemented.
+- **A client hears back when the node it asked applies the entry it was given**, at that index,
+  with that command's id. That is the earliest moment a real server could answer. Responses are
+  not delayed by the network: a later response would only widen the window and weaken the check.
+- **Three outcomes per operation.** Answered: it has a call and a return. Failed: its index came to
+  hold a different entry, and since commands are never re-proposed it can never happen, so it is
+  left out. Open: the node crashed, or installed a snapshot past the index, before answering, so
+  it may or may not have taken effect. The search may place an open operation anywhere after its
+  call, or leave it out.
+- **Order is the simulator's event order**, not simulated milliseconds: many events share a
+  millisecond, and treating those as concurrent would weaken the check.
+- **The algorithm** is Wing & Gong's search with Lowe's memoization of (linearized set, state), as
+  in Knossos and Porcupine, run per key, since linearizability is compositional. Before searching,
+  open reads and open writes whose value no read ever returned are dropped. Written values are
+  unique tokens (`n,`), so such a write is invisible wherever it falls. Without this, every subset
+  of unseen open writes is a separate search state, and a 300-operation history timed out.
+- **A search that runs out of budget is reported as inconclusive**, never as a pass. The soak test
+  requires zero inconclusive histories.
+- **Three planted bugs in the service layer**, not in `RaftNode`, so every Raft invariant still holds
+  and only the client history can catch them: `localReads` (a node that believes it is leader
+  answers reads from its own state machine), `ackOnPlacement` (a write is acknowledged when placed,
+  not when committed) and `ackByIndex` (a client is answered when its index is applied, without
+  checking whose entry is there). Each is caught under faults, and each is harmless in a
+  fault-free control run, which also shows the checker does not flag correct histories.

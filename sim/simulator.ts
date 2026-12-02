@@ -3,6 +3,7 @@ import { RaftNode, defaultTimings, type PlantedBugs, type RaftConfig } from '../
 import { Rng } from '../src/rng.ts';
 import type { Host, LogEntry, Message, NodeId, NodeView, PersistentState, Snapshot, TimerKind } from '../src/types.ts';
 import { SimDisk, type CrashMode } from './disk.ts';
+import type { HistoryOp } from './linearizability.ts';
 import { EMPTY, InvariantChecker, entryUid, extend, type Chain } from './invariants.ts';
 import { Nemesis, defaultNemesis, type FaultTarget, type NemesisOptions } from './nemesis.ts';
 import { Network, defaultNetwork, type NetworkOptions } from './network.ts';
@@ -12,6 +13,19 @@ export interface WorkloadOptions {
   minIntervalMs: number;
   maxIntervalMs: number;
   keys: number;
+}
+
+/**
+ * Deliberately broken client-facing behaviour: the layer between clients and Raft. RaftNode is
+ * untouched by these, so every Raft invariant still holds; only the client history shows them.
+ */
+export interface ServiceBugs {
+  /** A node that believes it is leader answers reads from its own state machine, skipping the log. */
+  localReads?: boolean;
+  /** Acknowledge a write as soon as the leader places it in its log, before it commits. */
+  ackOnPlacement?: boolean;
+  /** Acknowledge when the proposing node applies the index, without checking whose entry is there. */
+  ackByIndex?: boolean;
 }
 
 export const defaultWorkload: WorkloadOptions = { minIntervalMs: 5, maxIntervalMs: 40, keys: 5 };
@@ -26,6 +40,7 @@ export interface SimOptions {
   /** Random client writes sent to random nodes. Off when false. */
   workload?: Partial<WorkloadOptions> | false;
   plantedBugs?: PlantedBugs;
+  serviceBugs?: ServiceBugs;
   /** Keep a human-readable line per event (slower; for replaying a failing seed). */
   traceLog?: boolean;
 }
@@ -74,8 +89,21 @@ export class Simulator implements FaultTarget {
   readonly kv: KvStore[];
   /** Per node, the prefix chain of every entry its state machine reflects. */
   private readonly appliedChain: Chain[];
-  /** Every client command any node has applied, i.e. every write a client could be told succeeded. */
+  /** Every client write any node has applied, i.e. every write a client could be told succeeded. */
   readonly committedIds = new Set<string>();
+  /**
+   * Every accepted client operation, with when it was called and when (if ever) the client heard
+   * back. The client hears back when the node it asked applies the entry it was given. If that node
+   * crashes first, the operation stays open: it may or may not have happened.
+   */
+  private readonly history: HistoryOp[] = [];
+  /** Operations that definitely failed: the index they were given came to hold another entry. */
+  private readonly failedOps = new Set<HistoryOp>();
+  /** Per node, open operations by the log index they were placed at. Cleared when the node crashes. */
+  private readonly pending: Map<number, HistoryOp>[];
+  /** Orders history calls and returns; finer than `now`, which many events share. */
+  private historyClock = 0;
+  private readonly serviceBugs: ServiceBugs;
   readonly trace: string[] | null;
 
   now = 0;
@@ -109,6 +137,8 @@ export class Simulator implements FaultTarget {
     this.disks = this.ids.map(() => new SimDisk());
     this.kv = this.ids.map(() => new KvStore());
     this.appliedChain = this.ids.map(() => EMPTY);
+    this.pending = this.ids.map(() => new Map());
+    this.serviceBugs = opts.serviceBugs ?? {};
     this.up = this.ids.map(() => true);
     this.timerGen = this.ids.map(() => ({ election: 0, heartbeat: 0 }));
 
@@ -170,6 +200,8 @@ export class Simulator implements FaultTarget {
     this.crashes++;
     if (mode === 'power') this.powerFailures++;
     this.cancelTimers(id);
+    // The node's clients lose their connection: whatever they were waiting on stays open.
+    this.pending[id]?.clear();
     return (this.disks[id] as SimDisk).crash(mode, this.diskRng);
   }
 
@@ -196,12 +228,29 @@ export class Simulator implements FaultTarget {
   /** Client request to one node. Returns the placement, or null if it is down or not leader. */
   propose(id: NodeId, command: KvCommand): { index: number; term: number } | null {
     if (!this.isUp(id)) return null;
-    const placed = this.node(id).propose(command);
+    const node = this.node(id);
+    if (command.op === 'get' && this.serviceBugs.localReads) {
+      const v = node.view();
+      if (v.role !== 'leader') return null;
+      const op = this.openOp(command);
+      this.closeOp(op, (this.kv[id] as KvStore).get(command.key) ?? null);
+      this.record(`local read ${id} ${command.id}`);
+      return { index: v.lastLogIndex, term: v.term };
+    }
+    const placed = node.propose(command);
     if (placed) {
       this.proposals++;
       this.record(`propose ${id} ${command.id} -> ${placed.index}@${placed.term}`);
+      const op = this.openOp(command);
+      if (this.serviceBugs.ackOnPlacement && command.op !== 'get') this.closeOp(op, null);
+      else this.pending[id]?.set(placed.index, op);
     }
     return placed;
+  }
+
+  /** The client history: every accepted operation except those known to have failed. */
+  clientHistory(): HistoryOp[] {
+    return this.history.filter((op) => !this.failedOps.has(op));
   }
 
   /** Process one event. Returns false when nothing is left to do. */
@@ -247,11 +296,12 @@ export class Simulator implements FaultTarget {
         if (!this.workload || !this.workloadActive) return true;
         const target = this.workloadRng.pick(this.ids);
         const n = this.proposals + 1;
+        const op = this.workloadRng.pick(['put', 'append', 'get'] as const);
         const command: KvCommand = {
           id: `c${this.seed}.${this.steps}`,
-          op: this.workloadRng.chance(0.5) ? 'put' : 'append',
+          op,
           key: `k${this.workloadRng.int(0, this.workload.keys - 1)}`,
-          value: `${n},`,
+          value: op === 'get' ? '' : `${n},`,
         };
         const placed = this.propose(target, command);
         line = `client -> ${target} ${placed ? 'accepted' : 'rejected'}`;
@@ -354,9 +404,17 @@ export class Simulator implements FaultTarget {
       apply: (index: number, entry: LogEntry): void => {
         this.checker.onApply(id, index, entry);
         this.appliedChain[id] = extend(this.appliedChain[id] as Chain, entryUid(entry));
-        if (!isKvCommand(entry.command)) return;
-        (this.kv[id] as KvStore).apply(entry.command);
-        this.committedIds.add(entry.command.id);
+        const cmd = isKvCommand(entry.command) ? entry.command : null;
+        const result = cmd ? (this.kv[id] as KvStore).apply(cmd) : null;
+        if (cmd && cmd.op !== 'get') this.committedIds.add(cmd.id);
+        const waiting = this.pending[id];
+        const op = waiting?.get(index);
+        if (!op || !waiting) return;
+        waiting.delete(index);
+        if (cmd?.id === op.id) this.closeOp(op, result);
+        else if (this.serviceBugs.ackByIndex) this.closeOp(op, (this.kv[id] as KvStore).get(op.key) ?? null);
+        // Another entry holds the index, and commands are never re-proposed: this one never happens.
+        else this.failedOps.add(op);
       },
       snapshot: (): SimSnapshotData => {
         this.snapshotsTaken++;
@@ -367,9 +425,32 @@ export class Simulator implements FaultTarget {
         const data = snap.data as SimSnapshotData;
         this.kv[id] = KvStore.restore(data.kv);
         this.appliedChain[id] = data.chain;
+        // Indices inside the snapshot are never applied here one by one, so their clients get no
+        // answer from this node: those operations stay open.
+        const waiting = this.pending[id] as Map<number, HistoryOp>;
+        for (const index of [...waiting.keys()]) if (index <= snap.lastIncludedIndex) waiting.delete(index);
         this.record(`restore ${id} ${snap.lastIncludedIndex}@${snap.lastIncludedTerm}`);
       },
     };
+  }
+
+  private openOp(command: KvCommand): HistoryOp {
+    const op: HistoryOp = {
+      id: command.id,
+      key: command.key,
+      kind: command.op,
+      value: command.value,
+      call: this.historyClock++,
+      ret: null,
+      result: null,
+    };
+    this.history.push(op);
+    return op;
+  }
+
+  private closeOp(op: HistoryOp, result: string | null): void {
+    op.ret = this.historyClock++;
+    op.result = op.kind === 'get' ? result : null;
   }
 
   private record(line: string): void {
