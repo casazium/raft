@@ -2,6 +2,7 @@ import { KvStore, isKvCommand, type KvCommand } from '../src/kv.ts';
 import { RaftNode, defaultTimings, type PlantedBugs, type RaftConfig } from '../src/node.ts';
 import { Rng } from '../src/rng.ts';
 import type { Host, LogEntry, Message, NodeId, NodeView, PersistentState, TimerKind } from '../src/types.ts';
+import { SimDisk, type CrashMode } from './disk.ts';
 import { InvariantChecker } from './invariants.ts';
 import { Nemesis, defaultNemesis, type FaultTarget, type NemesisOptions } from './nemesis.ts';
 import { Network, defaultNetwork, type NetworkOptions } from './network.ts';
@@ -58,8 +59,8 @@ export class Simulator implements FaultTarget {
   readonly ids: readonly NodeId[];
   readonly network: Network;
   readonly checker = new InvariantChecker();
-  /** Last state each node persisted. Every persist is durable until Phase 3's lossy disk. */
-  readonly disk: (PersistentState | null)[];
+  /** Each node's stable storage. Unsynced writes may be lost in a power failure. */
+  readonly disks: SimDisk[];
   /** Each node's state machine. Volatile: rebuilt from index 1 after a restart. */
   readonly kv: KvStore[];
   /** Ids of the client commands each node has applied since it last started. */
@@ -73,6 +74,8 @@ export class Simulator implements FaultTarget {
   messagesSent = 0;
   proposals = 0;
   crashes = 0;
+  powerFailures = 0;
+  blackouts = 0;
   traceHash = 0x811c9dc5;
 
   private nodeList: RaftNode[];
@@ -85,13 +88,14 @@ export class Simulator implements FaultTarget {
   private readonly workload: WorkloadOptions | null;
   private readonly workloadRng: Rng;
   private workloadActive: boolean;
+  private readonly diskRng: Rng;
 
   constructor(opts: SimOptions) {
     this.seed = opts.seed;
     const n = opts.nodeCount ?? 5;
     this.ids = Array.from({ length: n }, (_, i) => i);
     this.trace = opts.traceLog ? [] : null;
-    this.disk = this.ids.map(() => null);
+    this.disks = this.ids.map(() => new SimDisk());
     this.kv = this.ids.map(() => new KvStore());
     this.appliedIds = this.ids.map(() => new Set());
     this.up = this.ids.map(() => true);
@@ -115,6 +119,7 @@ export class Simulator implements FaultTarget {
     this.workloadRng = root.fork();
     this.workload = opts.workload === false ? null : { ...defaultWorkload, ...opts.workload };
     this.workloadActive = this.workload !== null;
+    this.diskRng = root.fork();
 
     this.nodeList = this.ids.map((id) => this.makeNode(id));
     for (const node of this.nodeList) node.start();
@@ -139,15 +144,27 @@ export class Simulator implements FaultTarget {
     return this.ids.filter((id) => this.isUp(id) && this.node(id).view().role === 'leader');
   }
 
-  /** Stop a node: its timers and incoming messages are dropped until it restarts. */
-  crash(id: NodeId): void {
-    if (!this.isUp(id)) return;
+  /**
+   * Stop a node: its timers and incoming messages are dropped until it restarts. A power
+   * failure also drops some or all of its unsynced disk writes.
+   */
+  crash(id: NodeId, mode: CrashMode = 'power'): number {
+    if (!this.isUp(id)) return 0;
     this.up[id] = false;
     this.crashes++;
+    if (mode === 'power') this.powerFailures++;
     this.cancelTimers(id);
+    return (this.disks[id] as SimDisk).crash(mode, this.diskRng);
   }
 
-  /** Restart a crashed node from its persisted state, with empty volatile state. */
+  /** Every node loses power at the same instant, then all restart. */
+  blackout(): void {
+    this.blackouts++;
+    for (const id of this.ids) this.crash(id, 'power');
+    for (const id of this.ids) this.restart(id);
+  }
+
+  /** Restart a crashed node from what its disk kept, with empty volatile state. */
   restart(id: NodeId): void {
     if (this.isUp(id)) return;
     this.up[id] = true;
@@ -155,7 +172,7 @@ export class Simulator implements FaultTarget {
     this.kv[id] = new KvStore();
     this.appliedIds[id] = new Set();
     this.checker.onRestart(id);
-    const node = this.makeNode(id, this.disk[id]);
+    const node = this.makeNode(id, (this.disks[id] as SimDisk).read());
     this.nodeList[id] = node;
     node.start();
   }
@@ -307,7 +324,10 @@ export class Simulator implements FaultTarget {
       },
       persist: (state: PersistentState): void => {
         // The node hands over a fresh log array and never mutates entries, so no deep copy.
-        this.disk[id] = { currentTerm: state.currentTerm, votedFor: state.votedFor, log: state.log };
+        (this.disks[id] as SimDisk).write({ currentTerm: state.currentTerm, votedFor: state.votedFor, log: state.log });
+      },
+      sync: (): void => {
+        (this.disks[id] as SimDisk).sync();
       },
       apply: (index: number, entry: LogEntry): void => {
         this.checker.onApply(id, index, entry);

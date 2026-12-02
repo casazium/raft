@@ -28,7 +28,25 @@ test('skipping the prevLogIndex check breaks log matching or state machine safet
 
 test('committing an old-term entry by counting replicas (figure 8) breaks leader completeness', () => {
   // Steady traffic hides this bug, so it is hunted with sparse writes and frequent faults.
-  // First caught at seed 1031: a term-31 leader committed a term-26 entry, then a node with a
-  // term-27 entry at the same index won term 38 and overwrote it.
+  // When found in Phase 2 (sparse seed 1031) the trace showed the textbook case: a term-31 leader
+  // committed a term-26 entry, then a node holding a term-27 entry at that index won term 38 and
+  // overwrote it. Seed numbers drift whenever the fault mix changes; since Phase 3 it is seed 238.
   assert.match(firstViolation({ commitOldTermEntries: true }, 'sparse', 3_000), /leader completeness/);
+});
+
+test('replying before the vote or entries are synced is caught once disks can lose writes', () => {
+  assert.match(firstViolation({ lazySync: true }), /leader completeness|election safety/);
+});
+
+test('control: the same lazySync bug goes unseen when crashes never lose unsynced writes', () => {
+  // Shows the lossy disk is what catches it, not some other fault.
+  for (let seed = 1; seed <= 300; seed++) {
+    const r = soak(seed, { nemesis: { powerFailures: false }, plantedBugs: { lazySync: true } });
+    assert.equal(r.violation, null, `seed ${seed}`);
+  }
+});
+
+test('forgetting votedFor across a restart breaks election safety', () => {
+  // Needs a node to vote, restart, and be asked again in the same term: rare per seed.
+  assert.match(firstViolation({ forgetVoteOnRestart: true }, 'sparse'), /election safety/);
 });

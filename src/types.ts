@@ -58,8 +58,10 @@ export interface Host {
   send(to: NodeId, msg: Message): void;
   /** Arm a timer; replaces any pending timer of the same kind. */
   setTimer(kind: TimerKind, ms: number): void;
-  /** Durably record state. Must complete before the node's next send. */
+  /** Write state to stable storage. Not durable until sync(). */
   persist(state: PersistentState): void;
+  /** Make every earlier persist() durable. The node calls it before any send that depends on them. */
+  sync(): void;
   /** Hand a committed entry to the state machine. Called in index order, exactly once per index. */
   apply(index: number, entry: LogEntry): void;
 }

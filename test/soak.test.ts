@@ -8,14 +8,21 @@ for (const profile of Object.keys(profiles) as ProfileName[]) {
     const failures: string[] = [];
     let writes = 0;
     let crashes = 0;
+    let powerFailures = 0;
+    let blackouts = 0;
     for (let seed = 1; seed <= 200; seed++) {
       const r = soak(seed, profiles[profile]);
       if (r.violation) failures.push(r.violation);
       else if (!r.settled) failures.push(`seed ${seed}: did not settle after healing`);
       writes += r.committedWrites;
       crashes += r.crashes;
+      powerFailures += r.powerFailures;
+      blackouts += r.blackouts;
     }
     assert.deepEqual(failures, []);
-    assert.ok(writes > 0 && crashes > 0, 'the soak should actually exercise writes and crashes');
+    assert.ok(
+      writes > 0 && crashes > 0 && powerFailures > 0 && blackouts > 0,
+      'the soak should actually exercise writes, crashes, power failures and blackouts',
+    );
   });
 }

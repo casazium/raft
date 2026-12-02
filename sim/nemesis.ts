@@ -1,5 +1,6 @@
 import type { NodeId } from '../src/types.ts';
 import type { Rng } from '../src/rng.ts';
+import type { CrashMode } from './disk.ts';
 import type { Network } from './network.ts';
 
 export interface NemesisOptions {
@@ -10,6 +11,8 @@ export interface NemesisOptions {
   maxLongDelayRate: number;
   /** Crash and restart nodes. */
   crashes: boolean;
+  /** Let crashes be power failures, which lose unsynced writes, and allow blackouts. */
+  powerFailures: boolean;
   /** Most nodes down at once; defaults to a minority. */
   maxDown?: number;
 }
@@ -20,8 +23,9 @@ export interface FaultTarget {
   readonly ids: readonly NodeId[];
   isUp(id: NodeId): boolean;
   leaders(): NodeId[];
-  crash(id: NodeId): void;
+  crash(id: NodeId, mode: CrashMode): number;
   restart(id: NodeId): void;
+  blackout(): void;
 }
 
 export const defaultNemesis: NemesisOptions = {
@@ -30,6 +34,7 @@ export const defaultNemesis: NemesisOptions = {
   maxDropRate: 0.3,
   maxLongDelayRate: 0.5,
   crashes: true,
+  powerFailures: true,
 };
 
 /** Picks a random fault and applies it to the network. Returns a description for the trace. */
@@ -48,7 +53,7 @@ export class Nemesis {
 
   act(target: FaultTarget): string {
     const { network, ids } = target;
-    const roll = this.rng.int(0, this.options.crashes ? 14 : 10);
+    const roll = this.rng.int(0, this.options.crashes ? 15 : 10);
     if (roll < 3) {
       network.heal();
       return 'heal';
@@ -92,8 +97,17 @@ export class Nemesis {
       const leaders = target.leaders();
       const live = ids.filter((i) => target.isUp(i));
       const victim = leaders.length > 0 && this.rng.chance(0.5) ? this.rng.pick(leaders) : this.rng.pick(live);
-      target.crash(victim);
-      return `crash ${victim}${leaders.includes(victim) ? ' (leader)' : ''}`;
+      const power = this.options.powerFailures && this.rng.chance(0.5);
+      const mode: CrashMode = power ? 'power' : 'process';
+      const lost = target.crash(victim, mode);
+      return `crash ${victim}${leaders.includes(victim) ? ' (leader)' : ''} ${mode}, lost ${lost} unsynced write(s)`;
+    }
+    if (roll === 15 && this.options.powerFailures) {
+      // Rare, and the only fault that takes down a majority: every node loses power at once.
+      // With a minority down, a node's lost writes come back from its peers; this is the one
+      // fault where durability has nowhere else to come from.
+      target.blackout();
+      return 'blackout';
     }
     if (down.length === 0) return 'noop';
     const back = this.rng.pick(down);

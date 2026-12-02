@@ -17,7 +17,7 @@ Settled with the owner on 2026-11-28, before any code was written.
 - **Test runner is `node:test`.** It needs no dependencies; TypeScript and `@types/node`
   are the only dev dependencies.
 - **Randomness comes from the configuration, not the host.** The handoff's host interface
-  is `send`, `setTimer`, `persist` and `apply`. Election timeouts also need randomness, so
+  is `send`, `setTimer`, `persist` and `apply` (Phase 3 adds `sync`). Election timeouts also need randomness, so
   `RaftConfig` carries a `random()` function. In the simulator that is a seeded stream
   per node; in the demo it can be `Math.random`.
 - **`apply(index, entry)`** rather than `apply(entry)`, so the state machine sees the log
@@ -55,3 +55,23 @@ Settled with the owner on 2026-11-28, before any code was written.
   nearly always includes an entry of its own term); `sparse` exposes it.
 - **A write counts as acknowledged once any node applies it.** That is the earliest moment a
   client could be told it succeeded, so the no-lost-writes check is as strict as possible.
+
+## Phase 3
+
+- **`Host` gains `sync()`**, a fifth call beyond the handoff's four. `persist()` is a buffered
+  write and `sync()` makes it durable; without the split there is nothing for a lossy disk to
+  lose and no way to plant the "replied before flushing" bug.
+- **The node syncs before every send**, through one private `send()`. Figure 2 asks for
+  persistent state to be on stable storage before responding to RPCs; routing every message
+  through one function means a new message type cannot forget to. A leader also syncs a new
+  entry before counting itself toward a majority.
+- **Two crash modes.** `process`: the OS still flushes everything, synced or not. `power`: the
+  disk keeps a random prefix of the unsynced writes. Writes land in order and each is a whole
+  state, so a restart always reads back a state the node really was in; torn writes are not
+  modelled.
+- **Blackouts**: rarely, every node loses power at once and restarts. It is the only fault that
+  takes down a majority. With a minority down, a node's lost writes come back from its peers,
+  so durability is only really tested when there are no peers to recover from.
+- **Phase 2's perfect disk is now the `process` mode**, and `nemesis.powerFailures: false`
+  restores it. The planted-bug tests use that as a control: `lazySync` is caught with power
+  failures and never without them, which shows the disk model is what catches it.

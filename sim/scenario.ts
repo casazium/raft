@@ -34,6 +34,8 @@ export interface SoakResult {
   proposals: number;
   committedWrites: number;
   crashes: number;
+  powerFailures: number;
+  blackouts: number;
   termsWithLeader: number;
   finalTerm: number;
   traceHash: number;
@@ -68,6 +70,8 @@ export function soak(seed: number, opts: SoakOptions = {}): SoakResult {
     proposals: sim.proposals,
     committedWrites: sim.committedIds.size,
     crashes: sim.crashes,
+    powerFailures: sim.powerFailures,
+    blackouts: sim.blackouts,
     termsWithLeader: sim.checker.electionSafety.termsWithLeader,
     finalTerm: Math.max(...sim.views().map((v) => v.term)),
     traceHash: sim.traceHash,

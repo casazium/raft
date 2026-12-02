@@ -29,6 +29,8 @@ for (const profile of names) {
   let terms = 0;
   let writes = 0;
   let crashes = 0;
+  let powerFailures = 0;
+  let blackouts = 0;
   let failures = 0;
   for (let seed = from; seed < from + count; seed++) {
     const r = soak(seed, profiles[profile]);
@@ -36,6 +38,8 @@ for (const profile of names) {
     terms += r.termsWithLeader;
     writes += r.committedWrites;
     crashes += r.crashes;
+    powerFailures += r.powerFailures;
+    blackouts += r.blackouts;
     if (r.violation || !r.settled) {
       failures++;
       bad.push({ ...r, profile });
@@ -46,7 +50,8 @@ for (const profile of names) {
   console.log(
     `[${profile}] ${count} seeds (${from}..${from + count - 1}) in ${secs}s: ` +
       `${steps.toLocaleString()} events, ${terms.toLocaleString()} elected terms, ` +
-      `${writes.toLocaleString()} committed writes, ${crashes.toLocaleString()} crashes; ` +
+      `${writes.toLocaleString()} committed writes, ${crashes.toLocaleString()} crashes ` +
+      `(${powerFailures.toLocaleString()} power failures), ${blackouts.toLocaleString()} blackouts; ` +
       `${failures} failing seed(s)`,
   );
 }

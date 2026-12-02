@@ -23,6 +23,10 @@ export interface PlantedBugs {
   commitOldTermEntries?: boolean;
   /** Accept AppendEntries without checking the entry at prevLogIndex. */
   skipPrevLogCheck?: boolean;
+  /** Sync to disk only on timer ticks (group commit), not before every message. */
+  lazySync?: boolean;
+  /** Never record votedFor on disk, so a restarted node forgets who it voted for. */
+  forgetVoteOnRestart?: boolean;
 }
 
 export interface RaftConfig {
@@ -73,6 +77,8 @@ export class RaftNode {
 
   /** Lowest log index changed since the last drainLogChanges(); for checkers only. */
   private logDirtyFrom = 1;
+  /** State written to the host but not yet synced. */
+  private unsynced = false;
 
   constructor(
     id: NodeId,
@@ -134,12 +140,15 @@ export class RaftNode {
     this.log.push({ term: this.currentTerm, command });
     this.markDirty(this.log.length);
     this.persist();
+    // The leader counts itself toward a majority, so its copy must be durable first.
+    this.flush();
     this.advanceCommitIndex(); // a single-node cluster commits immediately
     for (const p of this.peers) this.sendAppendEntries(p);
     return { index: this.log.length, term: this.currentTerm };
   }
 
   onTimer(kind: TimerKind): void {
+    if (this.bugs.lazySync) this.flush(true);
     if (kind === 'election') {
       // Followers and candidates: on election timeout, start a new election.
       if (this.role !== 'leader') this.startElection();
@@ -188,7 +197,7 @@ export class RaftNode {
       lastLogIndex: this.lastLogIndex(),
       lastLogTerm: this.lastLogTerm(),
     };
-    for (const p of this.peers) this.host.send(p, req);
+    for (const p of this.peers) this.send(p, req);
   }
 
   private handleRequestVote(m: RequestVote): void {
@@ -205,7 +214,7 @@ export class RaftNode {
         this.resetElectionTimer();
       }
     }
-    this.host.send(m.candidateId, {
+    this.send(m.candidateId, {
       type: 'RequestVoteReply',
       term: this.currentTerm,
       voteGranted: grant,
@@ -252,7 +261,7 @@ export class RaftNode {
       entries: this.log.slice(prevLogIndex, prevLogIndex + this.config.maxEntriesPerMessage),
       leaderCommit: this.commitIndex,
     };
-    this.host.send(peer, msg);
+    this.send(peer, msg);
   }
 
   private handleAppendEntries(m: AppendEntries): void {
@@ -311,7 +320,7 @@ export class RaftNode {
       // On failure, our last index: a hint so the leader can skip straight past a short log.
       matchIndex: success ? matchIndex : this.log.length,
     };
-    this.host.send(to, reply);
+    this.send(to, reply);
   }
 
   private handleAppendEntriesReply(from: NodeId, m: AppendEntriesReply): void {
@@ -381,7 +390,26 @@ export class RaftNode {
   }
 
   private persist(): void {
-    this.host.persist({ currentTerm: this.currentTerm, votedFor: this.votedFor, log: this.log.slice() });
+    const votedFor = this.bugs.forgetVoteOnRestart ? null : this.votedFor;
+    this.host.persist({ currentTerm: this.currentTerm, votedFor, log: this.log.slice() });
+    this.unsynced = true;
+  }
+
+  /**
+   * Figure 2: persistent state is updated on stable storage before responding to RPCs. Every
+   * outgoing message goes through here, so nothing leaves the node ahead of the state it
+   * depends on (a vote, a term, appended entries).
+   */
+  private send(to: NodeId, msg: Message): void {
+    this.flush();
+    this.host.send(to, msg);
+  }
+
+  private flush(timerTick = false): void {
+    if (!this.unsynced) return;
+    if (this.bugs.lazySync && !timerTick) return;
+    this.host.sync();
+    this.unsynced = false;
   }
 
   private markDirty(index: number): void {

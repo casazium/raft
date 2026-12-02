@@ -10,14 +10,14 @@ Requires Node 24+ (runs `.ts` directly; no build step).
 npm install
 npm run check                          # type-check + tests
 npm run soak -- --seeds 10000          # both fault profiles; --save records failures as regressions
-npm run replay -- 1031 --profile sparse --bug commitOldTermEntries   # trace one seed
+npm run replay -- 238 --profile sparse --bug commitOldTermEntries   # trace one seed
 ```
 
 ## Layout
 
 - `src/` — the consensus core. `RaftNode` is a pure state machine; it talks to the world
-  only through `Host` (`send`, `setTimer`, `persist`, `apply`). `KvStore` is the demo state machine.
-- `sim/` — event queue, network, nemesis (random faults and crashes), client workload,
+  only through `Host` (`send`, `setTimer`, `persist`, `sync`, `apply`). `KvStore` is the demo state machine.
+- `sim/` — event queue, network, lossy disk, nemesis (random faults and crashes), client workload,
   invariant checkers, simulator, and the soak scenario with its fault profiles.
 - `test/` — `node:test` suites; `test/regressions/seeds.json` holds seeds that once failed.
 - `scripts/` — soak runner and replay.
@@ -28,5 +28,5 @@ npm run replay -- 1031 --profile sparse --bug commitOldTermEntries   # trace one
 | --- | --- |
 | 1. Election | Done: election safety checked after every event |
 | 2. Replication | Done: log matching, leader completeness, state machine safety, replica convergence, no lost writes |
-| 3. Persistence | Not started |
+| 3. Persistence | Done: state synced before every send; disks lose unsynced writes on power failure; whole-cluster blackouts |
 | 4. Snapshots | Not started |
