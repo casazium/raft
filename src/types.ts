@@ -5,8 +5,10 @@ export type Role = 'follower' | 'candidate' | 'leader';
 /**
  * `contact` runs out the minimum election timeout after a follower last heard from a leader;
  * until then it ignores RequestVote from servers with a newer term (dissertation 4.2.3).
+ * `quorum` is a leader's CheckQuorum period (dissertation 6.2): at each, it steps down unless a
+ * majority has replied since the last one.
  */
-export type TimerKind = 'election' | 'heartbeat' | 'contact';
+export type TimerKind = 'election' | 'heartbeat' | 'contact' | 'quorum';
 
 /**
  * A cluster configuration change (dissertation chapter 4): the full set of voting servers. A
@@ -31,12 +33,19 @@ export interface RequestVote {
   candidateId: NodeId;
   lastLogIndex: number;
   lastLogTerm: number;
+  /**
+   * A pre-vote (dissertation 9.6): would you vote for me in `term`? The receiver changes nothing:
+   * not its term, not its vote. Absent on a real vote request.
+   */
+  preVote?: boolean;
 }
 
 export interface RequestVoteReply {
   type: 'RequestVoteReply';
+  /** On a granted pre-vote, the term asked about (the sender has not adopted it); else the sender's term. */
   term: number;
   voteGranted: boolean;
+  preVote?: boolean;
 }
 
 export interface AppendEntries {
@@ -157,4 +166,6 @@ export interface NodeView {
   configIndex: number;
   commitIndex: number;
   lastApplied: number;
+  /** Asking for pre-votes: its election timer ran out, but its term has not moved. */
+  preVoting: boolean;
 }

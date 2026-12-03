@@ -36,6 +36,7 @@ class FakeNode implements CheckedNode {
       configIndex: 0,
       commitIndex: this.commitIndex,
       lastApplied: 0,
+      preVoting: false,
     };
   }
 

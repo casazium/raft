@@ -21,7 +21,8 @@ messages in flight on each directed link, cut links, every node's log with its s
 commit point, and the event trace. Faults and any violation are marked on the timeline. Links
 carry the run in the hash, e.g. `#seed=224&profile=membership&bug=multiServerChange`.
 `reads=log` (`--reads log` for replay) runs as before ReadIndex: reads as log entries and no
-leader no-op. The forgotten-vote bug is found in that mode. Profiles: `default`, `sparse` (few
+leader no-op. The forgotten-vote bug is found in that mode. PreVote and CheckQuorum are on everywhere; replay's
+`--classic` turns both off, which is where `readStaleAcks` is still found (seed 852). Profiles: `default`, `sparse` (few
 writes, frequent faults) and `membership` (two spare servers, and the leader asked to add or remove
 one among the faults); servers outside the configuration are drawn dashed.
 
@@ -52,4 +53,5 @@ one among the faults); servers outside the configuration are drawn dashed.
 | Client sessions | Done: clients retry until answered; the state machine drops repeats by (client, seq) |
 | ReadIndex reads | Done: reads skip the log; a new leader commits a no-op first; every read checked for freshness |
 | Membership changes | Done: one server at a time (dissertation chapter 4); `membership` soak profile with spares |
+| PreVote and CheckQuorum | Done, on by default: a server that cannot win leaves terms alone; a leader that has lost its majority steps down, checked against message deliveries |
 | Browser visualizer | Done: `npm run viz` |

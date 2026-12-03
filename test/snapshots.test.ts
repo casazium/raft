@@ -136,7 +136,7 @@ function follower(r: Recorder, bugs?: PlantedBugs, log = [1, 1, 2, 3, 3]): RaftN
     log: log.map((t, i) => entry(t, `e${i + 1}`)),
     snapshot: null,
   };
-  return new RaftNode(1, [0, 1, 2], r.host, { ...defaultTimings, random: () => 0.5, ...(bugs ? { plantedBugs: bugs } : {}) }, persisted);
+  return new RaftNode(1, [0, 1, 2], r.host, { ...defaultTimings, random: () => 0.5, preVote: false, ...(bugs ? { plantedBugs: bugs } : {}) }, persisted);
 }
 
 const install = (index: number, term: number, msgTerm = 3): InstallSnapshot => ({
@@ -227,7 +227,7 @@ test('AppendEntries reaching back into the snapshot is trimmed, not refused', ()
 test('a leader sends the snapshot when a follower needs entries it has compacted', () => {
   const r = recorder();
   // Node 0 with a snapshot through 4, becoming leader of a three-node cluster.
-  const n = new RaftNode(0, [0, 1, 2], r.host, { ...defaultTimings, random: () => 0.5 }, {
+  const n = new RaftNode(0, [0, 1, 2], r.host, { ...defaultTimings, random: () => 0.5, preVote: false }, {
     currentTerm: 3,
     votedFor: null,
     log: [entry(3, 'e5')],

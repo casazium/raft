@@ -8,6 +8,7 @@ const RAFT_BUGS = [
   'forgetVoteOnRestart', 'installStaleSnapshot', 'discardLogOnInstall', 'snapshotWrongTerm',
   'readBeforeTermCommit', 'readWithoutQuorum', 'readStaleAcks',
   'multiServerChange', 'changeBeforeTermCommit', 'snapshotDropsConfig', 'countNonVoterVotes',
+  'preVoteElects', 'preVoteBumpsTerm', 'checkQuorumNeverResets',
 ];
 const SERVICE_BUGS = ['localReads', 'ackOnPlacement', 'ackByIndex', 'noDedup', 'sessionsNotInSnapshot'];
 // Seeds are each bug's first catch in its profile; they move whenever the fault or client mix does.
@@ -15,17 +16,19 @@ const SERVICE_BUGS = ['localReads', 'ackOnPlacement', 'ackByIndex', 'noDedup', '
 // figure 8 and forgotten-vote bugs are found; the no-op all but closes their window.
 const EXAMPLES = [
   { label: 'Clean run', seed: 1, profile: 'default', bug: '', reads: 'readIndex' },
-  { label: 'Figure 8', seed: 9863, profile: 'sparse', bug: 'commitOldTermEntries', reads: 'log' },
-  { label: 'Stale votes', seed: 353, profile: 'sparse', bug: 'countStaleVotes', reads: 'readIndex' },
+  { label: 'Figure 8', seed: 833, profile: 'sparse', bug: 'commitOldTermEntries', reads: 'log' },
+  { label: 'Stale votes', seed: 1045, profile: 'sparse', bug: 'countStaleVotes', reads: 'readIndex' },
   { label: 'Reply before sync', seed: 5, profile: 'default', bug: 'lazySync', reads: 'readIndex' },
-  { label: 'Forgotten vote', seed: 152, profile: 'sparse', bug: 'forgetVoteOnRestart', reads: 'log' },
-  { label: 'Snapshot wipes acked entries', seed: 27, profile: 'default', bug: 'discardLogOnInstall', reads: 'readIndex' },
-  { label: 'Read without quorum', seed: 1, profile: 'sparse', bug: 'readWithoutQuorum', reads: 'readIndex' },
-  { label: 'Stale local read', seed: 1, profile: 'sparse', bug: 'localReads', reads: 'readIndex' },
-  { label: 'Retry applied twice', seed: 1, profile: 'sparse', bug: 'noDedup', reads: 'readIndex' },
-  { label: 'Membership changes', seed: 32, profile: 'membership', bug: '', reads: 'readIndex' },
-  { label: 'Two servers at once', seed: 224, profile: 'membership', bug: 'multiServerChange', reads: 'readIndex' },
-  { label: 'Votes from non-voters', seed: 1, profile: 'membership', bug: 'countNonVoterVotes', reads: 'readIndex' },
+  { label: 'Forgotten vote', seed: 9638, profile: 'sparse', bug: 'forgetVoteOnRestart', reads: 'log' },
+  { label: 'Snapshot wipes acked entries', seed: 54, profile: 'default', bug: 'discardLogOnInstall', reads: 'readIndex' },
+  { label: 'Read without quorum', seed: 457, profile: 'sparse', bug: 'readWithoutQuorum', reads: 'readIndex' },
+  { label: 'Stale local read', seed: 4, profile: 'sparse', bug: 'localReads', reads: 'readIndex' },
+  { label: 'Retry applied twice', seed: 2, profile: 'sparse', bug: 'noDedup', reads: 'readIndex' },
+  { label: 'Membership changes', seed: 15, profile: 'membership', bug: '', reads: 'readIndex' },
+  { label: 'Two servers at once', seed: 575, profile: 'membership', bug: 'multiServerChange', reads: 'readIndex' },
+  { label: 'Votes from non-voters', seed: 4, profile: 'membership', bug: 'countNonVoterVotes', reads: 'readIndex' },
+  { label: 'Pre-votes taken as votes', seed: 3, profile: 'default', bug: 'preVoteElects', reads: 'readIndex' },
+  { label: 'Leader never checks quorum', seed: 1, profile: 'default', bug: 'checkQuorumNeverResets', reads: 'readIndex' },
 ];
 const MESSAGE_COLORS = {
   RequestVote: 'var(--m-vote)', RequestVoteReply: 'var(--m-vote-reply)',
@@ -138,8 +141,10 @@ function drawCluster(sim) {
     const heartbeat = m.msg.type === 'AppendEntries' && m.msg.entries.length === 0;
     const color = heartbeat ? 'var(--m-heartbeat)' : MESSAGE_COLORS[m.msg.type];
     const r = m.msg.type === 'InstallSnapshot' ? 6 : 4;
-    parts.push(`<circle cx="${p.x}" cy="${p.y}" r="${r}" fill="${color}" opacity="${doomed ? 0.3 : 0.95}">
-      <title>${esc(m.msg.type)} ${m.from}→${m.to}, sent ${m.sentAt}ms, due ${m.deliverAt}ms${doomed ? ' (will be lost)' : ''}</title></circle>`);
+    // Pre-votes are drawn hollow: same conversation as a vote, but nothing changes on either side.
+    const paint = m.msg.preVote ? `fill="var(--bg)" stroke="${color}" stroke-width="2"` : `fill="${color}"`;
+    parts.push(`<circle cx="${p.x}" cy="${p.y}" r="${r}" ${paint} opacity="${doomed ? 0.3 : 0.95}">
+      <title>${m.msg.preVote ? 'pre-vote ' : ''}${esc(m.msg.type)} ${m.from}→${m.to}, sent ${m.sentAt}ms, due ${m.deliverAt}ms${doomed ? ' (will be lost)' : ''}</title></circle>`);
   }
   for (const v of views) {
     const c = pos(v.id, n);
@@ -150,7 +155,7 @@ function drawCluster(sim) {
         ${up && voters.includes(v.id) ? '' : 'stroke-dasharray="5 4"'}/>
       <text x="${c.x}" y="${c.y - 4}" text-anchor="middle" font-weight="700" font-size="15" fill="var(--ink)">n${v.id}</text>
       <text x="${c.x}" y="${c.y + 13}" text-anchor="middle" font-size="12" fill="var(--ink)">${up ? `T${v.term}` : 'down'}</text>
-      <text x="${c.x}" y="${c.y + 50}" text-anchor="middle" font-size="11" fill="var(--muted)">${!voters.includes(v.id) ? 'not a voter' : up ? `${v.role} · commit ${v.commitIndex}` : `was ${v.role}, T${v.term}`}</text>
+      <text x="${c.x}" y="${c.y + 50}" text-anchor="middle" font-size="11" fill="var(--muted)">${!voters.includes(v.id) ? 'not a voter' : up ? `${v.preVoting ? 'pre-voting' : v.role} · commit ${v.commitIndex}` : `was ${v.role}, T${v.term}`}</text>
     </g>`);
   }
   $('cluster').innerHTML = parts.join('');
@@ -310,7 +315,7 @@ function init() {
     ['var(--m-vote)', 'RequestVote'], ['var(--m-append)', 'AppendEntries'], ['var(--m-heartbeat)', 'heartbeat'],
     ['var(--m-append-reply)', 'reply'], ['var(--m-snap)', 'InstallSnapshot'],
   ].map(([c, t]) => `<span><i style="background:${c}"></i>${t}</span>`).join('') +
-    '<span>faded dot: will be lost · red dashed lane: link cut in that direction · hatched log cells: in the snapshot</span>';
+    '<span>hollow dot: pre-vote · faded dot: will be lost · red dashed lane: link cut in that direction · hatched log cells: in the snapshot</span>';
   $('markLegend').innerHTML = MARK_KINDS.map(([, t, c]) => `<span><i style="background:${c}"></i>${t}</span>`).join('') +
     '<span><i style="background:var(--bad);border-radius:0"></i>invariant violation</span>';
   $('marks').onclick = (ev) => ev.target.dataset?.step && show(Number(ev.target.dataset.step));

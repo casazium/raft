@@ -90,6 +90,9 @@ export interface SimOptions {
   reads?: 'readIndex' | 'log';
   /** RaftConfig.noopOnElection. Default true. */
   noopOnElection?: boolean;
+  /** RaftConfig.preVote and RaftConfig.checkQuorum. Default true. */
+  preVote?: boolean;
+  checkQuorum?: boolean;
   /** Keep a human-readable line per event (slower; for replaying a failing seed). */
   traceLog?: boolean;
   /** Stop by throwing SimHalt once this many events have run. For visualizers scrubbing a run. */
@@ -222,6 +225,12 @@ export class Simulator implements FaultTarget {
   private readonly workloadRng: Rng;
   private workloadActive: boolean;
   private readonly diskRng: Rng;
+  /**
+   * CheckQuorum, observed from outside: per node, when it last took office (or its configuration
+   * changed under it), and when each peer's reply in its term was last delivered to it.
+   */
+  private readonly checkQuorumMs: number | null;
+  private readonly office: ({ key: string; since: number; heard: Map<NodeId, number> } | null)[];
 
   constructor(opts: SimOptions) {
     this.seed = opts.seed;
@@ -239,7 +248,7 @@ export class Simulator implements FaultTarget {
     this.pendingReads = this.ids.map(() => new Map());
     this.readMode = opts.reads ?? 'readIndex';
     this.up = this.ids.map(() => true);
-    this.timerGen = this.ids.map(() => ({ election: 0, heartbeat: 0, contact: 0 }));
+    this.timerGen = this.ids.map(() => ({ election: 0, heartbeat: 0, contact: 0, quorum: 0 }));
 
     const root = new Rng(opts.seed);
     this.network = new Network(root.fork(), { ...defaultNetwork, ...opts.network });
@@ -254,6 +263,8 @@ export class Simulator implements FaultTarget {
         ...opts.timings,
         random: () => rng.float(),
         ...(opts.noopOnElection === false ? { noopOnElection: false } : {}),
+        ...(opts.preVote === false ? { preVote: false } : {}),
+        ...(opts.checkQuorum === false ? { checkQuorum: false } : {}),
         ...(opts.spares ? { initialVoters } : {}),
         ...(opts.plantedBugs ? { plantedBugs: opts.plantedBugs } : {}),
       };
@@ -272,6 +283,8 @@ export class Simulator implements FaultTarget {
       gen: 0,
     }));
     this.diskRng = root.fork();
+    this.checkQuorumMs = opts.checkQuorum === false ? null : (this.configs[0] as RaftConfig).electionTimeoutMinMs;
+    this.office = this.ids.map(() => null);
     // Unless fixed by the caller, each seed compacts at its own threshold, from every few
     // entries (snapshots constantly in flight) to rarely.
     const thresholdRng = root.fork();
@@ -435,6 +448,10 @@ export class Simulator implements FaultTarget {
         line = `recv ${ev.from}>${ev.to} ${describe(ev.msg)}`;
         const target = this.node(ev.to);
         const before = target.snapshotInfo();
+        const m = ev.msg;
+        if ((m.type === 'AppendEntriesReply' || m.type === 'InstallSnapshotReply') && m.term === target.view().term) {
+          this.office[ev.to]?.heard.set(ev.from, this.now);
+        }
         target.onMessage(ev.from, ev.msg);
         if (target.snapshotInfo() !== before) {
           if (ev.msg.type === 'InstallSnapshot') this.snapshotsInstalled++;
@@ -459,10 +476,41 @@ export class Simulator implements FaultTarget {
 
     this.steps++;
     this.record(line);
-    const violation = this.checker.check(this.nodeList);
+    const violation = this.checker.check(this.nodeList) ?? this.checkLeadersInContact();
     if (violation) throw new InvariantViolation(this.seed, this.now, this.steps, violation);
     if (this.steps >= this.haltAtStep) throw new SimHalt(this.steps);
     return true;
+  }
+
+  /**
+   * CheckQuorum's promise, checked against deliveries rather than the node's own bookkeeping: a
+   * node still leading 2 x electionTimeoutMinMs after taking office (or after its configuration
+   * last changed) has had replies in its term from a majority within the last 2 x that. A check
+   * every period passes only on replies since the previous one, so none can be older.
+   */
+  private checkLeadersInContact(): string | null {
+    if (this.checkQuorumMs === null) return null;
+    const window = 2 * this.checkQuorumMs;
+    for (const id of this.ids) {
+      const v = this.node(id).view();
+      if (!this.isUp(id) || v.role !== 'leader') {
+        this.office[id] = null;
+        continue;
+      }
+      const key = `${v.term}:${v.configIndex}:${v.voters.join(',')}`;
+      let o = this.office[id];
+      if (!o || o.key.split(':')[0] !== String(v.term)) o = { key, since: this.now, heard: new Map() };
+      else if (o.key !== key) o = { key, since: this.now, heard: o.heard };
+      this.office[id] = o;
+      if (this.now - o.since <= window) continue;
+      let heard = v.voters.includes(id) ? 1 : 0;
+      for (const p of v.voters) if (p !== id && this.now - (o.heard.get(p) ?? -Infinity) <= window) heard++;
+      const majority = Math.floor(v.voters.length / 2) + 1;
+      if (heard < majority) {
+        return `stale leader: node ${id} still leads term ${v.term} with replies from ${heard} of ${v.voters.length} voters (counting itself) in the last ${window}ms`;
+      }
+    }
+    return null;
   }
 
   /** Messages scheduled for delivery, including ones a cut link or down node will drop. */
@@ -649,6 +697,7 @@ export class Simulator implements FaultTarget {
     gens.election += 1;
     gens.heartbeat += 1;
     gens.contact += 1;
+    gens.quorum += 1;
   }
 
   private node(id: NodeId): RaftNode {

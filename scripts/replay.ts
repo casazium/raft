@@ -1,5 +1,5 @@
 // Replay one seed with a full event trace.
-// Usage: node scripts/replay.ts <seed> [--profile default|sparse] [--bug name] [--reads readIndex|log] [--tail N]
+// Usage: node scripts/replay.ts <seed> [--profile default|sparse] [--bug name] [--reads readIndex|log] [--classic] [--tail N]
 import { parseArgs } from 'node:util';
 import type { PlantedBugs } from '../src/node.ts';
 import { profiles, soak, type ProfileName } from '../sim/scenario.ts';
@@ -13,12 +13,14 @@ const { values, positionals } = parseArgs({
     bug: { type: 'string' },
     /** 'log': run as before ReadIndex, with reads as log entries and no leader no-op. */
     reads: { type: 'string', default: 'readIndex' },
+    /** Elections without PreVote or CheckQuorum, as before they existed. */
+    classic: { type: 'boolean', default: false },
   },
 });
 const seed = Number(positionals[0]);
 const profile = values.profile as ProfileName;
 if (!Number.isInteger(seed) || !(profile in profiles)) {
-  console.error('usage: node scripts/replay.ts <seed> [--profile default|sparse] [--bug name] [--reads readIndex|log] [--tail N]');
+  console.error('usage: node scripts/replay.ts <seed> [--profile default|sparse] [--bug name] [--reads readIndex|log] [--classic] [--tail N]');
   process.exit(2);
 }
 const serviceBugNames = ['localReads', 'ackOnPlacement', 'ackByIndex', 'noDedup', 'sessionsNotInSnapshot'];
@@ -27,6 +29,7 @@ const isService = values.bug !== undefined && serviceBugNames.includes(values.bu
 const opts = {
   ...profiles[profile],
   ...(values.reads === 'log' ? { reads: 'log', noopOnElection: false } as const : {}),
+  ...(values.classic ? { preVote: false, checkQuorum: false } : {}),
   ...(bug && !isService ? { plantedBugs: bug as PlantedBugs } : {}),
   ...(bug && isService ? { serviceBugs: bug as ServiceBugs } : {}),
 };

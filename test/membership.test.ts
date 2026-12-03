@@ -29,7 +29,7 @@ function recorder(): Recorder {
 
 /** Servers 0..3 exist; 0, 1 and 2 are the initial voters, 3 is a spare. */
 const cluster = [0, 1, 2, 3];
-const cfg = (extra: Partial<RaftConfig> = {}): RaftConfig => ({ ...defaultTimings, random: () => 0.5, initialVoters: [0, 1, 2], ...extra });
+const cfg = (extra: Partial<RaftConfig> = {}): RaftConfig => ({ ...defaultTimings, random: () => 0.5, preVote: false, initialVoters: [0, 1, 2], ...extra });
 const ack = (matchIndex: number, term = 1): AppendEntriesReply => ({ type: 'AppendEntriesReply', term, success: true, matchIndex, round: 0 });
 
 /** Node 0, leader of term 1, its no-op at index 1 not yet committed. */

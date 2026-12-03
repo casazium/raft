@@ -29,7 +29,7 @@ function recorder(): Recorder {
 
 /** Node 0 of three, elected leader of term 2 over a log holding one uncommitted term-1 entry. */
 function leader(r: Recorder, bugs?: PlantedBugs): RaftNode {
-  const n = new RaftNode(0, [0, 1, 2], r.host, { ...defaultTimings, random: () => 0.5, ...(bugs ? { plantedBugs: bugs } : {}) }, {
+  const n = new RaftNode(0, [0, 1, 2], r.host, { ...defaultTimings, random: () => 0.5, preVote: false, ...(bugs ? { plantedBugs: bugs } : {}) }, {
     currentTerm: 1,
     votedFor: null,
     log: [{ term: 1, command: 'a' }],
@@ -93,7 +93,7 @@ test('a follower echoes the round only when it accepts the leader', () => {
   // rejection of its old request: the follower replies with its own term, now 2. Echoing the old
   // round there let the term-2 leader count it toward its own rounds; read freshness caught it.
   const r = recorder();
-  const f = new RaftNode(1, [0, 1, 2], r.host, { ...defaultTimings, random: () => 0.5 }, { currentTerm: 2, votedFor: null, log: [], snapshot: null });
+  const f = new RaftNode(1, [0, 1, 2], r.host, { ...defaultTimings, random: () => 0.5, preVote: false }, { currentTerm: 2, votedFor: null, log: [], snapshot: null });
   f.start();
   const ae = (term: number, round: number, prevLogIndex = 0): AppendEntries => ({
     type: 'AppendEntries', term, leaderId: 0, prevLogIndex, prevLogTerm: prevLogIndex ? 1 : 0, entries: [], leaderCommit: 0, round,

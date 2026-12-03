@@ -9,7 +9,7 @@ import type { ServiceBugs } from '../sim/simulator.ts';
 /**
  * How the cluster ran before ReadIndex: reads as log entries, and no empty entry on election.
  * Measured, the forgotten vote is not caught in 2,000 sparse seeds of the current defaults, but is
- * in this mode (sparse seed 152 since membership changes). The rule it breaks must hold either way.
+ * in this mode. The rule it breaks must hold either way.
  */
 const preReadIndex = { reads: 'log', noopOnElection: false } as const;
 
@@ -27,8 +27,8 @@ test('voting twice in one term breaks election safety', () => {
 
 test('counting votes from an earlier term is caught', () => {
   // Needs two split elections in a row plus a reply delayed across them: rare per seed.
-  // Sparse finds it sooner: since dissertation 4.2.3 (membership changes), sparse seed 353 and
-  // default seed 1000.
+  // Sparse finds it sooner: sparse seed 1045 since PreVote and CheckQuorum (353 before them), and
+  // none in 2,000 default seeds.
   assert.match(firstViolation({ countStaleVotes: true }, 'sparse'), /election safety|leader completeness/);
 });
 
@@ -42,11 +42,13 @@ test('committing an old-term entry by counting replicas (figure 8) breaks leader
   // the trace showed the textbook case: a term-31 leader committed a term-26 entry, then a node
   // holding a term-27 entry at that index won term 38 and overwrote it. Since dissertation 4.2.3
   // (followers in contact with a leader ignore vote requests) there are fewer elections, and the
-  // first catch moved from sparse seed 438 to 9863: about 50 seconds of searching, so this checks
-  // that seed. If it moves, search from seed 1 again.
+  // first catch moved from sparse seed 438 to 9863, and with PreVote (fewer elections still) to
+  // 18018, traced: leader 1 (term 10) commits index 10, a term-1 entry, by counting replicas; node 3,
+  // holding a term-4 entry there, wins term 11 without it. About 90 seconds of searching, so this
+  // checks that seed. If it moves, search from seed 1 again.
   const opts = { ...profiles.sparse, noopOnElection: false } as const;
-  assert.match(soak(9863, { ...opts, plantedBugs: { commitOldTermEntries: true } }).violation ?? '', /leader completeness/);
-  assert.equal(soak(9863, opts).violation, null, 'the same seed is clean without the bug');
+  assert.match(soak(18018, { ...opts, plantedBugs: { commitOldTermEntries: true } }).violation ?? '', /leader completeness/);
+  assert.equal(soak(18018, opts).violation, null, 'the same seed is clean without the bug');
 });
 
 test('replying before the vote or entries are synced is caught once disks can lose writes', () => {
@@ -62,8 +64,13 @@ test('control: the same lazySync bug goes unseen when crashes never lose unsynce
 });
 
 test('forgetting votedFor across a restart breaks election safety', () => {
-  // Needs a node to vote, restart, and be asked again in the same term: rare per seed.
-  assert.match(firstViolation({ forgetVoteOnRestart: true }, 'sparse', 2_000, preReadIndex), /election safety/);
+  // Needs a node to vote, restart, and be asked again in the same term: rare per seed. First caught
+  // at sparse seed 152 under membership changes; PreVote makes real elections rarer still (a vote is
+  // only asked for once a majority has said it would give one), and the first catch moved to 9638,
+  // about a minute of searching. So this checks that seed. If it moves, search from seed 1 again.
+  const opts = { ...profiles.sparse, ...preReadIndex };
+  assert.match(soak(9638, { ...opts, plantedBugs: { forgetVoteOnRestart: true } }).violation ?? '', /election safety/);
+  assert.equal(soak(9638, opts).violation, null, 'the same seed is clean without the bug');
 });
 
 // --- Phase 4: snapshots ---------------------------------------------------------
@@ -81,7 +88,8 @@ test('discarding acknowledged entries on InstallSnapshot strands the follower', 
   // acknowledged; the leader's matchIndex says it has them, nextIndex never goes back, and the
   // follower refuses every AppendEntries from then on. It shows as a liveness failure, not a safety
   // one. Traced at default seed 467 before client sessions: node 0 lost index 124 and the leader kept
-  // sending from 125. Since membership changes (4.2.3) it is first caught at default seed 27.
+  // sending from 125. First caught at default seed 27 after membership changes (4.2.3), and at 54
+  // (never settles) since PreVote and CheckQuorum.
   let found: string | null = null;
   for (let seed = 1; seed <= 2_000 && found === null; seed++) {
     const r = soak(seed, { plantedBugs: { discardLogOnInstall: true } });
@@ -115,12 +123,15 @@ for (const { bug, why } of readCases) {
 
 test('readStaleAcks serves a stale read', () => {
   // Rare: needs a node to lead twice and a rejection of its older leadership's request to arrive
-  // during the newer one. Measured first at default seed 852; none in 2,000 sparse seeds. Checked at
-  // that seed rather than searched for, since a search would take about 20 seconds. If the seed
-  // moves, find the new one by searching from seed 1.
-  const r = soak(852, { plantedBugs: { readStaleAcks: true } });
+  // during the newer one. Measured first at default seed 852; none in 2,000 sparse seeds. With
+  // PreVote and CheckQuorum on, not caught in 16,000 default seeds, 30,000 sparse, 6,000 with
+  // faults every 30-300 ms, or 8,000 membership; with either one alone, not in 3,000 default. So it
+  // is checked with both off, where 852 still catches it. The bug is in the read path, which
+  // neither feature changes; they only make the run that exposes it rarer.
+  const classic = { preVote: false, checkQuorum: false } as const;
+  const r = soak(852, { ...classic, plantedBugs: { readStaleAcks: true } });
   assert.match(r.violation ?? '', /read freshness:/);
-  assert.equal(soak(852, {}).violation, null, 'the same seed is clean without the bug');
+  assert.equal(soak(852, classic).violation, null, 'the same seed is clean without the bug');
 });
 
 // --- Membership changes (dissertation chapter 4) ------------------------------------------
@@ -139,21 +150,21 @@ test('control: two-server changes are harmless without faults', () => {
 });
 
 test('changing the configuration before committing an entry of the term breaks leader completeness', () => {
-  // The bug in Ongaro's 2015 raft-dev errata. Traced at this seed: leader 1 (term 1), cut off with a
-  // minority, places {0,1,2,3,5} at index 6, removing 4, and it never commits. Leader 5 (term 3),
-  // before committing anything of its own term, places {1,2,3,4,5} at index 6, removing 0, and
-  // commits it. Leader 1 then wins term 9 on its own uncommitted configuration, whose majorities
-  // need not overlap the servers that committed term 3's entry, and it lacks index 6. Not found in
-  // 2,000 membership seeds (the no-op commits within a round trip, closing the window) nor in
-  // 3,000 without the no-op; found at 2093 with faults every 30-300 ms and sparse writes.
+  // The bug in Ongaro's 2015 raft-dev errata. Not found in 2,000 membership seeds (the no-op commits
+  // within a round trip, closing the window) nor in 3,000 without the no-op; found with faults every
+  // 30-300 ms and sparse writes. Traced at this seed (1787 since PreVote and CheckQuorum; 2093
+  // before): leader 4 (term 4), isolated, places {0,1,2,4,5} at index 13 and it never commits.
+  // Leader 1 (term 5), before committing anything of its own term, places {0,1,4} at index 13 and
+  // commits it; entries through 16 commit in term 6. A partition then leaves 4 with 2, 3, 5 and 6,
+  // and 4 wins term 7 on its own uncommitted configuration (votes from 2 and 5), lacking index 16.
   const opts = {
     spares: 2,
     noopOnElection: false,
     nemesis: { reconfigure: true, minIntervalMs: 30, maxIntervalMs: 300 },
     workload: { minIntervalMs: 50, maxIntervalMs: 600, clients: 1 },
   } as const;
-  assert.match(soak(2093, { ...opts, plantedBugs: { changeBeforeTermCommit: true } }).violation ?? '', /leader completeness/);
-  assert.equal(soak(2093, opts).violation, null, 'the same seed is clean without the bug');
+  assert.match(soak(1787, { ...opts, plantedBugs: { changeBeforeTermCommit: true } }).violation ?? '', /leader completeness/);
+  assert.equal(soak(1787, opts).violation, null, 'the same seed is clean without the bug');
 });
 
 test('a snapshot without its configuration sends a restored server back to the initial one', () => {
@@ -216,3 +227,20 @@ for (const { bug, profiles: which, caught, why } of serviceCases) {
     }
   });
 }
+
+// --- PreVote and CheckQuorum (dissertation 9.6, 6.2) --------------------------------------
+// preVoteBumpsTerm breaks no safety rule; test/prevote.test.ts catches it by the disruption it causes.
+
+test('taking a majority of pre-votes as an election win breaks election safety', () => {
+  // Pre-votes are not exclusive: two servers can each collect a majority for the same term.
+  assert.match(firstViolation({ preVoteElects: true }), /election safety/);
+});
+
+test('a CheckQuorum that never forgets a reply leaves a cut-off leader leading', () => {
+  // Caught by the simulator's own count of replies delivered, not the node's.
+  assert.match(firstViolation({ checkQuorumNeverResets: true }), /stale leader/);
+});
+
+test('control: a leader cut off without CheckQuorum is not held to it', () => {
+  for (let seed = 1; seed <= 50; seed++) assert.equal(soak(seed, { checkQuorum: false }).violation, null, `seed ${seed}`);
+});

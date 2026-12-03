@@ -51,6 +51,12 @@ export interface PlantedBugs {
   snapshotDropsConfig?: boolean;
   /** Ask every server for its vote and count every grant, members of the configuration or not. */
   countNonVoterVotes?: boolean;
+  /** Take a majority of pre-votes as an election win, leading in the term asked about. */
+  preVoteElects?: boolean;
+  /** Increment currentTerm when starting a pre-vote, as a real election does. */
+  preVoteBumpsTerm?: boolean;
+  /** Never clear the set of servers heard from, so one reply keeps counting at every later check. */
+  checkQuorumNeverResets?: boolean;
 }
 
 export interface RaftConfig {
@@ -72,6 +78,16 @@ export interface RaftConfig {
    * server. Default: the whole cluster. Servers outside it are spares that a change can add.
    */
   initialVoters?: readonly NodeId[];
+  /**
+   * PreVote (dissertation 9.6): before raising its term, a server asks whether a majority would
+   * vote for it, and campaigns only if so. A server that cannot win leaves terms alone. Default true.
+   */
+  preVote?: boolean;
+  /**
+   * CheckQuorum (dissertation 6.2): a leader steps down when a majority has not replied within an
+   * election timeout (electionTimeoutMinMs), rather than leading a minority indefinitely. Default true.
+   */
+  checkQuorum?: boolean;
   /** Uniform in [0, 1). Seeded in the simulator. */
   random: () => number;
   plantedBugs?: PlantedBugs;
@@ -117,6 +133,9 @@ export class RaftNode {
   private configIndex = 0;
   /** Heard from a leader within the minimum election timeout (dissertation 4.2.3). */
   private leaderContact = false;
+  /** Pre-vote grants so far, and the term asked about; null when not asking. */
+  private preVotes: Set<NodeId> | null = null;
+  private preVoteTerm = 0;
 
   // Volatile state on leaders, reinitialized after election.
   private nextIndex = new Map<NodeId, number>();
@@ -126,6 +145,8 @@ export class RaftNode {
   private ackedRound = new Map<NodeId, number>();
   /** Reads waiting to be served. `index` is null until this leader has committed an entry of its term. */
   private reads: { token: number; index: number | null; round: number }[] = [];
+  /** CheckQuorum: voters that replied in this term since the last check. */
+  private recentActive = new Set<NodeId>();
 
   /** Lowest log index changed since the last drainLogChanges(); for checkers only. */
   private logDirtyFrom = 1;
@@ -175,6 +196,7 @@ export class RaftNode {
       configIndex: this.configIndex,
       commitIndex: this.commitIndex,
       lastApplied: this.lastApplied,
+      preVoting: this.preVotes !== null,
     };
   }
 
@@ -262,12 +284,15 @@ export class RaftNode {
       this.leaderContact = false;
       return;
     }
+    if (kind === 'quorum') return this.checkQuorum();
     if (kind === 'election') {
-      // Followers and candidates: on election timeout, start a new election. A server outside its
-      // own latest configuration never does: it has been removed, or not yet added.
+      // Followers and candidates: on election timeout, start a new election (after a pre-vote, if
+      // on). A server outside its own latest configuration never does: it has been removed, or
+      // not yet added.
       if (this.role !== 'leader') {
-        if (this.isVoter(this.id)) this.startElection();
-        else this.resetElectionTimer();
+        if (!this.isVoter(this.id)) this.resetElectionTimer();
+        else if (this.config.preVote !== false) this.startPreVote();
+        else this.startElection();
       }
       return;
     }
@@ -278,6 +303,9 @@ export class RaftNode {
   }
 
   onMessage(from: NodeId, msg: Message): void {
+    // Pre-votes change no state on either side, so they skip the term rules below.
+    if (msg.type === 'RequestVote' && msg.preVote) return this.handlePreVote(msg);
+    if (msg.type === 'RequestVoteReply' && msg.preVote) return this.handlePreVoteReply(from, msg);
     // Dissertation 4.2.3: while a leader is known to be alive, a vote request with a newer term
     // comes from a server that cannot reach it, typically one removed from the configuration that
     // never learned so. Ignore it, term and all, so such a server cannot depose a working leader.
@@ -305,7 +333,77 @@ export class RaftNode {
 
   // --- Elections -----------------------------------------------------------
 
+  /**
+   * Dissertation 9.6: ask the voters whether they would vote for this node in the next term,
+   * without moving to it. Only a majority of yeses starts a real election.
+   */
+  private startPreVote(): void {
+    if (this.bugs.preVoteBumpsTerm) {
+      this.currentTerm += 1;
+      this.votedFor = null;
+      this.persist();
+    }
+    this.preVoteTerm = this.bugs.preVoteBumpsTerm ? this.currentTerm : this.currentTerm + 1;
+    this.preVotes = new Set([this.id]);
+    this.leaderId = null;
+    this.resetElectionTimer();
+    if (this.countVotes(this.preVotes) >= this.majority()) return this.preVoteWon();
+    const req: RequestVote = {
+      type: 'RequestVote',
+      term: this.preVoteTerm,
+      candidateId: this.id,
+      lastLogIndex: this.lastLogIndex(),
+      lastLogTerm: this.lastLogTerm(),
+      preVote: true,
+    };
+    const targets = this.bugs.countNonVoterVotes ? this.cluster.filter((p) => p !== this.id) : this.peers();
+    for (const p of targets) this.send(p, req);
+  }
+
+  /**
+   * Grant a pre-vote if a real vote in that term could be granted, judged by the term and log
+   * alone (any vote of ours belongs to an older term), and if no leader is known to be alive.
+   * Nothing changes here: not the term, not votedFor, not the election timer.
+   */
+  private handlePreVote(m: RequestVote): void {
+    const grant =
+      m.term > this.currentTerm &&
+      !this.leaderContact &&
+      this.role !== 'leader' &&
+      this.candidateUpToDate(m.lastLogIndex, m.lastLogTerm);
+    this.send(m.candidateId, {
+      type: 'RequestVoteReply',
+      term: grant ? m.term : this.currentTerm,
+      voteGranted: grant,
+      preVote: true,
+    });
+  }
+
+  private handlePreVoteReply(from: NodeId, m: RequestVoteReply): void {
+    if (!m.voteGranted) {
+      // A refusal carries the refuser's term; a newer one is real, so adopt it as any reply's.
+      if (m.term > this.currentTerm) this.adoptTerm(m.term);
+      return;
+    }
+    // A grant carries the term it was asked about: a reply to an earlier pre-vote does not count.
+    if (this.preVotes === null || m.term !== this.preVoteTerm) return;
+    this.preVotes.add(from);
+    if (this.countVotes(this.preVotes) >= this.majority()) this.preVoteWon();
+  }
+
+  private preVoteWon(): void {
+    this.preVotes = null;
+    if (this.bugs.preVoteElects) {
+      this.currentTerm = this.preVoteTerm;
+      this.votedFor = this.id;
+      this.persist();
+      return this.becomeLeader();
+    }
+    this.startElection();
+  }
+
   private startElection(): void {
+    this.preVotes = null;
     this.currentTerm += 1;
     this.role = 'candidate';
     this.votedFor = this.id;
@@ -313,7 +411,7 @@ export class RaftNode {
     this.persist();
     this.votes = new Set([this.id]);
     this.resetElectionTimer();
-    if (this.countVotes() >= this.majority()) {
+    if (this.countVotes(this.votes) >= this.majority()) {
       this.becomeLeader();
       return;
     }
@@ -354,13 +452,16 @@ export class RaftNode {
     if (m.term !== this.currentTerm && this.bugs.countStaleVotes !== true) return;
     if (!m.voteGranted) return;
     this.votes.add(from);
-    if (this.countVotes() >= this.majority()) this.becomeLeader();
+    if (this.countVotes(this.votes) >= this.majority()) this.becomeLeader();
   }
 
   private becomeLeader(): void {
     this.role = 'leader';
     this.leaderId = this.id;
     this.votes.clear();
+    this.preVotes = null;
+    this.recentActive.clear();
+    if (this.config.checkQuorum !== false) this.host.setTimer('quorum', this.config.electionTimeoutMinMs);
     this.round = 0;
     this.reads = [];
     this.nextIndex.clear();
@@ -420,6 +521,7 @@ export class RaftNode {
     // Candidates: if AppendEntries is received from the new leader, convert to follower.
     this.role = 'follower';
     this.votes.clear();
+    this.preVotes = null;
     this.leaderId = leaderId;
     this.resetElectionTimer();
     this.leaderContact = true;
@@ -577,9 +679,25 @@ export class RaftNode {
 
   // --- Reads (dissertation section 6.4) ---------------------------------------
 
+  /** A reply in this leader's term: the peer accepts this node as leader (and CheckQuorum hears it). */
   private ackRound(from: NodeId, round: number): void {
+    this.recentActive.add(from);
     const echoed = this.bugs.readStaleAcks ? this.round : round;
     if (echoed > (this.ackedRound.get(from) ?? 0)) this.ackedRound.set(from, echoed);
+  }
+
+  /**
+   * CheckQuorum (dissertation 6.2): every electionTimeoutMinMs, a leader that has not heard from a
+   * majority since the last check steps down. A leader cut off with a minority otherwise leads it
+   * until the partition heals, accepting writes that cannot commit.
+   */
+  private checkQuorum(): void {
+    if (this.role !== 'leader') return;
+    let heard = this.isVoter(this.id) ? 1 : 0;
+    for (const p of this.peers()) if (this.recentActive.has(p)) heard++;
+    if (!this.bugs.checkQuorumNeverResets) this.recentActive.clear();
+    if (heard < this.majority()) return this.stepDown();
+    this.host.setTimer('quorum', this.config.electionTimeoutMinMs);
   }
 
   /** This leader has committed an entry of its own term, so commitIndex covers every earlier commit. */
@@ -660,6 +778,7 @@ export class RaftNode {
     this.role = 'follower';
     this.leaderId = null;
     this.votes.clear();
+    this.preVotes = null;
     // Reads waiting on a leadership this node no longer has are dropped; their clients retry.
     this.reads = [];
     this.persist();
@@ -715,11 +834,11 @@ export class RaftNode {
     return this.voters.filter((p) => p !== this.id);
   }
 
-  /** Votes from voters of the current configuration (any server's, with countNonVoterVotes). */
-  private countVotes(): number {
-    if (this.bugs.countNonVoterVotes) return this.votes.size;
+  /** Votes (or pre-votes) from voters of the current configuration (any server's, with countNonVoterVotes). */
+  private countVotes(votes: ReadonlySet<NodeId>): number {
+    if (this.bugs.countNonVoterVotes) return votes.size;
     let n = 0;
-    for (const v of this.votes) if (this.isVoter(v)) n++;
+    for (const v of votes) if (this.isVoter(v)) n++;
     return n;
   }
 
@@ -767,6 +886,7 @@ export class RaftNode {
   /** A leader no longer in the configuration it has just committed hands over (dissertation 4.2.2). */
   private stepDown(): void {
     this.role = 'follower';
+    this.recentActive.clear();
     this.leaderId = null;
     this.reads = [];
     this.resetElectionTimer();

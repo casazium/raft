@@ -66,7 +66,7 @@ function recordingHost(): { host: Host; calls: string[]; disk: SimDisk } {
 }
 
 function makeNode(host: Host, persisted?: PersistentState | null, plantedBugs?: PlantedBugs): RaftNode {
-  return new RaftNode(0, [0, 1, 2], host, { ...defaultTimings, random: () => 0.5, ...(plantedBugs ? { plantedBugs } : {}) }, persisted);
+  return new RaftNode(0, [0, 1, 2], host, { ...defaultTimings, random: () => 0.5, preVote: false, ...(plantedBugs ? { plantedBugs } : {}) }, persisted);
 }
 
 test('a vote is durable before the reply leaves the node', () => {

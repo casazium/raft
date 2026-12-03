@@ -276,7 +276,8 @@ Settled with the owner on 2026-11-28, before any code was written.
   - the request adds or removes exactly one server, and that server exists.
 
   The first rule is the fix from Ongaro's 2015 raft-dev errata. The planted bug that drops it
-  (`changeBeforeTermCommit`) reproduces the errata failure, traced at seed 2093:
+  (`changeBeforeTermCommit`) reproduces the errata failure, traced at seed 2093 (the seed before
+  PreVote; it is 1787 now, the same scenario, traced in the PreVote section):
   1. Leader 1 (term 1), cut off with a minority, places {0,1,2,3,5} at index 6, removing 4. That
      entry never commits.
   2. Leader 5 (term 3) places {1,2,3,4,5} at index 6, removing 0, before committing anything of its
@@ -298,6 +299,7 @@ Settled with the owner on 2026-11-28, before any code was written.
     (both with the no-op off). The figure 8 test checks that single seed, plus a control on the
     same seed, because a search would take about 50 seconds.
   - Stale votes moved to sparse 353 (default 1000), and `discardLogOnInstall` to default 27.
+  - PreVote and CheckQuorum moved all of these again; the current seeds are in that section.
 - **New servers catch up from the snapshot or the log, with no separate learner phase.** The
   dissertation recommends catching a new server up before it votes, to protect availability, not
   safety. Over 100 membership seeds, 133 newly added servers caught up by InstallSnapshot.
@@ -309,6 +311,8 @@ Settled with the owner on 2026-11-28, before any code was written.
   - 294 changes were placed, 32 of them a leader removing itself.
   - 79 two-server requests were refused.
 - **Four planted bugs.** The first three are found by searching the membership profile from seed 1.
+  Seeds below are as measured before PreVote and CheckQuorum, which moved all of them (see that
+  section).
   Each has a control matched to it, because the last two need no fault at all:
 
   | Bug | Caught | Control |
@@ -320,14 +324,106 @@ Settled with the owner on 2026-11-28, before any code was written.
 
   `changeBeforeTermCommit` was not caught in 2,000 membership seeds, nor in 3,000 with the no-op off.
   It was caught at seed 2093 with faults every 30–300 ms, sparse writes and the no-op off; that
-  seed is its test.
+  seed was its test until PreVote moved it to 1787.
 - **Visualizer:**
   - Servers outside the current configuration are dashed and labelled "not a voter".
   - Configuration entries are outlined in the log.
   - The stats show the voters, and the timeline marks each change placed.
-  - New examples: Membership changes (seed 32: seven changes, ending with voters {0,1,4,5,6}), Two
+  - New examples: Membership changes (seed 32 then: seven changes, ending with voters {0,1,4,5,6};
+    since PreVote it is seed 15, six changes ending with {1,2,3,5,6}), Two
     servers at once, and Votes from non-voters.
 - **Gate: 10,000 seeds per profile, 0 failing, 0 inconclusive.**
   - Membership: 27,304 configuration changes placed. 9,041 runs ended with voters other than the
     initial five. 5,684,603 client operations; 266 s.
   - Default: 243 s. Sparse: 49 s.
+
+## PreVote and CheckQuorum (dissertation sections 9.6 and 6.2)
+
+- **Both are on by default** (`RaftConfig.preVote`, `RaftConfig.checkQuorum`; `SimOptions` passes
+  them through). Turning both off reproduces the earlier behaviour exactly: 6,290 elected terms over
+  1,000 default seeds, the figure recorded when the 4.2.3 rule went in.
+- **PreVote.** When its election timer runs out, a voter first sends `RequestVote` with
+  `preVote: true` for the next term, without moving to it: no term change, no vote, nothing written
+  to disk. A voter grants a pre-vote when the term is newer than its own, the candidate's log is at
+  least as up to date, it is not leader, and it has not heard from a leader within the minimum
+  election timeout. Granting changes nothing on the voter either, not even its election timer.
+  Only a majority of grants starts the real election. Details:
+  - A grant carries the term it was asked about, so a grant left over from an earlier pre-vote does
+    not count. A refusal carries the refuser's term, which the candidate adopts if newer, as with
+    any reply.
+  - The node keeps its role while asking, so a candidate whose election split stays a candidate.
+    `NodeView.preVoting` shows it; the visualizer labels the node and draws pre-votes as hollow
+    dots.
+  - The 4.2.3 rule stays as it is. PreVote stops a server that cannot win from raising its term,
+    but a real `RequestVote` with a newer term still reaches a server in contact with a leader
+    after a successful pre-vote on the other side of a partition.
+- **CheckQuorum.** A leader arms a fourth timer kind, `quorum`, every `electionTimeoutMinMs`. At
+  each, it steps down (keeping its term) unless a majority of its current configuration, itself
+  included if a voter, has replied in its term since the previous check. Any `AppendEntriesReply`
+  or `InstallSnapshotReply` in its term counts, success or not.
+- **Checked from outside.** A new invariant, "stale leader", is computed from message deliveries
+  rather than the node's own record. A node that has led for more than 2 x `electionTimeoutMinMs`,
+  since taking office or since its configuration last changed, must have had replies delivered in
+  its term from a majority within the last 2 x `electionTimeoutMinMs`. A check that passes counts
+  only replies since the previous one, so none can be older. Off when `checkQuorum` is off.
+- **Measured over 1,000 seeds per profile:**
+
+  | Profile | Mode | Elected terms | Mean final term | Committed writes |
+  | --- | --- | --- | --- | --- |
+  | default | neither | 6,290 | 47.8 | 370,783 |
+  | default | PreVote only | 4,073 | 6.0 | 389,701 |
+  | default | CheckQuorum only | 6,870 | 52.0 | 371,419 |
+  | default | both | 4,702 | 7.2 | 388,178 |
+  | sparse | neither | 13,747 | 72.9 | 20,649 |
+  | sparse | both | 10,497 | 19.4 | 21,136 |
+
+  PreVote removes about a third of elections and nearly all of the term inflation. CheckQuorum adds
+  some back, since a cut-off leader now steps down instead of waiting for the heal.
+- **Three planted bugs:**
+
+  | Bug | Caught | Control |
+  | --- | --- | --- |
+  | `preVoteElects`: a majority of pre-votes taken as an election win | default seed 3, election safety: pre-votes are not exclusive, so two servers can both collect a majority for term 1 | same seed clean without the bug |
+  | `checkQuorumNeverResets`: replies never forgotten | default seed 1, stale leader | same seed clean; with `checkQuorum` off, 50 default seeds are clean (the invariant is not applied) |
+  | `preVoteBumpsTerm`: the term raised when the pre-vote starts | breaks no safety rule (300 default seeds clean); caught by the disruption test below | — |
+
+- **The disruption test.** Isolate one follower for two seconds, then heal. With PreVote the leader
+  keeps its leadership and term in 20 of 20 seeds. Without PreVote, and with `preVoteBumpsTerm`, it
+  is deposed in 20 of 20: the reconnected follower's raised term comes back in its reply to the
+  next `AppendEntries`. The 4.2.3 rule does not help there, since that is a reply, not a vote
+  request.
+- **Two older tests now assert the opposite and stay as controls with `checkQuorum: false`:** an
+  isolated leader leads on until the heal, and a leader that can send but not hear holds its term.
+  With CheckQuorum, the first steps down within 2 x `electionTimeoutMinMs` and its term never moves
+  while alone. The second steps down while the others elect a new leader, and its pre-votes,
+  refused by servers in contact with that leader, leave its term where it was.
+- **Planted bugs move again, because there are fewer elections.** Re-measured every one:
+  - Figure 8: sparse seed 18018 (from 9863), traced. Leader 1 (term 10) commits index 10, a term-1
+    entry, by counting replicas. Node 3 holds a term-4 entry at index 10 and wins term 11 without
+    it. About 90 seconds of searching, so the test checks that seed and a control. The
+    visualizer's example runs in `reads=log` mode, where the first catch is seed 833: leader 0
+    (term 8) commits a term-6 entry at index 9, and node 4, holding a term-7 entry there, wins
+    term 9.
+  - Forgotten vote: sparse seed 9638 in the pre-ReadIndex mode (from 152), about a minute of
+    searching, so also a fixed seed with a control.
+  - `changeBeforeTermCommit`: seed 1787 (from 2093), traced, and the same errata scenario.
+    1. Leader 4 (term 4), isolated, places {0,1,2,4,5} at index 13. That entry never commits.
+    2. Leader 1 (term 5), before committing anything of its own term, places {0,1,4} at index 13
+       and commits it. Entries through 16 commit in term 6.
+    3. A partition leaves 4 with 2, 3, 5 and 6. Node 4 wins term 7 on its uncommitted
+       configuration (votes from 2 and 5) and lacks index 16.
+  - Stale votes: sparse 1045 (from 353), none in 2,000 default seeds. `discardLogOnInstall`:
+    default 54, which never settles (from 27). `multiServerChange`: membership 575 (from 224).
+    `snapshotDropsConfig` 11 (from 6). `countNonVoterVotes` 4 (from 1). `readWithoutQuorum`:
+    default 374, sparse 457. Each is still found by searching from seed 1, as before.
+  - `readStaleAcks` is no longer found with both features on: none in 16,000 default seeds, 30,000
+    sparse, 6,000 with faults every 30–300 ms, or 8,000 membership. With either feature alone,
+    none in 3,000 default. With both off, seed 852 still catches it, so its test runs there in that
+    mode, with a control on the same seed. The bug is in the read path, which neither feature
+    touches. I have not traced why they make the exposing run rarer; that is measured, not
+    explained. `npm run replay -- 852 --bug readStaleAcks --classic` shows it.
+  - The visualizer's examples were re-pointed at these seeds and each one checked to show its bug.
+- **Gate: 10,000 seeds per profile, 0 failing, 0 inconclusive.**
+  - Default: 47,345 elected terms (62,952 before), 3,875,766 committed writes; 282 s.
+  - Sparse: 105,420 elected terms (138,499 before); 56 s.
+  - Membership: 26,301 configuration changes placed, 9,036 runs ended with other voters; 300 s.
