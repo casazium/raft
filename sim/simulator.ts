@@ -85,9 +85,22 @@ export interface SimOptions {
   serviceBugs?: ServiceBugs;
   /**
    * How client reads are served: 'readIndex' (dissertation 6.4, no log entry; the default) or
-   * 'log' (a `get` entry ordered with the writes, as before ReadIndex existed).
+   * 'log' (a `get` entry ordered with the writes, as before ReadIndex existed), or 'lease'
+   * (ReadIndex, but a leader holding a lease answers without a round trip; dissertation 6.4.1).
    */
-  reads?: 'readIndex' | 'log';
+  reads?: 'readIndex' | 'log' | 'lease';
+  /**
+   * Clock drift: each node's clock runs at a rate drawn uniformly from [1 - d, 1 + d] of real time,
+   * from an offset of its own, and its timers run on that clock. Nodes are told the bound
+   * (RaftConfig.maxClockDrift). Default 0: every clock is real time.
+   */
+  clockDrift?: number;
+  /**
+   * 'extremes': every clock runs at exactly 1 - d or 1 + d, chosen per node: the worst case the
+   * bound allows, where a slow leader's lease meets fast followers. 'uniform' (default): anywhere
+   * in between.
+   */
+  clockSpread?: 'uniform' | 'extremes';
   /** RaftConfig.noopOnElection. Default true. */
   noopOnElection?: boolean;
   /** RaftConfig.preVote and RaftConfig.checkQuorum. Default true. */
@@ -184,7 +197,10 @@ export class Simulator implements FaultTarget {
    * the nodes' own commitIndex it survives restarts, which start a node over at its snapshot.
    */
   private highestCommitted = 0;
-  private readonly readMode: 'readIndex' | 'log';
+  private readonly readMode: 'readIndex' | 'log' | 'lease';
+  /** Per node: its clock's rate against real time, and its reading at real time 0. */
+  readonly clockRate: number[];
+  private readonly clockOffset: number[];
   private readonly clients: Client[];
   private writeCounter = 0;
   /** Orders history calls and returns; finer than `now`, which many events share. */
@@ -207,8 +223,9 @@ export class Simulator implements FaultTarget {
   /** Client attempts after the first, and log entries a replica skipped as repeats. */
   retries = 0;
   duplicatesSkipped = 0;
-  /** ReadIndex reads served. */
+  /** ReadIndex reads served, and of those, reads a leader took on its lease with no round trip. */
   readIndexReads = 0;
+  leaseReads = 0;
   /** Configuration changes placed in a leader's log, and change requests a leader refused. */
   configChanges = 0;
   configRefusals = 0;
@@ -265,6 +282,8 @@ export class Simulator implements FaultTarget {
         ...(opts.noopOnElection === false ? { noopOnElection: false } : {}),
         ...(opts.preVote === false ? { preVote: false } : {}),
         ...(opts.checkQuorum === false ? { checkQuorum: false } : {}),
+        ...(opts.reads === 'lease' ? { leaseReads: true } : {}),
+        ...(opts.clockDrift ? { maxClockDrift: opts.clockDrift } : {}),
         ...(opts.spares ? { initialVoters } : {}),
         ...(opts.plantedBugs ? { plantedBugs: opts.plantedBugs } : {}),
       };
@@ -290,6 +309,15 @@ export class Simulator implements FaultTarget {
     const thresholdRng = root.fork();
     const threshold = opts.timings?.snapshotThreshold ?? thresholdRng.int(4, 64);
     for (const c of this.configs) c.snapshotThreshold = threshold;
+    // Forked after every other stream, so runs without drift are exactly what they were.
+    const clockRng = root.fork();
+    const drift = opts.clockDrift ?? 0;
+    const extremes = opts.clockSpread === 'extremes';
+    this.clockRate = this.ids.map(() => {
+      if (drift === 0) return 1;
+      return extremes ? (clockRng.chance(0.5) ? 1 - drift : 1 + drift) : 1 - drift + 2 * drift * clockRng.float();
+    });
+    this.clockOffset = this.ids.map(() => (drift > 0 ? clockRng.int(0, 100_000) : 0));
 
     this.nodeList = this.ids.map((id) => this.makeNode(id));
     for (const node of this.nodeList) node.start();
@@ -476,7 +504,7 @@ export class Simulator implements FaultTarget {
 
     this.steps++;
     this.record(line);
-    const violation = this.checker.check(this.nodeList) ?? this.checkLeadersInContact();
+    const violation = this.checker.check(this.nodeList) ?? this.checkLeadersInContact() ?? this.checkLeases();
     if (violation) throw new InvariantViolation(this.seed, this.now, this.steps, violation);
     if (this.steps >= this.haltAtStep) throw new SimHalt(this.steps);
     return true;
@@ -490,7 +518,10 @@ export class Simulator implements FaultTarget {
    */
   private checkLeadersInContact(): string | null {
     if (this.checkQuorumMs === null) return null;
-    const window = 2 * this.checkQuorumMs;
+    // A check period is electionTimeoutMinMs of the leader's clock: up to 1 / (1 - d) of real time,
+    // rounded up to whole ms as every timer is. Two periods, rounded the same way (seed 2445 of the
+    // harshest lease mix failed when the window was the unrounded 375 ms against two 188 ms periods).
+    const window = 2 * Math.ceil(this.checkQuorumMs / Math.min(...this.clockRate));
     for (const id of this.ids) {
       const v = this.node(id).view();
       if (!this.isUp(id) || v.role !== 'leader') {
@@ -508,6 +539,26 @@ export class Simulator implements FaultTarget {
       const majority = Math.floor(v.voters.length / 2) + 1;
       if (heard < majority) {
         return `stale leader: node ${id} still leads term ${v.term} with replies from ${heard} of ${v.voters.length} voters (counting itself) in the last ${window}ms`;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * What a lease promises (dissertation 6.4.1): while a node holds one, no node leads a newer term.
+   * Checked at every event, so it fires the moment an election overlaps a lease, whether or not a
+   * read happens to land in the overlap. A crashed node holds nothing.
+   */
+  private checkLeases(): string | null {
+    if (this.readMode !== 'lease') return null;
+    for (const id of this.ids) {
+      if (!this.isUp(id) || !this.node(id).holdsLease()) continue;
+      const term = this.node(id).view().term;
+      for (const other of this.ids) {
+        const v = this.node(other).view();
+        if (other !== id && this.isUp(other) && v.role === 'leader' && v.term > term) {
+          return `lease overlap: node ${id} holds a lease in term ${term} while node ${other} leads term ${v.term}`;
+        }
       }
     }
     return null;
@@ -631,12 +682,15 @@ export class Simulator implements FaultTarget {
       this.respond(c, (this.kv[target] as KvStore).get(cmd.key) ?? null);
       return `${tag} answered locally`;
     }
-    if (cmd.op === 'get' && this.readMode === 'readIndex') {
+    if (cmd.op === 'get' && this.readMode !== 'log') {
       const token = ++this.readCounter;
       // Registered before the node is asked, since a single-node cluster answers at once.
       this.pendingReads[target]?.set(token, { client: c, floor: this.highestCommitted });
       c.waiting = { node: target, read: token };
-      if (!node.read(token)) {
+      const hits = node.leaseHits;
+      const accepted = node.read(token);
+      if (node.leaseHits > hits) this.leaseReads++;
+      if (!accepted) {
         this.unwait(c);
         redirect();
         return `${tag} rejected`;
@@ -714,10 +768,13 @@ export class Simulator implements FaultTarget {
           this.queue.push(this.now + delay, { kind: 'deliver', from: id, to, msg: structuredClone(msg), sentAt: this.now });
         }
       },
+      now: (): number => (this.clockOffset[id] as number) + (this.clockRate[id] as number) * this.now,
       setTimer: (kind: TimerKind, ms: number): void => {
         const gens = this.timerGen[id] as Record<TimerKind, number>;
         gens[kind] += 1;
-        this.queue.push(this.now + ms, { kind: 'timer', node: id, timer: kind, gen: gens[kind] });
+        // ms of the node's clock. Rounded up to whole ms of real time, so never early.
+        const real = Math.ceil(ms / (this.clockRate[id] as number));
+        this.queue.push(this.now + real, { kind: 'timer', node: id, timer: kind, gen: gens[kind] });
       },
       persist: (state: PersistentState): void => {
         // The node hands over a fresh log array and never mutates entries, so no deep copy.

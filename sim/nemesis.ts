@@ -19,6 +19,11 @@ export interface NemesisOptions {
   reconfigure?: boolean;
   /** Membership changes and nothing else: no network faults or crashes. For control runs. */
   reconfigureOnly?: boolean;
+  /**
+   * Also crash a node and restart it at once (a process restart), so a server can come back while
+   * the lease it helped grant is still running. Needs `crashes`.
+   */
+  bounce?: boolean;
 }
 
 /** What the nemesis can break. The simulator implements it. */
@@ -60,7 +65,15 @@ export class Nemesis {
     const { network, ids } = target;
     const base = this.options.crashes ? 15 : 10;
     if (this.options.reconfigureOnly) return target.reconfigure(this.rng);
-    const roll = this.rng.int(0, base + (this.options.reconfigure ? 5 : 0));
+    const extra = this.options.reconfigure ? 5 : 0;
+    const roll = this.rng.int(0, base + extra + (this.options.bounce && this.options.crashes ? 3 : 0));
+    if (roll > base + extra) {
+      const live = ids.filter((i) => target.isUp(i));
+      const victim = this.rng.pick(live);
+      target.crash(victim, 'process');
+      target.restart(victim);
+      return `bounce ${victim}`;
+    }
     if (roll > base) return target.reconfigure(this.rng);
     if (roll < 3) {
       network.heal();

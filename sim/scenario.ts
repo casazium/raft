@@ -26,6 +26,18 @@ export const profiles = {
     spares: 2,
     nemesis: { reconfigure: true },
   },
+  /**
+   * Lease reads against the worst clocks the bound allows: every clock 20% fast or 20% slow (each
+   * node told the bound), where a slow leader's lease meets fast followers. Plus membership changes,
+   * and bounces (a crash and immediate restart), so a server can come back inside a lease it granted.
+   */
+  lease: {
+    reads: 'lease',
+    clockDrift: 0.2,
+    clockSpread: 'extremes',
+    spares: 2,
+    nemesis: { reconfigure: true, bounce: true },
+  },
 } as const satisfies Record<string, SoakOptions>;
 
 export type ProfileName = keyof typeof profiles;
@@ -58,6 +70,8 @@ export interface SoakResult {
   duplicatesSkipped: number;
   /** Configuration changes placed, and the voters at the end (null if it did not settle). */
   configChanges: number;
+  /** Reads a leader answered on its lease, with no round trip. */
+  leaseReads: number;
   /** Voters in the initial configuration. */
   voterCount: number;
   finalVoters: number[] | null;
@@ -120,6 +134,7 @@ export function soak(seed: number, opts: SoakOptions = {}, onSim?: (sim: Simulat
     retries: sim.retries,
     duplicatesSkipped: sim.duplicatesSkipped,
     configChanges: sim.configChanges,
+    leaseReads: sim.leaseReads,
     voterCount: opts.nodeCount ?? 5,
     finalVoters,
     termsWithLeader: sim.checker.electionSafety.termsWithLeader,

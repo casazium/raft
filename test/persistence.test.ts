@@ -47,6 +47,7 @@ function recordingHost(): { host: Host; calls: string[]; disk: SimDisk } {
   const calls: string[] = [];
   const disk = new SimDisk();
   const host: Host = {
+    now: () => 0,
     send: (to: NodeId, msg: Message) => calls.push(`send ${msg.type} to ${to}`),
     setTimer: () => {},
     readReady: () => {},

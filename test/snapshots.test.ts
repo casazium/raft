@@ -102,6 +102,7 @@ interface Recorder {
 function recorder(): Recorder {
   const r: Recorder = { calls: [], disk: new SimDisk(), restored: [], sent: [], host: undefined as unknown as Host };
   r.host = {
+    now: () => 0,
     send: (to: NodeId, msg: Message) => {
       r.calls.push(`send ${msg.type}`);
       r.sent.push(msg);

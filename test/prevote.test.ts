@@ -15,6 +15,7 @@ interface Recorder {
 function recorder(): Recorder {
   const r: Recorder = { sent: [], timers: [], persisted: null, host: undefined as unknown as Host };
   r.host = {
+    now: () => 0,
     send: (to, msg) => r.sent.push({ to, msg }),
     setTimer: (kind) => r.timers.push(kind),
     persist: (s) => (r.persisted = s),

@@ -131,6 +131,11 @@ export interface PersistentState {
 /** Everything a node may do to the outside world. The node never touches a clock, socket or disk. */
 export interface Host {
   send(to: NodeId, msg: Message): void;
+  /**
+   * This node's local clock, in ms. Its rate may differ from other nodes' by up to the drift bound
+   * (RaftConfig.maxClockDrift); its value means nothing across nodes. Timers run on the same clock.
+   */
+  now(): number;
   /** Arm a timer; replaces any pending timer of the same kind. */
   setTimer(kind: TimerKind, ms: number): void;
   /** Write state to stable storage. Not durable until sync(). */

@@ -24,7 +24,7 @@ carry the run in the hash, e.g. `#seed=224&profile=membership&bug=multiServerCha
 leader no-op. The forgotten-vote bug is found in that mode. PreVote and CheckQuorum are on everywhere; replay's
 `--classic` turns both off, which is where `readStaleAcks` is still found (seed 852). Profiles: `default`, `sparse` (few
 writes, frequent faults) and `membership` (two spare servers, and the leader asked to add or remove
-one among the faults); servers outside the configuration are drawn dashed.
+one among the faults), and `lease` (lease reads, drifting clocks, restarts); servers outside the configuration are drawn dashed.
 
 ## Layout
 
@@ -54,4 +54,5 @@ one among the faults); servers outside the configuration are drawn dashed.
 | ReadIndex reads | Done: reads skip the log; a new leader commits a no-op first; every read checked for freshness |
 | Membership changes | Done: one server at a time (dissertation chapter 4); `membership` soak profile with spares |
 | PreVote and CheckQuorum | Done, on by default: a server that cannot win leaves terms alone; a leader that has lost its majority steps down, checked against message deliveries |
+| Lease reads | Done: `lease` profile, clocks 20% fast or slow; a leader serves reads with no round trip while a majority's promise not to vote holds; every lease checked against every newer leader |
 | Browser visualizer | Done: `npm run viz` |

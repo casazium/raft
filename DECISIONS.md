@@ -427,3 +427,89 @@ Settled with the owner on 2026-11-28, before any code was written.
   - Default: 47,345 elected terms (62,952 before), 3,875,766 committed writes; 282 s.
   - Sparse: 105,420 elected terms (138,499 before); 56 s.
   - Membership: 26,301 configuration changes placed, 9,036 runs ended with other voters; 300 s.
+
+## Lease reads and clock drift (dissertation section 6.4.1)
+
+- **Clocks.** `Host.now()` is a node's local clock, and its timers run on the same clock. In the
+  simulator, `clockDrift: d` gives each node a rate in [1 - d, 1 + d] of real time and an offset of
+  its own. Timer delays are rounded up to whole ms of real time, so a timer is never early.
+  `clockSpread: 'extremes'` puts every clock at exactly 1 - d or 1 + d, the worst case the bound
+  allows. The clock stream is forked after every other random stream, so runs without drift are
+  exactly what they were (300 default seeds: identical counts).
+- **The lease.** With `reads: 'lease'` (`RaftConfig.leaseReads`), every heartbeat starts a
+  leadership-check round, and the leader records the local time it sent each one. Say a majority
+  has answered round r, sent at local time s. The lease runs to s + min x (1 - d) / (1 + d), where
+  min is `electionTimeoutMinMs` and d is `RaftConfig.maxClockDrift`.
+  - **Why that bound.** Each server that answered got the round after s. It then refuses any newer
+    vote request for min of its own clock (the 4.2.3 rule), which is at least min / (1 + d) of real
+    time. The leader's clock may run up to (1 + d) / (1 - d) faster relative to that.
+  - **Why it is safe.** Any majority that elects someone else includes one of those servers, so no
+    newer leader exists before the lease ends.
+  - **Serving.** A read that arrives during the lease, once this leader has committed an entry of
+    its term, takes commitIndex with no round trip. Otherwise it falls back to ReadIndex.
+- **A correction to what I said when proposing this:** the lease does not rest on CheckQuorum. It
+  rests on the 4.2.3 rule, which already existed, and on one new rule.
+- **The new rule: a restart counts as contact.** With leases on, a server that starts up refuses
+  newer vote requests for a minimum election timeout, as if it had just heard from a leader. A
+  crash otherwise erases the promise a lease counts on. This delays nothing measurable in healthy
+  runs: median first election 210 ms without leases and 215 ms with them, worst case 430 ms both,
+  over 200 seeds.
+- **A configuration change ends the lease** until a round sent after it is answered. This is
+  conservative and probably unneeded:
+  - The lease majority is recomputed over the current voters at every read.
+  - A new leader holds every committed entry, so its configuration is within one change of this
+    one, and the majorities overlap.
+
+  That argument is mine and unchecked beyond measurement. A planted bug that dropped the rule went
+  uncaught in 14,000 seeds, so it was removed rather than kept as a bug that cannot fail.
+- **A new invariant, "lease overlap."** While a node holds a lease, no node may lead a newer term.
+  It is checked at every event against `RaftNode.holdsLease()`. The read freshness check alone
+  caught none of the lease bugs in 3,000 seeds: it needs a new leader, a write committed and
+  applied, and a read on the old leader, all inside the window. The overlap check needs only the
+  election.
+- **A new fault, `bounce`:** a crash and immediate restart, so a server can come back inside a
+  lease it helped grant.
+- **The `lease` profile.** Lease reads, every clock 20% fast or slow, membership changes and
+  bounces.
+- **Three planted bugs:**
+
+  | Bug | Caught | Control |
+  | --- | --- | --- |
+  | `leaseIgnoresDrift`: lease = the full min | lease profile seed 2068, lease overlap | same seed clean |
+  | `leaseFromReply`: lease counted from reply arrival | seed 2586 with uniform clocks and faults every 30–300 ms; none in 4,000 lease-profile seeds | same seed clean |
+  | `noContactOnStart`: a restarted server votes at once | scripted: 6 of 20 seeds | the same 20 runs clean without it |
+
+  - **`leaseIgnoresDrift`,** traced at seed 1670 of a harsher mix:
+    1. Leader 0 (clock 0.8) sends round 29 at 2,027 ms. Node 4 (clock 1.2) answers it, and leader
+       0 is isolated at 2,070.
+    2. Node 4's promise ends near 2,175.
+    3. Node 5 wins term 2 at 2,211 with node 4's vote.
+
+    The correct lease ended at 2,152; the planted one runs to about 2,214. With uniform rather than
+    extreme clocks it was not found in 3,000 seeds, because the slow leader and fast followers it
+    needs are rare.
+  - **`leaseFromReply`,** traced: leader 3's confirmed round advanced on replies delivered late. The
+    planted lease restarted from their arrival, and node 0 won term 7 inside it.
+  - **`noContactOnStart`.** Random faults never lined it up, in 8,000 seeds of the harshest mix. The
+    script runs three servers:
+    1. Cut one follower off until it is pre-voting on its own timer.
+    2. Isolate the leader, and restart the other follower in the same instant.
+    3. The cut-off follower asks the restarted one for its vote inside the lease.
+  - **Unit tests** cover the lease bound, the fallback, the term-commit rule, the configuration
+    rule and the restart rule.
+- **A bug in my own invariant, found by the bug-free control.** With extreme clocks, CheckQuorum's
+  stale-leader window used the unrounded 2 x 150 / 0.8 = 375 ms. A leader's check period is
+  `ceil(150 / 0.8)` = 188 ms of real time, so a reply counted at one check can be 376 ms old just
+  before the next one. Seed 2445 failed on that. The window is now two rounded periods. The node
+  was right; the check was 1 ms too strict.
+- **Default, sparse and membership are untouched.** No drift, no leases, no bounce, so their runs
+  and pinned seeds are the same as before.
+- **Visualizer:**
+  - Each node shows its clock rate when drift is on, and a leader shows "lease" while it holds one.
+  - The bug list adds the three lease bugs.
+  - The new example is "Lease ignores drift" (seed 2068).
+- **Gate: 10,000 seeds per profile, 0 failing, 0 inconclusive.**
+  - Lease: 2,042,063 of the 2,146,016 reads answered were taken on a lease (95%). 23,420
+    configuration changes; 84,860 crashes, bounces included; 312 s.
+  - Default, sparse and membership: identical counts to the previous gate (default 87,238,658
+    events, 47,345 elected terms), confirming those runs are unchanged.

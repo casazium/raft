@@ -57,6 +57,12 @@ export interface PlantedBugs {
   preVoteBumpsTerm?: boolean;
   /** Never clear the set of servers heard from, so one reply keeps counting at every later check. */
   checkQuorumNeverResets?: boolean;
+  /** Size the lease as if clocks never drift: the full electionTimeoutMinMs. */
+  leaseIgnoresDrift?: boolean;
+  /** Start the lease when a majority's replies arrive, not when the round they answer was sent. */
+  leaseFromReply?: boolean;
+  /** On restart, grant votes at once instead of first waiting out a minimum election timeout. */
+  noContactOnStart?: boolean;
 }
 
 export interface RaftConfig {
@@ -88,6 +94,14 @@ export interface RaftConfig {
    * election timeout (electionTimeoutMinMs), rather than leading a minority indefinitely. Default true.
    */
   checkQuorum?: boolean;
+  /**
+   * Lease reads (dissertation 6.4.1): a leader that a majority has answered recently serves reads
+   * with no round trip. Must be the same on every server: followers wait out a minimum election
+   * timeout after restarting before they grant a vote, since a lease counts on that. Default false.
+   */
+  leaseReads?: boolean;
+  /** Most any clock's rate may differ from real time, as a fraction (0.01: 1%). Sizes the lease. */
+  maxClockDrift?: number;
   /** Uniform in [0, 1). Seeded in the simulator. */
   random: () => number;
   plantedBugs?: PlantedBugs;
@@ -145,6 +159,19 @@ export class RaftNode {
   private ackedRound = new Map<NodeId, number>();
   /** Reads waiting to be served. `index` is null until this leader has committed an entry of its term. */
   private reads: { token: number; index: number | null; round: number }[] = [];
+  /**
+   * Lease reads: local clock time each round was sent (or, under leaseFromReply, confirmed), and
+   * the round current when the configuration last changed; rounds up to it no longer count.
+   */
+  private roundSentAt = new Map<number, number>();
+  private leaseFloorRound = 0;
+  /** Reads served on a lease, with no round trip. For the simulator's counters. */
+  leaseHits = 0;
+
+  /** Leading, with a lease that has not run out on this node's clock. For checkers. */
+  holdsLease(): boolean {
+    return this.config.leaseReads === true && this.role === 'leader' && this.host.now() < this.leaseExpiry();
+  }
   /** CheckQuorum: voters that replied in this term since the last check. */
   private recentActive = new Set<NodeId>();
 
@@ -181,6 +208,12 @@ export class RaftNode {
   start(): void {
     if (this.snapshot) this.host.restore(this.snapshot);
     this.resetElectionTimer();
+    // A server that crashes forgets when it last heard from a leader. With leases, it must assume
+    // that was just now: a leader may hold a lease counting on its refusal to vote.
+    if (this.config.leaseReads && !this.bugs.noContactOnStart) {
+      this.leaderContact = true;
+      this.host.setTimer('contact', this.config.electionTimeoutMinMs);
+    }
   }
 
   view(): NodeView {
@@ -246,7 +279,14 @@ export class RaftNode {
    */
   read(token: number): boolean {
     if (this.role !== 'leader') return false;
-    this.round += 1;
+    // Lease (6.4.1): no newer leader can exist yet, so commitIndex covers every committed entry.
+    if (this.config.leaseReads && this.termCommitted() && this.host.now() < this.leaseExpiry()) {
+      this.leaseHits++;
+      this.reads.push({ token, index: this.commitIndex, round: 0 });
+      this.serveReads();
+      return true;
+    }
+    this.startRound();
     this.reads.push({ token, index: this.termCommitted() ? this.commitIndex : null, round: this.round });
     for (const p of this.peers()) this.sendAppendEntries(p);
     this.serveReads();
@@ -297,6 +337,8 @@ export class RaftNode {
       return;
     }
     if (this.role === 'leader') {
+      // With leases, every heartbeat is a round, so the lease is renewed continuously.
+      if (this.config.leaseReads) this.startRound();
       for (const p of this.peers()) this.sendAppendEntries(p);
       this.host.setTimer('heartbeat', this.config.heartbeatIntervalMs);
     }
@@ -463,6 +505,8 @@ export class RaftNode {
     this.recentActive.clear();
     if (this.config.checkQuorum !== false) this.host.setTimer('quorum', this.config.electionTimeoutMinMs);
     this.round = 0;
+    this.roundSentAt.clear();
+    this.leaseFloorRound = 0;
     this.reads = [];
     this.nextIndex.clear();
     this.matchIndex.clear();
@@ -684,6 +728,41 @@ export class RaftNode {
     this.recentActive.add(from);
     const echoed = this.bugs.readStaleAcks ? this.round : round;
     if (echoed > (this.ackedRound.get(from) ?? 0)) this.ackedRound.set(from, echoed);
+    if (this.bugs.leaseFromReply && this.config.leaseReads) {
+      const c = this.confirmedRound();
+      if (c > 0 && !this.roundSentAt.has(-c)) this.roundSentAt.set(-c, this.host.now());
+    }
+  }
+
+  /** Begin a leadership-check round; the heartbeats that follow carry it. */
+  private startRound(): void {
+    this.round += 1;
+    if (this.config.leaseReads) this.roundSentAt.set(this.round, this.host.now());
+  }
+
+  /** The highest round a majority (counting this node, if a voter) has answered. */
+  private confirmedRound(): number {
+    const rounds = this.peers().map((p) => this.ackedRound.get(p) ?? 0);
+    if (this.isVoter(this.id)) rounds.push(this.round);
+    rounds.sort((a, b) => b - a);
+    return rounds[this.majority() - 1] ?? 0;
+  }
+
+  /**
+   * Local time the lease runs out (dissertation 6.4.1). A majority answered round r, each after it
+   * was sent at local time s; each then refuses to vote for anyone else for electionTimeoutMinMs of
+   * its own clock (the 4.2.3 rule, and a restart counts as contact). In real time that is at least
+   * min / (1 + d), and this clock may run fast by up to (1 + d) / (1 - d) relative to that, so the
+   * lease ends at s + min * (1 - d) / (1 + d). Any majority that elects someone else includes one
+   * of those servers, so no other leader exists until then.
+   */
+  private leaseExpiry(): number {
+    const r = this.confirmedRound();
+    if (r <= this.leaseFloorRound) return -Infinity;
+    const start = this.bugs.leaseFromReply ? this.roundSentAt.get(-r) : this.roundSentAt.get(r);
+    if (start === undefined) return -Infinity;
+    const d = this.bugs.leaseIgnoresDrift ? 0 : (this.config.maxClockDrift ?? 0);
+    return start + (this.config.electionTimeoutMinMs * (1 - d)) / (1 + d);
   }
 
   /**
@@ -709,11 +788,7 @@ export class RaftNode {
   private serveReads(): void {
     if (this.role !== 'leader' || this.reads.length === 0) return;
     if (this.termCommitted()) for (const r of this.reads) if (r.index === null) r.index = this.commitIndex;
-    // The highest round a majority (counting this node) has answered.
-    const rounds = this.peers().map((p) => this.ackedRound.get(p) ?? 0);
-    if (this.isVoter(this.id)) rounds.push(this.round);
-    rounds.sort((a, b) => b - a);
-    const confirmed = rounds[this.majority() - 1] ?? 0;
+    const confirmed = this.confirmedRound();
     const ready = this.reads.filter(
       (r) => r.index !== null && (r.round <= confirmed || this.bugs.readWithoutQuorum === true) && this.lastApplied >= r.index,
     );
@@ -868,8 +943,13 @@ export class RaftNode {
       // The bootstrap configuration has no entry; one carried by a snapshot came from one.
       index = this.snapshot ? this.snapIndex : 0;
     }
+    const changed = this.configIndex !== index || this.voters.join() !== voters.join();
     this.voters = voters;
     this.configIndex = index;
+    // Conservative: rounds answered under another configuration no longer count toward a lease.
+    // Probably unneeded (the majority is recomputed over the current voters, and any new leader's
+    // configuration is within one change of this one), but it costs only a round after a change.
+    if (changed) this.leaseFloorRound = this.round;
     if (this.role === 'leader') this.trackPeers();
   }
 
