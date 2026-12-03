@@ -111,7 +111,8 @@ test('a deposed leader drops its waiting reads and refuses new ones', () => {
   const n = leader(r);
   n.onMessage(1, ack(0));
   n.read(4);
-  n.onMessage(2, { type: 'RequestVote', term: 3, candidateId: 2, lastLogIndex: 2, lastLogTerm: 2 });
+  // A leader ignores vote requests (dissertation 4.2.3); a newer leader's AppendEntries deposes it.
+  n.onMessage(2, { type: 'AppendEntries', term: 3, leaderId: 2, prevLogIndex: 2, prevLogTerm: 2, entries: [], leaderCommit: 2, round: 1 });
   assert.equal(n.view().role, 'follower');
   n.onMessage(1, ack(1, 2, 3)); // even a late answer in the new term serves nothing
   assert.deepEqual(r.served, []);

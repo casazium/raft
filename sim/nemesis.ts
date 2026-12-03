@@ -15,6 +15,10 @@ export interface NemesisOptions {
   powerFailures: boolean;
   /** Most nodes down at once; defaults to a minority. */
   maxDown?: number;
+  /** Ask the leader to add or remove servers (dissertation chapter 4). */
+  reconfigure?: boolean;
+  /** Membership changes and nothing else: no network faults or crashes. For control runs. */
+  reconfigureOnly?: boolean;
 }
 
 /** What the nemesis can break. The simulator implements it. */
@@ -26,6 +30,7 @@ export interface FaultTarget {
   crash(id: NodeId, mode: CrashMode): number;
   restart(id: NodeId): void;
   blackout(): void;
+  reconfigure(rng: Rng): string;
 }
 
 export const defaultNemesis: NemesisOptions = {
@@ -53,7 +58,10 @@ export class Nemesis {
 
   act(target: FaultTarget): string {
     const { network, ids } = target;
-    const roll = this.rng.int(0, this.options.crashes ? 15 : 10);
+    const base = this.options.crashes ? 15 : 10;
+    if (this.options.reconfigureOnly) return target.reconfigure(this.rng);
+    const roll = this.rng.int(0, base + (this.options.reconfigure ? 5 : 0));
+    if (roll > base) return target.reconfigure(this.rng);
     if (roll < 3) {
       network.heal();
       return 'heal';

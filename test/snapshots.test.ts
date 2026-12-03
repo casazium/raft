@@ -144,7 +144,7 @@ const install = (index: number, term: number, msgTerm = 3): InstallSnapshot => (
   round: 0,
   term: msgTerm,
   leaderId: 0,
-  snapshot: { lastIncludedIndex: index, lastIncludedTerm: term, data: `snap@${index}` },
+  snapshot: { lastIncludedIndex: index, lastIncludedTerm: term, config: [0, 1, 2], data: `snap@${index}` },
 });
 
 test('rule 6: a log holding the snapshot’s last entry keeps the entries after it', () => {
@@ -231,7 +231,7 @@ test('a leader sends the snapshot when a follower needs entries it has compacted
     currentTerm: 3,
     votedFor: null,
     log: [entry(3, 'e5')],
-    snapshot: { lastIncludedIndex: 4, lastIncludedTerm: 3, data: 'snap@4' },
+    snapshot: { lastIncludedIndex: 4, lastIncludedTerm: 3, config: [0, 1, 2], data: 'snap@4' },
   });
   n.start();
   n.onTimer('election');

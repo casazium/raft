@@ -2,7 +2,23 @@ export type NodeId = number;
 
 export type Role = 'follower' | 'candidate' | 'leader';
 
-export type TimerKind = 'election' | 'heartbeat';
+/**
+ * `contact` runs out the minimum election timeout after a follower last heard from a leader;
+ * until then it ignores RequestVote from servers with a newer term (dissertation 4.2.3).
+ */
+export type TimerKind = 'election' | 'heartbeat' | 'contact';
+
+/**
+ * A cluster configuration change (dissertation chapter 4): the full set of voting servers. A
+ * server uses the latest one in its log, committed or not, from the moment it is appended.
+ */
+export interface ConfigCommand {
+  config: NodeId[];
+}
+
+export function isConfigCommand(c: unknown): c is ConfigCommand {
+  return typeof c === 'object' && c !== null && Array.isArray((c as { config?: unknown }).config);
+}
 
 export interface LogEntry {
   term: number;
@@ -88,6 +104,8 @@ export type Message =
 export interface Snapshot {
   lastIncludedIndex: number;
   lastIncludedTerm: number;
+  /** The configuration in effect at lastIncludedIndex: the entry that set it is compacted away. */
+  config: NodeId[];
   /** Opaque to Raft: whatever Host.snapshot() returned. Never mutated once taken. */
   data: unknown;
 }
@@ -134,6 +152,9 @@ export interface NodeView {
   lastLogIndex: number;
   /** Highest index folded into the snapshot; entries up to here are no longer in the log. */
   snapshotIndex: number;
+  /** Voting servers in this node's current configuration, and the index that set it (0: initial). */
+  voters: readonly NodeId[];
+  configIndex: number;
   commitIndex: number;
   lastApplied: number;
 }

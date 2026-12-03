@@ -71,7 +71,10 @@ interface PendingRead {
 
 export interface SimOptions {
   seed: number;
+  /** Voters in the initial configuration. Default 5. */
   nodeCount?: number;
+  /** Servers that exist but start outside the configuration, for membership changes to add. */
+  spares?: number;
   timings?: Partial<Record<keyof typeof defaultTimings, number>>;
   network?: Partial<NetworkOptions>;
   /** Random faults on a random schedule. Off when false. */
@@ -203,6 +206,9 @@ export class Simulator implements FaultTarget {
   duplicatesSkipped = 0;
   /** ReadIndex reads served. */
   readIndexReads = 0;
+  /** Configuration changes placed in a leader's log, and change requests a leader refused. */
+  configChanges = 0;
+  configRefusals = 0;
   traceHash = 0x811c9dc5;
 
   private nodeList: RaftNode[];
@@ -220,7 +226,8 @@ export class Simulator implements FaultTarget {
   constructor(opts: SimOptions) {
     this.seed = opts.seed;
     const n = opts.nodeCount ?? 5;
-    this.ids = Array.from({ length: n }, (_, i) => i);
+    this.ids = Array.from({ length: n + (opts.spares ?? 0) }, (_, i) => i);
+    const initialVoters = this.ids.slice(0, n);
     this.trace = opts.traceLog ? [] : null;
     this.traceSteps = opts.traceLog ? [] : null;
     this.haltAtStep = opts.haltAtStep ?? Infinity;
@@ -232,7 +239,7 @@ export class Simulator implements FaultTarget {
     this.pendingReads = this.ids.map(() => new Map());
     this.readMode = opts.reads ?? 'readIndex';
     this.up = this.ids.map(() => true);
-    this.timerGen = this.ids.map(() => ({ election: 0, heartbeat: 0 }));
+    this.timerGen = this.ids.map(() => ({ election: 0, heartbeat: 0, contact: 0 }));
 
     const root = new Rng(opts.seed);
     this.network = new Network(root.fork(), { ...defaultNetwork, ...opts.network });
@@ -247,6 +254,7 @@ export class Simulator implements FaultTarget {
         ...opts.timings,
         random: () => rng.float(),
         ...(opts.noopOnElection === false ? { noopOnElection: false } : {}),
+        ...(opts.spares ? { initialVoters } : {}),
         ...(opts.plantedBugs ? { plantedBugs: opts.plantedBugs } : {}),
       };
     });
@@ -287,6 +295,39 @@ export class Simulator implements FaultTarget {
 
   isUp(id: NodeId): boolean {
     return this.up[id] === true;
+  }
+
+  /**
+   * Ask a leader to add or remove a server (dissertation 4.1). A quarter of requests change two
+   * servers at once, which a correct leader refuses. Keeps at least three voters.
+   */
+  reconfigure(rng: Rng): string {
+    const leaders = this.leaders();
+    if (leaders.length === 0) return 'reconfigure: no leader';
+    const id = rng.pick(leaders);
+    const voters = this.node(id).view().voters;
+    let next = voters.slice();
+    const steps = rng.chance(0.25) ? 2 : 1;
+    for (let i = 0; i < steps; i++) {
+      const outside = this.ids.filter((x) => !next.includes(x));
+      const canAdd = outside.length > 0;
+      const canRemove = next.length > 3;
+      if (!canAdd && !canRemove) break;
+      if (canAdd && (!canRemove || rng.chance(0.5))) next = [...next, rng.pick(outside)];
+      else {
+        const gone = rng.pick(next);
+        next = next.filter((x) => x !== gone);
+      }
+    }
+    next.sort((a, b) => a - b);
+    const placed = this.node(id).changeConfig(next);
+    const what = `reconfigure ${id}: {${voters.join(',')}} -> {${next.join(',')}}`;
+    if (!placed) {
+      this.configRefusals++;
+      return `${what} refused`;
+    }
+    this.configChanges++;
+    return `${what} placed ${placed.index}@${placed.term}`;
   }
 
   leaders(): NodeId[] {
@@ -470,11 +511,16 @@ export class Simulator implements FaultTarget {
     const leaders = views.filter((v) => v.role === 'leader');
     if (leaders.length !== 1) return null;
     const leader = leaders[0] as NodeView;
-    const agreed = views.every(
-      (v) => v.term === leader.term && (v.id === leader.id || (v.role === 'follower' && v.leaderId === leader.id)),
-    );
+    // Agreement is among the leader's configuration: a removed server hears from no one. A leader
+    // that has removed itself is not stable either; it steps down once the change commits.
+    if (!leader.voters.includes(leader.id)) return null;
+    const agreed = leader.voters.every((id) => {
+      const v = views[id] as NodeView;
+      return v.term === leader.term && (v.id === leader.id || (v.role === 'follower' && v.leaderId === leader.id));
+    });
     return agreed ? leader.id : null;
   }
+
 
   private nextClientDelay(): number {
     const w = this.workload ?? defaultWorkload;
@@ -602,6 +648,7 @@ export class Simulator implements FaultTarget {
     const gens = this.timerGen[id] as Record<TimerKind, number>;
     gens.election += 1;
     gens.heartbeat += 1;
+    gens.contact += 1;
   }
 
   private node(id: NodeId): RaftNode {

@@ -39,6 +39,8 @@ for (const profile of names) {
   let inconclusive = 0;
   let retries = 0;
   let duplicates = 0;
+  let configChanges = 0;
+  let reconfigured = 0;
   let failures = 0;
   for (let seed = from; seed < from + count; seed++) {
     const r = soak(seed, profiles[profile]);
@@ -55,6 +57,10 @@ for (const profile of names) {
     reads += r.reads;
     retries += r.retries;
     duplicates += r.duplicatesSkipped;
+    configChanges += r.configChanges;
+    // Ended with voters other than the initial ones: at least one change committed and stuck.
+    const initial = r.voterCount;
+    if (r.finalVoters && r.finalVoters.join(',') !== Array.from({ length: initial }, (_, i) => i).join(',')) reconfigured++;
     if (r.linearizabilityInconclusive) {
       inconclusive++;
       console.log(`INCONCLUSIVE ${profile} seed ${seed}: linearizability search ran out of budget`);
@@ -74,6 +80,7 @@ for (const profile of names) {
       `${snapshots.toLocaleString()} snapshots taken, ${installs.toLocaleString()} installed, ` +
       `${ops.toLocaleString()} client ops (${reads.toLocaleString()} reads answered, ${open.toLocaleString()} never answered, ` +
       `${retries.toLocaleString()} retries, ${duplicates.toLocaleString()} repeats skipped), ` +
+      (configChanges > 0 ? `${configChanges.toLocaleString()} config changes placed (${reconfigured.toLocaleString()} runs ended with other voters), ` : '') +
       `${inconclusive} inconclusive; ` +
       `${failures} failing seed(s)`,
   );

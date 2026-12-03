@@ -28,10 +28,10 @@ test('halting at event k is exact and repeatable', () => {
 
 test('the full run passes through every halted state', () => {
   // A violation found at event k must be what the viewer shows when it halts at k.
-  const r = soak(438, { ...profiles.sparse, plantedBugs: { commitOldTermEntries: true }, reads: 'log', noopOnElection: false });
+  const r = soak(9863, { ...profiles.sparse, plantedBugs: { commitOldTermEntries: true }, noopOnElection: false });
   assert.ok(r.violationStep !== null);
   let sim: Simulator | null = null;
-  const again = soak(438, { ...profiles.sparse, plantedBugs: { commitOldTermEntries: true }, reads: 'log', noopOnElection: false, haltAtStep: r.violationStep }, (s) => (sim = s));
+  const again = soak(9863, { ...profiles.sparse, plantedBugs: { commitOldTermEntries: true }, noopOnElection: false, haltAtStep: r.violationStep }, (s) => (sim = s));
   assert.equal(again.violation, r.violation, 'the violation fires before the halt at the same event');
   assert.equal((sim as unknown as Simulator).steps, r.violationStep);
 });

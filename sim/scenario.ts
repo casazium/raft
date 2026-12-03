@@ -21,6 +21,11 @@ export const profiles = {
     workload: { minIntervalMs: 50, maxIntervalMs: 600, clients: 1 },
     nemesis: { minIntervalMs: 50, maxIntervalMs: 600 },
   },
+  /** Default traffic, two spare servers, and membership changes among the faults. */
+  membership: {
+    spares: 2,
+    nemesis: { reconfigure: true },
+  },
 } as const satisfies Record<string, SoakOptions>;
 
 export type ProfileName = keyof typeof profiles;
@@ -51,6 +56,11 @@ export interface SoakResult {
   /** Client attempts after the first, and log entries a replica skipped as repeats. */
   retries: number;
   duplicatesSkipped: number;
+  /** Configuration changes placed, and the voters at the end (null if it did not settle). */
+  configChanges: number;
+  /** Voters in the initial configuration. */
+  voterCount: number;
+  finalVoters: number[] | null;
   termsWithLeader: number;
   finalTerm: number;
   traceHash: number;
@@ -69,11 +79,15 @@ export function soak(seed: number, opts: SoakOptions = {}, onSim?: (sim: Simulat
   let violation: string | null = null;
   let violationStep: number | null = null;
   let settled = false;
+  let finalVoters: number[] | null = null;
   try {
     sim.runUntil(faultMs);
     sim.quiesce();
     settled = settle(sim, settleMs);
-    if (settled) violation = compareReplicas(sim);
+    if (settled) {
+      finalVoters = (sim.views()[sim.stableLeader() as number] as NodeView).voters.slice();
+      violation = compareReplicas(sim, finalVoters);
+    }
   } catch (err) {
     if (!(err instanceof InvariantViolation)) throw err;
     violation = err.message;
@@ -105,6 +119,9 @@ export function soak(seed: number, opts: SoakOptions = {}, onSim?: (sim: Simulat
     linearizabilityInconclusive: lin.inconclusive,
     retries: sim.retries,
     duplicatesSkipped: sim.duplicatesSkipped,
+    configChanges: sim.configChanges,
+    voterCount: opts.nodeCount ?? 5,
+    finalVoters,
     termsWithLeader: sim.checker.electionSafety.termsWithLeader,
     finalTerm: Math.max(...sim.views().map((v) => v.term)),
     traceHash: sim.traceHash,
@@ -129,16 +146,20 @@ function settle(sim: Simulator, settleMs: number): boolean {
       continue;
     }
     if (lv.commitIndex !== lv.lastLogIndex) continue;
-    if (sim.views().every((v) => v.lastApplied === lv.lastLogIndex)) return true;
+    // Servers removed from the configuration are no longer replicated to, and may lag forever.
+    const views = sim.views();
+    if (lv.voters.every((id) => views[id]?.lastApplied === lv.lastLogIndex)) return true;
   }
   return false;
 }
 
-function compareReplicas(sim: Simulator): string | null {
-  const reference = sim.kv[0]?.fingerprint();
-  for (const id of sim.ids) {
+/** Compares the final configuration's voters; servers outside it stop receiving entries. */
+function compareReplicas(sim: Simulator, voters: readonly number[]): string | null {
+  const first = voters[0] as number;
+  const reference = sim.kv[first]?.fingerprint();
+  for (const id of voters) {
     if (sim.kv[id]?.fingerprint() !== reference) {
-      return `replica divergence: node ${id}'s store differs from node 0's after settling`;
+      return `replica divergence: node ${id}'s store differs from node ${first}'s after settling`;
     }
     // Includes writes that reached the store through a snapshot rather than one by one.
     const applied = (sim.kv[id] as KvStore).appliedIds;

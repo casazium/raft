@@ -222,7 +222,7 @@ Settled with the owner on 2026-11-28, before any code was written.
   without the no-op. `RaftConfig.noopOnElection` and `SimOptions.reads` (`'readIndex'` or `'log'`)
   bring back the pre-ReadIndex behaviour. With both set to the old values, the figure 8 and
   forgotten-vote tests run and catch their bugs at the same seeds as before: sparse 438 and sparse
-  43. The visualizer has a Reads control and `reads=log` in the hash; replay takes `--reads log`.
+  43. (Both moved again with membership changes; see that section.) The visualizer has a Reads control and `reads=log` in the hash; replay takes `--reads log`.
   The replication and snapshot unit tests pin log indices, so they turn the no-op off.
 - **A read freshness check, in the simulator.** When a read is registered, the simulator records
   the highest index any node has ever applied or restored, which is the highest index ever
@@ -258,3 +258,76 @@ Settled with the owner on 2026-11-28, before any code was written.
   - Default: 5,689,051 client operations, 1,893,739 reads answered, 1,892 never answered, 248 s
     (was 312 s).
   - Sparse: 321,294 operations, 102,940 reads, 1,594 never answered, 50 s.
+
+## Membership changes (dissertation chapter 4)
+
+- **One server at a time (section 4.1), not joint consensus.** Any two configurations that differ
+  by one server have overlapping majorities, so no intermediate configuration is needed.
+  `RaftNode.changeConfig(voters)` places a configuration entry, `{config: [...]}`, holding the full
+  set of voters.
+- **A server uses the latest configuration in its log, committed or not,** from the moment it
+  appends it. If the entry is overwritten, the server goes back to the previous one. Snapshots carry
+  the configuration in effect at their last index (`Snapshot.config`), so it survives compaction and
+  restarts. The bootstrap configuration is `RaftConfig.initialVoters`, the same on every server.
+  There is no new persistent field: the configuration is derived from the log and the snapshot.
+- **A leader refuses a change unless all of these hold:**
+  - it has committed an entry of its own term;
+  - no earlier change is still uncommitted;
+  - the request adds or removes exactly one server, and that server exists.
+
+  The first rule is the fix from Ongaro's 2015 raft-dev errata. The planted bug that drops it
+  (`changeBeforeTermCommit`) reproduces the errata failure, traced at seed 2093:
+  1. Leader 1 (term 1), cut off with a minority, places {0,1,2,3,5} at index 6, removing 4. That
+     entry never commits.
+  2. Leader 5 (term 3) places {1,2,3,4,5} at index 6, removing 0, before committing anything of its
+     own term, and commits it.
+  3. Leader 1 wins term 9 on its own uncommitted configuration and lacks index 6.
+- **Removing the leader (section 4.2.2).** A leader not in its own latest configuration keeps
+  replicating, but no longer counts itself toward a majority. It steps down once the change commits.
+- **Who takes part.** Votes are counted from, and RequestVote and AppendEntries sent to, voters of
+  the sender's current configuration only. A server outside its own configuration never starts an
+  election: it is either a spare not yet added or a server that knows it was removed.
+- **Removed servers that do not know they were removed (section 4.2.3).** Such a server stops
+  hearing from the leader and starts elections with ever higher terms. While a follower has heard
+  from a leader within the minimum election timeout, and while a node is leader, it ignores a
+  RequestVote with a newer term: it does not adopt the term or grant the vote. The node has no
+  clock, so this is a third timer kind, `contact`.
+- **That rule changes every profile, not only membership.** There are about 10% fewer elected terms
+  (6,962 to 6,290 over 1,000 default seeds), which closes windows some planted bugs need:
+  - The figure 8 bug moved from sparse 438 to sparse 9863, and the forgotten vote from 43 to 152
+    (both with the no-op off). The figure 8 test checks that single seed, plus a control on the
+    same seed, because a search would take about 50 seconds.
+  - Stale votes moved to sparse 353 (default 1000), and `discardLogOnInstall` to default 27.
+- **New servers catch up from the snapshot or the log, with no separate learner phase.** The
+  dissertation recommends catching a new server up before it votes, to protect availability, not
+  safety. Over 100 membership seeds, 133 newly added servers caught up by InstallSnapshot.
+- **The `membership` soak profile.** Default traffic, plus two spare servers, plus a fault that asks
+  the leader to add or remove a server, keeping at least three voters. A quarter of those requests
+  change two servers at once, which a correct leader refuses. Default and sparse keep a fixed
+  configuration. Settling and the replica comparison use the final configuration's voters: a
+  removed server is no longer replicated to and can stay behind forever. In 100 seeds:
+  - 294 changes were placed, 32 of them a leader removing itself.
+  - 79 two-server requests were refused.
+- **Four planted bugs.** The first three are found by searching the membership profile from seed 1.
+  Each has a control matched to it, because the last two need no fault at all:
+
+  | Bug | Caught | Control |
+  | --- | --- | --- |
+  | `multiServerChange`: two-server changes | seed 224, state machine safety | clean in 50 runs where membership changes are the only fault |
+  | `snapshotDropsConfig`: snapshots carry the initial configuration | seed 6, leader completeness | clean in 50 runs with snapshots off |
+  | `countNonVoterVotes`: votes from any server count | seed 1, leader completeness | clean in 50 default runs, where every server votes |
+  | `changeBeforeTermCommit` | see below | same seed without the bug is clean |
+
+  `changeBeforeTermCommit` was not caught in 2,000 membership seeds, nor in 3,000 with the no-op off.
+  It was caught at seed 2093 with faults every 30–300 ms, sparse writes and the no-op off; that
+  seed is its test.
+- **Visualizer:**
+  - Servers outside the current configuration are dashed and labelled "not a voter".
+  - Configuration entries are outlined in the log.
+  - The stats show the voters, and the timeline marks each change placed.
+  - New examples: Membership changes (seed 32: seven changes, ending with voters {0,1,4,5,6}), Two
+    servers at once, and Votes from non-voters.
+- **Gate: 10,000 seeds per profile, 0 failing, 0 inconclusive.**
+  - Membership: 27,304 configuration changes placed. 9,041 runs ended with voters other than the
+    initial five. 5,684,603 client operations; 266 s.
+  - Default: 243 s. Sparse: 49 s.

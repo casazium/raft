@@ -7,20 +7,25 @@ const RAFT_BUGS = [
   'voteTwicePerTerm', 'countStaleVotes', 'commitOldTermEntries', 'skipPrevLogCheck', 'lazySync',
   'forgetVoteOnRestart', 'installStaleSnapshot', 'discardLogOnInstall', 'snapshotWrongTerm',
   'readBeforeTermCommit', 'readWithoutQuorum', 'readStaleAcks',
+  'multiServerChange', 'changeBeforeTermCommit', 'snapshotDropsConfig', 'countNonVoterVotes',
 ];
 const SERVICE_BUGS = ['localReads', 'ackOnPlacement', 'ackByIndex', 'noDedup', 'sessionsNotInSnapshot'];
+// Seeds are each bug's first catch in its profile; they move whenever the fault or client mix does.
 // reads: 'log' runs as before ReadIndex (reads as log entries, no leader no-op), where the
 // figure 8 and forgotten-vote bugs are found; the no-op all but closes their window.
 const EXAMPLES = [
   { label: 'Clean run', seed: 1, profile: 'default', bug: '', reads: 'readIndex' },
-  { label: 'Figure 8', seed: 438, profile: 'sparse', bug: 'commitOldTermEntries', reads: 'log' },
-  { label: 'Stale votes', seed: 7, profile: 'sparse', bug: 'countStaleVotes', reads: 'readIndex' },
+  { label: 'Figure 8', seed: 9863, profile: 'sparse', bug: 'commitOldTermEntries', reads: 'log' },
+  { label: 'Stale votes', seed: 353, profile: 'sparse', bug: 'countStaleVotes', reads: 'readIndex' },
   { label: 'Reply before sync', seed: 5, profile: 'default', bug: 'lazySync', reads: 'readIndex' },
-  { label: 'Forgotten vote', seed: 43, profile: 'sparse', bug: 'forgetVoteOnRestart', reads: 'log' },
-  { label: 'Snapshot wipes acked entries', seed: 122, profile: 'default', bug: 'discardLogOnInstall', reads: 'readIndex' },
+  { label: 'Forgotten vote', seed: 152, profile: 'sparse', bug: 'forgetVoteOnRestart', reads: 'log' },
+  { label: 'Snapshot wipes acked entries', seed: 27, profile: 'default', bug: 'discardLogOnInstall', reads: 'readIndex' },
   { label: 'Read without quorum', seed: 1, profile: 'sparse', bug: 'readWithoutQuorum', reads: 'readIndex' },
   { label: 'Stale local read', seed: 1, profile: 'sparse', bug: 'localReads', reads: 'readIndex' },
-  { label: 'Retry applied twice', seed: 12, profile: 'sparse', bug: 'noDedup', reads: 'readIndex' },
+  { label: 'Retry applied twice', seed: 1, profile: 'sparse', bug: 'noDedup', reads: 'readIndex' },
+  { label: 'Membership changes', seed: 32, profile: 'membership', bug: '', reads: 'readIndex' },
+  { label: 'Two servers at once', seed: 224, profile: 'membership', bug: 'multiServerChange', reads: 'readIndex' },
+  { label: 'Votes from non-voters', seed: 1, profile: 'membership', bug: 'countNonVoterVotes', reads: 'readIndex' },
 ];
 const MESSAGE_COLORS = {
   RequestVote: 'var(--m-vote)', RequestVoteReply: 'var(--m-vote-reply)',
@@ -30,7 +35,7 @@ const MESSAGE_COLORS = {
 const MARK_KINDS = [
   ['crash', 'Crash', 'var(--bad)'], ['blackout', 'Blackout', 'var(--ink)'], ['restart', 'Restart', 'var(--ok)'],
   ['partition', 'Partition / isolate / cut', 'var(--m-vote)'], ['heal', 'Heal', 'var(--m-append-reply)'],
-  ['quiesce', 'Faults stop', 'var(--warn)'],
+  ['quiesce', 'Faults stop', 'var(--warn)'], ['reconfigure', 'Config change placed', 'var(--m-snap)'],
 ];
 
 const $ = (id) => document.getElementById(id);
@@ -63,6 +68,7 @@ function load(cfg) {
       : text.startsWith('nemesis restart') ? 'restart'
       : /^nemesis (partition|isolate|cut)/.test(text) ? 'partition'
       : text.startsWith('nemesis heal') ? 'heal'
+      : text.startsWith('nemesis reconfigure') && text.includes(' placed ') ? 'reconfigure'
       : text === 'quiesce' ? 'quiesce' : null;
     if (kind) marks.push({ step: Math.max(1, full.traceSteps[i]), kind, text: line });
   });
@@ -100,9 +106,20 @@ function lane(a, b, t) {
   return { x: a.x + dx * u + ox, y: a.y + dy * u + oy };
 }
 
+/**
+ * The configuration to draw against: the newest leader's, or else the newest any node holds.
+ * Each node has its own view; this is the one a client would meet.
+ */
+function currentVoters(sim, views) {
+  const leaders = views.filter((v) => v.role === 'leader' && sim.isUp(v.id)).sort((a, b) => b.term - a.term);
+  const ref = leaders[0] ?? [...views].sort((a, b) => b.configIndex - a.configIndex)[0];
+  return ref.voters;
+}
+
 function drawCluster(sim) {
   const n = sim.ids.length;
   const views = sim.views();
+  const voters = currentVoters(sim, views);
   const parts = [];
   for (const a of sim.ids) {
     for (const b of sim.ids) {
@@ -129,11 +146,11 @@ function drawCluster(sim) {
     const up = sim.isUp(v.id);
     const fill = !up ? 'var(--down)' : v.role === 'leader' ? 'var(--leader)' : v.role === 'candidate' ? 'var(--candidate)' : 'var(--follower)';
     parts.push(`<g opacity="${up ? 1 : 0.5}">
-      <circle cx="${c.x}" cy="${c.y}" r="32" fill="${fill}" stroke="var(--ink)" stroke-width="${v.role === 'leader' && up ? 3 : 1}"
-        ${up ? '' : 'stroke-dasharray="5 4"'}/>
+      <circle cx="${c.x}" cy="${c.y}" r="32" fill="${voters.includes(v.id) ? fill : 'var(--bg)'}" stroke="var(--ink)" stroke-width="${v.role === 'leader' && up ? 3 : 1}"
+        ${up && voters.includes(v.id) ? '' : 'stroke-dasharray="5 4"'}/>
       <text x="${c.x}" y="${c.y - 4}" text-anchor="middle" font-weight="700" font-size="15" fill="var(--ink)">n${v.id}</text>
       <text x="${c.x}" y="${c.y + 13}" text-anchor="middle" font-size="12" fill="var(--ink)">${up ? `T${v.term}` : 'down'}</text>
-      <text x="${c.x}" y="${c.y + 50}" text-anchor="middle" font-size="11" fill="var(--muted)">${up ? `${v.role} · commit ${v.commitIndex}` : `was ${v.role}, T${v.term}`}</text>
+      <text x="${c.x}" y="${c.y + 50}" text-anchor="middle" font-size="11" fill="var(--muted)">${!voters.includes(v.id) ? 'not a voter' : up ? `${v.role} · commit ${v.commitIndex}` : `was ${v.role}, T${v.term}`}</text>
     </g>`);
   }
   $('cluster').innerHTML = parts.join('');
@@ -157,9 +174,11 @@ function drawLogs(sim) {
       }
       const e = log[i - v.snapshotIndex - 1];
       if (!e) { cells.push('<div class="cell empty"></div>'); continue; }
-      const cmd = e.command === null ? 'no-op (new leader)' : typeof e.command === 'object' ? `${e.command.op} ${e.command.key} ${e.command.value}` : '';
+      const config = e.command && Array.isArray(e.command.config);
+      const cmd = e.command === null ? 'no-op (new leader)' : config ? `configuration {${e.command.config.join(',')}}`
+        : typeof e.command === 'object' ? `${e.command.op} ${e.command.key} ${e.command.value}` : '';
       const committed = i <= v.commitIndex;
-      cells.push(`<div class="cell${committed ? '' : ' open'}" style="background:${termColor(e.term)}"
+      cells.push(`<div class="cell${committed ? '' : ' open'}${config ? ' cfg' : ''}" style="background:${termColor(e.term)}"
         title="index ${i}, term ${e.term}${committed ? ', committed' : ', not committed'}: ${esc(cmd)}">${e.term % 100}</div>`);
     }
     if (v.lastLogIndex < lo) {
@@ -205,6 +224,7 @@ function drawStatus(sim) {
   $('stats').innerHTML = [
     ['time', `${sim.now} ms`], ['event', `${step} / ${run.total}`],
     ['leader', leaders.length ? leaders.map((l) => `n${l}`).join(', ') : 'none'],
+    ['voters', `{${currentVoters(sim, sim.views()).join(',')}}`],
     ['messages in flight', sim.inFlight().length], ['network', sim.network.describe()],
   ].map(([k, val]) => `<span>${k} <b>${esc(val)}</b></span>`).join('');
   $('pos').textContent = `event ${step} of ${run.total} · ${sim.now} ms`;

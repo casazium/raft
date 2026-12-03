@@ -7,12 +7,9 @@ import { profiles, soak, type ProfileName, type SoakOptions } from '../sim/scena
 import type { ServiceBugs } from '../sim/simulator.ts';
 
 /**
- * How the cluster ran before ReadIndex: reads as log entries, and no empty entry on election. The
- * leader's no-op leaves a new leader almost no time with only older-term entries uncommitted,
- * which is the window the figure 8 bug needs; measured, neither the figure 8 bug (3,000 sparse
- * seeds) nor the forgotten vote (2,000) is caught by the current defaults. The rules those bugs
- * break must hold without the no-op, so they are hunted here, where they are found at the same
- * seeds as before.
+ * How the cluster ran before ReadIndex: reads as log entries, and no empty entry on election.
+ * Measured, the forgotten vote is not caught in 2,000 sparse seeds of the current defaults, but is
+ * in this mode (sparse seed 152 since membership changes). The rule it breaks must hold either way.
  */
 const preReadIndex = { reads: 'log', noopOnElection: false } as const;
 
@@ -30,7 +27,8 @@ test('voting twice in one term breaks election safety', () => {
 
 test('counting votes from an earlier term is caught', () => {
   // Needs two split elections in a row plus a reply delayed across them: rare per seed.
-  // Sparse finds it sooner: since ReadIndex, sparse seed 7 and default seed 59.
+  // Sparse finds it sooner: since dissertation 4.2.3 (membership changes), sparse seed 353 and
+  // default seed 1000.
   assert.match(firstViolation({ countStaleVotes: true }, 'sparse'), /election safety|leader completeness/);
 });
 
@@ -39,12 +37,16 @@ test('skipping the prevLogIndex check breaks log matching or state machine safet
 });
 
 test('committing an old-term entry by counting replicas (figure 8) breaks leader completeness', () => {
-  // Steady traffic hides this bug, so it is hunted with sparse writes and frequent faults.
-  // When found in Phase 2 (sparse seed 1031) the trace showed the textbook case: a term-31 leader
-  // committed a term-26 entry, then a node holding a term-27 entry at that index won term 38 and
-  // overwrote it. Seed numbers drift whenever the fault or client mix changes; since client
-  // sessions it is sparse seed 438, in the pre-ReadIndex configuration.
-  assert.match(firstViolation({ commitOldTermEntries: true }, 'sparse', 3_000, preReadIndex), /leader completeness/);
+  // Steady traffic hides this bug, so it is hunted with sparse writes and frequent faults, and
+  // without the leader's no-op, which closes the window. When found in Phase 2 (sparse seed 1031)
+  // the trace showed the textbook case: a term-31 leader committed a term-26 entry, then a node
+  // holding a term-27 entry at that index won term 38 and overwrote it. Since dissertation 4.2.3
+  // (followers in contact with a leader ignore vote requests) there are fewer elections, and the
+  // first catch moved from sparse seed 438 to 9863: about 50 seconds of searching, so this checks
+  // that seed. If it moves, search from seed 1 again.
+  const opts = { ...profiles.sparse, noopOnElection: false } as const;
+  assert.match(soak(9863, { ...opts, plantedBugs: { commitOldTermEntries: true } }).violation ?? '', /leader completeness/);
+  assert.equal(soak(9863, opts).violation, null, 'the same seed is clean without the bug');
 });
 
 test('replying before the vote or entries are synced is caught once disks can lose writes', () => {
@@ -79,7 +81,7 @@ test('discarding acknowledged entries on InstallSnapshot strands the follower', 
   // acknowledged; the leader's matchIndex says it has them, nextIndex never goes back, and the
   // follower refuses every AppendEntries from then on. It shows as a liveness failure, not a safety
   // one. Traced at default seed 467 before client sessions: node 0 lost index 124 and the leader kept
-  // sending from 125. Since ReadIndex it is first caught at default seed 122.
+  // sending from 125. Since membership changes (4.2.3) it is first caught at default seed 27.
   let found: string | null = null;
   for (let seed = 1; seed <= 2_000 && found === null; seed++) {
     const r = soak(seed, { plantedBugs: { discardLogOnInstall: true } });
@@ -119,6 +121,59 @@ test('readStaleAcks serves a stale read', () => {
   const r = soak(852, { plantedBugs: { readStaleAcks: true } });
   assert.match(r.violation ?? '', /read freshness:/);
   assert.equal(soak(852, {}).violation, null, 'the same seed is clean without the bug');
+});
+
+// --- Membership changes (dissertation chapter 4) ------------------------------------------
+// Hunted under the membership profile: two spare servers and a leader asked to add or remove one.
+
+/** Membership changes and nothing else: no network faults, no crashes. */
+const changesOnly = { spares: 2, nemesis: { reconfigure: true, reconfigureOnly: true }, network: { dropRate: 0, duplicateRate: 0, longDelayRate: 0 } } as const;
+
+test('changing two servers at once lets two majorities miss each other', () => {
+  // The fault asks for a two-server change a quarter of the time; a correct leader refuses.
+  assert.match(firstViolation({ multiServerChange: true }, 'membership'), /state machine safety|leader completeness|election safety|committed/);
+});
+
+test('control: two-server changes are harmless without faults', () => {
+  for (let seed = 1; seed <= 50; seed++) assert.equal(soak(seed, { ...changesOnly, plantedBugs: { multiServerChange: true } }).violation, null, `seed ${seed}`);
+});
+
+test('changing the configuration before committing an entry of the term breaks leader completeness', () => {
+  // The bug in Ongaro's 2015 raft-dev errata. Traced at this seed: leader 1 (term 1), cut off with a
+  // minority, places {0,1,2,3,5} at index 6, removing 4, and it never commits. Leader 5 (term 3),
+  // before committing anything of its own term, places {1,2,3,4,5} at index 6, removing 0, and
+  // commits it. Leader 1 then wins term 9 on its own uncommitted configuration, whose majorities
+  // need not overlap the servers that committed term 3's entry, and it lacks index 6. Not found in
+  // 2,000 membership seeds (the no-op commits within a round trip, closing the window) nor in
+  // 3,000 without the no-op; found at 2093 with faults every 30-300 ms and sparse writes.
+  const opts = {
+    spares: 2,
+    noopOnElection: false,
+    nemesis: { reconfigure: true, minIntervalMs: 30, maxIntervalMs: 300 },
+    workload: { minIntervalMs: 50, maxIntervalMs: 600, clients: 1 },
+  } as const;
+  assert.match(soak(2093, { ...opts, plantedBugs: { changeBeforeTermCommit: true } }).violation ?? '', /leader completeness/);
+  assert.equal(soak(2093, opts).violation, null, 'the same seed is clean without the bug');
+});
+
+test('a snapshot without its configuration sends a restored server back to the initial one', () => {
+  assert.match(firstViolation({ snapshotDropsConfig: true }, 'membership'), /leader completeness|state machine safety|election safety|committed/);
+});
+
+test('control: snapshotDropsConfig is harmless when nothing is compacted', () => {
+  // It needs no fault: a snapshot after a change is enough. So the control turns off snapshots.
+  for (let seed = 1; seed <= 50; seed++) {
+    assert.equal(soak(seed, { ...changesOnly, timings: { snapshotThreshold: 0 }, plantedBugs: { snapshotDropsConfig: true } }).violation, null, `seed ${seed}`);
+  }
+});
+
+test('counting votes from servers outside the configuration elects a leader without a real majority', () => {
+  assert.match(firstViolation({ countNonVoterVotes: true }, 'membership'), /leader completeness|election safety|state machine safety|committed/);
+});
+
+test('control: countNonVoterVotes is harmless when every server is a voter', () => {
+  // It needs no fault either, only a server outside the configuration, so the control has none.
+  for (let seed = 1; seed <= 50; seed++) assert.equal(soak(seed, { plantedBugs: { countNonVoterVotes: true } }).violation, null, `seed ${seed}`);
 });
 
 // --- Client-facing bugs: the service layer and the state machine ---------------------

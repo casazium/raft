@@ -9,8 +9,8 @@ Requires Node 24+ (runs `.ts` directly; no build step).
 ```bash
 npm install
 npm run check                          # type-check + tests
-npm run soak -- --seeds 10000          # both fault profiles; --save records failures as regressions
-npm run replay -- 438 --profile sparse --bug commitOldTermEntries --reads log   # trace one seed
+npm run soak -- --seeds 10000          # every fault profile; --save records failures as regressions
+npm run replay -- 224 --profile membership --bug multiServerChange   # trace one seed
 npm run viz                            # build viz/dist/raft-viz.html; open it in a browser
 npm run viz:serve                      # or build and serve it at http://localhost:4180/
 ```
@@ -19,9 +19,11 @@ The visualizer runs the real simulator in the page. Pick a seed, profile and pla
 one of the example buttons), then scrub, step or play through the run: node roles and terms,
 messages in flight on each directed link, cut links, every node's log with its snapshot and
 commit point, and the event trace. Faults and any violation are marked on the timeline. Links
-carry the run in the hash, e.g. `#seed=438&profile=sparse&bug=commitOldTermEntries&reads=log`.
+carry the run in the hash, e.g. `#seed=224&profile=membership&bug=multiServerChange`.
 `reads=log` (`--reads log` for replay) runs as before ReadIndex: reads as log entries and no
-leader no-op. The figure 8 and forgotten-vote bugs are found in that mode.
+leader no-op. The forgotten-vote bug is found in that mode. Profiles: `default`, `sparse` (few
+writes, frequent faults) and `membership` (two spare servers, and the leader asked to add or remove
+one among the faults); servers outside the configuration are drawn dashed.
 
 ## Layout
 
@@ -49,4 +51,5 @@ leader no-op. The figure 8 and forgotten-vote bugs are found in that mode.
 | Linearizability check | Done: every soak's client history of reads and writes is checked per key |
 | Client sessions | Done: clients retry until answered; the state machine drops repeats by (client, seq) |
 | ReadIndex reads | Done: reads skip the log; a new leader commits a no-op first; every read checked for freshness |
+| Membership changes | Done: one server at a time (dissertation chapter 4); `membership` soak profile with spares |
 | Browser visualizer | Done: `npm run viz` |

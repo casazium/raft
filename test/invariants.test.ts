@@ -32,6 +32,8 @@ class FakeNode implements CheckedNode {
       leaderId: null,
       lastLogIndex: this.log.length,
       snapshotIndex: 0,
+      voters: [],
+      configIndex: 0,
       commitIndex: this.commitIndex,
       lastApplied: 0,
     };

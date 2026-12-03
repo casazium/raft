@@ -1,3 +1,4 @@
+import { isConfigCommand } from './types.ts';
 import type {
   AppendEntries,
   AppendEntriesReply,
@@ -42,6 +43,14 @@ export interface PlantedBugs {
   readWithoutQuorum?: boolean;
   /** Count any reply in this term as confirming every read, even replies to rounds sent before it. */
   readStaleAcks?: boolean;
+  /** Accept a configuration change that adds or removes more than one server at once. */
+  multiServerChange?: boolean;
+  /** Accept a configuration change before this leader has committed an entry of its own term. */
+  changeBeforeTermCommit?: boolean;
+  /** Snapshot the initial configuration instead of the one in effect at the snapshot's index. */
+  snapshotDropsConfig?: boolean;
+  /** Ask every server for its vote and count every grant, members of the configuration or not. */
+  countNonVoterVotes?: boolean;
 }
 
 export interface RaftConfig {
@@ -58,6 +67,11 @@ export interface RaftConfig {
    * write arrives. Default true. Tests that pin log indices turn it off.
    */
   noopOnElection?: boolean;
+  /**
+   * Voting servers before any configuration entry: the bootstrap configuration, the same on every
+   * server. Default: the whole cluster. Servers outside it are spares that a change can add.
+   */
+  initialVoters?: readonly NodeId[];
   /** Uniform in [0, 1). Seeded in the simulator. */
   random: () => number;
   plantedBugs?: PlantedBugs;
@@ -79,7 +93,9 @@ export const defaultTimings = {
  */
 export class RaftNode {
   readonly id: NodeId;
-  private readonly peers: readonly NodeId[];
+  /** Every server that exists, voting or not. */
+  private readonly cluster: readonly NodeId[];
+  private readonly initialVoters: readonly NodeId[];
   private readonly host: Host;
   private readonly config: RaftConfig;
   private readonly bugs: PlantedBugs;
@@ -96,6 +112,11 @@ export class RaftNode {
   private role: Role = 'follower';
   private leaderId: NodeId | null = null;
   private votes = new Set<NodeId>();
+  /** The latest configuration in the log (or snapshot), and the index of the entry that set it. */
+  private voters: NodeId[] = [];
+  private configIndex = 0;
+  /** Heard from a leader within the minimum election timeout (dissertation 4.2.3). */
+  private leaderContact = false;
 
   // Volatile state on leaders, reinitialized after election.
   private nextIndex = new Map<NodeId, number>();
@@ -119,7 +140,8 @@ export class RaftNode {
     persisted?: PersistentState | null,
   ) {
     this.id = id;
-    this.peers = cluster.filter((p) => p !== id);
+    this.cluster = cluster.slice();
+    this.initialVoters = (config.initialVoters ?? cluster).slice();
     this.host = host;
     this.config = config;
     this.bugs = config.plantedBugs ?? {};
@@ -132,6 +154,7 @@ export class RaftNode {
     // Everything in the snapshot was committed and applied before it was taken.
     this.commitIndex = this.snapIndex;
     this.lastApplied = this.snapIndex;
+    this.refreshConfig();
   }
 
   start(): void {
@@ -148,6 +171,8 @@ export class RaftNode {
       leaderId: this.leaderId,
       lastLogIndex: this.lastLogIndex(),
       snapshotIndex: this.snapIndex,
+      voters: this.voters,
+      configIndex: this.configIndex,
       commitIndex: this.commitIndex,
       lastApplied: this.lastApplied,
     };
@@ -186,7 +211,7 @@ export class RaftNode {
     // The leader counts itself toward a majority, so its copy must be durable first.
     this.flush();
     this.advanceCommitIndex(); // a single-node cluster commits immediately
-    for (const p of this.peers) this.sendAppendEntries(p);
+    for (const p of this.peers()) this.sendAppendEntries(p);
     return { index, term: this.currentTerm };
   }
 
@@ -201,25 +226,64 @@ export class RaftNode {
     if (this.role !== 'leader') return false;
     this.round += 1;
     this.reads.push({ token, index: this.termCommitted() ? this.commitIndex : null, round: this.round });
-    for (const p of this.peers) this.sendAppendEntries(p);
+    for (const p of this.peers()) this.sendAppendEntries(p);
     this.serveReads();
     return true;
   }
 
+  /**
+   * Single-server membership change (dissertation 4.1). Returns where the configuration entry was
+   * placed, or null if refused: not leader; no entry of this term committed yet (otherwise a change
+   * from a deposed leader of an earlier term can overlap this one, the bug in Ongaro's 2015 errata);
+   * an earlier change not yet committed; or anything but exactly one server added or removed.
+   */
+  changeConfig(voters: readonly NodeId[]): { index: number; term: number } | null {
+    if (this.role !== 'leader') return null;
+    if (!this.bugs.changeBeforeTermCommit && this.termAt(this.commitIndex) !== this.currentTerm) return null;
+    if (this.configIndex > this.commitIndex) return null;
+    const next = [...new Set(voters)].sort((a, b) => a - b);
+    if (next.length === 0 || next.some((v) => !this.cluster.includes(v))) return null;
+    const changed = next.filter((v) => !this.voters.includes(v)).length + this.voters.filter((v) => !next.includes(v)).length;
+    if (changed === 0 || (changed > 1 && !this.bugs.multiServerChange)) return null;
+    this.log.push({ term: this.currentTerm, command: { config: next } });
+    const index = this.lastLogIndex();
+    this.markDirty(index);
+    this.refreshConfig();
+    this.persist();
+    this.flush();
+    this.advanceCommitIndex();
+    for (const p of this.peers()) this.sendAppendEntries(p);
+    return { index, term: this.currentTerm };
+  }
+
   onTimer(kind: TimerKind): void {
     if (this.bugs.lazySync) this.flush(true);
+    if (kind === 'contact') {
+      this.leaderContact = false;
+      return;
+    }
     if (kind === 'election') {
-      // Followers and candidates: on election timeout, start a new election.
-      if (this.role !== 'leader') this.startElection();
+      // Followers and candidates: on election timeout, start a new election. A server outside its
+      // own latest configuration never does: it has been removed, or not yet added.
+      if (this.role !== 'leader') {
+        if (this.isVoter(this.id)) this.startElection();
+        else this.resetElectionTimer();
+      }
       return;
     }
     if (this.role === 'leader') {
-      for (const p of this.peers) this.sendAppendEntries(p);
+      for (const p of this.peers()) this.sendAppendEntries(p);
       this.host.setTimer('heartbeat', this.config.heartbeatIntervalMs);
     }
   }
 
   onMessage(from: NodeId, msg: Message): void {
+    // Dissertation 4.2.3: while a leader is known to be alive, a vote request with a newer term
+    // comes from a server that cannot reach it, typically one removed from the configuration that
+    // never learned so. Ignore it, term and all, so such a server cannot depose a working leader.
+    if (msg.type === 'RequestVote' && msg.term > this.currentTerm && (this.leaderContact || this.role === 'leader')) {
+      return this.send(msg.candidateId, { type: 'RequestVoteReply', term: this.currentTerm, voteGranted: false });
+    }
     // All servers: if an RPC request or response carries a higher term, adopt it and become follower.
     if (msg.term > this.currentTerm) this.adoptTerm(msg.term);
 
@@ -249,7 +313,7 @@ export class RaftNode {
     this.persist();
     this.votes = new Set([this.id]);
     this.resetElectionTimer();
-    if (this.votes.size >= this.majority()) {
+    if (this.countVotes() >= this.majority()) {
       this.becomeLeader();
       return;
     }
@@ -260,7 +324,8 @@ export class RaftNode {
       lastLogIndex: this.lastLogIndex(),
       lastLogTerm: this.lastLogTerm(),
     };
-    for (const p of this.peers) this.send(p, req);
+    const targets = this.bugs.countNonVoterVotes ? this.cluster.filter((p) => p !== this.id) : this.peers();
+    for (const p of targets) this.send(p, req);
   }
 
   private handleRequestVote(m: RequestVote): void {
@@ -289,7 +354,7 @@ export class RaftNode {
     if (m.term !== this.currentTerm && this.bugs.countStaleVotes !== true) return;
     if (!m.voteGranted) return;
     this.votes.add(from);
-    if (this.votes.size >= this.majority()) this.becomeLeader();
+    if (this.countVotes() >= this.majority()) this.becomeLeader();
   }
 
   private becomeLeader(): void {
@@ -298,19 +363,19 @@ export class RaftNode {
     this.votes.clear();
     this.round = 0;
     this.reads = [];
-    for (const p of this.peers) {
-      this.nextIndex.set(p, this.lastLogIndex() + 1);
-      this.matchIndex.set(p, 0);
-      this.ackedRound.set(p, 0);
-    }
+    this.nextIndex.clear();
+    this.matchIndex.clear();
+    this.ackedRound.clear();
+    this.trackPeers();
     if (this.config.noopOnElection !== false) {
       this.log.push({ term: this.currentTerm, command: null });
       this.markDirty(this.lastLogIndex());
+      this.trackPeers();
       this.persist();
       this.flush();
       this.advanceCommitIndex(); // a single-node cluster commits immediately
     }
-    for (const p of this.peers) this.sendAppendEntries(p);
+    for (const p of this.peers()) this.sendAppendEntries(p);
     this.host.setTimer('heartbeat', this.config.heartbeatIntervalMs);
   }
 
@@ -357,6 +422,8 @@ export class RaftNode {
     this.votes.clear();
     this.leaderId = leaderId;
     this.resetElectionTimer();
+    this.leaderContact = true;
+    this.host.setTimer('contact', this.config.electionTimeoutMinMs);
   }
 
   private handleAppendEntries(m: AppendEntries): void {
@@ -406,7 +473,10 @@ export class RaftNode {
       changed = true;
       break;
     }
-    if (changed) this.persist();
+    if (changed) {
+      this.refreshConfig();
+      this.persist();
+    }
 
     // 5. If leaderCommit > commitIndex, set commitIndex = min(leaderCommit, index of last new entry).
     const lastNew = base + entries.length;
@@ -459,6 +529,7 @@ export class RaftNode {
     this.snapshot = snap;
     this.commitIndex = index;
     this.lastApplied = index;
+    this.refreshConfig();
     this.persist();
     this.host.restore(snap);
     this.replySnapshot(m, index);
@@ -521,7 +592,9 @@ export class RaftNode {
     if (this.role !== 'leader' || this.reads.length === 0) return;
     if (this.termCommitted()) for (const r of this.reads) if (r.index === null) r.index = this.commitIndex;
     // The highest round a majority (counting this node) has answered.
-    const rounds = [this.round, ...this.peers.map((p) => this.ackedRound.get(p) ?? 0)].sort((a, b) => b - a);
+    const rounds = this.peers().map((p) => this.ackedRound.get(p) ?? 0);
+    if (this.isVoter(this.id)) rounds.push(this.round);
+    rounds.sort((a, b) => b - a);
     const confirmed = rounds[this.majority() - 1] ?? 0;
     const ready = this.reads.filter(
       (r) => r.index !== null && (r.round <= confirmed || this.bugs.readWithoutQuorum === true) && this.lastApplied >= r.index,
@@ -540,11 +613,14 @@ export class RaftNode {
     if (this.role !== 'leader') return;
     for (let n = this.lastLogIndex(); n > this.commitIndex; n--) {
       if (this.termAt(n) !== this.currentTerm && !this.bugs.commitOldTermEntries) break;
-      let count = 1;
-      for (const p of this.peers) if ((this.matchIndex.get(p) ?? 0) >= n) count++;
+      // The leader counts itself only while it is a voter: a leader removing itself still
+      // replicates the change, but no longer counts toward a majority (dissertation 4.2.2).
+      let count = this.isVoter(this.id) ? 1 : 0;
+      for (const p of this.peers()) if ((this.matchIndex.get(p) ?? 0) >= n) count++;
       if (count >= this.majority()) {
         this.commitIndex = n;
         this.applyCommitted();
+        if (this.role === 'leader' && !this.isVoter(this.id) && this.commitIndex >= this.configIndex) this.stepDown();
         return;
       }
     }
@@ -569,8 +645,9 @@ export class RaftNode {
     if (threshold <= 0 || this.lastApplied - this.snapIndex < threshold) return;
     const index = this.lastApplied;
     const term = this.bugs.snapshotWrongTerm ? this.currentTerm : this.termAt(index);
+    const config = this.bugs.snapshotDropsConfig ? this.initialVoters.slice() : this.configAt(index);
     this.log = this.log.slice(index - this.snapIndex);
-    this.snapshot = { lastIncludedIndex: index, lastIncludedTerm: term, data: this.host.snapshot() };
+    this.snapshot = { lastIncludedIndex: index, lastIncludedTerm: term, config, data: this.host.snapshot() };
     this.persist();
   }
 
@@ -622,8 +699,77 @@ export class RaftNode {
     if (index < this.logDirtyFrom) this.logDirtyFrom = index;
   }
 
+  /** Majority of the current configuration's voters. */
   private majority(): number {
-    return Math.floor((this.peers.length + 1) / 2) + 1;
+    return Math.floor(this.voters.length / 2) + 1;
+  }
+
+  // --- Membership (dissertation chapter 4) ------------------------------------------
+
+  private isVoter(id: NodeId): boolean {
+    return this.voters.includes(id);
+  }
+
+  /** Servers this node talks to: the other voters of its current configuration. */
+  private peers(): NodeId[] {
+    return this.voters.filter((p) => p !== this.id);
+  }
+
+  /** Votes from voters of the current configuration (any server's, with countNonVoterVotes). */
+  private countVotes(): number {
+    if (this.bugs.countNonVoterVotes) return this.votes.size;
+    let n = 0;
+    for (const v of this.votes) if (this.isVoter(v)) n++;
+    return n;
+  }
+
+  /** The configuration in effect at an index: the last config entry at or before it. */
+  private configAt(index: number): NodeId[] {
+    for (let i = index; i > this.snapIndex; i--) {
+      const c = this.log[i - this.snapIndex - 1]?.command;
+      if (isConfigCommand(c)) return c.config.slice();
+    }
+    return (this.snapshot?.config ?? this.initialVoters).slice();
+  }
+
+  /** Re-derive the current configuration after the log changed. */
+  private refreshConfig(): void {
+    let index = this.snapIndex;
+    let voters: NodeId[] | null = null;
+    for (let i = this.lastLogIndex(); i > this.snapIndex; i--) {
+      const c = this.log[i - this.snapIndex - 1]?.command;
+      if (isConfigCommand(c)) {
+        index = i;
+        voters = c.config.slice();
+        break;
+      }
+    }
+    if (voters === null) {
+      voters = (this.snapshot?.config ?? this.initialVoters).slice();
+      // The bootstrap configuration has no entry; one carried by a snapshot came from one.
+      index = this.snapshot ? this.snapIndex : 0;
+    }
+    this.voters = voters;
+    this.configIndex = index;
+    if (this.role === 'leader') this.trackPeers();
+  }
+
+  /** Leaders: start replication state for any voter that has none yet. */
+  private trackPeers(): void {
+    for (const p of this.peers()) {
+      if (this.nextIndex.has(p)) continue;
+      this.nextIndex.set(p, this.lastLogIndex() + 1);
+      this.matchIndex.set(p, 0);
+      this.ackedRound.set(p, 0);
+    }
+  }
+
+  /** A leader no longer in the configuration it has just committed hands over (dissertation 4.2.2). */
+  private stepDown(): void {
+    this.role = 'follower';
+    this.leaderId = null;
+    this.reads = [];
+    this.resetElectionTimer();
   }
 
   private get snapIndex(): number {
