@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { PlantedBugs } from '../src/node.ts';
 import { profiles, soak, type ProfileName, type SoakOptions } from '../sim/scenario.ts';
-import type { ServiceBugs } from '../sim/simulator.ts';
+import { InvariantViolation, Simulator, type ServiceBugs } from '../sim/simulator.ts';
+import type { NodeId } from '../src/types.ts';
 
 /**
  * How the cluster ran before ReadIndex: reads as log entries, and no empty entry on election.
@@ -122,16 +123,73 @@ for (const { bug, why } of readCases) {
 }
 
 test('readStaleAcks serves a stale read', () => {
-  // Rare: needs a node to lead twice and a rejection of its older leadership's request to arrive
-  // during the newer one. Measured first at default seed 852; none in 2,000 sparse seeds. With
-  // PreVote and CheckQuorum on, not caught in 16,000 default seeds, 30,000 sparse, 6,000 with
-  // faults every 30-300 ms, or 8,000 membership; with either one alone, not in 3,000 default. So it
-  // is checked with both off, where 852 still catches it. The bug is in the read path, which
-  // neither feature changes; they only make the run that exposes it rarer.
+  // Traced at seed 852: leader 0 is cut off with node 1, the other three elect node 2, which
+  // commits. The cut heals, and a reply node 3 sent before the cut, at round 5, reaches 0 before
+  // anything of term 2 does. The bug counts it as answering the current round. Over 10,000 default
+  // seeds with PreVote and CheckQuorum off it is caught 4 times (417, 852, 2036, 9665); PreVote
+  // alone, once (5552); CheckQuorum alone and both, none. Why CheckQuorum: see the next test.
   const classic = { preVote: false, checkQuorum: false } as const;
   const r = soak(852, { ...classic, plantedBugs: { readStaleAcks: true } });
   assert.match(r.violation ?? '', /read freshness:/);
   assert.equal(soak(852, classic).violation, null, 'the same seed is clean without the bug');
+});
+
+/**
+ * Five servers, PreVote and CheckQuorum on, no random faults. Cut the leader off with one
+ * follower, and send the last replies two of the others make to it on the slow path (`delays`).
+ * Their links into the leader stay up, so those replies arrive. Returns the violation, if any.
+ */
+function slowRepliesAcrossCut(seed: number, delays: readonly number[], bugs?: PlantedBugs): string | null {
+  const sim = new Simulator({
+    seed,
+    nemesis: false,
+    network: { dropRate: 0, duplicateRate: 0, longDelayRate: 0 },
+    ...(bugs ? { plantedBugs: bugs } : {}),
+  });
+  try {
+    while (sim.stableLeader() === null) sim.runFor(5);
+    sim.runFor(500);
+    const leader = sim.stableLeader() as NodeId;
+    const [partner, ...rest] = sim.ids.filter((i) => i !== leader) as [NodeId, ...NodeId[]];
+    const slow = rest.slice(0, delays.length);
+    const net = sim.network;
+    const plan = net.plan.bind(net);
+    const arrives = new Map<NodeId, number>();
+    // The next message each slow server sends the leader takes its delay; every other send is as usual.
+    net.plan = (from, to) => {
+      const k = slow.indexOf(from);
+      if (to !== leader || k < 0 || arrives.has(from)) return plan(from, to);
+      arrives.set(from, sim.now + (delays[k] as number));
+      return [delays[k] as number];
+    };
+    while (arrives.size < slow.length) sim.step();
+    for (const a of [leader, partner]) {
+      for (const b of rest) {
+        net.cut(a, b);
+        if (!(a === leader && slow.includes(b))) net.cut(b, a);
+      }
+    }
+    sim.runFor(Math.max(...delays) + 500);
+    return null;
+  } catch (err) {
+    if (err instanceof InvariantViolation) return err.message;
+    throw err;
+  }
+}
+
+test('readStaleAcks with PreVote and CheckQuorum on: two slow replies line it up', () => {
+  // Traced. Leader 0 is cut off with node 1 at about 741 ms. It passes its quorum check at 791 on
+  // replies from before the cut, and would step down at 941, but node 2's slow reply arrives then
+  // and, with node 1's, makes a majority: 0 stays leader until the check at 1,091. Meanwhile
+  // node 4 wins term 2 at 978 and commits its no-op. A client reads on 0 at 1,032, and node 3's
+  // slow reply, sent before the cut, confirms that read under the bug.
+  // Without CheckQuorum one slow reply after a heal is enough, since the cut-off leader never steps
+  // down. With it, a cut-off leader is gone within two checks, 300 ms, and the simulator's cuts drop
+  // messages still in flight. So it takes a cut that leaves links into the leader up, plus two slow
+  // replies. Searched over seeds 1-20 here: one slow reply, 0 of 920 delays caught it; two, 1 of
+  // 3,800 (seed 13); three, 0 of 4,380.
+  assert.match(slowRepliesAcrossCut(13, [200, 300], { readStaleAcks: true }) ?? '', /read freshness: node 0 served read #16/);
+  assert.equal(slowRepliesAcrossCut(13, [200, 300]), null, 'the same run is clean without the bug');
 });
 
 // --- Membership changes (dissertation chapter 4) ------------------------------------------

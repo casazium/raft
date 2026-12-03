@@ -22,7 +22,7 @@ commit point, and the event trace. Faults and any violation are marked on the ti
 carry the run in the hash, e.g. `#seed=224&profile=membership&bug=multiServerChange`.
 `reads=log` (`--reads log` for replay) runs as before ReadIndex: reads as log entries and no
 leader no-op. The forgotten-vote bug is found in that mode. PreVote and CheckQuorum are on everywhere; replay's
-`--classic` turns both off, which is where `readStaleAcks` is still found (seed 852). Profiles: `default`, `sparse` (few
+`--classic` turns both off, which is where random seeds still find `readStaleAcks` (seed 852; with both on, only a scripted test does). Profiles: `default`, `sparse` (few
 writes, frequent faults) and `membership` (two spare servers, and the leader asked to add or remove
 one among the faults), `lease` (lease reads, drifting clocks, restarts), `catchup` (new servers caught up before they vote),
 `transfer` (leadership transfers on the lease mix) and `follower` (clients read from any server);

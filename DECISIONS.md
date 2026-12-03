@@ -112,7 +112,8 @@ Settled with the owner on 2026-11-28, before any code was written.
 ## Linearizability check (first extra)
 
 - **Reads go through the log.** A `get` is a log entry like a write, so it is ordered with every
-  write. Figure 2 has no read path; section 8's read-index and lease reads are not implemented.
+  write. Figure 2 has no read path; section 8's read-index and lease reads came later (see
+  ReadIndex reads and Lease reads), and `reads: 'log'` still runs this way.
 - **A client hears back when the node it asked applies the entry it was given**, at that index,
   with that command's id. That is the earliest moment a real server could answer. Responses are
   not delayed by the network: a later response would only widen the window and weaken the check.
@@ -213,7 +214,8 @@ Settled with the owner on 2026-11-28, before any code was written.
   - Node 0 was only at round 95 in term 8, so it counted that reply as confirming its rounds.
   - Node 0 was then cut off with one follower, and it served a read 31 indices stale.
 
-  A unit test pins the fix. `readStaleAcks` plants the bug back.
+  A unit test pins the fix. `readStaleAcks` plants a broader version on the leader's side: it
+  ignores the echoed round altogether, so any reply in the term counts.
 - **A new leader appends an empty entry (section 8).** Without it, a leader serves no reads until a
   client write commits in its term. Nothing else changes, but the no-op all but closes the window
   the figure 8 bug needs. Measured: with the no-op, `commitOldTermEntries` survives 3,000 sparse
@@ -417,12 +419,42 @@ Settled with the owner on 2026-11-28, before any code was written.
     default 54, which never settles (from 27). `multiServerChange`: membership 575 (from 224).
     `snapshotDropsConfig` 11 (from 6). `countNonVoterVotes` 4 (from 1). `readWithoutQuorum`:
     default 374, sparse 457. Each is still found by searching from seed 1, as before.
-  - `readStaleAcks` is no longer found with both features on: none in 16,000 default seeds, 30,000
-    sparse, 6,000 with faults every 30–300 ms, or 8,000 membership. With either feature alone,
-    none in 3,000 default. With both off, seed 852 still catches it, so its test runs there in that
-    mode, with a control on the same seed. The bug is in the read path, which neither feature
-    touches. I have not traced why they make the exposing run rarer; that is measured, not
-    explained. `npm run replay -- 852 --bug readStaleAcks --classic` shows it.
+  - `readStaleAcks` is no longer found by random seeds with both features on: none in 16,000
+    default seeds, 30,000 sparse, 6,000 with faults every 30–300 ms, or 8,000 membership. With
+    both off, seed 852 still catches it, so its test runs there in that mode, with a control on the
+    same seed. `npm run replay -- 852 --bug readStaleAcks --classic` shows it. **Explained later,
+    and CheckQuorum is the cause:**
+    - Measured over 10,000 default seeds per mode:
+
+      | PreVote | CheckQuorum | Caught |
+      | --- | --- | --- |
+      | off | off | 4 (seeds 417, 852, 2036, 9665) |
+      | on | off | 1 (5552) |
+      | off | on | 0 |
+      | on | on | 0 |
+
+      One against four is too few to say PreVote matters. Zero against four is unlikely by chance
+      (about 2% under Poisson), and both on adds 16,000 more empty seeds. The earlier line here
+      said "with either feature alone, none in 3,000 default"; at four in 10,000 that was expected
+      either way and showed nothing.
+    - Every one of the five catches has the same shape: a leader is cut off with a minority, the
+      other side elects and commits, then the cut heals or changes, and a reply sent before the cut
+      reaches the old leader before anything of the new term does. The bug counts it as answering
+      the current round. At 852: the cut is at 993 ms, the heal at 1,247, and node 3's round-5
+      reply arrives at 1,272. The cut lasted 254 to 740 ms in the five.
+    - **Why CheckQuorum stops it.** The simulator checks a cut when a message is delivered, so a
+      cut drops replies still in flight. Without CheckQuorum a cut-off leader stays leader until it
+      hears the new term, so after any heal one slow reply is enough. With CheckQuorum it steps
+      down at the first check whose interval lies entirely after the cut, within 300 ms, and
+      nothing can reach it across the cut to keep it in office. By then the other side has only
+      just elected: an election timeout of 150–300 ms, then PreVote, the vote and the no-op.
+    - **Still reachable, scripted.** A cut that leaves two servers' links into the leader up, and
+      their last replies before it on the slow path, 200 and 300 ms. The first arrives in time for
+      the leader's next check and keeps it in office for another 150 ms. A new leader commits in
+      that time, a client reads on the old one, and the second reply confirms the read. Seed 13,
+      a test, with a control on the same run. Over seeds 1–20: one slow reply, 0 of 920 delays;
+      two, 1 of 3,800; three, 0 of 4,380. So the gap was in what the random faults produce, not
+      a fix.
   - The visualizer's examples were re-pointed at these seeds and each one checked to show its bug.
 - **Gate: 10,000 seeds per profile, 0 failing, 0 inconclusive.**
   - Default: 47,345 elected terms (62,952 before), 3,875,766 committed writes; 282 s.
