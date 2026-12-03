@@ -6,17 +6,21 @@ import { SimHalt } from '../sim/simulator.ts';
 const RAFT_BUGS = [
   'voteTwicePerTerm', 'countStaleVotes', 'commitOldTermEntries', 'skipPrevLogCheck', 'lazySync',
   'forgetVoteOnRestart', 'installStaleSnapshot', 'discardLogOnInstall', 'snapshotWrongTerm',
+  'readBeforeTermCommit', 'readWithoutQuorum', 'readStaleAcks',
 ];
 const SERVICE_BUGS = ['localReads', 'ackOnPlacement', 'ackByIndex', 'noDedup', 'sessionsNotInSnapshot'];
+// reads: 'log' runs as before ReadIndex (reads as log entries, no leader no-op), where the
+// figure 8 and forgotten-vote bugs are found; the no-op all but closes their window.
 const EXAMPLES = [
-  { label: 'Clean run', seed: 1, profile: 'default', bug: '' },
-  { label: 'Figure 8', seed: 438, profile: 'sparse', bug: 'commitOldTermEntries' },
-  { label: 'Stale votes', seed: 36, profile: 'sparse', bug: 'countStaleVotes' },
-  { label: 'Reply before sync', seed: 5, profile: 'default', bug: 'lazySync' },
-  { label: 'Forgotten vote', seed: 43, profile: 'sparse', bug: 'forgetVoteOnRestart' },
-  { label: 'Snapshot wipes acked entries', seed: 23, profile: 'default', bug: 'discardLogOnInstall' },
-  { label: 'Stale local read', seed: 1, profile: 'sparse', bug: 'localReads' },
-  { label: 'Retry applied twice', seed: 4, profile: 'sparse', bug: 'noDedup' },
+  { label: 'Clean run', seed: 1, profile: 'default', bug: '', reads: 'readIndex' },
+  { label: 'Figure 8', seed: 438, profile: 'sparse', bug: 'commitOldTermEntries', reads: 'log' },
+  { label: 'Stale votes', seed: 7, profile: 'sparse', bug: 'countStaleVotes', reads: 'readIndex' },
+  { label: 'Reply before sync', seed: 5, profile: 'default', bug: 'lazySync', reads: 'readIndex' },
+  { label: 'Forgotten vote', seed: 43, profile: 'sparse', bug: 'forgetVoteOnRestart', reads: 'log' },
+  { label: 'Snapshot wipes acked entries', seed: 122, profile: 'default', bug: 'discardLogOnInstall', reads: 'readIndex' },
+  { label: 'Read without quorum', seed: 1, profile: 'sparse', bug: 'readWithoutQuorum', reads: 'readIndex' },
+  { label: 'Stale local read', seed: 1, profile: 'sparse', bug: 'localReads', reads: 'readIndex' },
+  { label: 'Retry applied twice', seed: 12, profile: 'sparse', bug: 'noDedup', reads: 'readIndex' },
 ];
 const MESSAGE_COLORS = {
   RequestVote: 'var(--m-vote)', RequestVoteReply: 'var(--m-vote-reply)',
@@ -41,6 +45,7 @@ let playing = false;
 
 function optionsFor(cfg, extra = {}) {
   const o = { ...profiles[cfg.profile], traceLog: true, ...extra };
+  if (cfg.reads === 'log') Object.assign(o, { reads: 'log', noopOnElection: false });
   if (cfg.bug && SERVICE_BUGS.includes(cfg.bug)) o.serviceBugs = { [cfg.bug]: true };
   else if (cfg.bug) o.plantedBugs = { [cfg.bug]: true };
   return o;
@@ -63,7 +68,7 @@ function load(cfg) {
   });
   run = { cfg, result, total: Math.max(1, full.steps), marks };
   $('scrub').max = run.total;
-  location.hash = `seed=${cfg.seed}&profile=${cfg.profile}${cfg.bug ? `&bug=${cfg.bug}` : ''}`;
+  location.hash = `seed=${cfg.seed}&profile=${cfg.profile}${cfg.bug ? `&bug=${cfg.bug}` : ''}${cfg.reads === 'log' ? '&reads=log' : ''}`;
   drawMarks();
   show(run.result.violationStep ?? 1);
 }
@@ -152,7 +157,7 @@ function drawLogs(sim) {
       }
       const e = log[i - v.snapshotIndex - 1];
       if (!e) { cells.push('<div class="cell empty"></div>'); continue; }
-      const cmd = e.command && typeof e.command === 'object' ? `${e.command.op} ${e.command.key} ${e.command.value}` : '';
+      const cmd = e.command === null ? 'no-op (new leader)' : typeof e.command === 'object' ? `${e.command.op} ${e.command.key} ${e.command.value}` : '';
       const committed = i <= v.commitIndex;
       cells.push(`<div class="cell${committed ? '' : ' open'}" style="background:${termColor(e.term)}"
         title="index ${i}, term ${e.term}${committed ? ', committed' : ', not committed'}: ${esc(cmd)}">${e.term % 100}</div>`);
@@ -230,18 +235,20 @@ function show(k) {
 // --- Controls ----------------------------------------------------------------
 
 function readForm() {
-  return { seed: Math.max(1, Number($('seed').value) || 1), profile: $('profile').value, bug: $('bug').value };
+  return { seed: Math.max(1, Number($('seed').value) || 1), profile: $('profile').value, bug: $('bug').value, reads: $('reads').value };
 }
 function writeForm(cfg) {
   $('seed').value = cfg.seed;
   $('profile').value = cfg.profile;
   $('bug').value = cfg.bug;
+  $('reads').value = cfg.reads;
 }
 function fromHash() {
   const h = new URLSearchParams(location.hash.slice(1));
   const profile = h.get('profile') in profiles ? h.get('profile') : 'default';
   const bug = [...RAFT_BUGS, ...SERVICE_BUGS].includes(h.get('bug')) ? h.get('bug') : '';
-  return { seed: Math.max(1, Number(h.get('seed')) || 1), profile, bug };
+  const reads = h.get('reads') === 'log' ? 'log' : 'readIndex';
+  return { seed: Math.max(1, Number(h.get('seed')) || 1), profile, bug, reads };
 }
 
 function setPlaying(on) {

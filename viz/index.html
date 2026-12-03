@@ -79,6 +79,10 @@
   <label>Seed <input id="seed" type="number" min="1" value="1"></label>
   <label>Profile <select id="profile"></select></label>
   <label>Planted bug <select id="bug"></select></label>
+  <label>Reads <select id="reads">
+    <option value="readIndex">ReadIndex</option>
+    <option value="log">log entries, no leader no-op (before ReadIndex)</option>
+  </select></label>
   <button id="load" class="primary">Run</button>
   <div class="examples" id="examples"></div>
 </header>

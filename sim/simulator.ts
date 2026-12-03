@@ -51,8 +51,8 @@ interface Client {
   op: HistoryOp | null;
   command: KvCommand | null;
   guess: NodeId;
-  /** The attempt it is waiting on: a node and the index its entry was placed at. */
-  waiting: { node: NodeId; index: number } | null;
+  /** The attempt it is waiting on: a node, and the index its entry was placed at or its read token. */
+  waiting: { node: NodeId; index: number } | { node: NodeId; read: number } | null;
   /** Invalidates scheduled retries and timeouts. */
   gen: number;
 }
@@ -61,6 +61,12 @@ interface Client {
 interface Waiter {
   op: HistoryOp;
   client: Client | null;
+}
+
+/** A ReadIndex read registered on a node, with the highest commitIndex anywhere when it arrived. */
+interface PendingRead {
+  client: Client;
+  floor: number;
 }
 
 export interface SimOptions {
@@ -74,6 +80,13 @@ export interface SimOptions {
   workload?: Partial<WorkloadOptions> | false;
   plantedBugs?: PlantedBugs;
   serviceBugs?: ServiceBugs;
+  /**
+   * How client reads are served: 'readIndex' (dissertation 6.4, no log entry; the default) or
+   * 'log' (a `get` entry ordered with the writes, as before ReadIndex existed).
+   */
+  reads?: 'readIndex' | 'log';
+  /** RaftConfig.noopOnElection. Default true. */
+  noopOnElection?: boolean;
   /** Keep a human-readable line per event (slower; for replaying a failing seed). */
   traceLog?: boolean;
   /** Stop by throwing SimHalt once this many events have run. For visualizers scrubbing a run. */
@@ -156,6 +169,16 @@ export class Simulator implements FaultTarget {
   private readonly failedOps = new Set<HistoryOp>();
   /** Per node, who is waiting on which log index. Cleared when the node crashes. */
   private readonly pending: Map<number, Waiter>[];
+  /** Per node, ReadIndex reads by token. Cleared when the node crashes. */
+  private readonly pendingReads: Map<number, PendingRead>[];
+  private readCounter = 0;
+  /**
+   * The highest index any node has ever applied or restored, so committed. A node applies an index
+   * as soon as it learns it is committed, so this is the highest commitIndex ever reached; unlike
+   * the nodes' own commitIndex it survives restarts, which start a node over at its snapshot.
+   */
+  private highestCommitted = 0;
+  private readonly readMode: 'readIndex' | 'log';
   private readonly clients: Client[];
   private writeCounter = 0;
   /** Orders history calls and returns; finer than `now`, which many events share. */
@@ -178,6 +201,8 @@ export class Simulator implements FaultTarget {
   /** Client attempts after the first, and log entries a replica skipped as repeats. */
   retries = 0;
   duplicatesSkipped = 0;
+  /** ReadIndex reads served. */
+  readIndexReads = 0;
   traceHash = 0x811c9dc5;
 
   private nodeList: RaftNode[];
@@ -204,6 +229,8 @@ export class Simulator implements FaultTarget {
     this.kv = this.ids.map(() => new KvStore(this.serviceBugs));
     this.appliedChain = this.ids.map(() => EMPTY);
     this.pending = this.ids.map(() => new Map());
+    this.pendingReads = this.ids.map(() => new Map());
+    this.readMode = opts.reads ?? 'readIndex';
     this.up = this.ids.map(() => true);
     this.timerGen = this.ids.map(() => ({ election: 0, heartbeat: 0 }));
 
@@ -219,6 +246,7 @@ export class Simulator implements FaultTarget {
         ...defaultTimings,
         ...opts.timings,
         random: () => rng.float(),
+        ...(opts.noopOnElection === false ? { noopOnElection: false } : {}),
         ...(opts.plantedBugs ? { plantedBugs: opts.plantedBugs } : {}),
       };
     });
@@ -277,6 +305,7 @@ export class Simulator implements FaultTarget {
     this.cancelTimers(id);
     // The node's clients lose their connection: whatever they were waiting on stays open.
     this.pending[id]?.clear();
+    this.pendingReads[id]?.clear();
     return (this.disks[id] as SimDisk).crash(mode, this.diskRng);
   }
 
@@ -315,14 +344,21 @@ export class Simulator implements FaultTarget {
       this.record(`local read ${id} ${command.id}`);
       return { index: v.lastLogIndex, term: v.term };
     }
+    // Wait before proposing: a single-node cluster applies the entry before propose() returns.
+    const expected = node.view().lastLogIndex + 1;
+    const op = this.openOp(command);
+    const ack = this.serviceBugs.ackOnPlacement === true && command.op !== 'get';
+    if (!ack) this.pending[id]?.set(expected, { op, client: null });
     const placed = node.propose(command);
-    if (placed) {
-      this.proposals++;
-      this.record(`propose ${id} ${command.id} -> ${placed.index}@${placed.term}`);
-      const op = this.openOp(command);
-      if (this.serviceBugs.ackOnPlacement && command.op !== 'get') this.closeOp(op, null);
-      else this.pending[id]?.set(placed.index, { op, client: null });
+    if (!placed) {
+      this.pending[id]?.delete(expected);
+      this.history.pop();
+      return null;
     }
+    if (placed.index !== expected) throw new Error(`node ${id} placed at ${placed.index}, expected ${expected}`);
+    this.proposals++;
+    this.record(`propose ${id} ${command.id} -> ${placed.index}@${placed.term}`);
+    if (ack) this.closeOp(op, null);
     return placed;
   }
 
@@ -501,28 +537,54 @@ export class Simulator implements FaultTarget {
       this.respond(c, (this.kv[target] as KvStore).get(cmd.key) ?? null);
       return `${tag} answered locally`;
     }
+    if (cmd.op === 'get' && this.readMode === 'readIndex') {
+      const token = ++this.readCounter;
+      // Registered before the node is asked, since a single-node cluster answers at once.
+      this.pendingReads[target]?.set(token, { client: c, floor: this.highestCommitted });
+      c.waiting = { node: target, read: token };
+      if (!node.read(token)) {
+        this.unwait(c);
+        redirect();
+        return `${tag} rejected`;
+      }
+      if (c.waiting?.node === target) this.scheduleClient(c, (this.workload as WorkloadOptions).timeoutMs);
+      return `${tag} read #${token}`;
+    }
+    // Wait before proposing: a single-node cluster applies the entry before propose() returns.
+    const ack = this.serviceBugs.ackOnPlacement === true && cmd.op !== 'get';
+    const expected = node.view().lastLogIndex + 1;
+    if (!ack) {
+      this.pending[target]?.set(expected, { op: c.op as HistoryOp, client: c });
+      c.waiting = { node: target, index: expected };
+    }
     const placed = node.propose(cmd);
     if (!placed) {
+      this.unwait(c);
       redirect();
       return `${tag} rejected`;
     }
+    if (placed.index !== expected) throw new Error(`node ${target} placed at ${placed.index}, expected ${expected}`);
     this.proposals++;
-    if (this.serviceBugs.ackOnPlacement && cmd.op !== 'get') {
+    if (ack) {
       this.respond(c, null);
       return `${tag} placed ${placed.index}@${placed.term}, acknowledged`;
     }
-    this.pending[target]?.set(placed.index, { op: c.op as HistoryOp, client: c });
-    c.waiting = { node: target, index: placed.index };
-    this.scheduleClient(c, (this.workload as WorkloadOptions).timeoutMs);
+    if (c.waiting !== null) this.scheduleClient(c, (this.workload as WorkloadOptions).timeoutMs);
     return `${tag} placed ${placed.index}@${placed.term}`;
   }
 
   private unwait(c: Client): void {
-    if (!c.waiting) return;
-    const map = this.pending[c.waiting.node];
-    if (map?.get(c.waiting.index)?.client === c) map.delete(c.waiting.index);
+    const w = c.waiting;
+    if (!w) return;
+    if ('read' in w) this.pendingReads[w.node]?.delete(w.read);
+    else {
+      const map = this.pending[w.node];
+      if (map?.get(w.index)?.client === c) map.delete(w.index);
+    }
     c.waiting = null;
   }
+
+
 
   private respond(c: Client, result: string | null): void {
     this.closeOp(c.op as HistoryOp, result);
@@ -571,6 +633,7 @@ export class Simulator implements FaultTarget {
       },
       apply: (index: number, entry: LogEntry): void => {
         this.checker.onApply(id, index, entry);
+        if (index > this.highestCommitted) this.highestCommitted = index;
         this.appliedChain[id] = extend(this.appliedChain[id] as Chain, entryUid(entry));
         const cmd = isKvCommand(entry.command) ? entry.command : null;
         const kv = this.kv[id] as KvStore;
@@ -602,6 +665,7 @@ export class Simulator implements FaultTarget {
       },
       restore: (snap: Snapshot): void => {
         const data = snap.data as SimSnapshotData;
+        if (snap.lastIncludedIndex > this.highestCommitted) this.highestCommitted = snap.lastIncludedIndex;
         this.kv[id] = KvStore.restore(data.kv, this.serviceBugs);
         this.appliedChain[id] = data.chain;
         // Indices inside the snapshot are never applied here one by one, so their clients get no
@@ -614,6 +678,27 @@ export class Simulator implements FaultTarget {
           if (w.client) w.client.waiting = null;
         }
         this.record(`restore ${id} ${snap.lastIncludedIndex}@${snap.lastIncludedTerm}`);
+      },
+      readReady: (token: number): void => {
+        const reads = this.pendingReads[id] as Map<number, PendingRead>;
+        const r = reads.get(token);
+        if (!r) return; // the client gave up on this attempt
+        reads.delete(token);
+        // Checked here rather than left to the linearizability search, which only notices a stale
+        // read when a write it missed changed the value.
+        const applied = this.node(id).view().lastApplied;
+        if (applied < r.floor) {
+          throw new InvariantViolation(
+            this.seed,
+            this.now,
+            this.steps + 1,
+            `read freshness: node ${id} served read #${token} at applied index ${applied}, but index ${r.floor} was committed before the read arrived`,
+          );
+        }
+        this.readIndexReads++;
+        r.client.waiting = null;
+        this.record(`read ${id} #${token} at ${applied}`);
+        this.respond(r.client, (this.kv[id] as KvStore).get(r.client.command?.key ?? '') ?? null);
       },
     };
   }

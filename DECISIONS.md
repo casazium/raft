@@ -186,3 +186,75 @@ Settled with the owner on 2026-11-28, before any code was written.
   sparse 438, stale votes sparse 36 (default 423), forgotten vote sparse 43, discardLogOnInstall
   default 23. `ackByIndex` is caught only under default, because sparse has one client, so the
   entry at a client's index is always one of its own attempts.
+
+## ReadIndex reads (dissertation section 6.4)
+
+- **Client reads skip the log.** `RaftNode.read(token)` registers a read on the leader. It is
+  served when three things hold, and then `Host.readReady(token)` fires and the simulator answers
+  from that node's store:
+  1. The leader has committed an entry of its own term. Its commitIndex then becomes the read's
+     index.
+  2. A majority has answered a heartbeat round sent after the read arrived.
+  3. The state machine has applied the read's index.
+
+  A read on a non-leader is refused, and the client follows the leader hint. A leader that steps
+  down drops its waiting reads, and their clients time out and retry. Reads are not given
+  sessions: a repeated read is just a new read.
+- **Rounds, not timing.** `AppendEntries` and `InstallSnapshot` carry a `round`, and the replies
+  echo it. A read registered in round r needs replies to round r or later from a majority,
+  counting the leader. Each read starts a round and sends it at once. No clock or lease is
+  involved, so clock drift cannot break it.
+- **A follower echoes the round only when it accepts the sender as leader.** A rejection for a
+  stale term echoes 0. This was a real bug in the first version, found by the read freshness check
+  on default seed 23 (a `lazySync` control run, with no power failures):
+  - Node 0 had led an earlier term (below 7) and was leader again in term 8.
+  - A follower rejected a delayed request from that earlier leadership. The rejection carried the
+    follower's term, 8, and echoed the old round, 139.
+  - Node 0 was only at round 95 in term 8, so it counted that reply as confirming its rounds.
+  - Node 0 was then cut off with one follower, and it served a read 31 indices stale.
+
+  A unit test pins the fix. `readStaleAcks` plants the bug back.
+- **A new leader appends an empty entry (section 8).** Without it, a leader serves no reads until a
+  client write commits in its term. Nothing else changes, but the no-op all but closes the window
+  the figure 8 bug needs. Measured: with the no-op, `commitOldTermEntries` survives 3,000 sparse
+  seeds, and `forgetVoteOnRestart` survives 2,000.
+- **The old mode is still runnable, and still tested.** The rules those two bugs break must hold
+  without the no-op. `RaftConfig.noopOnElection` and `SimOptions.reads` (`'readIndex'` or `'log'`)
+  bring back the pre-ReadIndex behaviour. With both set to the old values, the figure 8 and
+  forgotten-vote tests run and catch their bugs at the same seeds as before: sparse 438 and sparse
+  43. The visualizer has a Reads control and `reads=log` in the hash; replay takes `--reads log`.
+  The replication and snapshot unit tests pin log indices, so they turn the no-op off.
+- **A read freshness check, in the simulator.** When a read is registered, the simulator records
+  the highest index any node has ever applied or restored, which is the highest index ever
+  committed. When the read is served, the serving node must have applied at least that far, or the
+  run fails with `read freshness`.
+  - The check is sound: a write a client heard back about before reading was committed before the
+    read arrived.
+  - The check is stricter than linearizability, which only notices a stale read when a missed write
+    changed the value.
+  - The floor deliberately does not use the nodes' own commitIndex. A restart resets that to the
+    snapshot. The first version used it, and let `readBeforeTermCommit` at default seed 15 reach the
+    linearizability check instead.
+- **Three planted ReadIndex bugs, all caught by read freshness, all clean in 50 fault-free seeds.**
+  - `readBeforeTermCommit` skips condition 1: caught at default 15 and sparse 5.
+  - `readWithoutQuorum` skips condition 2: caught at default 26 and sparse 1.
+  - `readStaleAcks` counts any reply in the term as confirming every round: caught at default 852,
+    and not in 2,000 sparse seeds. Its test checks that one seed rather than searching.
+
+  Condition 3 has no planted bug: on a leader, lastApplied always equals commitIndex, so skipping
+  the wait changes nothing. It matters only for follower reads, which this does not do.
+- **A pre-existing simulator bug, fixed.** In a one-node cluster, `propose()` commits and applies
+  before it returns, but the simulator registered the client's waiter afterwards. The write was
+  never answered, and the client retried it forever. Waiters are now registered at the index the
+  leader is about to use. Multi-node runs never apply inside `propose()`, and the 1,000-seed soak
+  counts were identical before and after the fix.
+- **Seeds moved again**, because reads no longer add entries:
+  - Stale votes: sparse 7, default 59.
+  - `discardLogOnInstall`: default 122.
+  - `noDedup`: sparse 12, still default 1.
+  - `sessionsNotInSnapshot`: default 16, sparse 82.
+  - `ackByIndex`: default 195.
+- **Gate: 10,000 seeds per profile, 0 failing, 0 inconclusive.**
+  - Default: 5,689,051 client operations, 1,893,739 reads answered, 1,892 never answered, 248 s
+    (was 312 s).
+  - Sparse: 321,294 operations, 102,940 reads, 1,594 never answered, 50 s.

@@ -8,6 +8,8 @@ import { SimDisk } from '../sim/disk.ts';
 import { Simulator } from '../sim/simulator.ts';
 
 const quiet = {
+  // These tests pin log indices, so leave out the empty entry a new leader appends.
+  noopOnElection: false,
   nemesis: false,
   workload: false,
   network: { dropRate: 0, duplicateRate: 0, longDelayRate: 0 },
@@ -105,6 +107,7 @@ function recorder(): Recorder {
       r.sent.push(msg);
     },
     setTimer: () => {},
+    readReady: () => {},
     persist: (s) => {
       r.calls.push('persist');
       r.disk.write(s);
@@ -138,6 +141,7 @@ function follower(r: Recorder, bugs?: PlantedBugs, log = [1, 1, 2, 3, 3]): RaftN
 
 const install = (index: number, term: number, msgTerm = 3): InstallSnapshot => ({
   type: 'InstallSnapshot',
+  round: 0,
   term: msgTerm,
   leaderId: 0,
   snapshot: { lastIncludedIndex: index, lastIncludedTerm: term, data: `snap@${index}` },
@@ -174,14 +178,14 @@ test('a snapshot no newer than commitIndex changes nothing, and still reports th
     prevLogIndex: 5,
     prevLogTerm: 3,
     entries: [],
-    leaderCommit: 5,
+    leaderCommit: 5, round: 0,
   });
   r.restored.length = 0;
   n.onMessage(0, install(3, 2));
   assert.equal(r.restored.length, 0);
   assert.equal(n.view().snapshotIndex, 0);
   assert.equal(n.logEntries().length, 5);
-  assert.deepEqual(r.sent.at(-1), { type: 'InstallSnapshotReply', term: 3, matchIndex: 3 });
+  assert.deepEqual(r.sent.at(-1), { type: 'InstallSnapshotReply', term: 3, matchIndex: 3, round: 0 });
 });
 
 test('a snapshot from a stale term is refused', () => {
@@ -189,7 +193,7 @@ test('a snapshot from a stale term is refused', () => {
   const n = follower(r);
   n.onMessage(0, install(4, 3, 2));
   assert.equal(n.view().snapshotIndex, 0);
-  assert.deepEqual(r.sent.at(-1), { type: 'InstallSnapshotReply', term: 3, matchIndex: 0 });
+  assert.deepEqual(r.sent.at(-1), { type: 'InstallSnapshotReply', term: 3, matchIndex: 0, round: 0 });
 });
 
 test('an installed snapshot is durable before the reply leaves the node', () => {
@@ -213,11 +217,11 @@ test('AppendEntries reaching back into the snapshot is trimmed, not refused', ()
     prevLogIndex: 2,
     prevLogTerm: 1,
     entries: [entry(2, 'e3'), entry(3, 'e4'), entry(3, 'e5'), entry(3, 'e6')],
-    leaderCommit: 6,
+    leaderCommit: 6, round: 0,
   });
   assert.deepEqual(n.logEntries().map((e) => e.command), ['e5', 'e6']);
   assert.equal(n.view().lastLogIndex, 6);
-  assert.deepEqual(r.sent.at(-1), { type: 'AppendEntriesReply', term: 3, success: true, matchIndex: 6 });
+  assert.deepEqual(r.sent.at(-1), { type: 'AppendEntriesReply', term: 3, success: true, matchIndex: 6, round: 0 });
 });
 
 test('a leader sends the snapshot when a follower needs entries it has compacted', () => {
@@ -235,12 +239,12 @@ test('a leader sends the snapshot when a follower needs entries it has compacted
   assert.equal(n.view().role, 'leader');
   // Node 1 reports a log of length 2: the leader no longer has indices 3 and 4.
   r.sent.length = 0;
-  n.onMessage(1, { type: 'AppendEntriesReply', term: 4, success: false, matchIndex: 2 });
+  n.onMessage(1, { type: 'AppendEntriesReply', term: 4, success: false, matchIndex: 2, round: 0 });
   const sent = r.sent.at(-1);
   assert.equal(sent?.type, 'InstallSnapshot');
   assert.equal((sent as InstallSnapshot).snapshot.lastIncludedIndex, 4);
   // Its reply moves nextIndex past the snapshot, so ordinary replication resumes.
-  n.onMessage(1, { type: 'InstallSnapshotReply', term: 4, matchIndex: 4 });
+  n.onMessage(1, { type: 'InstallSnapshotReply', term: 4, matchIndex: 4, round: 0 });
   const next = r.sent.at(-1);
   assert.equal(next?.type, 'AppendEntries');
   assert.equal(next?.type === 'AppendEntries' && next.prevLogIndex, 4);

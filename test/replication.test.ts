@@ -5,6 +5,8 @@ import type { NodeId, NodeView } from '../src/types.ts';
 import { Simulator } from '../sim/simulator.ts';
 
 const quiet = {
+  // These tests pin log indices, so leave out the empty entry a new leader appends.
+  noopOnElection: false,
   nemesis: false,
   workload: false,
   network: { dropRate: 0, duplicateRate: 0, longDelayRate: 0 },

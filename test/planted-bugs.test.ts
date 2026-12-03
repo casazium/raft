@@ -3,12 +3,22 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { PlantedBugs } from '../src/node.ts';
-import { profiles, soak, type ProfileName } from '../sim/scenario.ts';
+import { profiles, soak, type ProfileName, type SoakOptions } from '../sim/scenario.ts';
 import type { ServiceBugs } from '../sim/simulator.ts';
 
-function firstViolation(plantedBugs: PlantedBugs, profile: ProfileName = 'default', maxSeeds = 2_000): string {
+/**
+ * How the cluster ran before ReadIndex: reads as log entries, and no empty entry on election. The
+ * leader's no-op leaves a new leader almost no time with only older-term entries uncommitted,
+ * which is the window the figure 8 bug needs; measured, neither the figure 8 bug (3,000 sparse
+ * seeds) nor the forgotten vote (2,000) is caught by the current defaults. The rules those bugs
+ * break must hold without the no-op, so they are hunted here, where they are found at the same
+ * seeds as before.
+ */
+const preReadIndex = { reads: 'log', noopOnElection: false } as const;
+
+function firstViolation(plantedBugs: PlantedBugs, profile: ProfileName = 'default', maxSeeds = 2_000, extra: SoakOptions = {}): string {
   for (let seed = 1; seed <= maxSeeds; seed++) {
-    const r = soak(seed, { ...profiles[profile], plantedBugs });
+    const r = soak(seed, { ...profiles[profile], ...extra, plantedBugs });
     if (r.violation) return r.violation;
   }
   assert.fail(`planted bug survived ${maxSeeds} seeds (${profile} profile)`);
@@ -20,7 +30,7 @@ test('voting twice in one term breaks election safety', () => {
 
 test('counting votes from an earlier term is caught', () => {
   // Needs two split elections in a row plus a reply delayed across them: rare per seed.
-  // Sparse finds it far sooner (seed 36) than default (seed 423) since client sessions.
+  // Sparse finds it sooner: since ReadIndex, sparse seed 7 and default seed 59.
   assert.match(firstViolation({ countStaleVotes: true }, 'sparse'), /election safety|leader completeness/);
 });
 
@@ -33,8 +43,8 @@ test('committing an old-term entry by counting replicas (figure 8) breaks leader
   // When found in Phase 2 (sparse seed 1031) the trace showed the textbook case: a term-31 leader
   // committed a term-26 entry, then a node holding a term-27 entry at that index won term 38 and
   // overwrote it. Seed numbers drift whenever the fault or client mix changes; since client
-  // sessions it is sparse seed 438.
-  assert.match(firstViolation({ commitOldTermEntries: true }, 'sparse', 3_000), /leader completeness/);
+  // sessions it is sparse seed 438, in the pre-ReadIndex configuration.
+  assert.match(firstViolation({ commitOldTermEntries: true }, 'sparse', 3_000, preReadIndex), /leader completeness/);
 });
 
 test('replying before the vote or entries are synced is caught once disks can lose writes', () => {
@@ -51,7 +61,7 @@ test('control: the same lazySync bug goes unseen when crashes never lose unsynce
 
 test('forgetting votedFor across a restart breaks election safety', () => {
   // Needs a node to vote, restart, and be asked again in the same term: rare per seed.
-  assert.match(firstViolation({ forgetVoteOnRestart: true }, 'sparse'), /election safety/);
+  assert.match(firstViolation({ forgetVoteOnRestart: true }, 'sparse', 2_000, preReadIndex), /election safety/);
 });
 
 // --- Phase 4: snapshots ---------------------------------------------------------
@@ -69,7 +79,7 @@ test('discarding acknowledged entries on InstallSnapshot strands the follower', 
   // acknowledged; the leader's matchIndex says it has them, nextIndex never goes back, and the
   // follower refuses every AppendEntries from then on. It shows as a liveness failure, not a safety
   // one. Traced at default seed 467 before client sessions: node 0 lost index 124 and the leader kept
-  // sending from 125. Since client sessions it is first caught at default seed 23.
+  // sending from 125. Since ReadIndex it is first caught at default seed 122.
   let found: string | null = null;
   for (let seed = 1; seed <= 2_000 && found === null; seed++) {
     const r = soak(seed, { plantedBugs: { discardLogOnInstall: true } });
@@ -78,6 +88,37 @@ test('discarding acknowledged entries on InstallSnapshot strands the follower', 
   }
   assert.ok(found !== null, 'planted bug survived 2000 seeds');
   assert.match(found, /did not settle|leader completeness|committed/);
+});
+
+// --- ReadIndex (dissertation section 6.4) ----------------------------------------------
+// Each is caught by the simulator's read freshness check: a read served from a state machine that
+// has not applied every index committed before the read arrived.
+
+const faultFreeRaft = { nemesis: false, network: { dropRate: 0, duplicateRate: 0, longDelayRate: 0 } } as const;
+
+const readCases: Array<{ bug: keyof PlantedBugs; why: string }> = [
+  { bug: 'readBeforeTermCommit', why: 'a new leader’s commitIndex can lag what its predecessor committed' },
+  { bug: 'readWithoutQuorum', why: 'a deposed leader still answers from its old state' },
+];
+
+for (const { bug, why } of readCases) {
+  test(`${bug} serves a stale read: ${why}`, () => {
+    for (const profile of ['default', 'sparse'] as const) assert.match(firstViolation({ [bug]: true }, profile), /^seed \d+, .*read freshness:/);
+  });
+
+  test(`control: ${bug} is harmless with one stable leader and no faults`, () => {
+    for (let seed = 1; seed <= 50; seed++) assert.equal(soak(seed, { ...faultFreeRaft, plantedBugs: { [bug]: true } }).violation, null, `seed ${seed}`);
+  });
+}
+
+test('readStaleAcks serves a stale read', () => {
+  // Rare: needs a node to lead twice and a rejection of its older leadership's request to arrive
+  // during the newer one. Measured first at default seed 852; none in 2,000 sparse seeds. Checked at
+  // that seed rather than searched for, since a search would take about 20 seconds. If the seed
+  // moves, find the new one by searching from seed 1.
+  const r = soak(852, { plantedBugs: { readStaleAcks: true } });
+  assert.match(r.violation ?? '', /read freshness:/);
+  assert.equal(soak(852, {}).violation, null, 'the same seed is clean without the bug');
 });
 
 // --- Client-facing bugs: the service layer and the state machine ---------------------

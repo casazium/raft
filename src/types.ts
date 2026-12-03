@@ -31,6 +31,11 @@ export interface AppendEntries {
   prevLogTerm: number;
   entries: LogEntry[];
   leaderCommit: number;
+  /**
+   * Leadership-check round (dissertation section 6.4), echoed in the reply. A reply to round r
+   * proves the follower still accepted this leader after round r was sent. Not in figure 2.
+   */
+  round: number;
 }
 
 export interface AppendEntriesReply {
@@ -42,6 +47,8 @@ export interface AppendEntriesReply {
    * On failure: the follower's last log index, a hint for backing off nextIndex.
    */
   matchIndex: number;
+  /** The request's round, echoed; 0 when the request was rejected for its stale term. */
+  round: number;
 }
 
 /**
@@ -53,6 +60,8 @@ export interface InstallSnapshot {
   term: number;
   leaderId: NodeId;
   snapshot: Snapshot;
+  /** As in AppendEntries. */
+  round: number;
 }
 
 export interface InstallSnapshotReply {
@@ -63,6 +72,8 @@ export interface InstallSnapshotReply {
    * for when replies arrive duplicated or out of order. Figure 13's reply has only the term.
    */
   matchIndex: number;
+  /** The request's round, echoed; 0 when the request was rejected for its stale term. */
+  round: number;
 }
 
 export type Message =
@@ -105,6 +116,12 @@ export interface Host {
   snapshot(): unknown;
   /** Replace the state machine with a snapshot's contents (a restart, or InstallSnapshot). */
   restore(snapshot: Snapshot): void;
+  /**
+   * A read registered with RaftNode.read() may now be served from this node's state machine:
+   * it reflects every write committed before the read was registered. Called at most once per
+   * read; a read dropped because the node lost leadership is never called back.
+   */
+  readReady(token: number): void;
 }
 
 /** A read-only view of a node, for invariant checkers and visualizers. */

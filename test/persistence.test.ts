@@ -49,6 +49,7 @@ function recordingHost(): { host: Host; calls: string[]; disk: SimDisk } {
   const host: Host = {
     send: (to: NodeId, msg: Message) => calls.push(`send ${msg.type} to ${to}`),
     setTimer: () => {},
+    readReady: () => {},
     persist: (s) => {
       calls.push('persist');
       disk.write(s);
@@ -83,7 +84,7 @@ test('appended entries are durable before the success reply', () => {
     prevLogIndex: 0,
     prevLogTerm: 0,
     entries: [{ term: 1, command: 'x' }],
-    leaderCommit: 0,
+    leaderCommit: 0, round: 0,
   });
   const reply = calls.indexOf('send AppendEntriesReply to 1');
   assert.ok(reply > calls.lastIndexOf('persist') && reply > calls.indexOf('sync'));

@@ -36,6 +36,12 @@ export interface PlantedBugs {
   discardLogOnInstall?: boolean;
   /** Label a new snapshot with the current term instead of the term of its last entry. */
   snapshotWrongTerm?: boolean;
+  /** Take a read's index from commitIndex before this leader has committed an entry of its term. */
+  readBeforeTermCommit?: boolean;
+  /** Serve a read without confirming that a majority still accepts this node as leader. */
+  readWithoutQuorum?: boolean;
+  /** Count any reply in this term as confirming every read, even replies to rounds sent before it. */
+  readStaleAcks?: boolean;
 }
 
 export interface RaftConfig {
@@ -46,6 +52,12 @@ export interface RaftConfig {
   maxEntriesPerMessage: number;
   /** Compact once this many applied entries sit in the log past the snapshot. 0: never. */
   snapshotThreshold: number;
+  /**
+   * Append an empty entry on winning an election (section 8), so a new leader commits an entry of
+   * its own term at once. ReadIndex needs one; without it a leader serves no reads until a client
+   * write arrives. Default true. Tests that pin log indices turn it off.
+   */
+  noopOnElection?: boolean;
   /** Uniform in [0, 1). Seeded in the simulator. */
   random: () => number;
   plantedBugs?: PlantedBugs;
@@ -88,6 +100,11 @@ export class RaftNode {
   // Volatile state on leaders, reinitialized after election.
   private nextIndex = new Map<NodeId, number>();
   private matchIndex = new Map<NodeId, number>();
+  /** ReadIndex (dissertation 6.4): the latest leadership-check round sent, and each peer's latest echo. */
+  private round = 0;
+  private ackedRound = new Map<NodeId, number>();
+  /** Reads waiting to be served. `index` is null until this leader has committed an entry of its term. */
+  private reads: { token: number; index: number | null; round: number }[] = [];
 
   /** Lowest log index changed since the last drainLogChanges(); for checkers only. */
   private logDirtyFrom = 1;
@@ -171,6 +188,22 @@ export class RaftNode {
     this.advanceCommitIndex(); // a single-node cluster commits immediately
     for (const p of this.peers) this.sendAppendEntries(p);
     return { index, term: this.currentTerm };
+  }
+
+  /**
+   * Linearizable read without a log entry (dissertation section 6.4, ReadIndex). Returns false if
+   * this node is not leader. Otherwise the read waits until (1) this leader has committed an entry
+   * of its own term, and its commitIndex then becomes the read's index; (2) a majority has answered
+   * a heartbeat round sent after the read arrived, so no newer leader can have committed anything
+   * yet; (3) the state machine has applied the read's index. Then host.readReady(token) fires.
+   */
+  read(token: number): boolean {
+    if (this.role !== 'leader') return false;
+    this.round += 1;
+    this.reads.push({ token, index: this.termCommitted() ? this.commitIndex : null, round: this.round });
+    for (const p of this.peers) this.sendAppendEntries(p);
+    this.serveReads();
+    return true;
   }
 
   onTimer(kind: TimerKind): void {
@@ -263,9 +296,19 @@ export class RaftNode {
     this.role = 'leader';
     this.leaderId = this.id;
     this.votes.clear();
+    this.round = 0;
+    this.reads = [];
     for (const p of this.peers) {
       this.nextIndex.set(p, this.lastLogIndex() + 1);
       this.matchIndex.set(p, 0);
+      this.ackedRound.set(p, 0);
+    }
+    if (this.config.noopOnElection !== false) {
+      this.log.push({ term: this.currentTerm, command: null });
+      this.markDirty(this.lastLogIndex());
+      this.persist();
+      this.flush();
+      this.advanceCommitIndex(); // a single-node cluster commits immediately
     }
     for (const p of this.peers) this.sendAppendEntries(p);
     this.host.setTimer('heartbeat', this.config.heartbeatIntervalMs);
@@ -288,6 +331,7 @@ export class RaftNode {
         term: this.currentTerm,
         leaderId: this.id,
         snapshot: this.snapshot as Snapshot,
+        round: this.round,
       };
       return this.send(peer, msg);
     }
@@ -301,6 +345,7 @@ export class RaftNode {
       prevLogTerm: this.termAt(prevLogIndex),
       entries: this.log.slice(from, from + this.config.maxEntriesPerMessage),
       leaderCommit: this.commitIndex,
+      round: this.round,
     };
     this.send(peer, msg);
   }
@@ -315,8 +360,9 @@ export class RaftNode {
   }
 
   private handleAppendEntries(m: AppendEntries): void {
-    // 1. Reply false if term < currentTerm.
-    if (m.term < this.currentTerm) return this.replyAppend(m.leaderId, false);
+    // 1. Reply false if term < currentTerm. Round 0: this reply carries our newer term, which the
+    //    old leader's later leadership would otherwise take as an answer to its round.
+    if (m.term < this.currentTerm) return this.replyAppend({ ...m, round: 0 }, false);
     // Same term from here on. A leader can only see this if election safety is already broken;
     // leave its role alone so the invariant checker sees the violation rather than hiding it.
     if (this.role === 'leader') return;
@@ -329,7 +375,7 @@ export class RaftNode {
     let entries = m.entries;
     if (prevLogIndex < this.snapIndex) {
       const skip = this.snapIndex - prevLogIndex;
-      if (skip >= entries.length) return this.replyAppend(m.leaderId, true, prevLogIndex + entries.length);
+      if (skip >= entries.length) return this.replyAppend(m, true, prevLogIndex + entries.length);
       entries = entries.slice(skip);
       prevLogIndex = this.snapIndex;
       prevLogTerm = this.snapTerm;
@@ -338,7 +384,7 @@ export class RaftNode {
     // 2. Reply false if the log has no entry at prevLogIndex whose term matches prevLogTerm.
     if (!this.bugs.skipPrevLogCheck) {
       if (prevLogIndex > this.lastLogIndex() || this.termAt(prevLogIndex) !== prevLogTerm) {
-        return this.replyAppend(m.leaderId, false);
+        return this.replyAppend(m, false);
       }
     }
 
@@ -368,18 +414,19 @@ export class RaftNode {
       this.commitIndex = Math.max(this.commitIndex, Math.min(m.leaderCommit, lastNew));
       this.applyCommitted();
     }
-    this.replyAppend(m.leaderId, true, lastNew);
+    this.replyAppend(m, true, lastNew);
   }
 
-  private replyAppend(to: NodeId, success: boolean, matchIndex = 0): void {
+  private replyAppend(req: AppendEntries, success: boolean, matchIndex = 0): void {
     const reply: AppendEntriesReply = {
       type: 'AppendEntriesReply',
       term: this.currentTerm,
       success,
       // On failure, our last index: a hint so the leader can skip straight past a short log.
       matchIndex: success ? matchIndex : this.lastLogIndex(),
+      round: req.round,
     };
-    this.send(to, reply);
+    this.send(req.leaderId, reply);
   }
 
   /**
@@ -393,13 +440,13 @@ export class RaftNode {
    */
   private handleInstallSnapshot(m: InstallSnapshot): void {
     // 1. Reply immediately if term < currentTerm.
-    if (m.term < this.currentTerm) return this.replySnapshot(m.leaderId, 0);
+    if (m.term < this.currentTerm) return this.replySnapshot({ ...m, round: 0 }, 0);
     if (this.role === 'leader') return;
     this.followLeader(m.leaderId);
 
     const snap = m.snapshot;
     const index = snap.lastIncludedIndex;
-    if (index <= this.commitIndex && !this.bugs.installStaleSnapshot) return this.replySnapshot(m.leaderId, index);
+    if (index <= this.commitIndex && !this.bugs.installStaleSnapshot) return this.replySnapshot(m, index);
 
     const keep =
       !this.bugs.discardLogOnInstall &&
@@ -414,25 +461,29 @@ export class RaftNode {
     this.lastApplied = index;
     this.persist();
     this.host.restore(snap);
-    this.replySnapshot(m.leaderId, index);
+    this.replySnapshot(m, index);
   }
 
-  private replySnapshot(to: NodeId, matchIndex: number): void {
-    const reply: InstallSnapshotReply = { type: 'InstallSnapshotReply', term: this.currentTerm, matchIndex };
-    this.send(to, reply);
+  private replySnapshot(req: InstallSnapshot, matchIndex: number): void {
+    const reply: InstallSnapshotReply = { type: 'InstallSnapshotReply', term: this.currentTerm, matchIndex, round: req.round };
+    this.send(req.leaderId, reply);
   }
 
   private handleInstallSnapshotReply(from: NodeId, m: InstallSnapshotReply): void {
     if (this.role !== 'leader' || m.term !== this.currentTerm) return;
+    this.ackRound(from, m.round);
     const match = Math.max(this.matchIndex.get(from) ?? 0, m.matchIndex);
     this.matchIndex.set(from, match);
     this.nextIndex.set(from, Math.max(this.nextIndex.get(from) ?? 1, match + 1));
     this.advanceCommitIndex();
     if ((this.nextIndex.get(from) ?? 1) <= this.lastLogIndex()) this.sendAppendEntries(from);
+    this.serveReads();
   }
 
   private handleAppendEntriesReply(from: NodeId, m: AppendEntriesReply): void {
     if (this.role !== 'leader' || m.term !== this.currentTerm) return;
+    // Success or not, a reply in our term means the follower still accepts us as leader.
+    this.ackRound(from, m.round);
     const match = this.matchIndex.get(from) ?? 0;
     const next = this.nextIndex.get(from) ?? 1;
     if (m.success) {
@@ -442,6 +493,7 @@ export class RaftNode {
       this.nextIndex.set(from, Math.max(next, newMatch + 1));
       this.advanceCommitIndex();
       if ((this.nextIndex.get(from) ?? 1) <= this.lastLogIndex()) this.sendAppendEntries(from);
+      this.serveReads();
       return;
     }
     // Back off: step back one, or straight to just past the follower's log if that is shorter.
@@ -449,6 +501,34 @@ export class RaftNode {
     const backed = Math.max(match + 1, Math.min(next - 1, m.matchIndex + 1));
     this.nextIndex.set(from, Math.max(1, backed));
     this.sendAppendEntries(from);
+    this.serveReads();
+  }
+
+  // --- Reads (dissertation section 6.4) ---------------------------------------
+
+  private ackRound(from: NodeId, round: number): void {
+    const echoed = this.bugs.readStaleAcks ? this.round : round;
+    if (echoed > (this.ackedRound.get(from) ?? 0)) this.ackedRound.set(from, echoed);
+  }
+
+  /** This leader has committed an entry of its own term, so commitIndex covers every earlier commit. */
+  private termCommitted(): boolean {
+    return this.bugs.readBeforeTermCommit === true || this.termAt(this.commitIndex) === this.currentTerm;
+  }
+
+  /** Serve every waiting read whose three conditions now hold (see read()). */
+  private serveReads(): void {
+    if (this.role !== 'leader' || this.reads.length === 0) return;
+    if (this.termCommitted()) for (const r of this.reads) if (r.index === null) r.index = this.commitIndex;
+    // The highest round a majority (counting this node) has answered.
+    const rounds = [this.round, ...this.peers.map((p) => this.ackedRound.get(p) ?? 0)].sort((a, b) => b - a);
+    const confirmed = rounds[this.majority() - 1] ?? 0;
+    const ready = this.reads.filter(
+      (r) => r.index !== null && (r.round <= confirmed || this.bugs.readWithoutQuorum === true) && this.lastApplied >= r.index,
+    );
+    if (ready.length === 0) return;
+    this.reads = this.reads.filter((r) => !ready.includes(r));
+    for (const r of ready) this.host.readReady(r.token);
   }
 
   /**
@@ -477,6 +557,7 @@ export class RaftNode {
       this.host.apply(this.lastApplied, this.log[this.lastApplied - this.snapIndex - 1] as LogEntry);
     }
     this.maybeCompact();
+    this.serveReads();
   }
 
   /**
@@ -502,6 +583,8 @@ export class RaftNode {
     this.role = 'follower';
     this.leaderId = null;
     this.votes.clear();
+    // Reads waiting on a leadership this node no longer has are dropped; their clients retry.
+    this.reads = [];
     this.persist();
     // A leader ignores election timeouts, so it may have none pending. Arm one now.
     if (wasLeader) this.resetElectionTimer();

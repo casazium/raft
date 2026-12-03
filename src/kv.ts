@@ -1,7 +1,8 @@
 /**
  * The demo state machine: a string key-value store. `append` makes ordering visible:
- * applying the same commands in a different order gives a different value. `get` goes through
- * the log like a write, so a read is ordered with every write and cannot be stale.
+ * applying the same commands in a different order gives a different value. Client reads normally
+ * skip the log (ReadIndex, in the simulator); `get` remains a command so reads can still be ordered
+ * through the log, like a write.
  */
 export interface KvCommand {
   /** Unique per command, so checkers can tell commands apart. */
