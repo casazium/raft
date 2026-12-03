@@ -241,8 +241,9 @@ Settled with the owner on 2026-11-28, before any code was written.
   - `readStaleAcks` counts any reply in the term as confirming every round: caught at default 852,
     and not in 2,000 sparse seeds. Its test checks that one seed rather than searching.
 
-  Condition 3 has no planted bug: on a leader, lastApplied always equals commitIndex, so skipping
-  the wait changes nothing. It matters only for follower reads, which this does not do.
+  Condition 3 has no planted bug here: on a leader, lastApplied always equals commitIndex, so
+  skipping the wait changes nothing. It matters only for follower reads, added later, where
+  `followerSkipsApplyWait` plants it (see Follower reads).
 - **A pre-existing simulator bug, fixed.** In a one-node cluster, `propose()` commits and applies
   before it returns, but the simulator registered the client's waiter afterwards. The write was
   never answered, and the client retried it forever. Waiters are now registered at the index the
@@ -643,3 +644,62 @@ Settled with the owner on 2026-11-28, before any code was written.
   - Default, sparse, membership, lease and transfer: identical counts to the previous gate (default
     87,238,658 events; transfer 89,414,627 events, 21,894 transfers), so their runs and pinned
     seeds are unchanged.
+
+## Follower reads (dissertation section 6.4)
+
+- **What the dissertation says,** checked against the PDF. The hazard: "a partitioned follower
+  might not receive any new log entries from the leader for long periods of time, or even if a
+  follower received a heartbeat from a leader, that leader might itself be deposed and not yet know
+  it." The method: "the follower could issue a request to the leader that just asked for a current
+  readIndex (the leader would execute steps 1–3 above); the follower could then execute steps 4 and
+  5 on its own state machine". It also notes LogCabin's followers do not serve reads.
+- **How it works here (`followerReads` in `RaftConfig`):**
+  - `read(token)` on a follower that knows a leader sends `ReadIndex {term, id}` and returns true.
+    A candidate, or a follower that knows no leader, returns false and the client goes elsewhere.
+  - The leader treats the request as one of its own reads (an entry of its term committed, then a
+    majority's replies to a heartbeat round sent after the request arrived, or a valid lease) and
+    answers `ReadIndexReply {term, id, index}`. It does not wait for its own state machine; that
+    step is the follower's. A server that is not leader of the request's term answers `index: null`.
+  - The follower serves once `lastApplied >= index`. It drops the read on a refusal, or when its
+    term moves on (an answer from the old term is ignored).
+  - **Request ids are mine:** a counter under a nonce drawn when the node is constructed, so an
+    answer still in flight across a restart never matches a read registered after it. The nonce is
+    drawn only with `followerReads` on, so every other profile draws the same random numbers.
+  - Nothing is resent: a lost request or answer costs the client its 250 ms timeout and a retry.
+- **The `follower` profile:** the membership mix with `followerReads`, and clients send each read
+  to a random server, voter or not; one that knows no leader refuses. Writes still go to the leader they believe
+  in. The other profiles are unchanged.
+- **What it costs here.** A follower read takes two extra hops, and the follower then waits for the
+  leader's next message to bring its commit index up to the read index. Fault-free, 10 seeds of
+  10 s: median 31 ms and p90 41 ms on a follower, against 14 ms and 19 ms on the leader. Each client
+  has one operation outstanding, so slower reads mean fewer operations: 100 seeds of the follower
+  profile committed 26,238 writes against 40,026 for membership. The simulator has no leader
+  load to take off, which is the benefit the dissertation names, so nothing here measures it.
+  - I tried having a follower refuse a read when it had not heard from its leader within an
+    election timeout, so the client would not wait out a request into the void. Over 100 seeds it
+    raised reads answered by 2.8% (13,054 to 13,425) and retries by 11% (52,231 to 57,835), so I took it back out.
+- **Planted bugs.** The three ReadIndex bugs on the leader apply to followers' requests as well and
+  are still caught in this profile (`readBeforeTermCommit` at follower seed 5, `readWithoutQuorum`
+  at 16; `readStaleAcks` not in 1,000, as everywhere with PreVote and CheckQuorum on). New:
+
+  | Bug | Caught | Control |
+  | --- | --- | --- |
+  | `followerSkipsApplyWait`: serve on the answer, before applying that far | read freshness, follower seeds 1, 3, 4, 5 and 7 | seed 1 clean |
+  | `followerOwnCommit`: take the follower's own commitIndex, never asking | read freshness, follower seed 1, at 278 ms | seed 1 clean |
+  | `readIdsRestart`: ids restart at 1 with no nonce | unit test only: an answer sent before a restart serves a read registered after it, at index 0 while 3 is committed; none in 2,000 seeds with bounces and five times the slow messages | the same script, ids differ |
+
+  - `followerSkipsApplyWait` is the first planted bug for ReadIndex's step 4, which a leader can't
+    get wrong here (see ReadIndex reads above).
+  - `readIdsRestart` needs the answer to outlive the restart and the new counter to reach the same
+    number before it arrives, so random faults don't line it up. I kept it because the scripted
+    run shows a stale read actually being served, unlike `promoteAfterAnyRound`, which I dropped
+    because nothing could tell it from the correct rule.
+- **Visualizer:** ReadIndex messages in their own colour, reads served by a follower marked
+  "(follower)" in the trace, and two examples: "Follower reads" (follower seed 1) and "Follower
+  serves before applying" (the same seed with `followerSkipsApplyWait`).
+- **Gate: 10,000 seeds per profile, 0 failing, 0 inconclusive.**
+  - Follower: 1,376,735 ReadIndex requests sent, 920,524 reads served by followers, out of
+    1,291,812 reads answered. 9,041 operations never answered, against 2,943 in membership: reads
+    still in flight when the run settles (77 of 91 in a 100-seed probe were reads). 231 s.
+  - Default, sparse, membership, lease, catchup and transfer: identical counts to the previous gate
+    (default 87,238,658 events; catchup 94,971,357), so their runs and pinned seeds are unchanged.

@@ -106,6 +106,11 @@ export interface SimOptions {
    * first (dissertation 4.2.1), instead of placing the change at once. Default false.
    */
   catchUp?: boolean;
+  /**
+   * RaftConfig.followerReads (dissertation 6.4), and clients send each read to a random server
+   * rather than the one they believe leads. Default false.
+   */
+  followerReads?: boolean;
   /** RaftConfig.noopOnElection. Default true. */
   noopOnElection?: boolean;
   /** RaftConfig.preVote and RaftConfig.checkQuorum. Default true. */
@@ -243,6 +248,10 @@ export class Simulator implements FaultTarget {
   catchUpPromotions = 0;
   catchUpAborts = 0;
   private readonly catchUpAdds: boolean;
+  /** Follower reads: ReadIndex requests sent, and reads a server served while not leader. */
+  readIndexRequests = 0;
+  followerReadsServed = 0;
+  private readonly followerReads: boolean;
   traceHash = 0x811c9dc5;
 
   private nodeList: RaftNode[];
@@ -281,6 +290,7 @@ export class Simulator implements FaultTarget {
     this.up = this.ids.map(() => true);
     this.timerGen = this.ids.map(() => ({ election: 0, heartbeat: 0, contact: 0, quorum: 0, transfer: 0, catchUp: 0 }));
     this.catchUpAdds = opts.catchUp === true;
+    this.followerReads = opts.followerReads === true;
 
     const root = new Rng(opts.seed);
     this.network = new Network(root.fork(), { ...defaultNetwork, ...opts.network });
@@ -298,6 +308,7 @@ export class Simulator implements FaultTarget {
         ...(opts.preVote === false ? { preVote: false } : {}),
         ...(opts.checkQuorum === false ? { checkQuorum: false } : {}),
         ...(opts.reads === 'lease' ? { leaseReads: true } : {}),
+        ...(opts.followerReads ? { followerReads: true } : {}),
         ...(opts.clockDrift ? { maxClockDrift: opts.clockDrift } : {}),
         ...(opts.spares ? { initialVoters } : {}),
         ...(opts.plantedBugs ? { plantedBugs: opts.plantedBugs } : {}),
@@ -713,7 +724,8 @@ export class Simulator implements FaultTarget {
   private attempt(c: Client): string {
     this.unwait(c);
     const cmd = c.command as KvCommand;
-    const target = c.guess;
+    // With follower reads, any server may take a read: spread them over the cluster.
+    const target = this.followerReads && cmd.op === 'get' ? this.workloadRng.pick(this.ids) : c.guess;
     const tag = `client ${c.name} ${cmd.op} ${cmd.key} #${cmd.seq} -> ${target}`;
     const retry = (): void => this.scheduleClient(c, this.workloadRng.int(RETRY_MIN_MS, RETRY_MAX_MS));
     if (!this.isUp(target)) {
@@ -820,6 +832,7 @@ export class Simulator implements FaultTarget {
       send: (to: NodeId, msg: Message): void => {
         this.messagesSent++;
         if (msg.type === 'TimeoutNow') this.timeoutNows++;
+        if (msg.type === 'ReadIndex') this.readIndexRequests++;
         for (const delay of this.network.plan(id, to)) {
           this.queue.push(this.now + delay, { kind: 'deliver', from: id, to, msg: structuredClone(msg), sentAt: this.now });
         }
@@ -905,8 +918,10 @@ export class Simulator implements FaultTarget {
           );
         }
         this.readIndexReads++;
+        const byFollower = this.node(id).view().role !== 'leader';
+        if (byFollower) this.followerReadsServed++;
         r.client.waiting = null;
-        this.record(`read ${id} #${token} at ${applied}`);
+        this.record(`read ${id} #${token} at ${applied}${byFollower ? ' (follower)' : ''}`);
         this.respond(r.client, (this.kv[id] as KvStore).get(r.client.command?.key ?? '') ?? null);
       },
     };

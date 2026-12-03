@@ -10,6 +10,8 @@ import type {
   NodeId,
   NodeView,
   PersistentState,
+  ReadIndex,
+  ReadIndexReply,
   RequestVote,
   RequestVoteReply,
   Role,
@@ -76,6 +78,12 @@ export interface PlantedBugs {
   promoteBeforeCaughtUp?: boolean;
   /** Count a server being caught up toward commitment, as if it were already a voter. */
   countLearnerAcks?: boolean;
+  /** Follower reads: serve when the leader's read index arrives, without first applying up to it. */
+  followerSkipsApplyWait?: boolean;
+  /** Follower reads: take the follower's own commitIndex as the read index, without asking the leader. */
+  followerOwnCommit?: boolean;
+  /** Follower reads: number requests from 1 after every restart, with no nonce to tell them apart. */
+  readIdsRestart?: boolean;
 }
 
 export interface RaftConfig {
@@ -113,6 +121,11 @@ export interface RaftConfig {
    * timeout after restarting before they grant a vote, since a lease counts on that. Default false.
    */
   leaseReads?: boolean;
+  /**
+   * Follower reads (dissertation 6.4): a follower that knows the leader takes reads, asks the leader
+   * for a read index, and serves once it has applied that far. Default false: only leaders do.
+   */
+  followerReads?: boolean;
   /** Most any clock's rate may differ from real time, as a fraction (0.01: 1%). Sizes the lease. */
   maxClockDrift?: number;
   /** Uniform in [0, 1). Seeded in the simulator. */
@@ -170,8 +183,18 @@ export class RaftNode {
   /** ReadIndex (dissertation 6.4): the latest leadership-check round sent, and each peer's latest echo. */
   private round = 0;
   private ackedRound = new Map<NodeId, number>();
-  /** Reads waiting to be served. `index` is null until this leader has committed an entry of its term. */
-  private reads: { token: number; index: number | null; round: number }[] = [];
+  /**
+   * Reads waiting on this leader. `index` is null until it has committed an entry of its term.
+   * `remote`: a follower's ReadIndex request, answered with the index instead of served here.
+   */
+  private reads: { token: number; index: number | null; round: number; remote?: { to: NodeId; id: string } }[] = [];
+  /** Follower reads registered here: the request's id, and the leader's read index once it answers. */
+  private followerReads: { id: string; token: number; index: number | null }[] = [];
+  /** Follower reads: request ids are `${readNonce}.${readSeq}`. The nonce is drawn at construction. */
+  private readNonce = '';
+  private readSeq = 0;
+  /** For the simulator's counters: ReadIndex requests this node answered for followers. */
+  readIndexesGiven = 0;
   /**
    * Lease reads: local clock time each round was sent (or, under leaseFromReply, confirmed), and
    * the round current when the configuration last changed; rounds up to it no longer count.
@@ -245,6 +268,8 @@ export class RaftNode {
     this.commitIndex = this.snapIndex;
     this.lastApplied = this.snapIndex;
     this.refreshConfig();
+    // Drawn only with follower reads on, so every other run draws the same random numbers as before.
+    if (config.followerReads && !this.bugs.readIdsRestart) this.readNonce = Math.floor(config.random() * 2 ** 32).toString(36);
   }
 
   start(): void {
@@ -322,21 +347,62 @@ export class RaftNode {
    * of its own term, and its commitIndex then becomes the read's index; (2) a majority has answered
    * a heartbeat round sent after the read arrived, so no newer leader can have committed anything
    * yet; (3) the state machine has applied the read's index. Then host.readReady(token) fires.
+   *
+   * With followerReads, a follower that knows the leader takes the read too: it asks the leader,
+   * which does (1) and (2) and answers with the index; the follower does (3) on its own state
+   * machine. Returns false on a candidate, or a follower that knows no leader.
    */
   read(token: number): boolean {
-    if (this.role !== 'leader') return false;
-    // Lease (6.4.1): no newer leader can exist yet, so commitIndex covers every committed entry.
-    if (this.config.leaseReads && this.termCommitted() && this.leaseValid()) {
-      this.leaseHits++;
-      this.reads.push({ token, index: this.commitIndex, round: 0 });
+    if (this.role === 'leader') {
+      this.leaderRead(token);
+      return true;
+    }
+    if (!this.config.followerReads || this.role !== 'follower' || this.leaderId === null) return false;
+    if (this.bugs.followerOwnCommit) {
+      this.followerReads.push({ id: '', token, index: this.commitIndex });
       this.serveReads();
       return true;
     }
+    const id = `${this.readNonce}.${++this.readSeq}`;
+    this.followerReads.push({ id, token, index: null });
+    const req: ReadIndex = { type: 'ReadIndex', term: this.currentTerm, id };
+    this.send(this.leaderId, req);
+    return true;
+  }
+
+  /** Register a read on this leader: its own client's (token), or a follower's request (remote). */
+  private leaderRead(token: number, remote?: { to: NodeId; id: string }): void {
+    const rm = remote ? { remote } : {};
+    // Lease (6.4.1): no newer leader can exist yet, so commitIndex covers every committed entry.
+    if (this.config.leaseReads && this.termCommitted() && this.leaseValid()) {
+      this.leaseHits++;
+      this.reads.push({ token, index: this.commitIndex, round: 0, ...rm });
+      this.serveReads();
+      return;
+    }
     this.startRound();
-    this.reads.push({ token, index: this.termCommitted() ? this.commitIndex : null, round: this.round });
+    this.reads.push({ token, index: this.termCommitted() ? this.commitIndex : null, round: this.round, ...rm });
     for (const p of this.peers()) this.sendAppendEntries(p);
     this.serveReads();
-    return true;
+  }
+
+  /** A follower asks for a read index. Not leader of its term: say so, and it drops the read. */
+  private handleReadIndex(from: NodeId, m: ReadIndex): void {
+    if (m.term < this.currentTerm || this.role !== 'leader') {
+      const no: ReadIndexReply = { type: 'ReadIndexReply', term: this.currentTerm, id: m.id, index: null };
+      return this.send(from, no);
+    }
+    this.leaderRead(0, { to: from, id: m.id });
+  }
+
+  /** The leader's answer: the read waits for this node to apply that far (step 4), or is dropped. */
+  private handleReadIndexReply(m: ReadIndexReply): void {
+    if (m.term !== this.currentTerm) return;
+    const r = this.followerReads.find((f) => f.id === m.id && f.index === null);
+    if (!r) return;
+    if (m.index === null) this.followerReads = this.followerReads.filter((f) => f !== r);
+    else r.index = m.index;
+    this.serveReads();
   }
 
   /**
@@ -426,6 +492,10 @@ export class RaftNode {
         return this.handleInstallSnapshotReply(from, msg);
       case 'TimeoutNow':
         return this.handleTimeoutNow(msg);
+      case 'ReadIndex':
+        return this.handleReadIndex(from, msg);
+      case 'ReadIndexReply':
+        return this.handleReadIndexReply(msg);
     }
   }
 
@@ -503,6 +573,7 @@ export class RaftNode {
   private startElection(byTransfer = false): void {
     this.campaignByTransfer = byTransfer;
     this.preVotes = null;
+    this.followerReads = [];
     this.currentTerm += 1;
     this.role = 'candidate';
     this.votedFor = this.id;
@@ -744,6 +815,7 @@ export class RaftNode {
     this.persist();
     this.host.restore(snap);
     this.replySnapshot(m, index);
+    this.serveReads();
   }
 
   private replySnapshot(req: InstallSnapshot, matchIndex: number): void {
@@ -981,17 +1053,38 @@ export class RaftNode {
     return this.bugs.readBeforeTermCommit === true || this.termAt(this.commitIndex) === this.currentTerm;
   }
 
-  /** Serve every waiting read whose three conditions now hold (see read()). */
+  /**
+   * Serve every waiting read whose three conditions now hold (see read()). A follower's request is
+   * answered once (1) and (2) hold; (3) is the follower's to wait for.
+   */
   private serveReads(): void {
+    if (this.followerReads.length > 0) {
+      const ready = this.followerReads.filter((f) => f.index !== null && (this.lastApplied >= f.index || this.bugs.followerSkipsApplyWait === true));
+      if (ready.length > 0) {
+        this.followerReads = this.followerReads.filter((f) => !ready.includes(f));
+        for (const f of ready) this.host.readReady(f.token);
+      }
+    }
     if (this.role !== 'leader' || this.reads.length === 0) return;
     if (this.termCommitted()) for (const r of this.reads) if (r.index === null) r.index = this.commitIndex;
     const confirmed = this.confirmedRound();
     const ready = this.reads.filter(
-      (r) => r.index !== null && (r.round <= confirmed || this.bugs.readWithoutQuorum === true) && this.lastApplied >= r.index,
+      (r) =>
+        r.index !== null &&
+        (r.round <= confirmed || this.bugs.readWithoutQuorum === true) &&
+        (r.remote !== undefined || this.lastApplied >= r.index),
     );
     if (ready.length === 0) return;
     this.reads = this.reads.filter((r) => !ready.includes(r));
-    for (const r of ready) this.host.readReady(r.token);
+    for (const r of ready) {
+      if (!r.remote) {
+        this.host.readReady(r.token);
+        continue;
+      }
+      this.readIndexesGiven++;
+      const reply: ReadIndexReply = { type: 'ReadIndexReply', term: this.currentTerm, id: r.remote.id, index: r.index };
+      this.send(r.remote.to, reply);
+    }
   }
 
   /**
@@ -1055,8 +1148,10 @@ export class RaftNode {
     this.transferTarget = null;
     this.campaignByTransfer = false;
     this.catchUp = null;
-    // Reads waiting on a leadership this node no longer has are dropped; their clients retry.
+    // Reads waiting on a leadership this node no longer has are dropped; their clients retry. So
+    // are follower reads: an answer from the old term's leader would be ignored.
     this.reads = [];
+    this.followerReads = [];
     this.persist();
     // A leader ignores election timeouts, so it may have none pending. Arm one now.
     if (wasLeader) this.resetElectionTimer();

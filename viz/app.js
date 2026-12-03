@@ -12,6 +12,7 @@ const RAFT_BUGS = [
   'leaseIgnoresDrift', 'leaseFromReply', 'noContactOnStart',
   'transferKeepsLease', 'leaseAfterAbortedTransfer', 'transferBeforeCaughtUp', 'transferWithoutFlag',
   'promoteBeforeCaughtUp', 'countLearnerAcks',
+  'followerSkipsApplyWait', 'followerOwnCommit', 'readIdsRestart',
 ];
 const SERVICE_BUGS = ['localReads', 'ackOnPlacement', 'ackByIndex', 'noDedup', 'sessionsNotInSnapshot'];
 // Seeds are each bug's first catch in its profile; they move whenever the fault or client mix does.
@@ -35,12 +36,15 @@ const EXAMPLES = [
   { label: 'Lease ignores drift', seed: 2068, profile: 'lease', bug: 'leaseIgnoresDrift', reads: 'readIndex' },
   { label: 'Lease back after a transfer', seed: 775, profile: 'transfer', bug: 'leaseAfterAbortedTransfer', reads: 'readIndex' },
   { label: 'Catching up new servers', seed: 2, profile: 'catchup', bug: '', reads: 'readIndex' },
+  { label: 'Follower reads', seed: 1, profile: 'follower', bug: '', reads: 'readIndex' },
+  { label: 'Follower serves before applying', seed: 1, profile: 'follower', bug: 'followerSkipsApplyWait', reads: 'readIndex' },
 ];
 const MESSAGE_COLORS = {
   RequestVote: 'var(--m-vote)', RequestVoteReply: 'var(--m-vote-reply)',
   AppendEntries: 'var(--m-append)', AppendEntriesReply: 'var(--m-append-reply)',
   InstallSnapshot: 'var(--m-snap)', InstallSnapshotReply: 'var(--m-snap-reply)',
   TimeoutNow: 'var(--m-timeout)',
+  ReadIndex: 'var(--m-read)', ReadIndexReply: 'var(--m-read)',
 };
 const MARK_KINDS = [
   ['crash', 'Crash', 'var(--bad)'], ['blackout', 'Blackout', 'var(--ink)'], ['restart', 'Restart', 'var(--ok)'],
@@ -328,6 +332,7 @@ function init() {
     ['var(--leader)', 'leader'], ['var(--candidate)', 'candidate'], ['var(--follower)', 'follower'],
     ['var(--m-vote)', 'RequestVote'], ['var(--m-append)', 'AppendEntries'], ['var(--m-heartbeat)', 'heartbeat'],
     ['var(--m-append-reply)', 'reply'], ['var(--m-snap)', 'InstallSnapshot'], ['var(--m-timeout)', 'TimeoutNow'],
+    ['var(--m-read)', 'ReadIndex'],
   ].map(([c, t]) => `<span><i style="background:${c}"></i>${t}</span>`).join('') +
     '<span>hollow dot: pre-vote · faded dot: will be lost · red dashed lane: link cut in that direction · hatched log cells: in the snapshot</span>';
   $('markLegend').innerHTML = MARK_KINDS.map(([, t, c]) => `<span><i style="background:${c}"></i>${t}</span>`).join('') +

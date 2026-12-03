@@ -55,6 +55,15 @@ export const profiles = {
     spares: 2,
     nemesis: { reconfigure: true, bounce: true, transfer: true },
   },
+  /**
+   * The membership mix with follower reads (dissertation 6.4): clients send reads to any server,
+   * and a follower asks the leader for a read index, then serves from its own state machine.
+   */
+  follower: {
+    spares: 2,
+    followerReads: true,
+    nemesis: { reconfigure: true },
+  },
 } as const satisfies Record<string, SoakOptions>;
 
 export type ProfileName = keyof typeof profiles;
@@ -97,6 +106,9 @@ export interface SoakResult {
   catchUps: number;
   catchUpPromotions: number;
   catchUpAborts: number;
+  /** Follower reads: ReadIndex requests sent to a leader, and reads served by a non-leader. */
+  readIndexRequests: number;
+  followerReads: number;
   /** Voters in the initial configuration. */
   voterCount: number;
   finalVoters: number[] | null;
@@ -166,6 +178,8 @@ export function soak(seed: number, opts: SoakOptions = {}, onSim?: (sim: Simulat
     catchUps: sim.catchUps,
     catchUpPromotions: sim.catchUpPromotions,
     catchUpAborts: sim.catchUpAborts,
+    readIndexRequests: sim.readIndexRequests,
+    followerReads: sim.followerReadsServed,
     voterCount: opts.nodeCount ?? 5,
     finalVoters,
     termsWithLeader: sim.checker.electionSafety.termsWithLeader,

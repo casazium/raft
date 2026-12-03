@@ -118,6 +118,27 @@ export interface TimeoutNow {
   leaderId: NodeId;
 }
 
+/**
+ * Follower reads (dissertation 6.4): a follower asks the leader for a read index. The leader runs
+ * steps 1 to 3 of ReadIndex (an entry of its term committed, its commit index saved, a majority's
+ * heartbeat replies) and answers; the follower then waits to apply that index itself (steps 4, 5).
+ * `id` is the follower's own: a sequence number under a nonce drawn when it starts, so a reply to
+ * a request sent before a restart never matches a read registered after it.
+ */
+export interface ReadIndex {
+  type: 'ReadIndex';
+  term: number;
+  id: string;
+}
+
+export interface ReadIndexReply {
+  type: 'ReadIndexReply';
+  term: number;
+  id: string;
+  /** The read index, or null when the receiver is not leader of the request's term. */
+  index: number | null;
+}
+
 export type Message =
   | RequestVote
   | RequestVoteReply
@@ -125,7 +146,9 @@ export type Message =
   | AppendEntriesReply
   | InstallSnapshot
   | InstallSnapshotReply
-  | TimeoutNow;
+  | TimeoutNow
+  | ReadIndex
+  | ReadIndexReply;
 
 /** A compacted prefix of the log (section 7): the state machine as of lastIncludedIndex. */
 export interface Snapshot {
@@ -169,7 +192,8 @@ export interface Host {
   /**
    * A read registered with RaftNode.read() may now be served from this node's state machine:
    * it reflects every write committed before the read was registered. Called at most once per
-   * read; a read dropped because the node lost leadership is never called back.
+   * read; a read dropped (leadership lost, the term moved on, the leader refused) is never called
+   * back.
    */
   readReady(token: number): void;
 }

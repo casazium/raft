@@ -1,0 +1,212 @@
+// Follower reads (dissertation 6.4): a follower asks the leader for a read index, then waits to
+// apply that far itself.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { RaftNode, defaultTimings, type PlantedBugs, type RaftConfig } from '../src/node.ts';
+import type { AppendEntries, Host, LogEntry, Message, NodeId, PersistentState, ReadIndex, ReadIndexReply, TimerKind } from '../src/types.ts';
+import { Simulator } from '../sim/simulator.ts';
+import { profiles, soak } from '../sim/scenario.ts';
+
+interface Rig {
+  host: Host;
+  sent: { to: NodeId; msg: Message }[];
+  timers: TimerKind[];
+  ready: number[];
+  persisted: PersistentState | null;
+  clock: { t: number };
+}
+
+function rig(): Rig {
+  const r: Rig = { sent: [], timers: [], ready: [], persisted: null, clock: { t: 1_000 }, host: undefined as unknown as Host };
+  r.host = {
+    now: () => r.clock.t,
+    send: (to, msg) => r.sent.push({ to, msg }),
+    setTimer: (kind) => r.timers.push(kind),
+    persist: (state) => void (r.persisted = structuredClone(state)),
+    sync: () => {},
+    apply: () => {},
+    snapshot: () => null,
+    restore: () => {},
+    readReady: (token) => r.ready.push(token),
+  };
+  return r;
+}
+
+const cfg = (bugs?: PlantedBugs, extra: Partial<RaftConfig> = {}): RaftConfig => ({
+  ...defaultTimings,
+  random: () => 0.5,
+  preVote: false,
+  followerReads: true,
+  ...(bugs ? { plantedBugs: bugs } : {}),
+  ...extra,
+});
+const entries = (n: number): LogEntry[] => Array.from({ length: n }, (_, i) => ({ term: 1, command: `e${i + 1}` }));
+const append = (prevLogIndex: number, es: LogEntry[], leaderCommit: number): AppendEntries => ({
+  type: 'AppendEntries',
+  term: 1,
+  leaderId: 0,
+  prevLogIndex,
+  prevLogTerm: prevLogIndex === 0 ? 0 : 1,
+  entries: es,
+  leaderCommit,
+  round: 1,
+});
+const asks = (r: Rig): ReadIndex[] => r.sent.map((s) => s.msg).filter((m): m is ReadIndex => m.type === 'ReadIndex');
+const answers = (r: Rig): ReadIndexReply[] => r.sent.map((s) => s.msg).filter((m): m is ReadIndexReply => m.type === 'ReadIndexReply');
+
+/** Node 1, following leader 0 in term 1, holding entries 1..3 of which `commit` are committed. */
+function follower(r: Rig, commit: number, bugs?: PlantedBugs, extra: Partial<RaftConfig> = {}): RaftNode {
+  const n = new RaftNode(1, [0, 1, 2], r.host, cfg(bugs, extra));
+  n.start();
+  n.onMessage(0, append(0, entries(3), commit));
+  assert.equal(n.view().lastApplied, commit);
+  return n;
+}
+
+test('a follower takes a read only with follower reads on and a leader known', () => {
+  const off = new RaftNode(1, [0, 1, 2], rig().host, cfg(undefined, { followerReads: false }));
+  off.start();
+  off.onMessage(0, append(0, [], 0));
+  assert.equal(off.read(1), false);
+  const r = rig();
+  const fresh = new RaftNode(1, [0, 1, 2], r.host, cfg());
+  fresh.start();
+  assert.equal(fresh.read(1), false, 'no leader known yet');
+  fresh.onMessage(0, append(0, [], 0));
+  assert.equal(fresh.read(1), true);
+  assert.deepEqual(
+    r.sent.filter((s) => s.msg.type === 'ReadIndex').map((s) => [s.to, (s.msg as ReadIndex).term]),
+    [[0, 1]],
+  );
+});
+
+test('the follower serves only once it has applied the read index the leader sends', () => {
+  const r = rig();
+  const n = follower(r, 1);
+  n.read(7);
+  const [ask] = asks(r);
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: ask?.id ?? '', index: 3 });
+  assert.deepEqual(r.ready, [], 'applied 1 of 3');
+  n.onMessage(0, append(3, [], 3));
+  assert.deepEqual(r.ready, [7]);
+});
+
+test('planted followerSkipsApplyWait serves on the reply; planted followerOwnCommit never asks', () => {
+  const r = rig();
+  const n = follower(r, 1, { followerSkipsApplyWait: true });
+  n.read(7);
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: asks(r)[0]?.id ?? '', index: 3 });
+  assert.deepEqual(r.ready, [7]);
+  assert.equal(n.view().lastApplied, 1);
+
+  const r2 = rig();
+  const m = follower(r2, 1, { followerOwnCommit: true });
+  m.read(8);
+  assert.deepEqual(asks(r2), []);
+  assert.deepEqual(r2.ready, [8]);
+});
+
+test('a refusal drops the read, and so does a new term; answers that match nothing are ignored', () => {
+  const r = rig();
+  const n = follower(r, 3);
+  n.read(7);
+  const id = asks(r)[0]?.id ?? '';
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id, index: null });
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id, index: 3 });
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: 'nobody', index: 3 });
+  assert.deepEqual(r.ready, []);
+
+  n.read(8);
+  const id2 = asks(r)[1]?.id ?? '';
+  n.onMessage(2, { type: 'AppendEntries', term: 2, leaderId: 2, prevLogIndex: 3, prevLogTerm: 1, entries: [], leaderCommit: 3, round: 1 });
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: id2, index: 3 });
+  assert.deepEqual(r.ready, [], "term 1's answer arrives in term 2");
+});
+
+/** Node 0 leading {0,1,2} in term 1, with its no-op at index 1 not yet committed. */
+function leader(r: Rig, extra: Partial<RaftConfig> = {}): RaftNode {
+  const n = new RaftNode(0, [0, 1, 2], r.host, cfg(undefined, extra));
+  n.start();
+  n.onTimer('election');
+  n.onMessage(1, { type: 'RequestVoteReply', term: 1, voteGranted: true });
+  return n;
+}
+
+test('the leader answers after committing an entry of its term and hearing from a majority', () => {
+  const r = rig();
+  const n = leader(r);
+  n.onMessage(1, { type: 'ReadIndex', term: 1, id: 'a.1' });
+  assert.deepEqual(answers(r), [], 'no-op not committed');
+  n.onMessage(2, { type: 'AppendEntriesReply', term: 1, success: true, matchIndex: 1, round: 0 });
+  assert.equal(n.view().commitIndex, 1);
+  assert.deepEqual(answers(r), [], 'that reply answers an older round');
+  const round = Math.max(...r.sent.map((s) => (s.msg.type === 'AppendEntries' ? s.msg.round : 0)));
+  n.onMessage(2, { type: 'AppendEntriesReply', term: 1, success: true, matchIndex: 1, round });
+  assert.deepEqual(answers(r), [{ type: 'ReadIndexReply', term: 1, id: 'a.1', index: 1 }]);
+  assert.equal(n.readIndexesGiven, 1);
+});
+
+test('a server that is not leader, or a leader asked about an older term, refuses', () => {
+  const r = rig();
+  const f = follower(r, 1);
+  f.onMessage(2, { type: 'ReadIndex', term: 1, id: 'x' });
+  assert.deepEqual(answers(r), [{ type: 'ReadIndexReply', term: 1, id: 'x', index: null }]);
+  const r2 = rig();
+  const n = new RaftNode(0, [0, 1, 2], r2.host, cfg(), { currentTerm: 2, votedFor: 0, log: [], snapshot: null });
+  n.start();
+  n.onTimer('election');
+  n.onMessage(1, { type: 'RequestVoteReply', term: 3, voteGranted: true });
+  n.onMessage(1, { type: 'ReadIndex', term: 2, id: 'y' });
+  assert.deepEqual(answers(r2), [{ type: 'ReadIndexReply', term: 3, id: 'y', index: null }]);
+});
+
+test('a leader holding a lease answers at once', () => {
+  const r = rig();
+  const n = leader(r, { leaseReads: true, maxClockDrift: 0.05 });
+  n.onTimer('heartbeat');
+  n.onMessage(1, { type: 'AppendEntriesReply', term: 1, success: true, matchIndex: 1, round: 1 });
+  assert.ok(n.holdsLease());
+  r.sent.length = 0;
+  n.onMessage(2, { type: 'ReadIndex', term: 1, id: 'z' });
+  assert.deepEqual(answers(r), [{ type: 'ReadIndexReply', term: 1, id: 'z', index: 1 }]);
+});
+
+test('planted readIdsRestart: an answer sent before a restart serves a read registered after it', () => {
+  // Random faults never lined this up in 2,000 seeds with bounces and five times the slow
+  // messages: the answer must outlive the restart, and the new counter must reach its number.
+  for (const [bugs, served] of [[undefined, false], [{ readIdsRestart: true }, true]] as const) {
+    let x = 0;
+    const random = (): number => (x++ * 0.618_034) % 1;
+    const r = rig();
+    const before = follower(r, 0, bugs, { random });
+    before.read(1);
+    const old = asks(r)[0]?.id ?? '';
+    // Restart in the same term. The leader has committed 3 meanwhile; this heartbeat says so but
+    // does not match here (index 4 is missing), so the restarted node commits nothing yet.
+    const after = new RaftNode(1, [0, 1, 2], r.host, cfg(bugs, { random }), r.persisted);
+    after.start();
+    after.onMessage(0, append(4, [], 3));
+    after.read(2);
+    assert.equal(asks(r)[1]?.id === old, served, 'same id after the restart');
+    after.onMessage(0, { type: 'ReadIndexReply', term: 1, id: old, index: 0 });
+    assert.equal(r.ready.includes(2), served);
+    if (served) assert.equal(after.view().lastApplied, 0, 'served at index 0, though 3 was committed');
+  }
+});
+
+// --- In the simulator ------------------------------------------------------------
+
+test('fault-free: followers serve reads, and every read passes the freshness check', () => {
+  for (let seed = 1; seed <= 5; seed++) {
+    const sim = new Simulator({ seed, nemesis: false, followerReads: true });
+    sim.runFor(5_000);
+    assert.ok(sim.followerReadsServed > 20, `seed ${seed}: ${sim.followerReadsServed} served by followers`);
+    assert.ok(sim.readIndexReads > sim.followerReadsServed, `seed ${seed}: the leader serves some too`);
+  }
+});
+
+test('planted followerSkipsApplyWait and followerOwnCommit are caught by read freshness', () => {
+  assert.match(soak(1, { ...profiles.follower, plantedBugs: { followerSkipsApplyWait: true } }).violation ?? '', /read freshness/);
+  assert.match(soak(1, { ...profiles.follower, plantedBugs: { followerOwnCommit: true } }).violation ?? '', /read freshness/);
+  assert.equal(soak(1, profiles.follower).violation, null);
+});
