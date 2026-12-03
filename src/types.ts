@@ -6,9 +6,10 @@ export type Role = 'follower' | 'candidate' | 'leader';
  * `contact` runs out the minimum election timeout after a follower last heard from a leader;
  * until then it ignores RequestVote from servers with a newer term (dissertation 4.2.3).
  * `quorum` is a leader's CheckQuorum period (dissertation 6.2): at each, it steps down unless a
- * majority has replied since the last one.
+ * majority has replied since the last one. `transfer` is how long a leader waits for a leadership
+ * transfer to finish before giving up on it (dissertation 3.10).
  */
-export type TimerKind = 'election' | 'heartbeat' | 'contact' | 'quorum';
+export type TimerKind = 'election' | 'heartbeat' | 'contact' | 'quorum' | 'transfer';
 
 /**
  * A cluster configuration change (dissertation chapter 4): the full set of voting servers. A
@@ -38,6 +39,11 @@ export interface RequestVote {
    * not its term, not its vote. Absent on a real vote request.
    */
   preVote?: boolean;
+  /**
+   * Leadership transfer (dissertation 3.10, 4.2.3): the leader told this candidate to campaign, so
+   * a voter that has heard from that leader recently grants anyway. Absent on any other election.
+   */
+  transfer?: boolean;
 }
 
 export interface RequestVoteReply {
@@ -101,13 +107,24 @@ export interface InstallSnapshotReply {
   round: number;
 }
 
+/**
+ * Leadership transfer (dissertation 3.10): the leader of `term` tells a caught-up follower to start
+ * an election at once, without waiting for its election timer or asking for pre-votes.
+ */
+export interface TimeoutNow {
+  type: 'TimeoutNow';
+  term: number;
+  leaderId: NodeId;
+}
+
 export type Message =
   | RequestVote
   | RequestVoteReply
   | AppendEntries
   | AppendEntriesReply
   | InstallSnapshot
-  | InstallSnapshotReply;
+  | InstallSnapshotReply
+  | TimeoutNow;
 
 /** A compacted prefix of the log (section 7): the state machine as of lastIncludedIndex. */
 export interface Snapshot {
@@ -173,4 +190,6 @@ export interface NodeView {
   lastApplied: number;
   /** Asking for pre-votes: its election timer ran out, but its term has not moved. */
   preVoting: boolean;
+  /** Leaders: the server leadership is being handed to, or null. */
+  transferTarget: NodeId | null;
 }

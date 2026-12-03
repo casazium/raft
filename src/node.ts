@@ -14,6 +14,7 @@ import type {
   RequestVoteReply,
   Role,
   Snapshot,
+  TimeoutNow,
   TimerKind,
 } from './types.ts';
 
@@ -63,6 +64,14 @@ export interface PlantedBugs {
   leaseFromReply?: boolean;
   /** On restart, grant votes at once instead of first waiting out a minimum election timeout. */
   noContactOnStart?: boolean;
+  /** Keep serving reads on the lease after telling another server to campaign. */
+  transferKeepsLease?: boolean;
+  /** Let the lease count again once a transfer is given up, though the TimeoutNow may still arrive. */
+  leaseAfterAbortedTransfer?: boolean;
+  /** Send TimeoutNow at once, without first bringing the target's log up to date. */
+  transferBeforeCaughtUp?: boolean;
+  /** Leave the transfer flag off the election TimeoutNow starts, so voters in contact refuse it. */
+  transferWithoutFlag?: boolean;
 }
 
 export interface RaftConfig {
@@ -167,10 +176,30 @@ export class RaftNode {
   private leaseFloorRound = 0;
   /** Reads served on a lease, with no round trip. For the simulator's counters. */
   leaseHits = 0;
+  /**
+   * Leadership transfer (dissertation 3.10): the server being handed leadership, or null; whether
+   * TimeoutNow has gone out in this attempt; and whether it has gone out at all in this term. Once
+   * it has, a voter may grant the target a vote despite having heard from this leader, which is
+   * what the lease counts on, so the lease is over for the rest of the term (see transferLeadership).
+   */
+  private transferTarget: NodeId | null = null;
+  private timeoutNowSent = false;
+  private leaseRevoked = false;
+  /** For the simulator's counters: TimeoutNow messages sent, and elections won after receiving one. */
+  timeoutNowsSent = 0;
+  transferWins = 0;
+  /** This node's current candidacy was started by TimeoutNow. */
+  private campaignByTransfer = false;
 
   /** Leading, with a lease that has not run out on this node's clock. For checkers. */
   holdsLease(): boolean {
-    return this.config.leaseReads === true && this.role === 'leader' && this.host.now() < this.leaseExpiry();
+    return this.config.leaseReads === true && this.role === 'leader' && this.leaseValid();
+  }
+
+  /** The lease has not run out, and no TimeoutNow has gone out in this term. */
+  private leaseValid(): boolean {
+    if (this.leaseRevoked && !this.bugs.transferKeepsLease) return false;
+    return this.host.now() < this.leaseExpiry();
   }
   /** CheckQuorum: voters that replied in this term since the last check. */
   private recentActive = new Set<NodeId>();
@@ -230,6 +259,7 @@ export class RaftNode {
       commitIndex: this.commitIndex,
       lastApplied: this.lastApplied,
       preVoting: this.preVotes !== null,
+      transferTarget: this.transferTarget,
     };
   }
 
@@ -258,7 +288,9 @@ export class RaftNode {
    * leader. Placement is not commitment: the entry may still be overwritten by a later leader.
    */
   propose(command: unknown): { index: number; term: number } | null {
-    if (this.role !== 'leader') return null;
+    // A leader handing over takes no new writes (dissertation 3.10): its log has to stop growing
+    // for the target to catch up, and the entries would likely be lost with the handover anyway.
+    if (this.role !== 'leader' || this.transferTarget !== null) return null;
     this.log.push({ term: this.currentTerm, command });
     const index = this.lastLogIndex();
     this.markDirty(index);
@@ -280,7 +312,7 @@ export class RaftNode {
   read(token: number): boolean {
     if (this.role !== 'leader') return false;
     // Lease (6.4.1): no newer leader can exist yet, so commitIndex covers every committed entry.
-    if (this.config.leaseReads && this.termCommitted() && this.host.now() < this.leaseExpiry()) {
+    if (this.config.leaseReads && this.termCommitted() && this.leaseValid()) {
       this.leaseHits++;
       this.reads.push({ token, index: this.commitIndex, round: 0 });
       this.serveReads();
@@ -300,7 +332,7 @@ export class RaftNode {
    * an earlier change not yet committed; or anything but exactly one server added or removed.
    */
   changeConfig(voters: readonly NodeId[]): { index: number; term: number } | null {
-    if (this.role !== 'leader') return null;
+    if (this.role !== 'leader' || this.transferTarget !== null) return null;
     if (!this.bugs.changeBeforeTermCommit && this.termAt(this.commitIndex) !== this.currentTerm) return null;
     if (this.configIndex > this.commitIndex) return null;
     const next = [...new Set(voters)].sort((a, b) => a - b);
@@ -325,6 +357,7 @@ export class RaftNode {
       return;
     }
     if (kind === 'quorum') return this.checkQuorum();
+    if (kind === 'transfer') return this.abortTransfer();
     if (kind === 'election') {
       // Followers and candidates: on election timeout, start a new election (after a pre-vote, if
       // on). A server outside its own latest configuration never does: it has been removed, or
@@ -351,7 +384,13 @@ export class RaftNode {
     // Dissertation 4.2.3: while a leader is known to be alive, a vote request with a newer term
     // comes from a server that cannot reach it, typically one removed from the configuration that
     // never learned so. Ignore it, term and all, so such a server cannot depose a working leader.
-    if (msg.type === 'RequestVote' && msg.term > this.currentTerm && (this.leaderContact || this.role === 'leader')) {
+    // A transfer's election is the exception: the leader asked for it (dissertation 4.2.3).
+    if (
+      msg.type === 'RequestVote' &&
+      !msg.transfer &&
+      msg.term > this.currentTerm &&
+      (this.leaderContact || this.role === 'leader')
+    ) {
       return this.send(msg.candidateId, { type: 'RequestVoteReply', term: this.currentTerm, voteGranted: false });
     }
     // All servers: if an RPC request or response carries a higher term, adopt it and become follower.
@@ -370,6 +409,8 @@ export class RaftNode {
         return this.handleInstallSnapshot(msg);
       case 'InstallSnapshotReply':
         return this.handleInstallSnapshotReply(from, msg);
+      case 'TimeoutNow':
+        return this.handleTimeoutNow(msg);
     }
   }
 
@@ -444,7 +485,8 @@ export class RaftNode {
     this.startElection();
   }
 
-  private startElection(): void {
+  private startElection(byTransfer = false): void {
+    this.campaignByTransfer = byTransfer;
     this.preVotes = null;
     this.currentTerm += 1;
     this.role = 'candidate';
@@ -463,6 +505,7 @@ export class RaftNode {
       candidateId: this.id,
       lastLogIndex: this.lastLogIndex(),
       lastLogTerm: this.lastLogTerm(),
+      ...(byTransfer && !this.bugs.transferWithoutFlag ? { transfer: true } : {}),
     };
     const targets = this.bugs.countNonVoterVotes ? this.cluster.filter((p) => p !== this.id) : this.peers();
     for (const p of targets) this.send(p, req);
@@ -498,6 +541,11 @@ export class RaftNode {
   }
 
   private becomeLeader(): void {
+    if (this.campaignByTransfer) this.transferWins++;
+    this.campaignByTransfer = false;
+    this.transferTarget = null;
+    this.timeoutNowSent = false;
+    this.leaseRevoked = false;
     this.role = 'leader';
     this.leaderId = this.id;
     this.votes.clear();
@@ -566,6 +614,7 @@ export class RaftNode {
     this.role = 'follower';
     this.votes.clear();
     this.preVotes = null;
+    this.campaignByTransfer = false;
     this.leaderId = leaderId;
     this.resetElectionTimer();
     this.leaderContact = true;
@@ -695,6 +744,7 @@ export class RaftNode {
     this.advanceCommitIndex();
     if ((this.nextIndex.get(from) ?? 1) <= this.lastLogIndex()) this.sendAppendEntries(from);
     this.serveReads();
+    this.maybeSendTimeoutNow();
   }
 
   private handleAppendEntriesReply(from: NodeId, m: AppendEntriesReply): void {
@@ -711,6 +761,7 @@ export class RaftNode {
       this.advanceCommitIndex();
       if ((this.nextIndex.get(from) ?? 1) <= this.lastLogIndex()) this.sendAppendEntries(from);
       this.serveReads();
+      this.maybeSendTimeoutNow();
       return;
     }
     // Back off: step back one, or straight to just past the follower's log if that is shorter.
@@ -763,6 +814,67 @@ export class RaftNode {
     if (start === undefined) return -Infinity;
     const d = this.bugs.leaseIgnoresDrift ? 0 : (this.config.maxClockDrift ?? 0);
     return start + (this.config.electionTimeoutMinMs * (1 - d)) / (1 + d);
+  }
+
+  // --- Leadership transfer (dissertation 3.10) -----------------------------------
+
+  /**
+   * Hand leadership to another voter. Returns false if refused: not leader, a transfer already
+   * under way, or the target not another voter of the current configuration. From here until the
+   * transfer ends the leader takes no writes or configuration changes; it brings the target's log
+   * up to date, then sends TimeoutNow, and the target campaigns at once. If no newer term has
+   * reached this leader within an election timeout, it gives up and takes writes again.
+   *
+   * The lease ends when TimeoutNow is sent, and does not come back in this term even if the transfer
+   * is given up: the target's election carries a flag that makes voters grant it despite having
+   * heard from this leader, which is the promise the lease counts on, and a TimeoutNow can arrive
+   * long after the leader has stopped waiting for it.
+   */
+  transferLeadership(target: NodeId): boolean {
+    if (this.role !== 'leader' || this.transferTarget !== null) return false;
+    if (target === this.id || !this.isVoter(target)) return false;
+    this.transferTarget = target;
+    this.timeoutNowSent = false;
+    this.host.setTimer('transfer', this.config.electionTimeoutMaxMs);
+    if (this.bugs.transferBeforeCaughtUp) this.sendTimeoutNow();
+    else {
+      this.maybeSendTimeoutNow();
+      if (!this.timeoutNowSent) this.sendAppendEntries(target);
+    }
+    return true;
+  }
+
+  /** Once the target holds every entry in this leader's log, tell it to campaign. */
+  private maybeSendTimeoutNow(): void {
+    if (this.role !== 'leader' || this.transferTarget === null || this.timeoutNowSent) return;
+    if (!this.isVoter(this.transferTarget)) return this.abortTransfer();
+    if ((this.matchIndex.get(this.transferTarget) ?? 0) < this.lastLogIndex()) return;
+    this.sendTimeoutNow();
+  }
+
+  private sendTimeoutNow(): void {
+    const target = this.transferTarget as NodeId;
+    this.timeoutNowSent = true;
+    this.leaseRevoked = true;
+    this.timeoutNowsSent++;
+    const msg: TimeoutNow = { type: 'TimeoutNow', term: this.currentTerm, leaderId: this.id };
+    this.send(target, msg);
+  }
+
+  /** The transfer took too long, or its target left the configuration: lead on, taking writes again. */
+  private abortTransfer(): void {
+    this.transferTarget = null;
+    this.timeoutNowSent = false;
+    if (this.bugs.leaseAfterAbortedTransfer) this.leaseRevoked = false;
+  }
+
+  /**
+   * The leader of our term says campaign now. Skip PreVote: the leader is handing over, so a
+   * pre-vote would only be refused by the servers it has been talking to.
+   */
+  private handleTimeoutNow(m: TimeoutNow): void {
+    if (m.term !== this.currentTerm || this.role === 'leader' || !this.isVoter(this.id)) return;
+    this.startElection(true);
   }
 
   /**
@@ -854,6 +966,8 @@ export class RaftNode {
     this.leaderId = null;
     this.votes.clear();
     this.preVotes = null;
+    this.transferTarget = null;
+    this.campaignByTransfer = false;
     // Reads waiting on a leadership this node no longer has are dropped; their clients retry.
     this.reads = [];
     this.persist();
@@ -966,6 +1080,7 @@ export class RaftNode {
   /** A leader no longer in the configuration it has just committed hands over (dissertation 4.2.2). */
   private stepDown(): void {
     this.role = 'follower';
+    this.transferTarget = null;
     this.recentActive.clear();
     this.leaderId = null;
     this.reads = [];

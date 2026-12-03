@@ -229,6 +229,10 @@ export class Simulator implements FaultTarget {
   /** Configuration changes placed in a leader's log, and change requests a leader refused. */
   configChanges = 0;
   configRefusals = 0;
+  /** Leadership transfers a leader accepted, TimeoutNow messages sent, and elections won after one. */
+  transfers = 0;
+  timeoutNows = 0;
+  transferWins = 0;
   traceHash = 0x811c9dc5;
 
   private nodeList: RaftNode[];
@@ -265,7 +269,7 @@ export class Simulator implements FaultTarget {
     this.pendingReads = this.ids.map(() => new Map());
     this.readMode = opts.reads ?? 'readIndex';
     this.up = this.ids.map(() => true);
-    this.timerGen = this.ids.map(() => ({ election: 0, heartbeat: 0, contact: 0, quorum: 0 }));
+    this.timerGen = this.ids.map(() => ({ election: 0, heartbeat: 0, contact: 0, quorum: 0, transfer: 0 }));
 
     const root = new Rng(opts.seed);
     this.network = new Network(root.fork(), { ...defaultNetwork, ...opts.network });
@@ -369,6 +373,19 @@ export class Simulator implements FaultTarget {
     }
     this.configChanges++;
     return `${what} placed ${placed.index}@${placed.term}`;
+  }
+
+  /** Ask a leader to hand leadership to another voter of its configuration (dissertation 3.10). */
+  transfer(rng: Rng): string {
+    const leaders = this.leaders();
+    if (leaders.length === 0) return 'transfer: no leader';
+    const id = rng.pick(leaders);
+    const others = this.node(id).view().voters.filter((v) => v !== id);
+    if (others.length === 0) return `transfer ${id}: no other voter`;
+    const to = rng.pick(others);
+    if (!this.node(id).transferLeadership(to)) return `transfer ${id} -> ${to} refused`;
+    this.transfers++;
+    return `transfer ${id} -> ${to}`;
   }
 
   leaders(): NodeId[] {
@@ -480,7 +497,9 @@ export class Simulator implements FaultTarget {
         if ((m.type === 'AppendEntriesReply' || m.type === 'InstallSnapshotReply') && m.term === target.view().term) {
           this.office[ev.to]?.heard.set(ev.from, this.now);
         }
+        const wins = target.transferWins;
         target.onMessage(ev.from, ev.msg);
+        if (target.transferWins > wins) this.transferWins++;
         if (target.snapshotInfo() !== before) {
           if (ev.msg.type === 'InstallSnapshot') this.snapshotsInstalled++;
         }
@@ -752,6 +771,7 @@ export class Simulator implements FaultTarget {
     gens.heartbeat += 1;
     gens.contact += 1;
     gens.quorum += 1;
+    gens.transfer += 1;
   }
 
   private node(id: NodeId): RaftNode {
@@ -764,6 +784,7 @@ export class Simulator implements FaultTarget {
     return {
       send: (to: NodeId, msg: Message): void => {
         this.messagesSent++;
+        if (msg.type === 'TimeoutNow') this.timeoutNows++;
         for (const delay of this.network.plan(id, to)) {
           this.queue.push(this.now + delay, { kind: 'deliver', from: id, to, msg: structuredClone(msg), sentAt: this.now });
         }

@@ -1,5 +1,5 @@
 // Run many seeds and report safety violations and liveness failures.
-// Usage: node scripts/soak.ts [--seeds N] [--from S] [--profile default|sparse|membership|lease|all] [--save]
+// Usage: node scripts/soak.ts [--seeds N] [--from S] [--profile default|sparse|membership|lease|transfer|all] [--save]
 import { readFileSync, writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { profiles, soak, type ProfileName, type SoakResult } from '../sim/scenario.ts';
@@ -41,6 +41,9 @@ for (const profile of names) {
   let duplicates = 0;
   let configChanges = 0;
   let leaseReads = 0;
+  let transfers = 0;
+  let timeoutNows = 0;
+  let transferWins = 0;
   let reconfigured = 0;
   let failures = 0;
   for (let seed = from; seed < from + count; seed++) {
@@ -60,6 +63,9 @@ for (const profile of names) {
     duplicates += r.duplicatesSkipped;
     configChanges += r.configChanges;
     leaseReads += r.leaseReads;
+    transfers += r.transfers;
+    timeoutNows += r.timeoutNows;
+    transferWins += r.transferWins;
     // Ended with voters other than the initial ones: at least one change committed and stuck.
     const initial = r.voterCount;
     if (r.finalVoters && r.finalVoters.join(',') !== Array.from({ length: initial }, (_, i) => i).join(',')) reconfigured++;
@@ -83,6 +89,9 @@ for (const profile of names) {
       `${ops.toLocaleString()} client ops (${reads.toLocaleString()} reads answered, ${open.toLocaleString()} never answered, ` +
       `${retries.toLocaleString()} retries, ${duplicates.toLocaleString()} repeats skipped), ` +
       (leaseReads > 0 ? `${leaseReads.toLocaleString()} reads on a lease, ` : '') +
+      (transfers > 0
+        ? `${transfers.toLocaleString()} transfers (${timeoutNows.toLocaleString()} TimeoutNow sent, ${transferWins.toLocaleString()} won), `
+        : '') +
       (configChanges > 0 ? `${configChanges.toLocaleString()} config changes placed (${reconfigured.toLocaleString()} runs ended with other voters), ` : '') +
       `${inconclusive} inconclusive; ` +
       `${failures} failing seed(s)`,

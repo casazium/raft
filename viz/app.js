@@ -10,6 +10,7 @@ const RAFT_BUGS = [
   'multiServerChange', 'changeBeforeTermCommit', 'snapshotDropsConfig', 'countNonVoterVotes',
   'preVoteElects', 'preVoteBumpsTerm', 'checkQuorumNeverResets',
   'leaseIgnoresDrift', 'leaseFromReply', 'noContactOnStart',
+  'transferKeepsLease', 'leaseAfterAbortedTransfer', 'transferBeforeCaughtUp', 'transferWithoutFlag',
 ];
 const SERVICE_BUGS = ['localReads', 'ackOnPlacement', 'ackByIndex', 'noDedup', 'sessionsNotInSnapshot'];
 // Seeds are each bug's first catch in its profile; they move whenever the fault or client mix does.
@@ -31,16 +32,19 @@ const EXAMPLES = [
   { label: 'Pre-votes taken as votes', seed: 3, profile: 'default', bug: 'preVoteElects', reads: 'readIndex' },
   { label: 'Leader never checks quorum', seed: 1, profile: 'default', bug: 'checkQuorumNeverResets', reads: 'readIndex' },
   { label: 'Lease ignores drift', seed: 2068, profile: 'lease', bug: 'leaseIgnoresDrift', reads: 'readIndex' },
+  { label: 'Lease back after a transfer', seed: 775, profile: 'transfer', bug: 'leaseAfterAbortedTransfer', reads: 'readIndex' },
 ];
 const MESSAGE_COLORS = {
   RequestVote: 'var(--m-vote)', RequestVoteReply: 'var(--m-vote-reply)',
   AppendEntries: 'var(--m-append)', AppendEntriesReply: 'var(--m-append-reply)',
   InstallSnapshot: 'var(--m-snap)', InstallSnapshotReply: 'var(--m-snap-reply)',
+  TimeoutNow: 'var(--m-timeout)',
 };
 const MARK_KINDS = [
   ['crash', 'Crash', 'var(--bad)'], ['blackout', 'Blackout', 'var(--ink)'], ['restart', 'Restart', 'var(--ok)'],
   ['partition', 'Partition / isolate / cut', 'var(--m-vote)'], ['heal', 'Heal', 'var(--m-append-reply)'],
   ['quiesce', 'Faults stop', 'var(--warn)'], ['reconfigure', 'Config change placed', 'var(--m-snap)'],
+  ['transfer', 'Transfer started', 'var(--m-timeout)'],
 ];
 
 const $ = (id) => document.getElementById(id);
@@ -74,6 +78,7 @@ function load(cfg) {
       : /^nemesis (partition|isolate|cut)/.test(text) ? 'partition'
       : text.startsWith('nemesis heal') ? 'heal'
       : text.startsWith('nemesis reconfigure') && text.includes(' placed ') ? 'reconfigure'
+      : /^nemesis transfer \d+ -> \d+$/.test(text) ? 'transfer'
       : text === 'quiesce' ? 'quiesce' : null;
     if (kind) marks.push({ step: Math.max(1, full.traceSteps[i]), kind, text: line });
   });
@@ -158,7 +163,7 @@ function drawCluster(sim) {
       <text x="${c.x}" y="${c.y - 4}" text-anchor="middle" font-weight="700" font-size="15" fill="var(--ink)">n${v.id}</text>
       <text x="${c.x}" y="${c.y + 13}" text-anchor="middle" font-size="12" fill="var(--ink)">${up ? `T${v.term}` : 'down'}${sim.clockRate[v.id] !== 1 ? `<title>clock runs at ${sim.clockRate[v.id].toFixed(2)} × real time</title>` : ''}</text>
       ${sim.clockRate[v.id] !== 1 ? `<text x="${c.x}" y="${c.y + 26}" text-anchor="middle" font-size="9" fill="var(--ink)" opacity="0.7">×${sim.clockRate[v.id].toFixed(2)}</text>` : ''}
-      <text x="${c.x}" y="${c.y + 50}" text-anchor="middle" font-size="11" fill="var(--muted)">${!voters.includes(v.id) ? 'not a voter' : up ? `${v.preVoting ? 'pre-voting' : v.role}${up && sim.nodes[v.id].holdsLease() ? ' · lease' : ''} · commit ${v.commitIndex}` : `was ${v.role}, T${v.term}`}</text>
+      <text x="${c.x}" y="${c.y + 50}" text-anchor="middle" font-size="11" fill="var(--muted)">${!voters.includes(v.id) ? 'not a voter' : up ? `${v.preVoting ? 'pre-voting' : v.role}${v.transferTarget !== null ? ` → ${v.transferTarget}` : ''}${up && sim.nodes[v.id].holdsLease() ? ' · lease' : ''} · commit ${v.commitIndex}` : `was ${v.role}, T${v.term}`}</text>
     </g>`);
   }
   $('cluster').innerHTML = parts.join('');
@@ -316,7 +321,7 @@ function init() {
   $('legend').innerHTML = [
     ['var(--leader)', 'leader'], ['var(--candidate)', 'candidate'], ['var(--follower)', 'follower'],
     ['var(--m-vote)', 'RequestVote'], ['var(--m-append)', 'AppendEntries'], ['var(--m-heartbeat)', 'heartbeat'],
-    ['var(--m-append-reply)', 'reply'], ['var(--m-snap)', 'InstallSnapshot'],
+    ['var(--m-append-reply)', 'reply'], ['var(--m-snap)', 'InstallSnapshot'], ['var(--m-timeout)', 'TimeoutNow'],
   ].map(([c, t]) => `<span><i style="background:${c}"></i>${t}</span>`).join('') +
     '<span>hollow dot: pre-vote · faded dot: will be lost · red dashed lane: link cut in that direction · hatched log cells: in the snapshot</span>';
   $('markLegend').innerHTML = MARK_KINDS.map(([, t, c]) => `<span><i style="background:${c}"></i>${t}</span>`).join('') +

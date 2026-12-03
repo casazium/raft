@@ -38,6 +38,17 @@ export const profiles = {
     spares: 2,
     nemesis: { reconfigure: true, bounce: true },
   },
+  /**
+   * The lease mix plus leadership transfers (dissertation 3.10): a transfer's election is the one
+   * that voters grant while still in contact with a leader, which is where it meets the lease.
+   */
+  transfer: {
+    reads: 'lease',
+    clockDrift: 0.2,
+    clockSpread: 'extremes',
+    spares: 2,
+    nemesis: { reconfigure: true, bounce: true, transfer: true },
+  },
 } as const satisfies Record<string, SoakOptions>;
 
 export type ProfileName = keyof typeof profiles;
@@ -72,6 +83,10 @@ export interface SoakResult {
   configChanges: number;
   /** Reads a leader answered on its lease, with no round trip. */
   leaseReads: number;
+  /** Transfers accepted by a leader, TimeoutNow messages sent, and elections won after one. */
+  transfers: number;
+  timeoutNows: number;
+  transferWins: number;
   /** Voters in the initial configuration. */
   voterCount: number;
   finalVoters: number[] | null;
@@ -135,6 +150,9 @@ export function soak(seed: number, opts: SoakOptions = {}, onSim?: (sim: Simulat
     duplicatesSkipped: sim.duplicatesSkipped,
     configChanges: sim.configChanges,
     leaseReads: sim.leaseReads,
+    transfers: sim.transfers,
+    timeoutNows: sim.timeoutNows,
+    transferWins: sim.transferWins,
     voterCount: opts.nodeCount ?? 5,
     finalVoters,
     termsWithLeader: sim.checker.electionSafety.termsWithLeader,

@@ -513,3 +513,70 @@ Settled with the owner on 2026-11-28, before any code was written.
     configuration changes; 84,860 crashes, bounces included; 312 s.
   - Default, sparse and membership: identical counts to the previous gate (default 87,238,658
     events, 47,345 elected terms), confirming those runs are unchanged.
+
+## Leadership transfer (dissertation section 3.10)
+
+- **What the dissertation says,** checked against the PDF (`ongardie/dissertation`, `stanford.pdf`,
+  text extracted with pdftotext):
+  - §3.10 lists three steps, quoted whole: "1. The prior leader stops accepting new client
+    requests. 2. The prior leader fully updates the target server's log to match its own, using the
+    normal log replication mechanism described in Section 3.5. 3. The prior leader sends a
+    TimeoutNow request to the target server." On failure: "If leadership transfer does not complete
+    after about an election timeout, the prior leader aborts the transfer and resumes accepting
+    client requests."
+  - §4.2.3 says its rule against disruptive servers conflicts with this, and that a transfer's
+    RequestVote "can include a special flag to indicate this behavior".
+  - §3.10 also says "we have not currently implemented or evaluated this leadership transfer
+    approach", and argues safety by noting that TimeoutNow "is equivalent to the target server's
+    clock jumping forwards quickly, which is safe". That holds for the log. It does not hold for a
+    lease, which is only sound because clocks do not jump. The lease rules below are mine.
+- **How it works here:**
+  - `transferLeadership(target)` is refused unless this node leads, no transfer is under way, and
+    the target is another voter of the current configuration.
+  - While it runs, `propose` and `changeConfig` return null. Reads still work.
+  - Once the target's `matchIndex` reaches the end of the leader's log, the leader sends one
+    `TimeoutNow`. The target, if the message is from its current term, starts a real election at
+    once: no PreVote (the servers in contact with the leader would refuse a pre-vote), and with
+    `transfer: true` on its RequestVotes.
+  - A voter, and the old leader itself, skips the 4.2.3 rule for a flagged request.
+  - The leader gives up after `electionTimeoutMaxMs` (a `transfer` timer), or when the target
+    leaves the configuration, and takes writes again.
+- **Where it meets the lease (my reasoning, then tested).** The lease rests on a majority refusing
+  to vote while in contact with the leader. A flagged request is exactly the vote they no longer
+  refuse. So:
+  - The lease ends when TimeoutNow is sent.
+  - It stays ended for the rest of the term, even if the transfer is given up. A TimeoutNow can
+    still be in flight then (the slow path delays up to 1 s, against a 300 ms abort), and the
+    target acts on it whenever it lands. Reads fall back to ReadIndex until the next term.
+- **New `transfer` profile:** the lease mix plus transfer requests among the faults (4 more roll
+  slots). Default, sparse, membership and lease are unchanged, event for event (see the gate).
+- **Planted bugs:**
+
+  | Bug | Caught | Control |
+  | --- | --- | --- |
+  | `transferKeepsLease`: lease reads go on after TimeoutNow | transfer seed 19, lease overlap | same seed clean |
+  | `leaseAfterAbortedTransfer`: the lease comes back when a transfer is given up | transfer seed 775, lease overlap | same seed clean |
+  | `transferBeforeCaughtUp`: TimeoutNow sent without catching the target up | liveness only: scripted, a target 23–33 entries behind loses 18 of 20 | caught up first, it wins 20 of 20 |
+  | `transferWithoutFlag`: the transfer's RequestVote carries no flag | liveness only: scripted, 0 of 20 won | 20 of 20 won with the flag |
+
+  - **`leaseAfterAbortedTransfer`,** traced at seed 775: leader 3 is asked to transfer to 4 at
+    18,767 ms; 4 is already caught up, so TimeoutNow goes at once and takes the slow path. Leader 3
+    gives up at 19,142 and its lease counts again. TimeoutNow reaches 4 at 19,764 and 4 wins term 8
+    with flagged votes while 3's lease runs.
+  - **The two liveness bugs** break no safety rule (0 failing in 1,000 transfer seeds each), so
+    they are measured, not caught. Over those 1,000 seeds, transfers won the election TimeoutNow
+    started: 66.5% correct, 62.4% with `transferBeforeCaughtUp` (a target is usually caught up
+    already), 0.4% with `transferWithoutFlag`.
+  - **Without the flag the transfer still disrupts.** The target's raised term reaches the leader
+    in its next reply, the leader steps down, and an ordinary election follows (the term rises by
+    2 in every scripted run).
+- **Visualizer:** TimeoutNow drawn in its own color, a "Transfer started" mark, a leader mid-transfer
+  labelled "→ target", and the example "Lease back after a transfer" (seed 775).
+- **Gate: 10,000 seeds per profile, 0 failing, 0 inconclusive.**
+  - Transfer: 21,894 transfers accepted, 18,593 TimeoutNow sent, 14,548 won by the target (66% of
+    transfers; the rest were given up, lost to faults, or overtaken by another election). 2,041,913
+    of the 2,185,820 reads answered were taken on a lease (93.4%, against 95.2% in the lease
+    profile): the price of ending the lease for the rest of a term once TimeoutNow is sent. 316 s.
+  - Default, sparse, membership and lease: identical counts to the previous gate (default
+    87,238,658 events, 47,345 elected terms; lease 88,665,443 events), so their runs and pinned
+    seeds are unchanged.

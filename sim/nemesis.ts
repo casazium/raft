@@ -24,6 +24,8 @@ export interface NemesisOptions {
    * the lease it helped grant is still running. Needs `crashes`.
    */
   bounce?: boolean;
+  /** Ask the leader to hand leadership to another voter (dissertation 3.10). */
+  transfer?: boolean;
 }
 
 /** What the nemesis can break. The simulator implements it. */
@@ -36,6 +38,7 @@ export interface FaultTarget {
   restart(id: NodeId): void;
   blackout(): void;
   reconfigure(rng: Rng): string;
+  transfer(rng: Rng): string;
 }
 
 export const defaultNemesis: NemesisOptions = {
@@ -66,7 +69,10 @@ export class Nemesis {
     const base = this.options.crashes ? 15 : 10;
     if (this.options.reconfigureOnly) return target.reconfigure(this.rng);
     const extra = this.options.reconfigure ? 5 : 0;
-    const roll = this.rng.int(0, base + extra + (this.options.bounce && this.options.crashes ? 3 : 0));
+    const bounce = this.options.bounce && this.options.crashes ? 3 : 0;
+    const transfer = this.options.transfer ? 4 : 0;
+    const roll = this.rng.int(0, base + extra + bounce + transfer);
+    if (roll > base + extra + bounce) return target.transfer(this.rng);
     if (roll > base + extra) {
       const live = ids.filter((i) => target.isUp(i));
       const victim = this.rng.pick(live);
