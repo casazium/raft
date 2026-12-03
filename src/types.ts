@@ -7,9 +7,10 @@ export type Role = 'follower' | 'candidate' | 'leader';
  * until then it ignores RequestVote from servers with a newer term (dissertation 4.2.3).
  * `quorum` is a leader's CheckQuorum period (dissertation 6.2): at each, it steps down unless a
  * majority has replied since the last one. `transfer` is how long a leader waits for a leadership
- * transfer to finish before giving up on it (dissertation 3.10).
+ * transfer to finish before giving up on it (dissertation 3.10). `catchUp` is a leader's check, every
+ * electionTimeoutMinMs, that a server it is catching up has made progress (dissertation 4.2.1).
  */
-export type TimerKind = 'election' | 'heartbeat' | 'contact' | 'quorum' | 'transfer';
+export type TimerKind = 'election' | 'heartbeat' | 'contact' | 'quorum' | 'transfer' | 'catchUp';
 
 /**
  * A cluster configuration change (dissertation chapter 4): the full set of voting servers. A
@@ -192,4 +193,6 @@ export interface NodeView {
   preVoting: boolean;
   /** Leaders: the server leadership is being handed to, or null. */
   transferTarget: NodeId | null;
+  /** Leaders: the server being caught up before it is added as a voter, and the round, or null. */
+  catchUp: { id: NodeId; round: number } | null;
 }

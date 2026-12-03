@@ -1,5 +1,5 @@
 // Run many seeds and report safety violations and liveness failures.
-// Usage: node scripts/soak.ts [--seeds N] [--from S] [--profile default|sparse|membership|lease|transfer|all] [--save]
+// Usage: node scripts/soak.ts [--seeds N] [--from S] [--profile default|sparse|membership|lease|transfer|catchup|all] [--save]
 import { readFileSync, writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { profiles, soak, type ProfileName, type SoakResult } from '../sim/scenario.ts';
@@ -44,6 +44,9 @@ for (const profile of names) {
   let transfers = 0;
   let timeoutNows = 0;
   let transferWins = 0;
+  let catchUps = 0;
+  let promotions = 0;
+  let aborts = 0;
   let reconfigured = 0;
   let failures = 0;
   for (let seed = from; seed < from + count; seed++) {
@@ -66,6 +69,9 @@ for (const profile of names) {
     transfers += r.transfers;
     timeoutNows += r.timeoutNows;
     transferWins += r.transferWins;
+    catchUps += r.catchUps;
+    promotions += r.catchUpPromotions;
+    aborts += r.catchUpAborts;
     // Ended with voters other than the initial ones: at least one change committed and stuck.
     const initial = r.voterCount;
     if (r.finalVoters && r.finalVoters.join(',') !== Array.from({ length: initial }, (_, i) => i).join(',')) reconfigured++;
@@ -91,6 +97,9 @@ for (const profile of names) {
       (leaseReads > 0 ? `${leaseReads.toLocaleString()} reads on a lease, ` : '') +
       (transfers > 0
         ? `${transfers.toLocaleString()} transfers (${timeoutNows.toLocaleString()} TimeoutNow sent, ${transferWins.toLocaleString()} won), `
+        : '') +
+      (catchUps > 0
+        ? `${catchUps.toLocaleString()} catch-ups (${promotions.toLocaleString()} promoted, ${aborts.toLocaleString()} given up), `
         : '') +
       (configChanges > 0 ? `${configChanges.toLocaleString()} config changes placed (${reconfigured.toLocaleString()} runs ended with other voters), ` : '') +
       `${inconclusive} inconclusive; ` +

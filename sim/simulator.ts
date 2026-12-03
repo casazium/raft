@@ -101,6 +101,11 @@ export interface SimOptions {
    * in between.
    */
   clockSpread?: 'uniform' | 'extremes';
+  /**
+   * Membership faults add a server through addServer, which catches it up as a non-voting member
+   * first (dissertation 4.2.1), instead of placing the change at once. Default false.
+   */
+  catchUp?: boolean;
   /** RaftConfig.noopOnElection. Default true. */
   noopOnElection?: boolean;
   /** RaftConfig.preVote and RaftConfig.checkQuorum. Default true. */
@@ -233,6 +238,11 @@ export class Simulator implements FaultTarget {
   transfers = 0;
   timeoutNows = 0;
   transferWins = 0;
+  /** Catch-ups a leader began (addServer accepted), and how many ended placed or given up. */
+  catchUps = 0;
+  catchUpPromotions = 0;
+  catchUpAborts = 0;
+  private readonly catchUpAdds: boolean;
   traceHash = 0x811c9dc5;
 
   private nodeList: RaftNode[];
@@ -269,7 +279,8 @@ export class Simulator implements FaultTarget {
     this.pendingReads = this.ids.map(() => new Map());
     this.readMode = opts.reads ?? 'readIndex';
     this.up = this.ids.map(() => true);
-    this.timerGen = this.ids.map(() => ({ election: 0, heartbeat: 0, contact: 0, quorum: 0, transfer: 0 }));
+    this.timerGen = this.ids.map(() => ({ election: 0, heartbeat: 0, contact: 0, quorum: 0, transfer: 0, catchUp: 0 }));
+    this.catchUpAdds = opts.catchUp === true;
 
     const root = new Rng(opts.seed);
     this.network = new Network(root.fork(), { ...defaultNetwork, ...opts.network });
@@ -365,14 +376,32 @@ export class Simulator implements FaultTarget {
       }
     }
     next.sort((a, b) => a - b);
-    const placed = this.node(id).changeConfig(next);
     const what = `reconfigure ${id}: {${voters.join(',')}} -> {${next.join(',')}}`;
+    const added = next.filter((x) => !voters.includes(x));
+    if (this.catchUpAdds && added.length === 1 && next.length === voters.length + 1) {
+      if (!this.node(id).addServer(added[0] as NodeId)) {
+        this.configRefusals++;
+        return `${what} refused`;
+      }
+      this.catchUps++;
+      return `${what} catching up ${added[0]}`;
+    }
+    const placed = this.node(id).changeConfig(next);
     if (!placed) {
       this.configRefusals++;
       return `${what} refused`;
     }
     this.configChanges++;
     return `${what} placed ${placed.index}@${placed.term}`;
+  }
+
+  private tallyCatchUp(n: RaftNode, [promotions, aborts]: number[]): void {
+    const p = n.catchUpPromotions - (promotions as number);
+    if (p > 0) {
+      this.catchUpPromotions += p;
+      this.configChanges += p;
+    }
+    this.catchUpAborts += n.catchUpAborts - (aborts as number);
   }
 
   /** Ask a leader to hand leadership to another voter of its configuration (dissertation 3.10). */
@@ -478,7 +507,10 @@ export class Simulator implements FaultTarget {
       case 'timer': {
         if (ev.gen !== this.timerGen[ev.node]?.[ev.timer]) return true; // superseded or crashed
         line = `timer ${ev.node} ${ev.timer}`;
-        this.node(ev.node).onTimer(ev.timer);
+        const n = this.node(ev.node);
+        const counts = [n.catchUpPromotions, n.catchUpAborts];
+        n.onTimer(ev.timer);
+        this.tallyCatchUp(n, counts);
         break;
       }
       case 'deliver': {
@@ -498,8 +530,10 @@ export class Simulator implements FaultTarget {
           this.office[ev.to]?.heard.set(ev.from, this.now);
         }
         const wins = target.transferWins;
+        const counts = [target.catchUpPromotions, target.catchUpAborts];
         target.onMessage(ev.from, ev.msg);
         if (target.transferWins > wins) this.transferWins++;
+        this.tallyCatchUp(target, counts);
         if (target.snapshotInfo() !== before) {
           if (ev.msg.type === 'InstallSnapshot') this.snapshotsInstalled++;
         }
@@ -772,6 +806,7 @@ export class Simulator implements FaultTarget {
     gens.contact += 1;
     gens.quorum += 1;
     gens.transfer += 1;
+    gens.catchUp += 1;
   }
 
   private node(id: NodeId): RaftNode {

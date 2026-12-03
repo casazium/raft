@@ -580,3 +580,66 @@ Settled with the owner on 2026-11-28, before any code was written.
   - Default, sparse, membership and lease: identical counts to the previous gate (default
     87,238,658 events, 47,345 elected terms; lease 88,665,443 events), so their runs and pinned
     seeds are unchanged.
+
+## Catching up new servers (dissertation section 4.2.1)
+
+- **What the dissertation says,** checked against the PDF:
+  - The problem, its own example: a three-server cluster with a fourth, empty server added "will be
+    temporarily unable to commit new entries" if one of the original three fails.
+  - The fix: the new server first "joins the cluster as a non-voting member. The leader replicates
+    log entries to it, but it is not yet counted towards majorities for voting or commitment
+    purposes."
+  - The rule, quoted whole: "The replication of entries to the new server is split into rounds ...
+    Each round replicates all the log entries present in the leader's log at the start of the round
+    to the new server's log. ... The algorithm waits a fixed number of rounds (such as 10). If the
+    last round lasts less than an election timeout, then the leader adds the new server to the
+    cluster ... Otherwise, the leader aborts the configuration change with an error."
+  - It also says the leader "should also abort the change if the new server is unavailable".
+- **How it works here (`addServer(id)`):**
+  - Refused unless this node leads, no transfer or other catch-up is under way, the server exists
+    and is not a voter, and `changeConfig` would accept a change right now.
+  - The leader replicates to the server alongside its peers (heartbeats included) but counts it in
+    no majority: not for commitment, ReadIndex, the lease or CheckQuorum.
+  - Rounds as quoted, measured on the leader's clock against `electionTimeoutMinMs`. The change is
+    placed after the **first** round shorter than that, with up to 10 rounds. **That is my reading:**
+    "waits a fixed number of rounds" could also mean always running 10. Stopping at the first short
+    round adds the server sooner and still keeps the gap under an election timeout.
+  - Given up after 10 long rounds, or when the server's `matchIndex` has not moved between two
+    checks an election timeout apart. **That progress check is mine;** the dissertation says to
+    abort an unavailable server but not how to tell.
+  - Catch-up state is the leader's alone, nothing in the log. A leader that loses office drops it;
+    the caller sees the change placed, or not.
+- **Only the new `catchup` profile uses it.** Its nemesis adds a server through `addServer`; every
+  other profile still places changes at once, so their runs and pinned seeds are unchanged.
+  `changeConfig` stays as the primitive underneath.
+- **Availability, scripted after the dissertation's figure 4.4(a).** Voters {0,1,2}, a spare, no
+  snapshots and 2,000 entries in the log; crash one follower, add the spare, then a write every
+  10 ms for 3 s. Longest any write waited, seeds 1–5:
+
+  | Spare | Placed at once | Through addServer |
+  | --- | --- | --- |
+  | up, empty | 310–370 ms (more than two election timeouts) | 30 ms |
+  | down | 0 writes commit: the add never commits, and no further change (such as removing the spare again) is accepted until it does | given up; every write commits, cluster stays {0,1,2} |
+
+- **Planted bugs:**
+
+  | Bug | Caught | Control |
+  | --- | --- | --- |
+  | `promoteBeforeCaughtUp`: the change placed at once | liveness only: both failures above come back | addServer, same seeds |
+  | `countLearnerAcks`: the newcomer counts toward commitment | scripted: 9 of 10 seeds, leader completeness; none in 3,000 catchup-profile seeds | the same 10 runs clean |
+
+  - **`countLearnerAcks`,** scripted: cut the leader off with the spare, start catching the spare up,
+    write on the leader. Leader and newcomer make 2 of 3 and "commit"; the other two elect a leader
+    that lacks those entries. Random faults never lined it up: the leader has to be cut off with
+    the newcomer, mid catch-up, while writes arrive.
+  - **Dropped: `promoteAfterAnyRound`** (place the change after round 1 however long it took). In
+    the probe above it gave the same 30 ms worst case as the correct rule, and it never failed
+    1,000 catchup seeds, so no test here could tell the two apart.
+- **Visualizer:** a server being caught up reads "catching up · round n", a "Catch-up started"
+  mark, and the example "Catching up new servers" (catchup seed 2: three catch-ups).
+- **Gate: 10,000 seeds per profile, 0 failing, 0 inconclusive.**
+  - Catchup: 13,492 catch-ups begun, 10,984 ended in a placed change, 2,446 given up (the other 62
+    ended with their leader's office or the run). 300 s.
+  - Default, sparse, membership, lease and transfer: identical counts to the previous gate (default
+    87,238,658 events; transfer 89,414,627 events, 21,894 transfers), so their runs and pinned
+    seeds are unchanged.

@@ -38,6 +38,7 @@ class FakeNode implements CheckedNode {
       lastApplied: 0,
       preVoting: false,
     transferTarget: null,
+    catchUp: null,
     };
   }
 

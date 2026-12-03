@@ -38,6 +38,12 @@ export const profiles = {
     spares: 2,
     nemesis: { reconfigure: true, bounce: true },
   },
+  /** The membership mix, with each added server caught up as a non-voting member first (4.2.1). */
+  catchup: {
+    spares: 2,
+    catchUp: true,
+    nemesis: { reconfigure: true },
+  },
   /**
    * The lease mix plus leadership transfers (dissertation 3.10): a transfer's election is the one
    * that voters grant while still in contact with a leader, which is where it meets the lease.
@@ -87,6 +93,10 @@ export interface SoakResult {
   transfers: number;
   timeoutNows: number;
   transferWins: number;
+  /** Catch-ups begun, ended in a placed change, and given up. */
+  catchUps: number;
+  catchUpPromotions: number;
+  catchUpAborts: number;
   /** Voters in the initial configuration. */
   voterCount: number;
   finalVoters: number[] | null;
@@ -153,6 +163,9 @@ export function soak(seed: number, opts: SoakOptions = {}, onSim?: (sim: Simulat
     transfers: sim.transfers,
     timeoutNows: sim.timeoutNows,
     transferWins: sim.transferWins,
+    catchUps: sim.catchUps,
+    catchUpPromotions: sim.catchUpPromotions,
+    catchUpAborts: sim.catchUpAborts,
     voterCount: opts.nodeCount ?? 5,
     finalVoters,
     termsWithLeader: sim.checker.electionSafety.termsWithLeader,

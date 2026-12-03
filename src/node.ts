@@ -72,6 +72,10 @@ export interface PlantedBugs {
   transferBeforeCaughtUp?: boolean;
   /** Leave the transfer flag off the election TimeoutNow starts, so voters in contact refuse it. */
   transferWithoutFlag?: boolean;
+  /** addServer places the configuration change at once, with the new server's log still empty. */
+  promoteBeforeCaughtUp?: boolean;
+  /** Count a server being caught up toward commitment, as if it were already a voter. */
+  countLearnerAcks?: boolean;
 }
 
 export interface RaftConfig {
@@ -190,6 +194,15 @@ export class RaftNode {
   transferWins = 0;
   /** This node's current candidacy was started by TimeoutNow. */
   private campaignByTransfer = false;
+  /**
+   * Catching up a new server before it votes (dissertation 4.2.1): the server; the round; the index
+   * the round ends at (the leader's last index when it began) and the local time it began; and the
+   * server's matchIndex at the last progress check.
+   */
+  private catchUp: { id: NodeId; round: number; end: number; startedAt: number; checked: number } | null = null;
+  /** For the simulator's counters: catch-ups that ended in a placed configuration change, and aborts. */
+  catchUpPromotions = 0;
+  catchUpAborts = 0;
 
   /** Leading, with a lease that has not run out on this node's clock. For checkers. */
   holdsLease(): boolean {
@@ -260,6 +273,7 @@ export class RaftNode {
       lastApplied: this.lastApplied,
       preVoting: this.preVotes !== null,
       transferTarget: this.transferTarget,
+      catchUp: this.catchUp ? { id: this.catchUp.id, round: this.catchUp.round } : null,
     };
   }
 
@@ -298,7 +312,7 @@ export class RaftNode {
     // The leader counts itself toward a majority, so its copy must be durable first.
     this.flush();
     this.advanceCommitIndex(); // a single-node cluster commits immediately
-    for (const p of this.peers()) this.sendAppendEntries(p);
+    for (const p of this.replicaTargets()) this.sendAppendEntries(p);
     return { index, term: this.currentTerm };
   }
 
@@ -358,6 +372,7 @@ export class RaftNode {
     }
     if (kind === 'quorum') return this.checkQuorum();
     if (kind === 'transfer') return this.abortTransfer();
+    if (kind === 'catchUp') return this.checkCatchUp();
     if (kind === 'election') {
       // Followers and candidates: on election timeout, start a new election (after a pre-vote, if
       // on). A server outside its own latest configuration never does: it has been removed, or
@@ -372,7 +387,7 @@ export class RaftNode {
     if (this.role === 'leader') {
       // With leases, every heartbeat is a round, so the lease is renewed continuously.
       if (this.config.leaseReads) this.startRound();
-      for (const p of this.peers()) this.sendAppendEntries(p);
+      for (const p of this.replicaTargets()) this.sendAppendEntries(p);
       this.host.setTimer('heartbeat', this.config.heartbeatIntervalMs);
     }
   }
@@ -546,6 +561,7 @@ export class RaftNode {
     this.transferTarget = null;
     this.timeoutNowSent = false;
     this.leaseRevoked = false;
+    this.catchUp = null;
     this.role = 'leader';
     this.leaderId = this.id;
     this.votes.clear();
@@ -745,6 +761,7 @@ export class RaftNode {
     if ((this.nextIndex.get(from) ?? 1) <= this.lastLogIndex()) this.sendAppendEntries(from);
     this.serveReads();
     this.maybeSendTimeoutNow();
+    this.catchUpProgress(from);
   }
 
   private handleAppendEntriesReply(from: NodeId, m: AppendEntriesReply): void {
@@ -762,6 +779,7 @@ export class RaftNode {
       if ((this.nextIndex.get(from) ?? 1) <= this.lastLogIndex()) this.sendAppendEntries(from);
       this.serveReads();
       this.maybeSendTimeoutNow();
+      this.catchUpProgress(from);
       return;
     }
     // Back off: step back one, or straight to just past the follower's log if that is shorter.
@@ -814,6 +832,73 @@ export class RaftNode {
     if (start === undefined) return -Infinity;
     const d = this.bugs.leaseIgnoresDrift ? 0 : (this.config.maxClockDrift ?? 0);
     return start + (this.config.electionTimeoutMinMs * (1 - d)) / (1 + d);
+  }
+
+  // --- Catching up a new server (dissertation 4.2.1) ------------------------------
+
+  /**
+   * Add a server as a voter once it has caught up. Returns false if refused: not leader, a transfer
+   * or another catch-up under way, the server already a voter or unknown, or the configuration
+   * change would be refused now anyway. Until then the server is a non-voting member: the leader
+   * replicates to it, but it counts toward no majority.
+   *
+   * Replication is split into rounds. Each round ends when the server holds every entry the
+   * leader's log had when the round began. A round that took less than an election timeout means
+   * the server is close enough, and the change is placed. After 10 rounds without one, or an
+   * election timeout with no progress at all, the leader gives up. Either way the caller learns
+   * nothing back: it sees the change placed, or not, in the log.
+   */
+  addServer(id: NodeId): boolean {
+    if (this.role !== 'leader' || this.transferTarget !== null || this.catchUp !== null) return false;
+    if (this.isVoter(id) || !this.cluster.includes(id)) return false;
+    if (this.termAt(this.commitIndex) !== this.currentTerm || this.configIndex > this.commitIndex) return false;
+    if (this.bugs.promoteBeforeCaughtUp) return this.promote(id);
+    const now = this.host.now();
+    this.catchUp = { id, round: 1, end: this.lastLogIndex(), startedAt: now, checked: -1 };
+    if (!this.nextIndex.has(id)) {
+      this.nextIndex.set(id, this.lastLogIndex() + 1);
+      this.matchIndex.set(id, 0);
+    }
+    this.host.setTimer('catchUp', this.config.electionTimeoutMinMs);
+    this.sendAppendEntries(id);
+    return true;
+  }
+
+  private catchUpProgress(from: NodeId): void {
+    const c = this.catchUp;
+    if (this.role !== 'leader' || c === null || c.id !== from) return;
+    if ((this.matchIndex.get(from) ?? 0) < c.end) return;
+    const now = this.host.now();
+    if (now - c.startedAt < this.config.electionTimeoutMinMs) {
+      this.catchUp = null;
+      if (!this.promote(from)) this.catchUpAborts++;
+      return;
+    }
+    if (c.round >= 10) return this.abortCatchUp();
+    c.round += 1;
+    c.end = this.lastLogIndex();
+    c.startedAt = now;
+  }
+
+  /** Every election timeout: a server that has received nothing since the last check is given up on. */
+  private checkCatchUp(): void {
+    const c = this.catchUp;
+    if (this.role !== 'leader' || c === null) return;
+    const match = this.matchIndex.get(c.id) ?? 0;
+    if (match <= c.checked) return this.abortCatchUp();
+    c.checked = match;
+    this.host.setTimer('catchUp', this.config.electionTimeoutMinMs);
+  }
+
+  private abortCatchUp(): void {
+    this.catchUp = null;
+    this.catchUpAborts++;
+  }
+
+  private promote(id: NodeId): boolean {
+    const placed = this.changeConfig([...this.voters, id]) !== null;
+    if (placed) this.catchUpPromotions++;
+    return placed;
   }
 
   // --- Leadership transfer (dissertation 3.10) -----------------------------------
@@ -922,6 +1007,7 @@ export class RaftNode {
       // replicates the change, but no longer counts toward a majority (dissertation 4.2.2).
       let count = this.isVoter(this.id) ? 1 : 0;
       for (const p of this.peers()) if ((this.matchIndex.get(p) ?? 0) >= n) count++;
+      if (this.bugs.countLearnerAcks && this.catchUp && (this.matchIndex.get(this.catchUp.id) ?? 0) >= n) count++;
       if (count >= this.majority()) {
         this.commitIndex = n;
         this.applyCommitted();
@@ -968,6 +1054,7 @@ export class RaftNode {
     this.preVotes = null;
     this.transferTarget = null;
     this.campaignByTransfer = false;
+    this.catchUp = null;
     // Reads waiting on a leadership this node no longer has are dropped; their clients retry.
     this.reads = [];
     this.persist();
@@ -1021,6 +1108,12 @@ export class RaftNode {
   /** Servers this node talks to: the other voters of its current configuration. */
   private peers(): NodeId[] {
     return this.voters.filter((p) => p !== this.id);
+  }
+
+  /** Servers a leader replicates to: its peers, and a server it is catching up. */
+  private replicaTargets(): NodeId[] {
+    const c = this.catchUp?.id;
+    return c === undefined || this.isVoter(c) ? this.peers() : [...this.peers(), c];
   }
 
   /** Votes (or pre-votes) from voters of the current configuration (any server's, with countNonVoterVotes). */
@@ -1081,6 +1174,7 @@ export class RaftNode {
   private stepDown(): void {
     this.role = 'follower';
     this.transferTarget = null;
+    this.catchUp = null;
     this.recentActive.clear();
     this.leaderId = null;
     this.reads = [];

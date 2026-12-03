@@ -55,5 +55,6 @@ one among the faults), and `lease` (lease reads, drifting clocks, restarts); ser
 | Membership changes | Done: one server at a time (dissertation chapter 4); `membership` soak profile with spares |
 | PreVote and CheckQuorum | Done, on by default: a server that cannot win leaves terms alone; a leader that has lost its majority steps down, checked against message deliveries |
 | Lease reads | Done: `lease` profile, clocks 20% fast or slow; a leader serves reads with no round trip while a majority's promise not to vote holds; every lease checked against every newer leader |
+| Catching up new servers | Done: `catchup` profile; `addServer` replicates to the newcomer as a non-voter in rounds and adds it after a round shorter than an election timeout, or gives up |
 | Leadership transfer | Done: `transfer` profile; TimeoutNow after the target catches up, flagged votes past the 4.2.3 rule, and the lease ended for the rest of the term once TimeoutNow is sent |
 | Browser visualizer | Done: `npm run viz` |
