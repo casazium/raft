@@ -22,10 +22,11 @@ commit point, and the event trace. Faults and any violation are marked on the ti
 carry the run in the hash, e.g. `#seed=224&profile=membership&bug=multiServerChange`.
 `reads=log` (`--reads log` for replay) runs as before ReadIndex: reads as log entries and no
 leader no-op. The forgotten-vote bug is found in that mode. PreVote and CheckQuorum are on everywhere; replay's
-`--classic` turns both off, which is where random seeds still find `readStaleAcks` (seed 852; with both on, only a scripted test does). Profiles: `default`, `sparse` (few
+`--classic` turns both off, which is where random seeds still find `readStaleAcks` (seed 852; with both on, the `inflight` profile does, at seeds 877 and 6190). Profiles: `default`, `sparse` (few
 writes, frequent faults) and `membership` (two spare servers, and the leader asked to add or remove
 one among the faults), `lease` (lease reads, drifting clocks, restarts), `catchup` (new servers caught up before they vote),
-`transfer` (leadership transfers on the lease mix) and `follower` (clients read from any server);
+`transfer` (leadership transfers on the lease mix), `follower` (clients read from any server) and
+`inflight` (the default mix, but messages already in flight when a cut starts still arrive);
 servers outside the configuration are drawn dashed.
 
 ## Layout
@@ -60,4 +61,5 @@ servers outside the configuration are drawn dashed.
 | Catching up new servers | Done: `catchup` profile; `addServer` replicates to the newcomer as a non-voter in rounds and adds it after a round shorter than an election timeout, or gives up |
 | Leadership transfer | Done: `transfer` profile; TimeoutNow after the target catches up, flagged votes past the 4.2.3 rule, and the lease ended for the rest of the term once TimeoutNow is sent |
 | Follower reads | Done: `follower` profile; a follower asks the leader for a read index (ReadIndex steps 1–3 on the leader), then waits to apply that far and serves from its own state machine |
+| In-flight messages across cuts | Done: `inflight` profile; a cut stops what is sent while it stands, but not what was already on the way. Random seeds then find `readStaleAcks` with PreVote and CheckQuorum on |
 | Browser visualizer | Done: `npm run viz` |

@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import { RaftNode, defaultTimings, type PlantedBugs, type RaftConfig } from '../src/node.ts';
 import type { AppendEntriesReply, Host, Message, NodeId, TimerKind } from '../src/types.ts';
 import { InvariantViolation, Simulator } from '../sim/simulator.ts';
+import { profiles, soak } from '../sim/scenario.ts';
 
 interface Rig {
   host: Host;
@@ -264,12 +265,20 @@ function learnerSide(seed: number, bugs?: PlantedBugs): string | null {
 }
 
 test('planted countLearnerAcks: the leader and the server it is catching up commit without a majority', () => {
-  // Random faults never lined this up in 3,000 catchup-profile seeds: the leader has to be cut off
-  // with the newcomer, mid catch-up, while writes arrive. Scripted, 9 of 10 seeds catch it.
+  // The leader has to be cut off with the newcomer, mid catch-up, while writes arrive. Random faults
+  // never lined this up in 10,000 catchup-profile seeds. With in-flight messages crossing cuts
+  // (as in the inflight profile) they do, twice in 10,000: seeds 5366 and 8215. Too few to say
+  // the crossing is why. Scripted, 9 of 10 seeds catch it.
   let caught = 0;
   for (let seed = 1; seed <= 10; seed++) {
     if (/leader completeness/.test(learnerSide(seed, { countLearnerAcks: true }) ?? '')) caught++;
     assert.equal(learnerSide(seed), null, `seed ${seed} without the bug`);
   }
   assert.ok(caught >= 8, `caught ${caught} of 10`);
+});
+
+test('planted countLearnerAcks is found by random faults once in-flight messages cross cuts: seed 8215', () => {
+  const crossing = { ...profiles.catchup, network: { inFlightCrossesCuts: true } };
+  assert.match(soak(8215, { ...crossing, plantedBugs: { countLearnerAcks: true } }).violation ?? '', /leader completeness/);
+  assert.equal(soak(8215, crossing).violation, null);
 });

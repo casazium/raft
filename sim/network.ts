@@ -15,6 +15,12 @@ export interface NetworkOptions {
    */
   longDelayRate: number;
   longDelayMaxMs: number;
+  /**
+   * A cut always stops messages sent while it stands. By default it also stops messages already
+   * in flight when it starts, as if they were in a buffer the cut dropped. True lets those arrive,
+   * as packets already on the wire would. The default stays false so existing seeds keep their runs.
+   */
+  inFlightCrossesCuts?: boolean;
 }
 
 export const defaultNetwork: NetworkOptions = {

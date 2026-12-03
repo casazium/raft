@@ -64,6 +64,14 @@ export const profiles = {
     followerReads: true,
     nemesis: { reconfigure: true },
   },
+  /**
+   * Default traffic and faults, but a cut lets through messages already in flight when it starts,
+   * so a reply sent before a partition can arrive during it. With the other profiles' cuts it
+   * cannot, which kept `readStaleAcks` out of reach of random seeds once CheckQuorum was on.
+   */
+  inflight: {
+    network: { inFlightCrossesCuts: true },
+  },
 } as const satisfies Record<string, SoakOptions>;
 
 export type ProfileName = keyof typeof profiles;

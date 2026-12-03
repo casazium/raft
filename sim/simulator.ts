@@ -529,7 +529,7 @@ export class Simulator implements FaultTarget {
           line = `lost ${ev.from}>${ev.to} ${ev.msg.type} (down)`;
           break;
         }
-        if (!this.network.linkUp(ev.from, ev.to)) {
+        if (!this.network.options.inFlightCrossesCuts && !this.network.linkUp(ev.from, ev.to)) {
           line = `lost ${ev.from}>${ev.to} ${ev.msg.type}`;
           break;
         }

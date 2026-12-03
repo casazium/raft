@@ -184,12 +184,19 @@ test('readStaleAcks with PreVote and CheckQuorum on: two slow replies line it up
   // node 4 wins term 2 at 978 and commits its no-op. A client reads on 0 at 1,032, and node 3's
   // slow reply, sent before the cut, confirms that read under the bug.
   // Without CheckQuorum one slow reply after a heal is enough, since the cut-off leader never steps
-  // down. With it, a cut-off leader is gone within two checks, 300 ms, and the simulator's cuts drop
-  // messages still in flight. So it takes a cut that leaves links into the leader up, plus two slow
-  // replies. Searched over seeds 1-20 here: one slow reply, 0 of 920 delays caught it; two, 1 of
-  // 3,800 (seed 13); three, 0 of 4,380.
+  // down. With it, a cut-off leader is gone within two checks, 300 ms, and by default the
+  // simulator's cuts drop messages still in flight. So it takes a cut that leaves links into the
+  // leader up, plus two slow replies. Searched over seeds 1-20 here: one slow reply, 0 of 920 delays
+  // caught it; two, 1 of 3,800 (seed 13); three, 0 of 4,380.
   assert.match(slowRepliesAcrossCut(13, [200, 300], { readStaleAcks: true }) ?? '', /read freshness: node 0 served read #16/);
   assert.equal(slowRepliesAcrossCut(13, [200, 300]), null, 'the same run is clean without the bug');
+});
+
+test('readStaleAcks is found by random faults once in-flight messages cross cuts: inflight seed 6190', () => {
+  // inflight is the default mix with that one change. Caught at seeds 877 and 6190 of 10,000,
+  // against none in 26,000 default seeds.
+  assert.match(soak(6190, { ...profiles.inflight, plantedBugs: { readStaleAcks: true } }).violation ?? '', /read freshness/);
+  assert.equal(soak(6190, profiles.inflight).violation, null, 'the same seed is clean without the bug');
 });
 
 // --- Membership changes (dissertation chapter 4) ------------------------------------------

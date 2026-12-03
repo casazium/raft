@@ -38,6 +38,7 @@ const EXAMPLES = [
   { label: 'Catching up new servers', seed: 2, profile: 'catchup', bug: '', reads: 'readIndex' },
   { label: 'Follower reads', seed: 1, profile: 'follower', bug: '', reads: 'readIndex' },
   { label: 'Follower serves before applying', seed: 1, profile: 'follower', bug: 'followerSkipsApplyWait', reads: 'readIndex' },
+  { label: 'Stale reply across a cut', seed: 6190, profile: 'inflight', bug: 'readStaleAcks', reads: 'readIndex' },
 ];
 const MESSAGE_COLORS = {
   RequestVote: 'var(--m-vote)', RequestVoteReply: 'var(--m-vote-reply)',

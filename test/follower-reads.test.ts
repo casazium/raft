@@ -172,8 +172,9 @@ test('a leader holding a lease answers at once', () => {
 });
 
 test('planted readIdsRestart: an answer sent before a restart serves a read registered after it', () => {
-  // Random faults never lined this up in 2,000 seeds with bounces and five times the slow
-  // messages: the answer must outlive the restart, and the new counter must reach its number.
+  // The answer must outlive the restart, and the new counter must reach its number. Random faults
+  // do line it up, rarely: follower seeds 5337, 6690, 6961 and 8441 of 10,000 (none in the first
+  // 2,000, which is why this was first thought out of reach). The next test checks 5337.
   for (const [bugs, served] of [[undefined, false], [{ readIdsRestart: true }, true]] as const) {
     let x = 0;
     const random = (): number => (x++ * 0.618_034) % 1;
@@ -203,6 +204,11 @@ test('fault-free: followers serve reads, and every read passes the freshness che
     assert.ok(sim.followerReadsServed > 20, `seed ${seed}: ${sim.followerReadsServed} served by followers`);
     assert.ok(sim.readIndexReads > sim.followerReadsServed, `seed ${seed}: the leader serves some too`);
   }
+});
+
+test('planted readIdsRestart is found by random faults: follower seed 5337', () => {
+  assert.match(soak(5337, { ...profiles.follower, plantedBugs: { readIdsRestart: true } }).violation ?? '', /read freshness/);
+  assert.equal(soak(5337, profiles.follower).violation, null);
 });
 
 test('planted followerSkipsApplyWait and followerOwnCommit are caught by read freshness', () => {

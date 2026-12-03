@@ -1,5 +1,5 @@
 // Run many seeds and report safety violations and liveness failures.
-// Usage: node scripts/soak.ts [--seeds N] [--from S] [--profile default|sparse|membership|lease|transfer|catchup|follower|all] [--save]
+// Usage: node scripts/soak.ts [--seeds N] [--from S] [--profile default|sparse|membership|lease|transfer|catchup|follower|inflight|all] [--save]
 import { readFileSync, writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { profiles, soak, type ProfileName, type SoakResult } from '../sim/scenario.ts';

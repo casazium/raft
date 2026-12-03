@@ -454,7 +454,7 @@ Settled with the owner on 2026-11-28, before any code was written.
       that time, a client reads on the old one, and the second reply confirms the read. Seed 13,
       a test, with a control on the same run. Over seeds 1–20: one slow reply, 0 of 920 delays;
       two, 1 of 3,800; three, 0 of 4,380. So the gap was in what the random faults produce, not
-      a fix.
+      a fix. Closed later: see In-flight messages across cuts.
   - The visualizer's examples were re-pointed at these seeds and each one checked to show its bug.
 - **Gate: 10,000 seeds per profile, 0 failing, 0 inconclusive.**
   - Default: 47,345 elected terms (62,952 before), 3,875,766 committed writes; 282 s.
@@ -659,12 +659,13 @@ Settled with the owner on 2026-11-28, before any code was written.
   | Bug | Caught | Control |
   | --- | --- | --- |
   | `promoteBeforeCaughtUp`: the change placed at once | liveness only: both failures above come back | addServer, same seeds |
-  | `countLearnerAcks`: the newcomer counts toward commitment | scripted: 9 of 10 seeds, leader completeness; none in 3,000 catchup-profile seeds | the same 10 runs clean |
+  | `countLearnerAcks`: the newcomer counts toward commitment | scripted: 9 of 10 seeds, leader completeness; none in 10,000 catchup-profile seeds, but 2 in 10,000 once in-flight messages cross cuts (5366, 8215; see that section) | the same 10 runs clean |
 
   - **`countLearnerAcks`,** scripted: cut the leader off with the spare, start catching the spare up,
     write on the leader. Leader and newcomer make 2 of 3 and "commit"; the other two elect a leader
-    that lacks those entries. Random faults never lined it up: the leader has to be cut off with
-    the newcomer, mid catch-up, while writes arrive.
+    that lacks those entries. The leader has to be cut off with the newcomer, mid catch-up, while
+    writes arrive. Random faults never lined that up in 10,000 catchup seeds; with in-flight
+    messages crossing cuts they did twice in 10,000.
   - **Dropped: `promoteAfterAnyRound`** (place the change after round 1 however long it took). In
     the probe above it gave the same 30 ms worst case as the correct rule, and it never failed
     1,000 catchup seeds, so no test here could tell the two apart.
@@ -718,12 +719,12 @@ Settled with the owner on 2026-11-28, before any code was written.
   | --- | --- | --- |
   | `followerSkipsApplyWait`: serve on the answer, before applying that far | read freshness, follower seeds 1, 3, 4, 5 and 7 | seed 1 clean |
   | `followerOwnCommit`: take the follower's own commitIndex, never asking | read freshness, follower seed 1, at 278 ms | seed 1 clean |
-  | `readIdsRestart`: ids restart at 1 with no nonce | unit test only: an answer sent before a restart serves a read registered after it, at index 0 while 3 is committed; none in 2,000 seeds with bounces and five times the slow messages | the same script, ids differ |
+  | `readIdsRestart`: ids restart at 1 with no nonce | unit test: an answer sent before a restart serves a read registered after it, at index 0 while 3 is committed. Random seeds too, but rarely: follower seeds 5337, 6690, 6961, 8441 of 10,000 (none in the first 2,000, which is why this said "unit test only") | the same script, ids differ |
 
   - `followerSkipsApplyWait` is the first planted bug for ReadIndex's step 4, which a leader can't
     get wrong here (see ReadIndex reads above).
   - `readIdsRestart` needs the answer to outlive the restart and the new counter to reach the same
-    number before it arrives, so random faults don't line it up. I kept it because the scripted
+    number before it arrives, so random faults rarely line it up (4 in 10,000). I kept it because the scripted
     run shows a stale read actually being served, unlike `promoteAfterAnyRound`, which I dropped
     because nothing could tell it from the correct rule.
 - **Visualizer:** ReadIndex messages in their own colour, reads served by a follower marked
@@ -735,3 +736,44 @@ Settled with the owner on 2026-11-28, before any code was written.
     still in flight when the run settles (77 of 91 in a 100-seed probe were reads). 231 s.
   - Default, sparse, membership, lease, catchup and transfer: identical counts to the previous gate
     (default 87,238,658 events; catchup 94,971,357), so their runs and pinned seeds are unchanged.
+
+## In-flight messages across cuts
+
+- **The gap.** A cut is checked twice: when a message is sent (`Network.plan` drops it) and again
+  when it is delivered. The second check drops messages already in flight when the cut started, as
+  if a buffer had been emptied. Packets already on the wire would arrive. Tracing `readStaleAcks`
+  (see PreVote and CheckQuorum) showed what that hides: with CheckQuorum, a cut-off leader can stay
+  in office only on replies sent before the cut, and the delivery check drops every one.
+- **The change.** `NetworkOptions.inFlightCrossesCuts` skips the delivery check, so a cut stops what
+  is sent while it stands and nothing else. It is off by default, so every existing profile, pinned
+  seed and gate figure stays as it was. The `inflight` profile is the default mix with it on.
+- **What random seeds now find**, 10,000 seeds each, the same seeds with the option off and on:
+
+  | Bug | Profile | Cuts drop in-flight messages | They cross |
+  | --- | --- | --- | --- |
+  | `readStaleAcks` | default / inflight | 0 (and 0 in 16,000 more, earlier) | 2: seeds 877, 6190 |
+  | `countLearnerAcks` | catchup | 0 | 2: seeds 5366, 8215 |
+  | `readIdsRestart` | follower | 4: seeds 5337, 6690, 6961, 8441 | 5 |
+
+  - `readStaleAcks` is the clear result. Inflight seed 6190, traced: leader 2 is cut off with node 4
+    at 1,614 ms. A reply node 0 sent before the cut arrives at 1,817, so 2 passes its quorum check at
+    1,851. Node 3 wins term 2 at about 1,836 and commits. A client reads on 2 at 1,901, and at 1,968
+    a reply node 3 sent at 1,160 confirms it under the bug. It is the scripted test's shape, found
+    by random faults.
+  - `countLearnerAcks`: 2 against 0 is too few to say the crossing is the cause.
+  - `readIdsRestart` corrects an earlier claim. Follower reads recorded it as unit-test only, from
+    none in 2,000 seeds; it is 4 in 10,000 without this change. The crossing makes no difference
+    to it.
+- **Tests:** inflight 6190 for `readStaleAcks`, catchup 8215 with crossing for `countLearnerAcks`,
+  and follower 5337 for `readIdsRestart`, each with the same seed clean without the bug. The
+  visualizer has "Stale reply across a cut" (inflight 6190).
+- **Not made the default.** Turning it on everywhere would move every pinned seed and gate figure,
+  for a gain shown so far on one planted bug. The `inflight` profile carries it in the gate instead.
+- **Gate: 10,000 seeds per profile, 0 failing, 0 inconclusive.**
+  - Inflight: 86,797,681 events, 46,571 elected terms, 3,849,327 committed writes, 1,521 operations
+    never answered; 411 s. 156,394 log entries were skipped as repeats, against default's 135,850:
+    presumably more retried writes whose first attempt also landed, not traced.
+  - Default, sparse, membership, lease, catchup, transfer and follower: identical counts to the
+    previous gate, so their runs and pinned seeds are unchanged.
+  - The other six profiles with the option on and no planted bug, 10,000 seeds each: no safety
+    violation. That run checked safety only, not settling.
