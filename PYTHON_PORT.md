@@ -1,0 +1,114 @@
+# Python port: scope
+
+Status: proposal, nothing built. Written 2026-12-04 against commit f0438a8.
+
+## What exists to port
+
+| Part | Files | Lines | Port? |
+| --- | --- | --- | --- |
+| Core: the Raft node, its types, the seeded RNG | `src/node.ts`, `src/types.ts`, `src/rng.ts` | 1,768 | Yes: this is the library |
+| Demo state machine with client sessions (6.3) | `src/kv.ts` | 116 | Yes, generalized |
+| Simulator: network, disk, queue, faults, invariants, linearizability, profiles | `sim/*.ts` | 2,219 | Not at first (see Testing) |
+| Tests | `test/*.ts` | 3,393 | Unit tests yes; simulator tests stay in TypeScript |
+| Visualizer, scripts | `viz/app.js`, `scripts/*.ts` | 630 | No |
+
+Facts that shape the port, checked in the source:
+
+- `node.ts` imports only `types.ts`. It does no I/O and reads no clock; everything goes through
+  the `Host` interface (`send`, `now`, `setTimer`, `persist`, `sync`, `apply`, `snapshot`,
+  `restore`, `readReady`).
+- Its only randomness is `config.random()` (election timeouts, one read nonce). No
+  `Math.random`, no `Date`. So given the same inputs and the same host answers, a node's outputs
+  are fully determined.
+- `persist()` is handed the whole log every time (`log.slice()`), and the simulator's disk stores
+  whole states. That is fine for a simulator and unusable for a real disk: a production log
+  needs append, truncate-from and snapshot-replace.
+
+## Existing Python options
+
+Checked on GitHub and PyPI today, not from memory:
+
+- **PySyncObj** (`bakwc/PySyncObj`, MIT, 764 stars) is maintained: v0.3.17 released 2026-08-30.
+  Its README lists Raft leader election and log replication, log compaction, dynamic membership
+  changes, zero-downtime deploys, encryption, and an embeddable event loop. It does **not**
+  list PreVote, CheckQuorum, linearizable reads (ReadIndex or leases), leadership transfer,
+  catch-up before voting, or client sessions. Its README example reads state with an
+  undecorated local method, which would not be a linearizable read. I read its README and file
+  list only, not its source, so "not listed" is not "absent".
+- **rraft-py** (`lablup/rraft-py`, Apache-2.0) binds tikv's `raft-rs`. Last push and PyPI
+  release 0.2.27: 2023-11-24.
+- **consensual** (`lycantropos/consensual`): last push 2022-03-18.
+
+So the port is worth doing only if you want what this code has and PySyncObj does not list:
+linearizable reads, the dissertation's liveness and availability extensions, and the simulator
+evidence behind them. If the need is "replicate a Python object across three servers", try
+PySyncObj first.
+
+## Testing: record in TypeScript, replay in Python
+
+The risk in any port is losing what makes this code trustworthy, which is the gated seeds and
+the planted bugs. Re-porting the 2,219-line simulator would cost the most and still prove only
+that a second simulator agrees with itself. The determinism above allows something stronger and
+cheaper:
+
+1. In the TypeScript simulator, record every call into each node (`start`, `onMessage`,
+   `onTimer`, `propose`, `read`, `changeConfig`, `addServer`, `transferLeadership`, `endBatch`)
+   together with what the host answered (`now()`, `random()`, `snapshot()`), and every call the
+   node made out.
+2. Replay each node's inputs into the Python node, answering from the recording, and require
+   **exactly** the same outgoing calls in the same order.
+
+Every recorded seed then becomes an exact equivalence test, including the seeds that catch
+planted bugs (the planted-bug switches get ported too, so the bugs must reproduce identically).
+It needs a recorder in the simulator (small, TypeScript side) and a replayer in Python, and no
+socket or subprocess per event.
+
+Recordings are large: a 10,000-seed profile is about 66 million events. A first target of 500
+seeds per profile with every planted bug on, streamed rather than stored, is my estimate of
+what is workable. That estimate is not measured.
+
+Hazards for exact equivalence, all visible in the source: JavaScript numbers are doubles
+(Python `int` is exact, so index arithmetic matches but anything mixing floats must stay
+float); `Math.floor`, `%` and integer division on negatives; `rng.ts` uses 32-bit integer
+arithmetic that Python must mask by hand; `toString(36)` for the read nonce; sort comparators;
+`Map`/`Set` iteration order (Python `dict` keeps insertion order too, but deleting during
+iteration differs).
+
+## Phases
+
+1. **Decide** against PySyncObj (above). Everything below assumes the port goes ahead.
+2. **Fix `persist` in TypeScript first**: an incremental storage interface (append entries from
+   an index, truncate, save term and vote, replace snapshot), with the simulator's disk adapted
+   and re-gated. Doing it before the port means the Python version starts from the shape a real
+   disk needs. This moves every pinned seed again, as pipelining did.
+3. **Recorder** in the simulator; recordings for every profile and planted bug.
+4. **Port the core**: `types`, `rng`, `node`, planted bugs included, as a pure Python package
+   with no I/O. Done when every recording replays exactly.
+5. **Production host** for Python: asyncio TCP transport with framing and a serializer;
+   append-only log file with fsync, plus snapshot files written by atomic replace; timers on a
+   monotonic clock; the batch loop from `batch: true` (drain the inbox, call `end_batch()`).
+   Server ids mapped to addresses.
+6. **Application API**: a state-machine interface in place of the demo store, with client
+   sessions (from `kv.ts`), and a client that finds the leader and retries.
+7. **Real-process tests**: a small cluster on one machine, killing processes and partitioning
+   with a proxy, with the linearizability checker run on the client history. The simulator
+   cannot cover the transport, the file format or fsync.
+8. **Package**: PyPI, type hints checked with mypy, a minimum Python version.
+
+## What stays out at first
+
+The simulator, visualizer and soak scripts stay in TypeScript and keep being the place a protocol
+change is tested. Lease reads ship off by default, as now: they rely on a bound on clock drift
+that the operator has to state.
+
+## Open questions for you
+
+- Is PySyncObj enough for the application you have in mind?
+- Python version floor, and asyncio or threads?
+- Does a protocol change land in TypeScript first and get ported, or does Python become the
+  main copy? Recording and replay only work while TypeScript stays the reference.
+
+## Not estimated
+
+How fast the Python node runs relative to the TypeScript one, and how long phases 4-7 take. I have
+no measurement for either.
