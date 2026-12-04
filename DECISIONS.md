@@ -706,8 +706,10 @@ Settled with the owner on 2026-11-28, before any code was written.
   leader's next message to bring its commit index up to the read index. Fault-free, 10 seeds of
   10 s: median 31 ms and p90 41 ms on a follower, against 14 ms and 19 ms on the leader. Each client
   has one operation outstanding, so slower reads mean fewer operations: 100 seeds of the follower
-  profile committed 26,238 writes against 40,026 for membership. The simulator has no leader
-  load to take off, which is the benefit the dissertation names, so nothing here measures it.
+  profile committed 26,238 writes against 40,026 for membership. Measured later with the load
+  model (see Load model and pipelining), follower reads take no load off the leader at all here:
+  each read, its own client's or a follower's request, starts a round of AppendEntries to every
+  peer, so the leader does the same work either way.
   - I tried having a follower refuse a read when it had not heard from its leader within an
     election timeout, so the client would not wait out a request into the void. Over 100 seeds it
     raised reads answered by 2.8% (13,054 to 13,425) and retries by 11% (52,231 to 57,835), so I took it back out.
@@ -777,3 +779,96 @@ Settled with the owner on 2026-11-28, before any code was written.
     previous gate, so their runs and pinned seeds are unchanged.
   - The other six profiles with the option on and no planted bug, 10,000 seeds each: no safety
     violation. That run checked safety only, not settling.
+
+## Load model and pipelining (dissertation section 10.2.2)
+
+- **The load model.** `SimOptions.load` gives each server a cost per incoming message, per client
+  request and per disk sync, in ms. A server works through its inbox one item at a time; a sync
+  holds back whatever the handler sends until it finishes; a crash empties the inbox. Off by
+  default, and runs without it are unchanged. Client operations record call and return times, so
+  latency can be measured.
+- **What it found.** Under clients sending back to back, AppendEntries traffic grew without bound.
+  Every `propose` sent each follower everything from its `nextIndex`, every success reply sent again
+  if the follower was still behind, and `nextIndex` moved only on replies, so the number in flight
+  per follower never fell while writes kept coming. Fault-free, seed 1, messages per committed entry
+  over successive 250 ms windows:
+
+  | Clients | Windows | In flight at 1 s |
+  | --- | --- | --- |
+  | 1 | 43, 30, 29, 31 | 11 |
+  | 3 | 21, 72, 119, 148 | 406 |
+  | 20 | 28, 106, 241, 415 | 16,803 |
+
+  Soak clients pause 20-100 ms between operations and faults keep replacing the leader, so the
+  gates never showed it. It costs messages, not safety. With no load model it also cost no
+  simulated time, and it made writes look fast: with 20 clients, median write latency was 3 ms,
+  under the 8 ms a single message takes on average, because the fastest of many copies won.
+- **Pipelining** (`RaftConfig.pipeline`, off by default): 10.2.2's optimistic `nextIndex`. The
+  leader advances it as soon as it sends entries, so each entry goes out once. It rewinds to
+  `matchIndex + 1` when a heartbeat interval passes with no progress (10.2.2's timeout), and on a
+  rejection steps back from the rejected send, not from `nextIndex`, which has run ahead of it.
+  Replies echo the request's `prevLogIndex` so the leader knows which send was rejected; a
+  rejection at or below `matchIndex` is stale and ignored.
+- **Reordering.** 10.2.2 says this "works best if messages are expected to be delivered in order",
+  as they are over LogCabin's single TCP connection per follower. This simulator draws each
+  message's delay independently, 1-15 ms, so back-to-back sends usually arrive out of order. With
+  the leader changes alone, 20 clients committed about a third as many entries as before. The same
+  section names the remedy: "the application could benefit from buffering out-of-order requests
+  temporarily until they could be appended to the log in order." So with `pipeline` on, a follower
+  holds an AppendEntries whose `prevLogIndex` is past the end of its log (up to
+  `maxEntriesPerMessage` of them, from the current term), sends no reply, and handles it once the
+  log reaches it. If the missing entries never come, the leader's no-progress rewind resends them.
+  - One bug on the way: a heartbeat and the entries sent after it share a `prevLogIndex`, and a held
+    heartbeat replaced the held entries, stalling the follower until the rewind. The held request
+    with more entries now wins; the follower unit test fails with the old rule.
+  - Also tried: 10.2.2's other option, the leader waiting for the prior entry instead of rewinding.
+    Without the follower holding anything, the rejected entries then waited for the next heartbeat;
+    20 clients committed 179 entries in 1 s, worse than rewinding at once.
+- **Result, fault-free, seed 1, 1 s, back-to-back clients** (committed entries; median write):
+
+  | Clients | Before | Pipelined | Pipelined, fixed 8 ms delay (no reordering) |
+  | --- | --- | --- | --- |
+  | 3 | 223; 7 ms; 112 messages per entry | 105; 14 ms; 14 per entry | 101; 16 ms; 13 per entry |
+  | 20 | 2,924; 3 ms; 262 per entry | 680; 15 ms; 12 per entry | 635; 16 ms; 12 per entry |
+
+  Pipelined matches the network that never reorders. The figures before are the flood's.
+- **With load on** (`messageMs` 0.1, `requestMs` 0.1, `syncMs` 1; fault-free, seed 1, 5 s after
+  1 s of warm-up; writes and reads per second, median and p99 write latency, leader busy fraction):
+
+  | Clients | Before | Pipelined, leader reads | Pipelined, follower reads |
+  | --- | --- | --- | --- |
+  | 1 | 51 w, 23 r; 13 / 21 ms; 0.14 | 44 w, 20 r; 16 / 25 ms; 0.08 | 35 w, 16 r; 16 / 24 ms; 0.07 |
+  | 5 | 122 w, 60 r; 26 / 57 ms; 1.00 | 207 w, 91 r; 17 / 24 ms; 0.36 | 167 w, 78 r; 17 / 24 ms; 0.29 |
+  | 20 | 40 w, 19 r; 312 / 475 ms; 1.00 | 584 w, 268 r; 24 / 31 ms; 0.98 | 516 w, 257 r; 21 / 28 ms; 0.88 |
+  | 50 | | 591 w, 290 r; 57 / 71 ms; 1.00 | 590 w, 278 r; 52 / 64 ms; 1.00 |
+  | 200 | | 573 w, 278 r; 225 / 248 ms; 1.00 | 565 w, 289 r; 217 / 239 ms; 1.00 |
+
+  - Before, the leader saturates at 5 clients and collapses at 20. Pipelined, it saturates at 850-880
+    operations a second from 20 clients on, and latency then grows with the queue. No elections
+    in any of these runs.
+  - At one client the old code is faster and keeps the leader nearly twice as busy (0.14 against
+    0.08): the flood again.
+  - The leader saturates on the rest of its work. Inferred from the costs, not profiled: a write
+    costs it a request, a 1 ms sync and four replies (about 1.5 ms); a read a request and a round
+    of four replies (about 0.5 ms). 584 writes and 268 reads a second come to about 1.0 s per s.
+  - **Follower reads do not raise throughput** (590 against 591 writes a second at 50 clients), and
+    their reads are slower. Every read starts a round of AppendEntries to every peer, whichever
+    server the client asked, so a follower's ReadIndex request costs the leader what serving the
+    read itself would. What would change that: batching (one sync for many writes; 10.2.2) and
+    reads sharing a round (6.4 lets a leader confirm many reads with one round). Not done here.
+- **Profile `pipeline`:** the follower-reads mix (two spares, membership changes, follower reads)
+  with new servers caught up first and pipelining on, so the replication paths that use `nextIndex`
+  (catch-up, snapshots, membership) all run pipelined. Every other profile is unchanged: 300 seeds
+  of each of the eight give identical counts with the change.
+- **Planted bugs, 300 seeds each, follower profile against pipeline:** detection rates are similar
+  (for example `skipPrevLogCheck` 287 against 300, `installStaleSnapshot` 187 against 266,
+  `voteTwicePerTerm` 71 against 69). `readWithoutQuorum` was 2 against 0, too few to read anything
+  into. The follower-profile run stopped after 15 of 21 bugs.
+- **Not the default.** Pipelining changes every run, so every pinned seed and visualizer example
+  would move. The data above says it should become the default; that is a separate change.
+- **Gate: 10,000 seeds, 0 failing.**
+  - Pipeline profile: 0 failing, 0 inconclusive; 68,391,801 events, 43,429 elected terms, 2,483,262
+    committed writes, 5,742 operations never answered, 877,332 reads served by followers.
+  - Pipeline profile with load on (`messageMs` 0.05, `requestMs` 0.05, `syncMs` 0.5): 0 failing,
+    every run settled, 2,463,613 committed writes.
+  - The other eight profiles: unchanged, by the 300-seed comparison above.

@@ -100,11 +100,11 @@ test('a follower echoes the round only when it accepts the leader', () => {
     type: 'AppendEntries', term, leaderId: 0, prevLogIndex, prevLogTerm: prevLogIndex ? 1 : 0, entries: [], leaderCommit: 0, round,
   });
   f.onMessage(0, ae(1, 9));
-  assert.deepEqual(r.sent.at(-1)?.msg, { type: 'AppendEntriesReply', term: 2, success: false, matchIndex: 0, round: 0 });
+  assert.deepEqual(r.sent.at(-1)?.msg, { type: 'AppendEntriesReply', term: 2, success: false, matchIndex: 0, round: 0, prevLogIndex: 0 });
   f.onMessage(0, ae(2, 4, 5)); // accepted as leader, but no entry at index 5
-  assert.deepEqual(r.sent.at(-1)?.msg, { type: 'AppendEntriesReply', term: 2, success: false, matchIndex: 0, round: 4 });
+  assert.deepEqual(r.sent.at(-1)?.msg, { type: 'AppendEntriesReply', term: 2, success: false, matchIndex: 0, round: 4, prevLogIndex: 5 });
   f.onMessage(0, ae(2, 5));
-  assert.deepEqual(r.sent.at(-1)?.msg, { type: 'AppendEntriesReply', term: 2, success: true, matchIndex: 0, round: 5 });
+  assert.deepEqual(r.sent.at(-1)?.msg, { type: 'AppendEntriesReply', term: 2, success: true, matchIndex: 0, round: 5, prevLogIndex: 0 });
 });
 
 test('a deposed leader drops its waiting reads and refuses new ones', () => {

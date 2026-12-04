@@ -128,6 +128,13 @@ export interface RaftConfig {
   followerReads?: boolean;
   /** Most any clock's rate may differ from real time, as a fraction (0.01: 1%). Sizes the lease. */
   maxClockDrift?: number;
+  /**
+   * Pipelining (dissertation 10.2.2): a leader advances a follower's nextIndex as soon as it sends
+   * entries, not when the follower acknowledges them, so each entry goes out once rather than again
+   * with every send until a reply moves nextIndex. It rewinds to matchIndex + 1 when a heartbeat
+   * interval passes with no progress, and on a rejection. Default false.
+   */
+  pipeline?: boolean;
   /** Uniform in [0, 1). Seeded in the simulator. */
   random: () => number;
   plantedBugs?: PlantedBugs;
@@ -180,6 +187,15 @@ export class RaftNode {
   // Volatile state on leaders, reinitialized after election.
   private nextIndex = new Map<NodeId, number>();
   private matchIndex = new Map<NodeId, number>();
+  /** Pipelining: each server's matchIndex at the previous heartbeat, to tell when it has stalled. */
+  private matchAtHeartbeat = new Map<NodeId, number>();
+  /**
+   * Pipelining: AppendEntries that arrived before the entries they follow, keyed by prevLogIndex,
+   * held until the log reaches them (dissertation 10.2.2). Only from the leader of `earlyTerm`.
+   */
+  private early = new Map<number, AppendEntries>();
+  private earlyTerm = 0;
+  private draining = false;
   /** ReadIndex (dissertation 6.4): the latest leadership-check round sent, and each peer's latest echo. */
   private round = 0;
   private ackedRound = new Map<NodeId, number>();
@@ -453,6 +469,7 @@ export class RaftNode {
     if (this.role === 'leader') {
       // With leases, every heartbeat is a round, so the lease is renewed continuously.
       if (this.config.leaseReads) this.startRound();
+      if (this.config.pipeline) this.rewindStalled();
       for (const p of this.replicaTargets()) this.sendAppendEntries(p);
       this.host.setTimer('heartbeat', this.config.heartbeatIntervalMs);
     }
@@ -645,6 +662,7 @@ export class RaftNode {
     this.reads = [];
     this.nextIndex.clear();
     this.matchIndex.clear();
+    this.matchAtHeartbeat.clear();
     this.ackedRound.clear();
     this.trackPeers();
     if (this.config.noopOnElection !== false) {
@@ -692,7 +710,24 @@ export class RaftNode {
       leaderCommit: this.commitIndex,
       round: this.round,
     };
+    // Pipelining: assume these arrive, and send whatever comes next after them.
+    if (this.config.pipeline) this.nextIndex.set(peer, next + msg.entries.length);
     this.send(peer, msg);
+  }
+
+  /**
+   * Pipelining: a server whose matchIndex has not moved for a heartbeat interval while entries are
+   * outstanding lost some of them, or is slow; send again from just past what it is known to hold.
+   */
+  private rewindStalled(): void {
+    for (const p of this.replicaTargets()) {
+      const match = this.matchIndex.get(p) ?? 0;
+      const next = this.nextIndex.get(p);
+      if (next !== undefined && next > match + 1 && this.matchAtHeartbeat.get(p) === match) {
+        this.nextIndex.set(p, match + 1);
+      }
+      this.matchAtHeartbeat.set(p, match);
+    }
   }
 
   /** Steps shared by AppendEntries and InstallSnapshot from a leader of our term or newer. */
@@ -732,6 +767,10 @@ export class RaftNode {
 
     // 2. Reply false if the log has no entry at prevLogIndex whose term matches prevLogTerm.
     if (!this.bugs.skipPrevLogCheck) {
+      // Pipelining: a request that arrived ahead of the entries it follows waits for them rather
+      // than being refused, since a leader that pipelines has most likely sent them already. No
+      // reply: if they never come, the leader sees no progress and sends again.
+      if (this.config.pipeline && prevLogIndex > this.lastLogIndex()) return this.holdEarly(m);
       if (prevLogIndex > this.lastLogIndex() || this.termAt(prevLogIndex) !== prevLogTerm) {
         return this.replyAppend(m, false);
       }
@@ -767,6 +806,39 @@ export class RaftNode {
       this.applyCommitted();
     }
     this.replyAppend(m, true, lastNew);
+    if (this.config.pipeline) this.drainEarly();
+  }
+
+  /** Pipelining: hold an AppendEntries that is ahead of the log, up to a bound. */
+  private holdEarly(m: AppendEntries): void {
+    if (m.term !== this.earlyTerm) {
+      this.early.clear();
+      this.earlyTerm = m.term;
+    }
+    // A heartbeat and the entries sent after it share a prevLogIndex: keep whichever carries more.
+    const held = this.early.get(m.prevLogIndex);
+    if (held !== undefined) {
+      if (m.entries.length > held.entries.length) this.early.set(m.prevLogIndex, m);
+    } else if (this.early.size < this.config.maxEntriesPerMessage) this.early.set(m.prevLogIndex, m);
+  }
+
+  /** Pipelining: handle every held AppendEntries that the log has now reached, lowest first. */
+  private drainEarly(): void {
+    if (this.draining) return;
+    this.draining = true;
+    for (;;) {
+      if (this.earlyTerm !== this.currentTerm || this.role !== 'follower') {
+        this.early.clear();
+        break;
+      }
+      let first: number | null = null;
+      for (const k of this.early.keys()) if (k <= this.lastLogIndex() && (first === null || k < first)) first = k;
+      if (first === null) break;
+      const m = this.early.get(first) as AppendEntries;
+      this.early.delete(first);
+      this.handleAppendEntries(m);
+    }
+    this.draining = false;
   }
 
   private replyAppend(req: AppendEntries, success: boolean, matchIndex = 0): void {
@@ -777,6 +849,7 @@ export class RaftNode {
       // On failure, our last index: a hint so the leader can skip straight past a short log.
       matchIndex: success ? matchIndex : this.lastLogIndex(),
       round: req.round,
+      prevLogIndex: req.prevLogIndex,
     };
     this.send(req.leaderId, reply);
   }
@@ -853,6 +926,19 @@ export class RaftNode {
       this.maybeSendTimeoutNow();
       this.catchUpProgress(from);
       return;
+    }
+    if (this.config.pipeline) {
+      // nextIndex has run ahead of the rejected send, so back off from that send instead: one
+      // step, or straight to just past the follower's log if that is shorter. A rejection at or
+      // below matchIndex is stale: a later send has matched past it since.
+      const prev = m.prevLogIndex ?? next - 1;
+      if (prev <= match) return this.serveReads();
+      const backed = Math.max(match + 1, Math.min(prev, m.matchIndex + 1));
+      if (backed < next) {
+        this.nextIndex.set(from, backed);
+        this.sendAppendEntries(from);
+      }
+      return this.serveReads();
     }
     // Back off: step back one, or straight to just past the follower's log if that is shorter.
     // Never below matchIndex + 1, which is already known to match.

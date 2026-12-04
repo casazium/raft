@@ -222,7 +222,7 @@ test('AppendEntries reaching back into the snapshot is trimmed, not refused', ()
   });
   assert.deepEqual(n.logEntries().map((e) => e.command), ['e5', 'e6']);
   assert.equal(n.view().lastLogIndex, 6);
-  assert.deepEqual(r.sent.at(-1), { type: 'AppendEntriesReply', term: 3, success: true, matchIndex: 6, round: 0 });
+  assert.deepEqual(r.sent.at(-1), { type: 'AppendEntriesReply', term: 3, success: true, matchIndex: 6, round: 0, prevLogIndex: 2 });
 });
 
 test('a leader sends the snapshot when a follower needs entries it has compacted', () => {

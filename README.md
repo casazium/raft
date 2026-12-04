@@ -25,8 +25,9 @@ leader no-op. The forgotten-vote bug is found in that mode. PreVote and CheckQuo
 `--classic` turns both off, which is where random seeds still find `readStaleAcks` (seed 852; with both on, the `inflight` profile does, at seeds 877 and 6190). Profiles: `default`, `sparse` (few
 writes, frequent faults) and `membership` (two spare servers, and the leader asked to add or remove
 one among the faults), `lease` (lease reads, drifting clocks, restarts), `catchup` (new servers caught up before they vote),
-`transfer` (leadership transfers on the lease mix), `follower` (clients read from any server) and
-`inflight` (the default mix, but messages already in flight when a cut starts still arrive);
+`transfer` (leadership transfers on the lease mix), `follower` (clients read from any server),
+`inflight` (the default mix, but messages already in flight when a cut starts still arrive) and
+`pipeline` (the follower mix with catch-up, and pipelined replication);
 servers outside the configuration are drawn dashed.
 
 ## Layout
@@ -62,4 +63,6 @@ servers outside the configuration are drawn dashed.
 | Leadership transfer | Done: `transfer` profile; TimeoutNow after the target catches up, flagged votes past the 4.2.3 rule, and the lease ended for the rest of the term once TimeoutNow is sent |
 | Follower reads | Done: `follower` profile; a follower asks the leader for a read index (ReadIndex steps 1–3 on the leader), then waits to apply that far and serves from its own state machine |
 | In-flight messages across cuts | Done: `inflight` profile; a cut stops what is sent while it stands, but not what was already on the way. Random seeds then find `readStaleAcks` with PreVote and CheckQuorum on |
+| Load model | Done: `SimOptions.load` gives messages, client requests and disk syncs a cost, so a server can saturate; off by default |
+| Pipelining | Done: `pipeline` profile; the leader sends each entry once and followers hold requests that arrive early (dissertation 10.2.2). Off by default |
 | Browser visualizer | Done: `npm run viz` |

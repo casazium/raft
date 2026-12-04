@@ -81,6 +81,8 @@ export interface AppendEntriesReply {
   matchIndex: number;
   /** The request's round, echoed; 0 when the request was rejected for its stale term. */
   round: number;
+  /** The request's prevLogIndex, echoed, so a pipelining leader knows which send was rejected. */
+  prevLogIndex?: number;
 }
 
 /**
