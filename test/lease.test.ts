@@ -209,24 +209,25 @@ test('planted noContactOnStart: a restarted voter elects a new leader inside the
 });
 
 test('planted leaseIgnoresDrift: a slow leader’s lease outlives fast followers’ promises', () => {
-  // Lease profile seed 2068: every clock 20% fast or slow. Traced at harsh seed 1670: leader 0
-  // (clock 0.8) sends round 29 at 2,027 ms, answered by node 4 (clock 1.2), and is isolated at
+  // Lease profile seed 985 (2068 before pipelining): every clock 20% fast or slow. Traced at
+  // harsh seed 1670: leader 0 (clock 0.8) sends round 29 at 2,027 ms, answered by node 4 (clock 1.2), and is isolated at
   // 2,070. Node 4's 150 ms promise ends near 2,175; node 5 wins term 2 at 2,211 with its vote.
   // The correct lease (100 ms of the slow clock) ended at 2,152; the planted one runs to ~2,214.
-  assert.match(soak(2068, { ...profiles.lease, plantedBugs: { leaseIgnoresDrift: true } }).violation ?? '', /lease overlap/);
-  assert.equal(soak(2068, profiles.lease).violation, null);
+  assert.match(soak(985, { ...profiles.lease, plantedBugs: { leaseIgnoresDrift: true } }).violation ?? '', /lease overlap/);
+  assert.equal(soak(985, profiles.lease).violation, null);
 });
 
 test('planted leaseFromReply: a late reply restarts the lease', () => {
   // Not found in 4,000 lease-profile seeds; caught with uniform clocks and faults every 30-300 ms.
   // Traced: leader 3's confirmed round advanced on replies delivered late (slow path), the planted
-  // lease restarted from their arrival, and node 0 won term 7 inside it.
+  // lease restarted from their arrival, and node 0 won term 7 inside it. That was seed 2586; with
+  // pipelining the first catch is 4391, not traced.
   const opts = {
     reads: 'lease',
     clockDrift: 0.2,
     spares: 2,
     nemesis: { reconfigure: true, bounce: true, minIntervalMs: 30, maxIntervalMs: 300 },
   } as const;
-  assert.match(soak(2586, { ...opts, plantedBugs: { leaseFromReply: true } }).violation ?? '', /lease overlap/);
-  assert.equal(soak(2586, opts).violation, null);
+  assert.match(soak(4391, { ...opts, plantedBugs: { leaseFromReply: true } }).violation ?? '', /lease overlap/);
+  assert.equal(soak(4391, opts).violation, null);
 });

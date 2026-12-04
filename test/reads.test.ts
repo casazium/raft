@@ -93,8 +93,9 @@ test('a follower echoes the round only when it accepts the leader', () => {
   // Regression. A node that led an earlier term and now leads term 2 can receive, in term 2, a
   // rejection of its old request: the follower replies with its own term, now 2. Echoing the old
   // round there let the term-2 leader count it toward its own rounds; read freshness caught it.
+  // Pipelining off: with it, a request past the end of the log is held rather than refused.
   const r = recorder();
-  const f = new RaftNode(1, [0, 1, 2], r.host, { ...defaultTimings, random: () => 0.5, preVote: false }, { currentTerm: 2, votedFor: null, log: [], snapshot: null });
+  const f = new RaftNode(1, [0, 1, 2], r.host, { ...defaultTimings, random: () => 0.5, preVote: false, pipeline: false }, { currentTerm: 2, votedFor: null, log: [], snapshot: null });
   f.start();
   const ae = (term: number, round: number, prevLogIndex = 0): AppendEntries => ({
     type: 'AppendEntries', term, leaderId: 0, prevLogIndex, prevLogTerm: prevLogIndex ? 1 : 0, entries: [], leaderCommit: 0, round,

@@ -132,7 +132,8 @@ export interface RaftConfig {
    * Pipelining (dissertation 10.2.2): a leader advances a follower's nextIndex as soon as it sends
    * entries, not when the follower acknowledges them, so each entry goes out once rather than again
    * with every send until a reply moves nextIndex. It rewinds to matchIndex + 1 when a heartbeat
-   * interval passes with no progress, and on a rejection. Default false.
+   * interval passes with no progress, and on a rejection. A follower holds a request that arrives
+   * ahead of its log until the log reaches it. Default true; false keeps nextIndex until a reply.
    */
   pipeline?: boolean;
   /** Uniform in [0, 1). Seeded in the simulator. */
@@ -469,7 +470,7 @@ export class RaftNode {
     if (this.role === 'leader') {
       // With leases, every heartbeat is a round, so the lease is renewed continuously.
       if (this.config.leaseReads) this.startRound();
-      if (this.config.pipeline) this.rewindStalled();
+      if (this.config.pipeline !== false) this.rewindStalled();
       for (const p of this.replicaTargets()) this.sendAppendEntries(p);
       this.host.setTimer('heartbeat', this.config.heartbeatIntervalMs);
     }
@@ -711,7 +712,7 @@ export class RaftNode {
       round: this.round,
     };
     // Pipelining: assume these arrive, and send whatever comes next after them.
-    if (this.config.pipeline) this.nextIndex.set(peer, next + msg.entries.length);
+    if (this.config.pipeline !== false) this.nextIndex.set(peer, next + msg.entries.length);
     this.send(peer, msg);
   }
 
@@ -770,7 +771,7 @@ export class RaftNode {
       // Pipelining: a request that arrived ahead of the entries it follows waits for them rather
       // than being refused, since a leader that pipelines has most likely sent them already. No
       // reply: if they never come, the leader sees no progress and sends again.
-      if (this.config.pipeline && prevLogIndex > this.lastLogIndex()) return this.holdEarly(m);
+      if (this.config.pipeline !== false && prevLogIndex > this.lastLogIndex()) return this.holdEarly(m);
       if (prevLogIndex > this.lastLogIndex() || this.termAt(prevLogIndex) !== prevLogTerm) {
         return this.replyAppend(m, false);
       }
@@ -806,7 +807,7 @@ export class RaftNode {
       this.applyCommitted();
     }
     this.replyAppend(m, true, lastNew);
-    if (this.config.pipeline) this.drainEarly();
+    if (this.config.pipeline !== false) this.drainEarly();
   }
 
   /** Pipelining: hold an AppendEntries that is ahead of the log, up to a bound. */
@@ -927,7 +928,7 @@ export class RaftNode {
       this.catchUpProgress(from);
       return;
     }
-    if (this.config.pipeline) {
+    if (this.config.pipeline !== false) {
       // nextIndex has run ahead of the rejected send, so back off from that send instead: one
       // step, or straight to just past the follower's log if that is shorter. A rejection at or
       // below matchIndex is stale: a later send has matched past it since.

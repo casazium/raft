@@ -206,9 +206,10 @@ test('fault-free: followers serve reads, and every read passes the freshness che
   }
 });
 
-test('planted readIdsRestart is found by random faults: follower seed 5337', () => {
-  assert.match(soak(5337, { ...profiles.follower, plantedBugs: { readIdsRestart: true } }).violation ?? '', /read freshness/);
-  assert.equal(soak(5337, profiles.follower).violation, null);
+test('planted readIdsRestart is found by random faults: follower seed 2068', () => {
+  // With pipelining, 2 of 10,000 (2068, 3954); before it, 4 (5337, 6690, 6961, 8441).
+  assert.match(soak(2068, { ...profiles.follower, plantedBugs: { readIdsRestart: true } }).violation ?? '', /read freshness/);
+  assert.equal(soak(2068, profiles.follower).violation, null);
 });
 
 test('planted followerSkipsApplyWait and followerOwnCommit are caught by read freshness', () => {

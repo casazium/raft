@@ -217,14 +217,15 @@ test('planted transferWithoutFlag: voters still in contact with the leader refus
 });
 
 test('planted transferKeepsLease: the old leader serves on its lease while the target is elected', () => {
-  assert.match(soak(19, { ...profiles.transfer, plantedBugs: { transferKeepsLease: true } }).violation ?? '', /lease overlap/);
-  assert.equal(soak(19, profiles.transfer).violation, null);
+  assert.match(soak(7, { ...profiles.transfer, plantedBugs: { transferKeepsLease: true } }).violation ?? '', /lease overlap/);
+  assert.equal(soak(7, profiles.transfer).violation, null);
 });
 
 test('planted leaseAfterAbortedTransfer: a TimeoutNow outlives the transfer it belonged to', () => {
   // Traced: leader 3 is asked to transfer to 4 at 18,767 ms and sends TimeoutNow, which takes the
   // slow path; it gives up at 19,142 and takes its lease back; the TimeoutNow reaches 4 at 19,764,
-  // and 4 wins term 8 with the flag while 3's lease runs.
-  assert.match(soak(775, { ...profiles.transfer, plantedBugs: { leaseAfterAbortedTransfer: true } }).violation ?? '', /lease overlap/);
-  assert.equal(soak(775, profiles.transfer).violation, null);
+  // and 4 wins term 8 with the flag while 3's lease runs. That was seed 775; with pipelining the
+  // first catch is 1143, not traced.
+  assert.match(soak(1143, { ...profiles.transfer, plantedBugs: { leaseAfterAbortedTransfer: true } }).violation ?? '', /lease overlap/);
+  assert.equal(soak(1143, profiles.transfer).violation, null);
 });

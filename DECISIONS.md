@@ -768,7 +768,8 @@ Settled with the owner on 2026-11-28, before any code was written.
     to it.
 - **Tests:** inflight 6190 for `readStaleAcks`, catchup 8215 with crossing for `countLearnerAcks`,
   and follower 5337 for `readIdsRestart`, each with the same seed clean without the bug. The
-  visualizer has "Stale reply across a cut" (inflight 6190).
+  visualizer has "Stale reply across a cut" (inflight 6190). Since pipelining became the default
+  these are 38, 3494 and 2068: see Load model and pipelining, Made the default.
 - **Not made the default.** Turning it on everywhere would move every pinned seed and gate figure,
   for a gain shown so far on one planted bug. The `inflight` profile carries it in the gate instead.
 - **Gate: 10,000 seeds per profile, 0 failing, 0 inconclusive.**
@@ -803,7 +804,8 @@ Settled with the owner on 2026-11-28, before any code was written.
   gates never showed it. It costs messages, not safety. With no load model it also cost no
   simulated time, and it made writes look fast: with 20 clients, median write latency was 3 ms,
   under the 8 ms a single message takes on average, because the fastest of many copies won.
-- **Pipelining** (`RaftConfig.pipeline`, off by default): 10.2.2's optimistic `nextIndex`. The
+- **Pipelining** (`RaftConfig.pipeline`; off by default at first, now on, see Made the default
+  below): 10.2.2's optimistic `nextIndex`. The
   leader advances it as soon as it sends entries, so each entry goes out once. It rewinds to
   `matchIndex + 1` when a heartbeat interval passes with no progress (10.2.2's timeout), and on a
   rejection steps back from the rejected send, not from `nextIndex`, which has run ahead of it.
@@ -856,7 +858,7 @@ Settled with the owner on 2026-11-28, before any code was written.
     server the client asked, so a follower's ReadIndex request costs the leader what serving the
     read itself would. What would change that: batching (one sync for many writes; 10.2.2) and
     reads sharing a round (6.4 lets a leader confirm many reads with one round). Not done here.
-- **Profile `pipeline`:** the follower-reads mix (two spares, membership changes, follower reads)
+- **Profile `pipeline`** (removed once pipelining became the default): the follower-reads mix (two spares, membership changes, follower reads)
   with new servers caught up first and pipelining on, so the replication paths that use `nextIndex`
   (catch-up, snapshots, membership) all run pipelined. Every other profile is unchanged: 300 seeds
   of each of the eight give identical counts with the change.
@@ -864,11 +866,65 @@ Settled with the owner on 2026-11-28, before any code was written.
   (for example `skipPrevLogCheck` 287 against 300, `installStaleSnapshot` 187 against 266,
   `voteTwicePerTerm` 71 against 69). `readWithoutQuorum` was 2 against 0, too few to read anything
   into. The follower-profile run stopped after 15 of 21 bugs.
-- **Not the default.** Pipelining changes every run, so every pinned seed and visualizer example
-  would move. The data above says it should become the default; that is a separate change.
+- **Not the default at first.** Pipelining changes every run, so every pinned seed and visualizer
+  example would move. The data above said it should become the default, which was the next change.
 - **Gate: 10,000 seeds, 0 failing.**
   - Pipeline profile: 0 failing, 0 inconclusive; 68,391,801 events, 43,429 elected terms, 2,483,262
     committed writes, 5,742 operations never answered, 877,332 reads served by followers.
   - Pipeline profile with load on (`messageMs` 0.05, `requestMs` 0.05, `syncMs` 0.5): 0 failing,
     every run settled, 2,463,613 committed writes.
   - The other eight profiles: unchanged, by the 300-seed comparison above.
+
+### Made the default
+
+- **The change.** `RaftConfig.pipeline` and `SimOptions.pipeline` now default to true; `false`
+  keeps the old replication. The `pipeline` profile went, since every profile now pipelines. The
+  old path keeps three tests: the unit test that contrasts the two send patterns, the follower
+  profile's seeds 1-10 with pipelining off, and the round-echo test, which needs a follower to
+  refuse a request past the end of its log (pipelining holds it instead).
+- **Every run moved**, so every pinned seed was searched for again: from seed 1, in the same mix,
+  the first seed whose violation matches and whose control run is clean.
+
+  | Bug | Mix | Before | With pipelining |
+  | --- | --- | --- | --- |
+  | `countStaleVotes` | sparse | 1045 | 3177 |
+  | `commitOldTermEntries` | sparse, no no-op | 18018 | none in 120,000 |
+  | `commitOldTermEntries` | sparse, reads as log entries | 833 | 91008, the first |
+  | `forgetVoteOnRestart` | sparse, reads as log entries | 9638 | 4913 |
+  | `readStaleAcks` | default, PreVote and CheckQuorum off | 4 in 10,000 (852 first pinned) | 1 in 10,000: 5972 |
+  | `readStaleAcks` | inflight | 2 in 10,000: 877, 6190 | 5 in 10,000: 38, 1318, 2089, 5390, 8230 |
+  | `readStaleAcks` | scripted, two slow replies, seeds 1-20 | 1 of 3,800 (13, 200/300) | 2 of 3,740 (13, 150/250 and 150/300) |
+  | `changeBeforeTermCommit` | sparse membership, no no-op | 1787 | 8923 |
+  | `countLearnerAcks` | catchup, crossing cuts | 2 in 10,000: 5366, 8215 | 1 in 10,000: 3494 |
+  | `readIdsRestart` | follower | 4 in 10,000 | 2 in 10,000: 2068, 3954 |
+  | `leaseIgnoresDrift` | lease | 2068 | 985 |
+  | `leaseFromReply` | lease mix, faults every 30-300 ms | 2586 | 4391 |
+  | `transferKeepsLease` | transfer | 19 | 7 |
+  | `leaseAfterAbortedTransfer` | transfer | 775 | 1143 |
+
+  Visualizer examples only (first catch, any violation): `discardLogOnInstall` default 54 to 152,
+  `readWithoutQuorum` sparse 457 to 200, `noDedup` sparse 2 to 8, `multiServerChange` membership
+  575 to 733 (also the README's replay example, which was 224). The other ten examples still
+  reproduce at their old seeds.
+  - The counts in 10,000 are single runs of one seed range and too small to say pipelining made
+    any of these bugs commoner or rarer. The figure-8 bug is the exception: none in 120,000 seeds
+    of the mix that found it at 18018, and none below 91008 with reads as log entries, against 833
+    before, so it is much rarer. Why is not traced.
+  - The new seeds' violations are not traced, except the scripted `readStaleAcks` run, whose test
+    comment has the new timeline. The test comments keep the old traces, marked as the old seeds'.
+- **Gate: 10,000 seeds per profile, 0 failing, 0 inconclusive.**
+
+  | Profile | Events | Committed writes | Never answered |
+  | --- | --- | --- | --- |
+  | default | 67,545,111 | 3,394,317 | 90 |
+  | sparse | 29,496,138 | 202,872 | 359 |
+  | membership | 74,763,066 | 3,475,447 | 525 |
+  | lease | 69,360,242 | 3,856,424 | 434 |
+  | catchup | 74,192,723 | 3,523,231 | 672 |
+  | transfer | 70,589,944 | 3,975,275 | 507 |
+  | follower | 68,896,642 | 2,454,999 | 5,550 |
+  | inflight | 67,377,217 | 3,387,808 | 92 |
+
+  Against inflight's gate before pipelining: 22% fewer events (86,797,681), 12% fewer committed
+  writes (3,849,327) and 92 operations never answered against 1,521. Fewer events is the flood
+  gone. Fewer writes and far fewer unanswered operations are not traced.

@@ -72,18 +72,7 @@ export const profiles = {
   inflight: {
     network: { inFlightCrossesCuts: true },
   },
-  /**
-   * The follower-reads mix, with new servers caught up first, and pipelining (dissertation 10.2.2): a leader sends each entry once
-   * and assumes it arrives, rewinding when a follower rejects or stalls, on a network that drops,
-   * duplicates and reorders the stream it assumes is in order.
-   */
-  pipeline: {
-    spares: 2,
-    catchUp: true,
-    followerReads: true,
-    pipeline: true,
-    nemesis: { reconfigure: true },
-  },
+
 } as const satisfies Record<string, SoakOptions>;
 
 export type ProfileName = keyof typeof profiles;

@@ -1,5 +1,5 @@
-// Pipelining (dissertation 10.2.2): a leader sends each entry once and assumes it arrives; a
-// follower holds a request that arrives ahead of the entries it follows.
+// Pipelining (dissertation 10.2.2), on by default: a leader sends each entry once and assumes it
+// arrives; a follower holds a request that arrives ahead of the entries it follows.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { RaftNode, defaultTimings } from '../src/node.ts';
@@ -122,9 +122,9 @@ test('pipelining under back-to-back clients: few messages per entry, and far mor
   assert.ok(piped > 5 * unpiped, `${piped} writes pipelined against ${unpiped}`);
 });
 
-test('the pipeline profile: seeds 1-10 safe and settled', () => {
+test('with pipelining off, seeds 1-10 of the follower profile are still safe and settled', () => {
   for (let seed = 1; seed <= 10; seed++) {
-    const r = soak(seed, profiles.pipeline);
+    const r = soak(seed, { ...profiles.follower, pipeline: false });
     assert.equal(r.violation, null, `seed ${seed}`);
     assert.ok(r.settled, `seed ${seed} settled`);
   }
