@@ -42,7 +42,8 @@ servers outside the configuration are drawn dashed.
   replays them into a fresh node that must reproduce every output (for the Python port).
 - `test/` — `node:test` suites; `test/regressions/seeds.json` holds seeds that once failed.
 - `scripts/` — soak runner, replay, recorder, and the visualizer's build and server.
-- `python/` — the core ported to Python (`raft` package), tested by replaying recordings of this one.
+- `python/` — the core ported to Python (`raft` package), tested by replaying recordings of this one,
+  and a server for it: TCP transport, log on disk, timers (`python/README.md`).
 - `viz/` — the visualizer page (`index.html`, `app.js`); `npm run viz` inlines the simulator into it.
 
 ## Status
@@ -73,5 +74,6 @@ servers outside the configuration are drawn dashed.
 | Shared read rounds | Done, on by default: a read that arrives while a leadership-check round is unanswered waits for the next round, so at most one is in flight (dissertation 6.4); `shareReadRounds: false` sends a round per read |
 | Batching | Done; off by default in `RaftConfig`, on by default in the simulator: `batch: true` holds a server's sends until the host ends the batch, then sends one AppendEntries per peer, syncs once and releases everything (dissertation 10.2.2); the simulator ends a batch when a busy server's inbox empties |
 | Recorder | Done, for the Python port (`PYTHON_PORT.md` phase 3): `recordNodes` records every node incarnation at its boundary, and a replayer reproduces each one exactly; `npm run test:replay` replays every simulator the tests make |
-| Python core | Done (`PYTHON_PORT.md` phase 4): `python/raft` ports `types`, `rng` and `node`, planted bugs included, and replays every recording tried of the TypeScript node byte for byte (20 seeds of each profile, every planted-bug run in the test suite); no transport, storage or state machine yet |
+| Python core | Done (`PYTHON_PORT.md` phase 4): `python/raft` ports `types`, `rng` and `node`, planted bugs included, and replays every recording tried of the TypeScript node byte for byte (20 seeds of each profile, every planted-bug run in the test suite) |
+| Python host | Done (`PYTHON_PORT.md` phase 5): `raft.Server` runs the node over TCP with a log and checkpoints on disk, tested with clusters on localhost; client calls are in-process only, and there is no client protocol, sessions or multi-process test yet |
 | Browser visualizer | Done: `npm run viz` |

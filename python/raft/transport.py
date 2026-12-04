@@ -1,0 +1,222 @@
+"""Messages between servers over TCP, with asyncio.
+
+Each server listens on its own address and dials every peer; a connection carries messages one way
+only, from the dialer to the listener, so two servers never have to agree on which of two
+simultaneous connections to keep. A connection opens with a hello frame, {"raft": 1, "from": id},
+then carries one message per frame. A frame is a 4-byte big-endian length and compact UTF-8 JSON;
+TCP's checksum covers the bytes.
+
+Delivery is best effort, which is all Raft asks: a message sent while a peer is unreachable waits in
+a queue bounded in messages and in bytes (the oldest dropped past either bound), is lost with a
+connection that breaks, and the dialer reconnects with a growing backoff. A message larger than
+max_frame is dropped at the sender, since the receiver would refuse it.
+
+Incoming messages are checked against the message shapes (raft.wire) before they are handed on; a
+connection that sends anything else is closed. When `flow` is given, the reader awaits it after
+each message, so a receiver that is behind leaves later messages in the socket. There is no authentication or encryption: run it on a
+network only the cluster can reach.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import struct
+from collections import deque
+from typing import Any, Awaitable, Callable, Optional
+
+from .types import Message, NodeId
+from .wire import check_message
+
+_LEN = struct.Struct(">I")
+HELLO_VERSION = 1
+#: Default bound on one frame. An InstallSnapshot carries the whole snapshot in one message.
+MAX_FRAME = 64 << 20
+
+Address = tuple[str, int]
+
+
+def encode(v: Any) -> bytes:
+    payload = json.dumps(v, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return _LEN.pack(len(payload)) + payload
+
+
+async def read_frame(reader: asyncio.StreamReader, max_frame: int) -> Optional[Any]:
+    """The next frame's value, or None at a clean end of stream. Raises ValueError on a bad frame."""
+    try:
+        head = await reader.readexactly(_LEN.size)
+    except asyncio.IncompleteReadError as e:
+        if e.partial:
+            raise ValueError("connection ended inside a frame header") from None
+        return None
+    (n,) = _LEN.unpack(head)
+    if n == 0 or n > max_frame:
+        raise ValueError(f"frame of {n} bytes (limit {max_frame})")
+    try:
+        payload = await reader.readexactly(n)
+    except asyncio.IncompleteReadError:
+        raise ValueError("connection ended inside a frame") from None
+    return json.loads(payload)
+
+
+class _Peer:
+    """Outgoing messages to one peer: a queue and the task that dials and writes."""
+
+    def __init__(self, t: "Transport", id: NodeId, address: Address) -> None:
+        self.t = t
+        self.id = id
+        self.address = address
+        self.queue: deque[bytes] = deque()
+        self.wake = asyncio.Event()
+        self.task: Optional[asyncio.Task[None]] = None
+        self.queued_bytes = 0
+        self.dropped = 0
+        self.connects = 0
+
+    def push(self, frame: bytes) -> None:
+        self.queue.append(frame)
+        self.queued_bytes += len(frame)
+        while len(self.queue) > self.t.queue_limit or (self.queued_bytes > self.t.queue_bytes and len(self.queue) > 1):
+            self.queued_bytes -= len(self.queue.popleft())
+            self.dropped += 1
+        self.wake.set()
+
+    def pop(self) -> bytes:
+        frame = self.queue.popleft()
+        self.queued_bytes -= len(frame)
+        return frame
+
+    async def run(self) -> None:
+        backoff = self.t.backoff_min
+        while True:
+            writer: Optional[asyncio.StreamWriter] = None
+            try:
+                # asyncio.timeout, not wait_for: 3.11's wait_for drops a cancellation that arrives as
+                # the connection completes, and stop() then waits on this task forever.
+                async with asyncio.timeout(self.t.connect_timeout):
+                    _, writer = await asyncio.open_connection(*self.address)
+                writer.write(encode({"raft": HELLO_VERSION, "from": self.t.id}))
+                self.connects += 1
+                backoff = self.t.backoff_min
+                while True:
+                    while self.queue:
+                        writer.write(self.pop())
+                    await writer.drain()
+                    if self.queue:
+                        continue
+                    self.wake.clear()
+                    await self.wake.wait()
+            except asyncio.CancelledError:
+                raise
+            except (OSError, asyncio.TimeoutError):
+                pass
+            finally:
+                if writer is not None:
+                    writer.close()
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, self.t.backoff_max)
+
+
+class Transport:
+    """Sends to and receives from the other servers. Call start() inside a running event loop."""
+
+    def __init__(
+        self,
+        id: NodeId,
+        addresses: dict[NodeId, Address],
+        on_message: Callable[[NodeId, Message], None],
+        *,
+        max_frame: int = MAX_FRAME,
+        queue_limit: int = 4096,
+        queue_bytes: int = 64 << 20,
+        connect_timeout: float = 1.0,
+        backoff_min: float = 0.02,
+        backoff_max: float = 1.0,
+        on_error: Optional[Callable[[str], None]] = None,
+        flow: Optional[Callable[[], Awaitable[None]]] = None,
+    ) -> None:
+        if id not in addresses:
+            raise ValueError(f"no address for this server, {id}")
+        self.id = id
+        self.addresses = dict(addresses)
+        self.on_message = on_message
+        self.max_frame = max_frame
+        self.queue_limit = queue_limit
+        self.queue_bytes = queue_bytes
+        self.flow = flow
+        self.connect_timeout = connect_timeout
+        self.backoff_min = backoff_min
+        self.backoff_max = backoff_max
+        self.on_error = on_error or (lambda _: None)
+        self._peers = {p: _Peer(self, p, a) for p, a in self.addresses.items() if p != id}
+        self._server: Optional[asyncio.base_events.Server] = None
+        self._inbound: set[asyncio.Task[None]] = set()
+        self.received = 0
+        self.rejected = 0
+        self.too_large = 0
+
+    async def start(self) -> None:
+        host, port = self.addresses[self.id]
+        self._server = await asyncio.start_server(self._accept, host, port)
+        for p in self._peers.values():
+            p.task = asyncio.create_task(p.run(), name=f"raft-dial-{self.id}-{p.id}")
+
+    def send(self, to: NodeId, msg: Message) -> None:
+        peer = self._peers.get(to)
+        if peer is None:
+            raise ValueError(f"no address for server {to}")
+        frame = encode(msg)
+        if len(frame) - _LEN.size > self.max_frame:
+            self.too_large += 1
+            self.on_error(f"dropped a {msg.get('type')} of {len(frame)} bytes to {to}: over max_frame")
+            return
+        peer.push(frame)
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+        tasks = [p.task for p in self._peers.values() if p.task is not None] + list(self._inbound)
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if self._server is not None:
+            await self._server.wait_closed()
+            self._server = None
+
+    @property
+    def dropped(self) -> int:
+        return sum(p.dropped for p in self._peers.values())
+
+    async def _accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        self._inbound.add(task)
+        try:
+            async with asyncio.timeout(self.connect_timeout):
+                hello = await read_frame(reader, 1024)
+            if (
+                not isinstance(hello, dict)
+                or hello.get("raft") != HELLO_VERSION
+                or type(hello.get("from")) is not int
+                or hello["from"] not in self._peers
+            ):
+                self.rejected += 1
+                self.on_error(f"rejected a connection with hello {hello!r}")
+                return
+            frm: NodeId = hello["from"]
+            while True:
+                msg = await read_frame(reader, self.max_frame)
+                if msg is None:
+                    return
+                check_message(frm, msg)
+                self.received += 1
+                self.on_message(frm, msg)
+                if self.flow is not None:
+                    await self.flow()
+        except asyncio.CancelledError:
+            raise
+        except (OSError, ValueError, asyncio.TimeoutError) as e:
+            self.on_error(f"inbound connection: {e}")
+        finally:
+            self._inbound.discard(task)
+            writer.close()

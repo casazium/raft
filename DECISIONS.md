@@ -1302,3 +1302,79 @@ standard library only, tested on Python 3.11 and 3.15.
 - **Not done:** no type checker has run over the Python (none installed; phase 8). Nothing
   measures the Python node's speed: replay time is mostly JSON. No host, transport, storage or
   state machine (phases 5 and 6).
+
+## Python host
+
+Phase 5 of `PYTHON_PORT.md`: `python/raft/storage.py`, `wire.py`, `transport.py` and `server.py`
+put the Python node behind a real host. Standard library only, asyncio, tested on 3.11 and 3.15.
+
+- **Storage.** A data directory holds `checkpoint-N` (the whole stored state, one frame, written to
+  a temporary file, synced, renamed, directory synced) and `log-N` (one frame per `PersistRecord`
+  after it). Frames carry a length, a CRC-32 of the payload and a CRC-32 of the header. `persist()`
+  is a `write(2)`; `sync()` is one `F_FULLFSYNC` on macOS, whose `fsync(2)` man page says plain
+  `fsync` can leave data in the drive's cache, else `fsync`. Measured here on the internal SSD,
+  100-byte appends: 4.7 ms per `F_FULLFSYNC`, 0.02 ms per `fsync`; `sync_mode="fsync"` is offered
+  and the tests use it. A record carrying a snapshot starts the next generation instead of being
+  appended, so the log never grows past what follows the latest snapshot. That makes the snapshot
+  durable early, which the Host contract allows: it lands every record before it, so what
+  survives is still an in-order prefix of the records.
+- **Sync marks.** After each sync returns, the log gets a frame `{"synced": n}`: its first n bytes
+  are on disk. Reading back stops at the first invalid frame; the rest of the file is searched byte
+  by byte for an intact mark. If one covers the invalid frame, synced data is damaged and opening
+  refuses rather than forget a vote. Otherwise the log is truncated there, whatever follows, since
+  unsynced writes can land out of order. The first version had no marks and guessed from what
+  followed a bad frame ("data after it" meant damage); the review showed that refuses to open after
+  an ordinary power loss that leaves a hole in unsynced writes, and silently drops a damaged synced
+  record when it is the last. What marks cannot tell apart: damage inside the last sync whose mark
+  never reached the disk still reads as a torn write.
+- **Wire.** One TCP connection per direction per pair of servers, opened with a hello naming the
+  sender, then length-prefixed JSON. Every incoming message is checked against the nine shapes in
+  `src/types.ts` (`raft/wire.py`), including that `leaderId`/`candidateId` is the sender, before
+  the node sees it: the node trusts its inputs, and in the first version one `{"type":
+  "AppendEntries"}` from anything that could reach the port stopped the server. Every message the
+  TypeScript node sent in the fixtures passes (`test_wire`). Delivery is best effort: a per-peer
+  queue bounded in messages and bytes, oldest dropped, reconnect with backoff; a message over
+  `max_frame` is dropped at the sender. No authentication or encryption.
+- **The loop.** Every input goes through one inbox. The server drains up to 64 inputs, then calls
+  `end_batch()` if the node holds anything, so the node syncs once and then sends. Past 1,024
+  waiting inputs the connections stop reading, so a server that is behind leaves messages in the
+  sockets. Timers use the loop's monotonic clock, which is also `now()`; a timer re-armed after it
+  fired but before the inbox reached it is dropped.
+- **Client calls, in process.** `propose()` resolves when its index applies: with the state
+  machine's result if the entry there has the proposal's term, `ProposalLost` if another term's
+  does. The first version also failed a proposal as soon as this leader placed a second entry at
+  its index; the review gave a five-server sequence in which the first entry survives on another
+  server and commits, so the client would retry a command that took effect. Now several proposals
+  may wait on one index and only the applied entry decides them. `OutcomeUnknown` on timeout or
+  when the index arrives inside a snapshot. `read(query)` runs the query on `read_ready`, and fails
+  with `ReadAborted` when the term or role changes, since the node drops such reads silently. A
+  call given up before the inbox reaches it does nothing (in the first version, setting a result
+  on the cancelled future stopped the server). Commands are copied through JSON at `propose()`.
+  A node or storage exception stops the server (fail-stop).
+- **Python 3.11's `wait_for` drops a cancellation** that arrives as the awaited call completes
+  (its source: `except exceptions.CancelledError: if fut.done(): return fut.result()`). A dialer
+  cancelled just as it connected kept running and `stop()` waited on it forever; one test hung on
+  it every time. `asyncio.timeout()` replaces every `wait_for`.
+- **Found while testing:** a server that comes back under its old id with an empty directory is
+  never caught up: the leader still holds the match index it had, and ignores the rejections. That
+  is the node being right: Raft assumes persisted state survives, and such a server could vote
+  twice in a term. A replacement joins under a new id.
+- **Tests** (`npm run test:python`, 46 in about 18 s with the node's; no failures in 20 repeats of
+  the network tests across both versions): storage reads back every record sequence in the
+  profile fixtures equal to `apply_record` (with reopens across generations), every cut of a torn
+  tail, every flipped byte under a sync mark, a hole in unsynced writes, a crash inside a
+  checkpoint; transport ordering, reconnection, bounds, bad hellos; clusters of three and four on
+  localhost: replication, redirects, leader loss, a restart caught up from a snapshot, a whole
+  cluster restart, a leader without a majority, membership, malformed peers, given-up calls,
+  stale timers, aborted reads, back-pressure. Ten mutations of the host (each fix above removed,
+  the stale-timer check, the term check, the read aborts) each fail a named test. Not testable
+  here: removing the directory syncs, since nothing simulates power loss.
+- **Measured**, three servers in one process and one event loop on this Mac, so their syncs
+  serialize: with `F_FULLFSYNC`, 44-53 commits/s one at a time and 434-987 per second with 100 in
+  flight (five runs, one of them before the review's fixes); with plain `fsync`, about 2,000 and 10,000-11,700. Not a deployment figure.
+- **Not done:** the leader resends the whole snapshot to a lagging peer every heartbeat, bounded
+  only by the queue's byte limit, and a snapshot over `max_frame` never reaches anyone (chunked
+  InstallSnapshot, figure 13, is not implemented). `OutcomeUnknown` from a snapshot covering a
+  proposal is untested. A read with `timeout=None` whose ReadIndex message is lost waits until the
+  term changes. No client protocol, sessions or leader-finding client (phase 6), and no
+  multi-process or partition tests (phase 7).

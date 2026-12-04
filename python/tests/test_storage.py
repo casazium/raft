@@ -1,0 +1,246 @@
+"""raft.storage: what is synced comes back, a torn tail is cut, corruption refuses to open."""
+
+import json
+import os
+import random
+import shutil
+import tempfile
+import unittest
+from typing import Any, Optional
+
+from raft import apply_record
+from raft.replay import incarnations
+from raft.storage import Storage, StorageError, encode_frame, read_frames
+
+# Plain fsync: what is synced is the same, without waiting on the drive's cache (raft.storage.SYNC_MODES).
+SYNC = "fsync"
+FIX = os.path.join(os.path.dirname(__file__), "fixtures")
+PROFILES = ["default", "sparse", "membership", "lease", "catchup", "transfer", "follower", "inflight"]
+
+
+def record_runs() -> list[tuple[Optional[dict[str, Any]], list[dict[str, Any]]]]:
+    """(stored state at start, persist records in order) for every incarnation in the profile fixtures."""
+    runs = []
+    for p in PROFILES:
+        for inc in incarnations(os.path.join(FIX, f"profile-{p}-seed1.jsonl.gz")):
+            head = json.loads(inc[0])[1]
+            recs = [json.loads(l)[1] for l in inc[1:] if l.startswith('["persist"')]
+            runs.append((head["persisted"], recs))
+    return runs
+
+
+def seed_record(state: dict[str, Any]) -> dict[str, Any]:
+    """One record that folds, from nothing, to `state`."""
+    r: dict[str, Any] = {"termVote": {"currentTerm": state["currentTerm"], "votedFor": state["votedFor"]}}
+    base = 0
+    if state["snapshot"] is not None:
+        r["snapshot"] = state["snapshot"]
+        base = state["snapshot"]["lastIncludedIndex"]
+    r["log"] = {"from": base + 1, "entries": state["log"]}
+    return r
+
+
+def fold(records: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    s = None
+    for r in records:
+        s = apply_record(s, r)
+    return s
+
+
+class StorageTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def path(self, name: str = "n") -> str:
+        return os.path.join(self.dir, name)
+
+    def open(self, name: str = "n", node: int = 1) -> tuple[Storage, Optional[dict[str, Any]]]:
+        s = Storage(self.path(name), node, sync_mode=SYNC)
+        self.addCleanup(s.close)
+        return s, s.open()
+
+    def log_file(self, name: str = "n") -> str:
+        logs = sorted(f for f in os.listdir(self.path(name)) if f.startswith("log-"))
+        self.assertEqual(len(logs), 1)
+        return os.path.join(self.path(name), logs[0])
+
+    def test_empty_directory_reads_back_nothing(self) -> None:
+        s, state = self.open()
+        self.assertIsNone(state)
+        s.close()
+        _, state = self.open()
+        self.assertIsNone(state)
+
+    def test_recorded_record_sequences_read_back_exactly(self) -> None:
+        # Every incarnation in the profile fixtures: its records, written with a reopen every so
+        # often (which also crosses generations, since snapshot records start new ones), read back
+        # equal to apply_record folding the same records.
+        runs = record_runs()
+        self.assertGreater(len(runs), 50)
+        rng = random.Random(7)
+        records_written = checkpoints = 0
+        for k, (persisted, recs) in enumerate(runs):
+            name = f"run{k}"
+            seq = ([seed_record(persisted)] if persisted is not None else []) + recs
+            s, state = self.open(name)
+            for i, r in enumerate(seq):
+                s.persist(r)
+                if rng.random() < 0.3:
+                    s.sync()
+                if rng.random() < 0.02:
+                    checkpoints += s.checkpoints
+                    s.close()
+                    s, state = self.open(name)
+                    self.assertEqual(state, fold(seq[: i + 1]), f"{name} after record {i}")
+            records_written += len(seq)
+            checkpoints += s.checkpoints
+            s.close()
+            _, state = self.open(name)
+            self.assertEqual(state, fold(seq), name)
+        self.assertGreater(records_written, 1000)
+        self.assertGreater(checkpoints, 20)
+
+    def test_a_torn_tail_is_cut_to_a_prefix_that_includes_every_synced_record(self) -> None:
+        recs = [{"termVote": {"currentTerm": 1, "votedFor": 1}}] + [
+            {"log": {"from": i, "entries": [{"term": 1, "command": {"k": i, "pad": "x" * (i * 7 % 50)}}]}} for i in range(1, 40)
+        ]
+        s, _ = self.open("base")
+        for r in recs[:20]:
+            s.persist(r)
+        s.sync()
+        synced_size = os.path.getsize(self.log_file("base"))
+        for r in recs[20:]:
+            s.persist(r)
+        s.close()
+        with open(self.log_file("base"), "rb") as f:
+            full = f.read()
+        seen_prefixes = set()
+        for cut in range(synced_size, len(full) + 1):
+            for tail in (b"", b"\0" * 100):
+                name = f"cut{cut}-{len(tail)}"
+                shutil.copytree(self.path("base"), self.path(name))
+                with open(self.log_file(name), "wb") as f:
+                    f.write(full[:cut] + tail)
+                s, state = self.open(name)
+                n = next(n for n in range(len(recs) + 1) if fold(recs[:n]) == state)
+                self.assertGreaterEqual(n, 20, name)
+                seen_prefixes.add(n)
+                with open(self.log_file(name), "rb") as f:
+                    self.assertIsNone(read_frames(f.read())[2], name)  # cut back to a frame boundary
+                # The log is usable after the cut: a new record lands after the surviving prefix.
+                s.persist({"termVote": {"currentTerm": 9, "votedFor": None}})
+                s.close()
+                _, again = self.open(name)
+                self.assertEqual(again, apply_record(state, {"termVote": {"currentTerm": 9, "votedFor": None}}))
+        self.assertEqual(seen_prefixes, set(range(20, 41)))
+
+    def term_records(self, terms: range) -> list[dict[str, Any]]:
+        return [{"termVote": {"currentTerm": t, "votedFor": None}} for t in terms]
+
+    def test_damage_to_synced_records_refuses_to_open(self) -> None:
+        s, _ = self.open()
+        for r in self.term_records(range(1, 6)):
+            s.persist(r)
+            s.sync()
+        s.close()
+        with open(self.log_file(), "rb") as f:
+            data = f.read()
+        frames, _, _ = read_frames(data)
+        last_mark_at = len(data) - 12 - len(frames[-1])
+        # Every byte before the last sync mark is covered by it, the last record included: a flipped
+        # bit anywhere there is damage, not a torn write, even though it hides the marks after it.
+        for at in range(0, last_mark_at):
+            bad = bytearray(data)
+            bad[at] ^= 0x40
+            with open(self.log_file(), "wb") as f:
+                f.write(bad)
+            with self.assertRaises(StorageError, msg=f"byte {at}"):
+                Storage(self.path(), 1, sync_mode=SYNC).open()
+        # Damage to the last mark itself loses only the mark: the records before it read back intact.
+        bad = bytearray(data)
+        bad[-1] ^= 0x40
+        with open(self.log_file(), "wb") as f:
+            f.write(bad)
+        _, state = self.open()
+        self.assertEqual(state["currentTerm"], 5)
+
+    def test_a_hole_in_unsynced_writes_is_a_torn_write_not_damage(self) -> None:
+        # Unsynced writes can reach the disk out of order: the second record lost, the third intact.
+        s, _ = self.open()
+        recs = self.term_records(range(1, 4))
+        s.persist(recs[0])
+        s.sync()
+        with open(self.log_file(), "rb") as f:
+            synced = len(f.read())
+        s.persist(recs[1])
+        s.persist(recs[2])
+        s.close()
+        with open(self.log_file(), "rb") as f:
+            data = bytearray(f.read())
+        second = len(encode_frame(json.dumps(recs[1], separators=(",", ":")).encode()))
+        data[synced : synced + second] = b"\0" * second
+        with open(self.log_file(), "wb") as f:
+            f.write(data)
+        s, state = self.open()
+        self.assertEqual(state, fold(recs[:1]))
+        self.assertEqual(s.truncated, (len(data) - synced, "a frame header that fails its checksum"))
+
+    def test_read_frames(self) -> None:
+        d = encode_frame(b'{"a":1}') + encode_frame(b"[2]")
+        self.assertEqual(read_frames(d), ([b'{"a":1}', b"[2]"], len(d), None))
+        self.assertEqual(read_frames(d[:-1])[1:], (19, "a frame cut short"))
+        self.assertEqual(read_frames(d[:32])[1:], (19, "a frame cut short"))
+        self.assertEqual(read_frames(d[:23])[1:], (19, "a partial frame header"))
+        self.assertEqual(read_frames(d[:5])[1:], (0, "a partial frame header"))
+        self.assertEqual(read_frames(d + b"\0" * 9)[1:], (len(d), "zeros"))
+        self.assertEqual(read_frames(b"\0" * 12 + d)[1:], (0, "a frame header that fails its checksum"))
+        bad = bytearray(d)
+        bad[13] ^= 1
+        self.assertEqual(read_frames(bytes(bad))[1:], (0, "a frame that fails its checksum"))
+
+    def test_another_nodes_directory_and_a_second_opener_are_refused(self) -> None:
+        s, _ = self.open(node=1)
+        with self.assertRaises(StorageError):
+            Storage(self.path(), 1).open()  # locked
+        s.close()
+        with self.assertRaises(StorageError):
+            Storage(self.path(), 2).open()
+
+    def test_a_crash_inside_a_checkpoint_leaves_a_readable_directory(self) -> None:
+        snap = {"lastIncludedIndex": 3, "lastIncludedTerm": 1, "config": [1, 2, 3], "data": {"x": 1}}
+        recs = [
+            {"termVote": {"currentTerm": 1, "votedFor": 2}, "log": {"from": 1, "entries": [{"term": 1, "command": None}] * 5}},
+            {"snapshot": snap},
+            {"log": {"from": 6, "entries": [{"term": 1, "command": 6}]}},
+        ]
+        s, _ = self.open()
+        for r in recs:
+            s.persist(r)
+        s.close()
+        names = sorted(os.listdir(self.path()))
+        self.assertEqual(names, ["LOCK", "checkpoint-00000000000000000001", "log-00000000000000000001"])
+        # Crashed after the rename, before the new log existed, with a temporary file and an older
+        # generation left over.
+        os.unlink(os.path.join(self.path(), "log-00000000000000000001"))
+        for leftover in ("checkpoint-00000000000000000002.tmp", "checkpoint-00000000000000000000", "log-00000000000000000000"):
+            with open(os.path.join(self.path(), leftover), "wb") as f:
+                f.write(b"junk")
+        _, state = self.open()
+        self.assertEqual(state, fold(recs[:2]))
+        self.assertEqual(sorted(os.listdir(self.path())), names)
+
+    def test_a_record_that_is_not_json_changes_nothing(self) -> None:
+        s, _ = self.open()
+        s.persist({"termVote": {"currentTerm": 1, "votedFor": None}})
+        with self.assertRaises(ValueError):
+            s.persist({"log": {"from": 1, "entries": [{"term": 1, "command": float("nan")}]}})
+        with self.assertRaises(ValueError):  # does not meet the log, and is checked before anything changes
+            s.persist({"termVote": {"currentTerm": 5, "votedFor": 2}, "log": {"from": 3, "entries": []}})
+        s.close()
+        _, state = self.open()
+        self.assertEqual(state, {"currentTerm": 1, "votedFor": None, "log": [], "snapshot": None})
+
+
+if __name__ == "__main__":
+    unittest.main()

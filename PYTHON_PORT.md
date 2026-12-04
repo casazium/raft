@@ -1,6 +1,6 @@
 # Python port: scope
 
-Status: in progress. Phases 2-4 are done (phase 4 in the commit that changed this line): the core is ported to `python/` and replays every recording tried. Written 2026-12-04 against commit f0438a8.
+Status: in progress. Phases 2-5 are done (phase 5 in the commit that changed this line): the core is ported to `python/` and replays every recording tried, and runs as a server over TCP with a log on disk. Written 2026-12-04 against commit f0438a8.
 
 ## What exists to port
 
@@ -90,10 +90,11 @@ iteration differs).
    package with no I/O (`python/raft`). Every recording made so far replays exactly: 20 seeds of each
    profile and all 28,962 planted-bug incarnations from the test suite (DECISIONS.md, "Python
    core").
-5. **Production host** for Python: asyncio TCP transport with framing and a serializer;
-   append-only log file with fsync, plus snapshot files written by atomic replace; timers on a
-   monotonic clock; the batch loop from `batch: true` (drain the inbox, call `end_batch()`).
-   Server ids mapped to addresses.
+5. **Done: production host** for Python (`python/raft/storage.py`, `wire.py`, `transport.py`,
+   `server.py`; DECISIONS.md, "Python host"): asyncio TCP with a checked wire format; a log file
+   synced with `F_FULLFSYNC`/`fsync`, with sync marks, and checkpoints by atomic replace; timers on
+   the loop's monotonic clock; the batch loop. Server ids mapped to addresses. Client calls are
+   in-process only. Left for later: chunked InstallSnapshot for snapshots over the frame limit.
 6. **Application API**: a state-machine interface in place of the demo store, with client
    sessions (from `kv.ts`), and a client that finds the leader and retries.
 7. **Real-process tests**: a small cluster on one machine, killing processes and partitioning
@@ -110,13 +111,16 @@ that the operator has to state.
 ## Open questions for you
 
 - Is PySyncObj enough for the application you have in mind?
-- Python version floor, and asyncio or threads? The core is tested on 3.11 and 3.15, the two
-  installed here; 3.11 is a placeholder floor, not a decision.
+- Python version floor, and asyncio or threads? Phase 5 chose asyncio, and uses
+  `asyncio.timeout()`, which is new in 3.11, because 3.11's `wait_for` can drop a cancellation
+  (DECISIONS.md, "Python host"). So 3.11 is now a real floor for the server; tested on 3.11 and
+  3.15, the two installed here.
 - Does a protocol change land in TypeScript first and get ported, or does Python become the
   main copy? Recording and replay only work while TypeScript stays the reference.
 
 ## Not estimated
 
-How fast the Python node runs relative to the TypeScript one, and how long phases 5-7 take. I have
+How fast the Python node runs relative to the TypeScript one, and how long phases 6-7 take. I have
 no measurement for either: replay time includes parsing and comparing JSON, so it does not
-measure the node.
+measure the node. Phase 5's commit rates (DECISIONS.md) are for three servers sharing one process
+and one disk, so they say little about a deployment.

@@ -1,0 +1,355 @@
+"""A node's stable storage on disk: the Host's persist() and sync(), and the state read back at start.
+
+Layout of a data directory, for generation N:
+
+    LOCK            held with flock while a Storage is open, so two servers cannot share a directory
+    checkpoint-N    one frame: {"node": id, "state": PersistentState or null}, written by atomic replace
+    log-N           frames appended after checkpoint-N was taken: a PersistRecord each, and sync marks
+
+A frame is a 4-byte big-endian payload length, a 4-byte CRC-32 of the payload, a 4-byte CRC-32 of
+those eight bytes, then the payload, which is compact UTF-8 JSON. The state at start is checkpoint-N
+folded with every record in log-N (raft.types.apply_record).
+
+persist() appends a record with write(2) and does not wait for the disk. sync() is one F_FULLFSYNC
+on macOS, whose fsync(2) page says plain fsync may leave data in the drive's cache, or one fsync
+elsewhere. Once it returns, sync() appends a sync mark, {"synced": n}: the log's first n bytes are on
+the disk. The mark itself is not waited for; it reaches the disk with the next sync, or whenever the
+OS writes it, and it only ever states something already true.
+
+A record carrying a snapshot is not appended: it starts generation N+1, a checkpoint of the whole
+state with that record folded in, written to a temporary file, synced, renamed into place, and the
+directory synced. Only then are generation N's files deleted. So a snapshot is durable when
+persist() returns, earlier than the Host contract requires, which is allowed: it lands every record
+before it too, so what survives a crash is still a prefix of the records, in order.
+
+Reading back stops at the first frame that is cut short or fails a checksum. The rest of the file
+is then searched, byte by byte, for any intact sync mark (frames are self-checking, so one can be
+recognised without the frames before it). If a mark says the bad frame's bytes were synced, synced
+data is damaged and opening fails rather than forget a vote or an entry. Otherwise it is a write a
+crash cut off, and the log is truncated there, whatever follows: unsynced writes can land out of
+order, leaving a hole with later data intact. What the bytes cannot tell apart: damage to the
+records of the last sync, when its mark never reached the disk, looks like a torn write, and those
+records are dropped.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import struct
+import zlib
+from typing import Any, Optional
+
+from .types import NodeId, PersistentState, PersistRecord
+
+_LEN = struct.Struct(">II")  # payload length, payload CRC-32
+_LEN_CRC = struct.Struct(">I")  # CRC-32 of the eight bytes before it
+_HEADER_SIZE = _LEN.size + _LEN_CRC.size
+_NAME = re.compile(r"^(checkpoint|log)-(\d{20})$")
+#: The largest frame read back: a sanity bound on a length field, not a limit the node knows about.
+MAX_FRAME = 1 << 31
+
+
+class StorageError(Exception):
+    """The data directory cannot be used: corrupt, locked, or another node's."""
+
+
+def encode_frame(payload: bytes) -> bytes:
+    head = _LEN.pack(len(payload), zlib.crc32(payload))
+    return head + _LEN_CRC.pack(zlib.crc32(head)) + payload
+
+
+def _dumps(v: Any) -> bytes:
+    return json.dumps(v, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+
+#: How sync() reaches the disk. "full": F_FULLFSYNC where the OS has it (macOS), else fsync. "fsync":
+#: fsync(2) alone, which on macOS may leave data in the drive's cache. Measured here, 2026-12-04,
+#: 100-byte appends on the internal SSD: 4.7 ms per F_FULLFSYNC, 0.02 ms per fsync.
+SYNC_MODES = ("full", "fsync")
+
+
+def _full_sync(fd: int, mode: str = "full") -> None:
+    if mode == "full" and hasattr(fcntl, "F_FULLFSYNC"):
+        try:
+            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+            return
+        except OSError:
+            pass  # not supported by this file system: fall back to fsync
+    os.fsync(fd)
+
+
+def _sync_dir(path: str, mode: str) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        _full_sync(fd, mode)
+    finally:
+        os.close(fd)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        view = view[n:]
+
+
+def read_frames(data: bytes) -> tuple[list[bytes], int, Optional[str]]:
+    """Frames in a log's bytes, up to the first invalid one: (payloads, where it starts, why it is invalid)."""
+    out: list[bytes] = []
+    pos = 0
+    while pos < len(data):
+        if len(data) - pos < _HEADER_SIZE:
+            return out, pos, _why(data, pos, "a partial frame header")
+        length, crc = _LEN.unpack_from(data, pos)
+        (head_crc,) = _LEN_CRC.unpack_from(data, pos + _LEN.size)
+        start = pos + _HEADER_SIZE
+        if zlib.crc32(data[pos : pos + _LEN.size]) != head_crc or length == 0 or length > MAX_FRAME:
+            return out, pos, _why(data, pos, "a frame header that fails its checksum")
+        end = start + length
+        if end > len(data):
+            return out, pos, _why(data, pos, "a frame cut short")
+        payload = data[start:end]
+        if zlib.crc32(payload) != crc:
+            return out, pos, _why(data, pos, "a frame that fails its checksum")
+        out.append(payload)
+        pos = end
+    return out, pos, None
+
+
+def _marks_from(data: bytes, pos: int) -> int:
+    """The most bytes any intact sync mark at or after `pos` says are synced (0 if none)."""
+    best = 0
+    end = len(data) - _HEADER_SIZE
+    while pos <= end:
+        length, crc = _LEN.unpack_from(data, pos)
+        if 0 < length <= 64 and zlib.crc32(data[pos : pos + _LEN.size]) == _LEN_CRC.unpack_from(data, pos + _LEN.size)[0]:
+            payload = data[pos + _HEADER_SIZE : pos + _HEADER_SIZE + length]
+            if len(payload) == length and zlib.crc32(payload) == crc:
+                try:
+                    v = json.loads(payload)
+                except ValueError:
+                    v = None
+                if type(v) is dict and v.keys() == {"synced"} and type(v["synced"]) is int:
+                    best = max(best, v["synced"])
+        pos += 1
+    return best
+
+
+def _why(data: bytes, pos: int, why: str) -> str:
+    return "zeros" if not data[pos:].strip(b"\0") else why
+
+
+class Storage:
+    """One node's data directory. Not thread-safe; a server calls it from its event loop."""
+
+    def __init__(self, path: str, node_id: NodeId, sync_mode: str = "full") -> None:
+        if sync_mode not in SYNC_MODES:
+            raise ValueError(f"sync_mode is one of {SYNC_MODES}")
+        self.path = path
+        self.node_id = node_id
+        self.sync_mode = sync_mode
+        self._gen = -1
+        self._log_fd = -1
+        self._lock_fd = -1
+        self._size = 0  # of the current log, as written
+        # Everything written so far, synced or not, folded: the base of the next checkpoint.
+        self._state: Optional[PersistentState] = None
+        #: Set by open(): bytes cut from the log's tail, and why ("" when none).
+        self.truncated = (0, "")
+        self.writes = 0
+        self.syncs = 0
+        self.checkpoints = 0
+
+    # --- Opening ---------------------------------------------------------------
+
+    def open(self) -> Optional[PersistentState]:
+        """Lock the directory and read back the stored state (None: nothing stored yet)."""
+        os.makedirs(self.path, exist_ok=True)
+        self._lock_fd = os.open(os.path.join(self.path, "LOCK"), os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(self._lock_fd)
+            self._lock_fd = -1
+            raise StorageError(f"{self.path} is in use by another process")
+        try:
+            return self._open_locked()
+        except BaseException:
+            self.close()
+            raise
+
+    def _open_locked(self) -> Optional[PersistentState]:
+        gens: dict[str, list[int]] = {"checkpoint": [], "log": []}
+        for name in os.listdir(self.path):
+            if name.endswith(".tmp"):
+                os.unlink(os.path.join(self.path, name))
+                continue
+            m = _NAME.match(name)
+            if m:
+                gens[m.group(1)].append(int(m.group(2)))
+        if not gens["checkpoint"]:
+            if gens["log"]:
+                raise StorageError(f"{self.path} has a log but no checkpoint")
+            self._gen = 0
+            self._write_checkpoint(0, None)
+            self._log_fd = self._open_log(0, create=True)
+            self._size = 0
+            self._state = None
+            return None
+        gen = max(gens["checkpoint"])
+        with open(self._file("checkpoint", gen), "rb") as f:
+            payloads, _, why = read_frames(f.read())
+        if len(payloads) != 1 or why is not None:
+            raise StorageError(f"checkpoint-{gen} is not one valid frame")
+        doc = json.loads(payloads[0])
+        if doc.get("node") != self.node_id:
+            raise StorageError(f"{self.path} belongs to node {doc.get('node')}, not {self.node_id}")
+        state: Optional[PersistentState] = doc["state"]
+        log_path = self._file("log", gen)
+        if os.path.exists(log_path):
+            with open(log_path, "rb") as f:
+                data = f.read()
+            payloads, valid, why = read_frames(data)
+            synced = 0
+            for p in payloads:
+                v = json.loads(p)
+                if "synced" in v:
+                    synced = max(synced, v["synced"])
+                else:
+                    state = _fold(state, v)
+            if valid < len(data):
+                synced = max(synced, _marks_from(data, valid + 1))
+            if valid < synced:
+                raise StorageError(f"log-{gen}: {why} at byte {valid}, inside the {synced} bytes known synced")
+            if valid < len(data):
+                self.truncated = (len(data) - valid, why or "")
+                with open(log_path, "r+b") as f:
+                    f.truncate(valid)
+                    _full_sync(f.fileno(), self.sync_mode)
+            self._log_fd = self._open_log(gen, create=False)
+            self._size = valid
+        else:
+            # The crash came between the checkpoint's rename and its log's creation.
+            self._log_fd = self._open_log(gen, create=True)
+            self._size = 0
+        self._gen = gen
+        self._state = state
+        self._remove_older(gen)
+        return _copy_state(state)
+
+    # --- The Host's persist() and sync() ---------------------------------------
+
+    def persist(self, record: PersistRecord) -> None:
+        if self._log_fd < 0:
+            raise StorageError("storage is not open")
+        payload = _dumps(record)  # before anything changes: a record that cannot be written changes nothing
+        self.writes += 1
+        self._state = _fold(self._state, record)
+        if "snapshot" in record:
+            self._checkpoint()
+        else:
+            self._append(encode_frame(payload))
+
+    def sync(self) -> None:
+        if self._log_fd < 0:
+            raise StorageError("storage is not open")
+        _full_sync(self._log_fd, self.sync_mode)
+        self.syncs += 1
+        self._append(encode_frame(_dumps({"synced": self._size})))
+
+    def _append(self, frame: bytes) -> None:
+        _write_all(self._log_fd, frame)
+        self._size += len(frame)
+
+    def close(self) -> None:
+        """Close without syncing, as a crashed process would leave it: the OS still writes what it holds."""
+        if self._log_fd >= 0:
+            os.close(self._log_fd)
+            self._log_fd = -1
+        if self._lock_fd >= 0:
+            os.close(self._lock_fd)
+            self._lock_fd = -1
+
+    # --- Generations -----------------------------------------------------------
+
+    def _checkpoint(self) -> None:
+        gen = self._gen + 1
+        self._write_checkpoint(gen, self._state)
+        new_fd = self._open_log(gen, create=True)
+        os.close(self._log_fd)
+        self._log_fd = new_fd
+        self._size = 0
+        self._gen = gen
+        self.checkpoints += 1
+        self._remove_older(gen)
+
+    def _write_checkpoint(self, gen: int, state: Optional[PersistentState]) -> None:
+        final = self._file("checkpoint", gen)
+        tmp = final + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        try:
+            _write_all(fd, encode_frame(_dumps({"node": self.node_id, "state": state})))
+            _full_sync(fd, self.sync_mode)
+        finally:
+            os.close(fd)
+        os.replace(tmp, final)
+        _sync_dir(self.path, self.sync_mode)
+
+    def _open_log(self, gen: int, create: bool) -> int:
+        flags = os.O_WRONLY | os.O_APPEND | (os.O_CREAT | os.O_EXCL if create else 0)
+        fd = os.open(self._file("log", gen), flags, 0o644)
+        if create:
+            _sync_dir(self.path, self.sync_mode)
+        return fd
+
+    def _remove_older(self, gen: int) -> None:
+        removed = False
+        for name in os.listdir(self.path):
+            m = _NAME.match(name)
+            if m and int(m.group(2)) < gen:
+                os.unlink(os.path.join(self.path, name))
+                removed = True
+        if removed:
+            _sync_dir(self.path, self.sync_mode)
+
+    def _file(self, kind: str, gen: int) -> str:
+        return os.path.join(self.path, f"{kind}-{gen:020d}")
+
+
+def _copy_state(state: Optional[PersistentState]) -> Optional[PersistentState]:
+    if state is None:
+        return None
+    return {"currentTerm": state["currentTerm"], "votedFor": state["votedFor"], "log": list(state["log"]), "snapshot": state["snapshot"]}
+
+
+def _fold(state: Optional[PersistentState], r: PersistRecord) -> PersistentState:
+    """raft.types.apply_record, changing the log in place so a long log is not copied per record.
+
+    A record that does not meet the stored log raises ValueError and changes nothing.
+    """
+    if state is None:
+        state = {"currentTerm": 0, "votedFor": None, "log": [], "snapshot": None}
+    log: list[Any] = state["log"]
+    old_base = state["snapshot"]["lastIncludedIndex"] if state["snapshot"] else 0
+    snap = r.get("snapshot")
+    base = snap["lastIncludedIndex"] if snap is not None else old_base
+    drop = max(0, base - old_base) if snap is not None else 0
+    rl = r.get("log")
+    if rl is not None:
+        keep = rl["from"] - base - 1
+        if keep < 0 or keep > max(0, len(log) - drop):
+            raise ValueError(f"log record from {rl['from']} does not meet the stored log")
+    tv = r.get("termVote")
+    if tv is not None:
+        state["currentTerm"] = tv["currentTerm"]
+        state["votedFor"] = tv["votedFor"]
+    if snap is not None:
+        del log[:drop]
+        state["snapshot"] = snap
+    if rl is not None:
+        del log[keep:]
+        log.extend(rl["entries"])
+    return state

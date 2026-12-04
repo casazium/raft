@@ -1,0 +1,73 @@
+"""raft.wire: every message the node sends passes; anything else is refused."""
+
+import copy
+import json
+import os
+import unittest
+
+from raft.replay import incarnations
+from raft.wire import SHAPES, check_message
+
+from .test_storage import FIX, PROFILES
+
+
+def sent() -> list[tuple[int, dict]]:
+    """(sender, message) for every send in the profile fixtures and a sample of the bug fixtures."""
+    out = []
+    names = [f"profile-{p}-seed1" for p in PROFILES] + [f[:-9] for f in sorted(os.listdir(FIX)) if f.startswith("bug-")]
+    for name in names:
+        for inc in incarnations(os.path.join(FIX, f"{name}.jsonl.gz")):
+            me = json.loads(inc[0])[1]["id"]
+            out += [(me, json.loads(l)[2]) for l in inc[1:] if l.startswith('["send"')]
+    return out
+
+
+class WireTest(unittest.TestCase):
+    def test_every_recorded_message_passes(self) -> None:
+        msgs = sent()
+        self.assertEqual({m["type"] for _, m in msgs}, set(SHAPES))  # every type seen at least once
+        for frm, m in msgs:
+            check_message(frm, m)
+        self.assertGreater(len(msgs), 10000)
+
+    def test_malformed_messages_are_refused(self) -> None:
+        msgs = sent()
+        one = {t: next((f, m) for f, m in msgs if m["type"] == t) for t in SHAPES}
+        refused = 0
+        for t, (frm, m) in one.items():
+            for k in list(m):
+                if k == "type":
+                    continue
+                for bad in ("x", -1, None, 1.5, True, [], {}):
+                    mm = copy.deepcopy(m)
+                    mm[k] = bad
+                    try:
+                        check_message(frm, mm)
+                    except ValueError:
+                        refused += 1
+                        continue
+                    # Accepted: only where the field really may hold it.
+                    ok = {("index", "None"), ("entries", "[]"), ("id", "'x'")} | {(f, "True") for f in ("success", "voteGranted", "preVote", "transfer")}
+                    self.assertIn((k, repr(bad)), ok, (t, k, bad))
+                mm = copy.deepcopy(m)
+                del mm[k]
+                if k not in ("preVote", "transfer", "prevLogIndex"):
+                    with self.assertRaises(ValueError, msg=(t, k)):
+                        check_message(frm, mm)
+            with self.assertRaises(ValueError):
+                check_message(frm, {**m, "extra": 1})
+            if "leaderId" in m or "candidateId" in m:
+                with self.assertRaises(ValueError):
+                    check_message(frm + 100, m)  # names someone else as its sender
+        self.assertGreater(refused, 200)
+        for bad in ([], "x", {"type": "Nope", "term": 1}, {"term": 1}):
+            with self.assertRaises(ValueError):
+                check_message(1, bad)
+        entries = one["AppendEntries"]
+        for e in ([{"term": 1}], [{"term": "1", "command": None}], [{"term": 1, "command": None, "x": 1}], {}):
+            with self.assertRaises(ValueError):
+                check_message(entries[0], {**entries[1], "entries": e})
+
+
+if __name__ == "__main__":
+    unittest.main()
