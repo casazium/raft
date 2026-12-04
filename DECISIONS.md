@@ -857,8 +857,8 @@ Settled with the owner on 2026-11-28, before any code was written.
     their reads are slower. Every read starts a round of AppendEntries to every peer, whichever
     server the client asked, so a follower's ReadIndex request costs the leader what serving the
     read itself would. What would change that: batching (one sync for many writes; 10.2.2) and
-    reads sharing a round (6.4 lets a leader confirm many reads with one round). Shared rounds
-    are done (next section) and do not change this: see the measurements there.
+    reads sharing a round (6.4 lets a leader confirm many reads with one round). Both are now
+    done (the next two sections), and neither changes this: see the measurements there.
 - **Profile `pipeline`** (removed once pipelining became the default): the follower-reads mix (two spares, membership changes, follower reads)
   with new servers caught up first and pipelining on, so the replication paths that use `nextIndex`
   (catch-up, snapshots, membership) all run pipelined. Every other profile is unchanged: 300 seeds
@@ -983,8 +983,8 @@ Settled with the owner on 2026-11-28, before any code was written.
   - The gain is small because reads were a small part of the leader's work. By the costs in the
     pipelining section (inferred, not profiled), a read cost it about 0.5 ms and a write about
     1.5 ms, 1 ms of it the sync; at 50 clients, 290 reads a second come to about 0.15 s per s.
-    Sharing rounds saves part of that. The sync is the larger cost; batching syncs (10.2.2) is
-    not done.
+    Sharing rounds saves part of that. The sync is the larger cost; batching (below) shares
+    it.
 - **Every run moved again**, so pinned seeds were searched for again the same way: from seed 1,
   the first seed whose violation matches and whose control is clean.
 
@@ -1023,3 +1023,87 @@ Settled with the owner on 2026-11-28, before any code was written.
   Against the pipelining gate, events are within 2% everywhere, and operations never answered are
   up in the other seven (inflight 92 to 146, membership 525 to 621, default 90 to 110) and down in
   follower (5,550 to 5,392). Not traced.
+
+## Batching (dissertation section 10.2.2)
+
+- **What the dissertation says.** "Many of the costs of request processing are amortized when
+  multiple requests are collected into a batch", for example "to write two entries to disk at
+  once". LogCabin's leader sends "as many entries as are available between the follower's next
+  index and the end of the log", and "the follower then writes all the new entries from a single
+  AppendEntries request to its disk at once". On scheduling it gives a goal, "to minimize the
+  average delay for requests under dynamic workloads", and no policy: "we are still investigating
+  the best policy". It describes LogCabin's earlier double-buffering, where entries
+  that accumulate while an RPC is out go in the next one, as "appealing because it dynamically
+  adjusts to load".
+- **Design.** With `RaftConfig.batch`, a node sends nothing and syncs nothing as it handles
+  inputs. Its messages wait in an outbox, and a leader only notes which peers are owed an
+  AppendEntries. The host calls `endBatch()`, which sends each owed peer one AppendEntries from its
+  `nextIndex` (so every entry the batch appended, in one message), syncs once, and then releases
+  the outbox. Nothing leaves before the sync, so figure 2's persist-before-responding holds for the
+  whole batch, and a crash mid-batch loses only state nobody has heard about.
+- **The one new rule:** the leader counts its own entries toward a majority only once they are
+  synced. Unbatched, `propose` syncs before anything else happens, so this was implicit. Batched, a
+  leader that is a majority on its own (a single voter) would otherwise commit, apply and answer a
+  write that a power failure then loses. The planted bug `batchCountsUnsynced` drops the rule: one
+  server, load on, ten back-to-back clients, the default faults, and it is caught at 13 of seeds
+  1-100, each clean without it. With three servers, 0 of 1-100: there a follower's copy always
+  decides the majority, and followers only hear of entries after the leader's sync.
+- **Who decides what a batch is: the host.** The simulator, under load, ends a server's batch when
+  its inbox empties, or after 64 items so a saturated server still sends. That is the
+  double-buffering behaviour: what piled up while the server was busy goes out together, and an
+  idle server's batch is the single event in front of it. Without load every event is its own
+  batch, so only the coalescing of AppendEntries within one handler changes. Off by default, so no
+  pinned seed moved.
+- **Throughput, load model on** (`messageMs` 0.1, `requestMs` 0.1, `syncMs` 1; seed 1, 5 s after a
+  1 s warm-up; pipelining and shared read rounds on). Writes and reads a second; write p50; leader
+  busy fraction:
+
+  | Clients | Unbatched, leader reads | Batched, leader reads | Batched, follower reads |
+  | --- | --- | --- | --- |
+  | 1 | 44 w, 20 r; 16 ms; 0.08 | 44 w, 20 r; 16 ms; 0.08 | 33 w, 16 r; 17 ms; 0.07 |
+  | 5 | 181 w, 85 r; 17 ms; 0.31 | 183 w, 91 r; 17 ms; 0.21 | 151 w, 73 r; 17 ms; 0.23 |
+  | 20 | 541 w, 260 r; 22 ms; 0.86 | 694 w, 319 r; 17 ms; 0.37 | 552 w, 271 r; 17 ms; 0.57 |
+  | 50 | 631 w, 299 r; 49 ms; 1.00 | 1,542 w, 788 r; 19 ms; 0.47 | 1,280 w, 663 r; 18 ms; 0.80 |
+  | 200 | 616 w, 309 r; 199 ms; 1.00 | 4,661 w, 2,337 r; 25 ms; 0.93 | 4,328 w, 2,139 r; 22 ms; 0.96 |
+
+  - At 200 clients, 7.6 times the writes, and write p50 from 199 ms to 25 ms. The leader is not
+    yet saturated there (0.93 busy), so this is not the ceiling.
+  - The leader's syncs per committed write (6 s runs, seed 1): 1.02 unbatched at 1 client, 1.03
+    batched; at 20 clients 1.01 against 0.27; at 200, 1.02 against 0.04. Messages per write
+    at 200 clients: 8.3 against 0.3.
+  - At one client nothing changes: there is never more than one thing to batch.
+  - **Follower reads still do not raise throughput**: 4,328 writes a second against 4,661 for
+    leader reads at 200 clients. Not traced.
+- **Unit tests:** writes in one batch go out as one AppendEntries per peer after one sync; a
+  follower syncs once for the requests in a batch and then answers each; a single leader commits
+  only after the sync (and, with the planted bug, before it); with batching off `endBatch` does
+  nothing. In the simulator, 50 back-to-back clients under load: more than twice the writes.
+- **Gate, batching on: 10,000 seeds per profile, all eight, 0 failing.**
+  - Without load: 0 failing, 0 unsettled, 0 inconclusive in every profile. Events and committed
+    writes are within 0.2% of the unbatched gate in every profile. Operations never answered
+    are down in seven profiles, by up to 7.5% (inflight 146 to 135), and up in follower (5,392 to
+    5,424). Not traced.
+  - With load (`messageMs` 0.05, `requestMs` 0.05, `syncMs` 0.5): 0 failing, 0 unsettled, 0
+    inconclusive in every profile.
+  - **Those two gates barely exercise batches.** With the profiles' light workload (three
+    clients, 20-100 ms apart), 1.0% of batches that held inbox items held more than one, the
+    largest 4 (default, seeds 1-50; follower 1.1%). With 20 clients 0-20 ms apart, 22.1%, the
+    largest 14. So a third gate runs each profile with that workload and load on:
+
+  | Profile | Events | Committed writes | Never answered | Inconclusive |
+  | --- | --- | --- | --- | --- |
+  | default | 334,656,980 | 28,668,946 | 97 | 7 |
+  | sparse | 271,442,200 | 13,922,731 | 127 | 1 |
+  | membership | 359,704,908 | 29,762,439 | 1,623 | 7 |
+  | lease | 446,706,390 | 40,784,110 | 799 | 455 |
+  | catchup | 358,760,327 | 30,273,592 | 1,720 | 12 |
+  | transfer | 453,768,550 | 41,624,304 | 1,000 | 476 |
+  | follower | 331,578,144 | 20,400,594 | 35,685 | 15 |
+  | inflight | 331,826,725 | 28,381,501 | 171 | 7 |
+
+  0 failing and 0 unsettled in every profile. **Inconclusive** means the linearizability search
+  ran out of its budget on some key, so that seed's history was not fully checked; the other
+  invariants still ran on it. Lease and transfer have 455 and 476 (4.5% and 4.8%), the profiles
+  that serve reads on leases and complete the most operations; the rest have 1 to 15. There is
+  no unbatched run with this workload to compare, so whether batching or the heavier workload
+  causes them is not known.

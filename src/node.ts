@@ -70,6 +70,8 @@ export interface PlantedBugs {
   transferKeepsLease?: boolean;
   /** Let a read join the round already in flight, though that round was sent before it arrived. */
   readJoinsSentRound?: boolean;
+  /** With batching, count the leader's own entries toward a majority before they are synced. */
+  batchCountsUnsynced?: boolean;
   /** Let the lease count again once a transfer is given up, though the TimeoutNow may still arrive. */
   leaseAfterAbortedTransfer?: boolean;
   /** Send TimeoutNow at once, without first bringing the target's log up to date. */
@@ -145,6 +147,15 @@ export interface RaftConfig {
    * so at most one round is in flight. Default true; false sends a round for every read.
    */
   shareReadRounds?: boolean;
+  /**
+   * Batching (dissertation 10.2.2): the node holds everything it would send until the host calls
+   * endBatch(), which sends one AppendEntries per peer with every entry the batch appended, then
+   * syncs the disk once, then releases what it held. The host decides what a batch is: a
+   * simulator under load ends one when the server's inbox empties. The leader counts its own
+   * entries toward a majority only once they are synced. Default false: every handler syncs and
+   * sends as it goes, and endBatch() does nothing.
+   */
+  batch?: boolean;
   /** Uniform in [0, 1). Seeded in the simulator. */
   random: () => number;
   plantedBugs?: PlantedBugs;
@@ -270,6 +281,11 @@ export class RaftNode {
   private logDirtyFrom = 1;
   /** State written to the host but not yet synced. */
   private unsynced = false;
+  /** Batching: what this batch would send, the peers owed an AppendEntries, and the lowest log index written since the last sync. */
+  private outbox: { to: NodeId; msg: Message }[] = [];
+  private readonly appendOwed = new Set<NodeId>();
+  private unsyncedFrom = Infinity;
+  private endingBatch = false;
 
   constructor(
     id: NodeId,
@@ -709,6 +725,10 @@ export class RaftNode {
 
   /** AppendEntries from nextIndex, or the snapshot if the entries there are compacted away. */
   private sendAppendEntries(peer: NodeId): void {
+    if (this.config.batch && !this.endingBatch) {
+      this.appendOwed.add(peer);
+      return;
+    }
     const next = this.nextIndex.get(peer) ?? this.lastLogIndex() + 1;
     if (next <= this.snapIndex) {
       const msg: InstallSnapshot = {
@@ -1211,7 +1231,9 @@ export class RaftNode {
       if (this.termAt(n) !== this.currentTerm && !this.bugs.commitOldTermEntries) break;
       // The leader counts itself only while it is a voter: a leader removing itself still
       // replicates the change, but no longer counts toward a majority (dissertation 4.2.2).
-      let count = this.isVoter(this.id) ? 1 : 0;
+      // Batching: and only for an entry already on its disk.
+      const durable = !this.config.batch || n < this.unsyncedFrom || this.bugs.batchCountsUnsynced === true;
+      let count = this.isVoter(this.id) && durable ? 1 : 0;
       for (const p of this.peers()) if ((this.matchIndex.get(p) ?? 0) >= n) count++;
       if (this.bugs.countLearnerAcks && this.catchUp && (this.matchIndex.get(this.catchUp.id) ?? 0) >= n) count++;
       if (count >= this.majority()) {
@@ -1287,19 +1309,55 @@ export class RaftNode {
    * depends on (a vote, a term, appended entries).
    */
   private send(to: NodeId, msg: Message): void {
+    if (this.config.batch) {
+      this.outbox.push({ to, msg });
+      return;
+    }
     this.flush();
     this.host.send(to, msg);
   }
 
+  /** Batching: anything held, owed or unsynced, so the host should end the batch. */
+  batchPending(): boolean {
+    return this.outbox.length > 0 || this.appendOwed.size > 0 || this.unsynced;
+  }
+
+  /**
+   * Batching: end the batch. Send each owed peer one AppendEntries carrying everything from its
+   * nextIndex, sync once, then release every held message. Nothing leaves before the sync, so
+   * figure 2's persist-before-responding holds for the whole batch.
+   */
+  endBatch(): void {
+    if (!this.config.batch) return;
+    this.endingBatch = true;
+    try {
+      const owed = [...this.appendOwed];
+      this.appendOwed.clear();
+      if (this.role === 'leader') for (const p of owed) this.sendAppendEntries(p);
+      this.flush();
+      // The leader's own entries are durable now, which may complete a majority.
+      this.advanceCommitIndex();
+      this.flush();
+      const out = this.outbox;
+      this.outbox = [];
+      for (const o of out) this.host.send(o.to, o.msg);
+    } finally {
+      this.endingBatch = false;
+    }
+  }
+
   private flush(timerTick = false): void {
+    if (this.config.batch && !this.endingBatch) return;
     if (!this.unsynced) return;
     if (this.bugs.lazySync && !timerTick) return;
     this.host.sync();
     this.unsynced = false;
+    this.unsyncedFrom = Infinity;
   }
 
   private markDirty(index: number): void {
     if (index < this.logDirtyFrom) this.logDirtyFrom = index;
+    if (index < this.unsyncedFrom) this.unsyncedFrom = index;
   }
 
   /** Majority of the current configuration's voters. */

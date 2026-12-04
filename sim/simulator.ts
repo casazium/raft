@@ -115,6 +115,11 @@ export interface SimOptions {
   pipeline?: boolean;
   /** RaftConfig.shareReadRounds (dissertation 6.4). Default true. */
   shareReadRounds?: boolean;
+  /**
+   * RaftConfig.batch (dissertation 10.2.2). Default false. A batch ends when the server's inbox
+   * empties, or after BATCH_MAX items; without load, every event is a batch of its own.
+   */
+  batch?: boolean;
   /** RaftConfig.noopOnElection. Default true. */
   noopOnElection?: boolean;
   /** RaftConfig.preVote and RaftConfig.checkQuorum. Default true. */
@@ -167,6 +172,9 @@ export interface SimSnapshotData {
   kv: KvState;
   chain: Chain;
 }
+
+/** Batching under load: the most inbox items in one batch, so a busy server still sends. */
+const BATCH_MAX = 64;
 
 /** An item in a node's inbox, with load on. */
 type Work =
@@ -296,6 +304,9 @@ export class Simulator implements FaultTarget {
   private readonly life: number[];
   /** With load on: syncs per node, and the sends of the handler now running, held until its syncs end. */
   private readonly syncs: number[];
+  /** Batching: on, and per node the inbox items handled since the last batch ended. */
+  private readonly batch: boolean;
+  private readonly batchItems: number[];
   private held: { node: NodeId; sends: { to: NodeId; msg: Message; delay: number }[] } | null = null;
   /** With load on: busy time per node, for utilisation. */
   readonly busyMs: number[];
@@ -335,6 +346,8 @@ export class Simulator implements FaultTarget {
     this.followerReads = opts.followerReads === true;
     this.load = opts.load ?? null;
     this.inbox = this.ids.map(() => []);
+    this.batch = opts.batch === true;
+    this.batchItems = this.ids.map(() => 0);
     this.working = this.ids.map(() => false);
     this.freeAt = this.ids.map(() => 0);
     this.life = this.ids.map(() => 0);
@@ -360,6 +373,7 @@ export class Simulator implements FaultTarget {
         ...(opts.followerReads ? { followerReads: true } : {}),
         ...(opts.pipeline === false ? { pipeline: false } : {}),
         ...(opts.shareReadRounds === false ? { shareReadRounds: false } : {}),
+        ...(opts.batch ? { batch: true } : {}),
         ...(opts.clockDrift ? { maxClockDrift: opts.clockDrift } : {}),
         ...(opts.spares ? { initialVoters } : {}),
         ...(opts.plantedBugs ? { plantedBugs: opts.plantedBugs } : {}),
@@ -606,6 +620,12 @@ export class Simulator implements FaultTarget {
           // The client gave up while the request waited (its timeout ran out): drop it.
           line = w.gen === c.gen ? this.handled(ev.node, () => this.serve(c, ev.node)) : `drop ${c.name} request at ${ev.node} (client gave up)`;
         }
+        if (this.batch) {
+          // A batch is what piled up while the server was busy: end it once the inbox is empty.
+          const n = (this.batchItems[ev.node] as number) + 1;
+          this.batchItems[ev.node] = n;
+          if (box.length === 0 || n >= BATCH_MAX) this.endBatch(ev.node);
+        }
         this.freeAt[ev.node] = Math.max(this.freeAt[ev.node] as number, this.now);
         this.working[ev.node] = false;
         if (box.length > 0) this.startWork(ev.node);
@@ -627,6 +647,8 @@ export class Simulator implements FaultTarget {
       }
     }
 
+    // Batching: a server not working through its inbox ends its batch with the event.
+    if (this.batch) for (const id of this.ids) if (!this.working[id]) this.endBatch(id);
     this.steps++;
     this.record(line);
     const violation = this.checker.check(this.nodeList) ?? this.checkLeadersInContact() ?? this.checkLeases();
@@ -650,6 +672,14 @@ export class Simulator implements FaultTarget {
     this.tallyCatchUp(target, counts);
     if (target.snapshotInfo() !== before && m.type === 'InstallSnapshot') this.snapshotsInstalled++;
     return line;
+  }
+
+  /** Batching: end the node's batch if it holds anything, charging its sync as a handler's. */
+  private endBatch(id: NodeId): void {
+    this.batchItems[id] = 0;
+    if (!this.isUp(id)) return;
+    const n = this.node(id);
+    if (n.batchPending()) this.handled(id, () => n.endBatch());
   }
 
   // --- Load ------------------------------------------------------------------------

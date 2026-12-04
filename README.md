@@ -65,4 +65,5 @@ servers outside the configuration are drawn dashed.
 | Load model | Done: `SimOptions.load` gives messages, client requests and disk syncs a cost, so a server can saturate; off by default |
 | Pipelining | Done, on by default: the leader sends each entry once and followers hold requests that arrive early (dissertation 10.2.2); `pipeline: false` sends from `nextIndex` until a reply moves it, as before |
 | Shared read rounds | Done, on by default: a read that arrives while a leadership-check round is unanswered waits for the next round, so at most one is in flight (dissertation 6.4); `shareReadRounds: false` sends a round per read |
+| Batching | Done, off by default: `batch: true` holds a server's sends until the host ends the batch, then sends one AppendEntries per peer, syncs once and releases everything (dissertation 10.2.2); the simulator ends a batch when a busy server's inbox empties |
 | Browser visualizer | Done: `npm run viz` |
