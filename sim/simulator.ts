@@ -4,6 +4,10 @@ import { Rng } from '../src/rng.ts';
 import { applyRecord, type Host, type LogEntry, type Message, type NodeId, type NodeView, type PersistentState, type PersistRecord, type Snapshot, type TimerKind } from '../src/types.ts';
 import { SimDisk, type CrashMode } from './disk.ts';
 import type { HistoryOp } from './linearizability.ts';
+import { NodeRecorder, type RecordingHeader } from './recording.ts';
+
+/** Per node incarnation, where its recording's lines go. */
+export type RecordSinks = (header: RecordingHeader) => (line: string) => void;
 import { EMPTY, InvariantChecker, entryUid, extend, type Chain } from './invariants.ts';
 import { Nemesis, defaultNemesis, type FaultTarget, type NemesisOptions } from './nemesis.ts';
 import { Network, defaultNetwork, type NetworkOptions } from './network.ts';
@@ -122,6 +126,12 @@ export interface SimOptions {
    * event is a batch of its own.
    */
   batch?: boolean;
+  /**
+   * Record every node at its boundary (sim/recording.ts): one recording per node incarnation, in
+   * `recordings`, for replaying into a port. Off by default; it costs memory and time. Given a
+   * function, it is called once per incarnation and the lines go to the sink it returns instead.
+   */
+  recordNodes?: boolean | RecordSinks;
   /** RaftConfig.noopOnElection. Default true. */
   noopOnElection?: boolean;
   /** RaftConfig.preVote and RaftConfig.checkQuorum. Default true. */
@@ -292,6 +302,9 @@ export class Simulator implements FaultTarget {
   traceHash = 0x811c9dc5;
 
   private nodeList: RaftNode[];
+  private readonly recordNodes: boolean | RecordSinks;
+  /** With recordNodes: every node incarnation's recording, in the order they were made. */
+  readonly recordings: NodeRecorder[] = [];
   private readonly up: boolean[];
   private readonly queue = new EventQueue<SimEvent>();
   private readonly load: LoadOptions | null;
@@ -359,6 +372,7 @@ export class Simulator implements FaultTarget {
     this.syncs = this.ids.map(() => 0);
     this.busyMs = this.ids.map(() => 0);
 
+    this.recordNodes = opts.recordNodes ?? false;
     const root = new Rng(opts.seed);
     this.network = new Network(root.fork(), { ...defaultNetwork, ...opts.network });
     const nemesisRng = root.fork();
@@ -990,7 +1004,15 @@ export class Simulator implements FaultTarget {
   }
 
   private makeNode(id: NodeId, persisted?: PersistentState | null): RaftNode {
-    return new RaftNode(id, this.ids, this.hostFor(id), this.configs[id] as RaftConfig, persisted);
+    const config = this.configs[id] as RaftConfig;
+    if (!this.recordNodes) return new RaftNode(id, this.ids, this.hostFor(id), config, persisted);
+    const { random, ...rest } = config;
+    const header = { id, cluster: this.ids.slice(), config: rest, persisted: persisted ?? null };
+    const rec = typeof this.recordNodes === 'function' ? new NodeRecorder(header, this.recordNodes(header)) : new NodeRecorder(header);
+    if (typeof this.recordNodes !== 'function') this.recordings.push(rec);
+    const node = new RaftNode(id, this.ids, rec.host(this.hostFor(id)), { ...config, random: rec.random(random) }, persisted);
+    rec.wrap(node);
+    return node;
   }
 
   private cancelTimers(id: NodeId): void {

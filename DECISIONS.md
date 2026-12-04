@@ -1182,3 +1182,76 @@ shape.
 
   The 20-client gate with load was not re-run for this change; its 931 inconclusive seeds (see
   Batching) are still open.
+
+## Recorder
+
+Phase 3 of `PYTHON_PORT.md`: record each node at its boundary in the simulator, and prove the
+recordings complete by replaying them into a fresh TypeScript node before any Python exists.
+
+- **What is recorded** (`sim/recording.ts`), one stream of JSON lines per node incarnation (a
+  restart starts a new one):
+  - a header: id, cluster, config without `random`, and the stored state it was built from;
+  - every input, as `call` and `ret` lines: `start`, `onMessage`, `onTimer`, `propose`, `read`,
+    `changeConfig`, `addServer`, `transferLeadership`, `endBatch`, and `holdsLease`, which is
+    inspection but reads the clock, so its answers must be in the recording;
+  - every answer the node got, in order: `now`, `rand` (including the read nonce drawn in the
+    constructor), `snap`;
+  - every output: `send`, `timer`, `persist`, `sync`, `apply`, `restore`, `ready`;
+  - `throw` when the simulator's host threw at the output before it (an invariant broke), which
+    ends the run there.
+- **How it attaches.** `SimOptions.recordNodes` wraps the host and `config.random`, and replaces
+  the node's input methods on the instance, not with a Proxy, so a test that patches
+  `node.read` (read-rounds.test.ts does) still goes through one recorded call. A node's calls to
+  its own methods (`addServer` calls `changeConfig`) are not recorded. The recorder throws if the
+  node asks its host anything outside a recorded input, if a host callback calls back into the
+  node, or if a value would not survive JSON (NaN, Infinity, `undefined` in an array). None of
+  these fired anywhere in the suite.
+- **The replayer** builds a node from the header, feeds it each input, answers its questions from
+  the recording, and requires each output to match the recorded line byte for byte, then the
+  return value. It runs streaming, one input at a time, as a twin of the live node, so memory does
+  not grow with the run. A recording that ends in `throw` replays up to that output.
+- **Checked against tampering**, seed 1 of the default profile, node 0's first incarnation: a
+  number changed in a `send`, `timer`, `persist`, `apply` or `rand` line, an inserted `sync`, a
+  dropped last line, and `preVote` flipped in the header each fail the replay (in the test).
+  Flipping `preVote` made 14 of the run's 15 incarnations diverge; the one that did not is not
+  traced. Recording leaves a run unchanged: seed 1's soak result is identical with and without
+  it, in the default, lease and membership profiles.
+- **The whole suite as a replay check.** `npm run test:replay` loads `test/replay-preload.ts`,
+  which gives every Simulator the tests make (one that did not ask for recording) a twin replayer
+  per node incarnation. Result: 213 of 213 tests pass; 66,650 incarnations and 248,827,506 lines
+  replayed, 11 of them ending at a host call that threw. Since the planted-bug tests still assert
+  their violations under it, every planted bug at its pinned seed and in its scripted scenario
+  replays exactly. One run took 4 min 16 s of wall time on this machine; `npm test` alone was not
+  timed for comparison.
+- **Planted-bug recordings for the port.** With `RECORD_DIR` set, the preload also writes each
+  incarnation that has a planted bug on to its own gzipped file. The full suite wrote 28,962
+  files, 567 MB on disk (28,450 of them from `planted-bugs.test.ts`, which scans seeds), and all of
+  them replay from disk: 102,736,875 lines. Files are appended as several gzip members (2,739 of
+  them have more than one), which Python's `gzip` module reads as one stream. A first version held
+  everything in memory and ran out of heap in `planted-bugs.test.ts`; it also wrote a simulator's
+  concurrent incarnations into one file interleaved, which no replayer could read. Both fixed
+  before this run.
+- **Profile recordings.** `npm run record -- --seeds N [--profile P] [--bug B] [--out DIR]` runs
+  soak seeds with recording on, replays every incarnation, and writes one gzipped file per seed,
+  its incarnations one after another. A reader splits a file at its `new` lines. Seeds 1-20 of
+  each profile, every incarnation replayed:
+
+  | Profile | Lines per seed | Raw per seed | Gzipped per seed |
+  | --- | --- | --- | --- |
+  | default | 38,888 | 4.5 MB | 0.20 MB |
+  | sparse | 14,395 | 0.9 MB | 0.05 MB |
+  | membership | 45,497 | 5.3 MB | 0.25 MB |
+  | lease | 148,918 | 7.3 MB | 0.31 MB |
+  | catchup | 45,897 | 5.3 MB | 0.25 MB |
+  | transfer | 145,691 | 7.7 MB | 0.31 MB |
+  | follower | 40,259 | 3.9 MB | 0.19 MB |
+  | inflight | 39,005 | 4.6 MB | 0.21 MB |
+
+  `send` lines are 31-49% of the bytes, and `call` lines 25-35%. In lease and transfer, `call`
+  and `ret` lines are 43-45% together, because the simulator asks `holdsLease()` constantly and
+  each ask is recorded. `PYTHON_PORT.md` had estimated "about 66 million events" for a
+  10,000-seed profile; that was the simulator's event count (the default gate's 66,380,960), not
+  boundary lines, which extrapolate to about 389 million for the default profile.
+- **Not done.** The recordings carry `config.plantedBugs` by name, so a port needs the same names.
+  Recorded runs use the simulator's `KvStore` snapshot data (`{kv, chain}`) as opaque JSON; a port
+  only passes it back.

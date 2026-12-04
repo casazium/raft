@@ -9,10 +9,12 @@
   },
   "scripts": {
     "test": "node --test \"test/**/*.test.ts\"",
+    "test:replay": "node --import ./test/replay-preload.ts --test \"test/**/*.test.ts\"",
     "typecheck": "tsc",
     "check": "npm run typecheck && npm test",
     "soak": "node scripts/soak.ts",
     "replay": "node scripts/replay.ts",
+    "record": "node scripts/record.ts",
     "viz": "node --no-warnings scripts/build-viz.ts",
     "viz:serve": "node --no-warnings scripts/serve-viz.ts"
   },

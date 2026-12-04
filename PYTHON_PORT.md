@@ -1,6 +1,6 @@
 # Python port: scope
 
-Status: proposal. Phase 2 is done (in the commit that changed this line); nothing is built in Python. Written 2026-12-04 against commit f0438a8.
+Status: proposal. Phases 2 and 3 are done (phase 3 in the commit that changed this line); nothing is built in Python. Written 2026-12-04 against commit f0438a8.
 
 ## What exists to port
 
@@ -54,9 +54,9 @@ that a second simulator agrees with itself. The determinism above allows somethi
 cheaper:
 
 1. In the TypeScript simulator, record every call into each node (`start`, `onMessage`,
-   `onTimer`, `propose`, `read`, `changeConfig`, `addServer`, `transferLeadership`, `endBatch`)
-   together with what the host answered (`now()`, `random()`, `snapshot()`), and every call the
-   node made out.
+   `onTimer`, `propose`, `read`, `changeConfig`, `addServer`, `transferLeadership`, `endBatch`,
+   and `holdsLease`, which reads the clock) together with what the host answered (`now()`,
+   `random()`, `snapshot()`), and every call the node made out.
 2. Replay each node's inputs into the Python node, answering from the recording, and require
    **exactly** the same outgoing calls in the same order.
 
@@ -65,9 +65,10 @@ planted bugs (the planted-bug switches get ported too, so the bugs must reproduc
 It needs a recorder in the simulator (small, TypeScript side) and a replayer in Python, and no
 socket or subprocess per event.
 
-Recordings are large: a 10,000-seed profile is about 66 million events. A first target of 500
-seeds per profile with every planted bug on, streamed rather than stored, is my estimate of
-what is workable. That estimate is not measured.
+Built (phase 3): `sim/recording.ts`, format and measurements in DECISIONS.md, "Recorder".
+Measured over seeds 1-20 of each profile: 0.9-7.7 MB of JSON lines per seed, 0.05-0.3 MB
+gzipped. A 10,000-seed profile would be 9-77 GB raw and 0.5-3 GB gzipped, extrapolated, not
+recorded. `npm run record -- --seeds N --out DIR` writes them.
 
 Hazards for exact equivalence, all visible in the source: JavaScript numbers are doubles
 (Python `int` is exact, so index arithmetic matches but anything mixing floats must stay
@@ -82,7 +83,9 @@ iteration differs).
 2. **Done: storage records, the API split, and batching on in the simulator** (DECISIONS.md,
    "Before the port"). Recordings will capture batched runs with incremental storage, the shape
    the Python host will use. Moving to records changed few runs; two pinned seeds moved.
-3. **Recorder** in the simulator; recordings for every profile and planted bug.
+3. **Done: recorder** in the simulator (`sim/recording.ts`), a TypeScript replayer that proves
+   recordings complete, `npm run record` for profile recordings and `RECORD_DIR=...
+   npm run test:replay` for the planted-bug runs (DECISIONS.md, "Recorder").
 4. **Port the core**: `types`, `rng`, `node`, planted bugs included, as a pure Python package
    with no I/O. Done when every recording replays exactly.
 5. **Production host** for Python: asyncio TCP transport with framing and a serializer;

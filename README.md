@@ -11,6 +11,8 @@ npm install
 npm run check                          # type-check + tests
 npm run soak -- --seeds 10000          # every fault profile; --save records failures as regressions
 npm run replay -- 329 --profile membership --bug multiServerChange   # trace one seed
+npm run test:replay                    # the tests, every node recorded and replayed into a twin
+npm run record -- --seeds 20 --out recordings # record runs at the node boundary, for a port to replay
 npm run viz                            # build viz/dist/raft-viz.html; open it in a browser
 npm run viz:serve                      # or build and serve it at http://localhost:4180/
 ```
@@ -35,8 +37,10 @@ servers outside the configuration are drawn dashed.
   only through `Host` (`send`, `setTimer`, `persist`, `sync`, `apply`, `snapshot`, `restore`, `readReady`). `persist` takes a `PersistRecord` of what changed (term and vote, snapshot, log from an index), one write-ahead-log record; `applyRecord` folds records back into the state a restarting node reads. `KvStore` is the demo state machine.
 - `sim/` — event queue, network, lossy disk, nemesis (random faults and crashes), client workload,
   invariant checkers, linearizability checker, simulator, and the soak scenario with its fault profiles.
+  `recording.ts` records a node's inputs, its host's answers and its outputs as JSON lines, and
+  replays them into a fresh node that must reproduce every output (for the Python port).
 - `test/` — `node:test` suites; `test/regressions/seeds.json` holds seeds that once failed.
-- `scripts/` — soak runner, replay, and the visualizer's build and server.
+- `scripts/` — soak runner, replay, recorder, and the visualizer's build and server.
 - `viz/` — the visualizer page (`index.html`, `app.js`); `npm run viz` inlines the simulator into it.
 
 ## Status
@@ -66,4 +70,5 @@ servers outside the configuration are drawn dashed.
 | Pipelining | Done, on by default: the leader sends each entry once and followers hold requests that arrive early (dissertation 10.2.2); `pipeline: false` sends from `nextIndex` until a reply moves it, as before |
 | Shared read rounds | Done, on by default: a read that arrives while a leadership-check round is unanswered waits for the next round, so at most one is in flight (dissertation 6.4); `shareReadRounds: false` sends a round per read |
 | Batching | Done; off by default in `RaftConfig`, on by default in the simulator: `batch: true` holds a server's sends until the host ends the batch, then sends one AppendEntries per peer, syncs once and releases everything (dissertation 10.2.2); the simulator ends a batch when a busy server's inbox empties |
+| Recorder | Done, for the Python port (`PYTHON_PORT.md` phase 3): `recordNodes` records every node incarnation at its boundary, and a replayer reproduces each one exactly; `npm run test:replay` replays every simulator the tests make |
 | Browser visualizer | Done: `npm run viz` |
