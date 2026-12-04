@@ -1,7 +1,7 @@
 import { KvStore, isKvCommand, type KvCommand, type KvOptions, type KvState } from '../src/kv.ts';
 import { RaftNode, defaultTimings, type PlantedBugs, type RaftConfig } from '../src/node.ts';
 import { Rng } from '../src/rng.ts';
-import type { Host, LogEntry, Message, NodeId, NodeView, PersistentState, Snapshot, TimerKind } from '../src/types.ts';
+import { applyRecord, type Host, type LogEntry, type Message, type NodeId, type NodeView, type PersistentState, type PersistRecord, type Snapshot, type TimerKind } from '../src/types.ts';
 import { SimDisk, type CrashMode } from './disk.ts';
 import type { HistoryOp } from './linearizability.ts';
 import { EMPTY, InvariantChecker, entryUid, extend, type Chain } from './invariants.ts';
@@ -116,8 +116,10 @@ export interface SimOptions {
   /** RaftConfig.shareReadRounds (dissertation 6.4). Default true. */
   shareReadRounds?: boolean;
   /**
-   * RaftConfig.batch (dissertation 10.2.2). Default false. A batch ends when the server's inbox
-   * empties, or after BATCH_MAX items; without load, every event is a batch of its own.
+   * RaftConfig.batch (dissertation 10.2.2). Default true here, though RaftConfig's default is
+   * false: the simulator always ends batches, and this is the path a production host takes. A
+   * batch ends when the server's inbox empties, or after BATCH_MAX items; without load, every
+   * event is a batch of its own.
    */
   batch?: boolean;
   /** RaftConfig.noopOnElection. Default true. */
@@ -304,6 +306,8 @@ export class Simulator implements FaultTarget {
   private readonly life: number[];
   /** With load on: syncs per node, and the sends of the handler now running, held until its syncs end. */
   private readonly syncs: number[];
+  /** Per node, every record it has written folded together, synced or not: what it believes is stored. */
+  private readonly written: (PersistentState | null)[];
   /** Batching: on, and per node the inbox items handled since the last batch ended. */
   private readonly batch: boolean;
   private readonly batchItems: number[];
@@ -334,6 +338,7 @@ export class Simulator implements FaultTarget {
     this.traceSteps = opts.traceLog ? [] : null;
     this.haltAtStep = opts.haltAtStep ?? Infinity;
     this.disks = this.ids.map(() => new SimDisk());
+    this.written = this.ids.map(() => null);
     this.serviceBugs = opts.serviceBugs ?? {};
     this.kv = this.ids.map(() => new KvStore(this.serviceBugs));
     this.appliedChain = this.ids.map(() => EMPTY);
@@ -346,7 +351,7 @@ export class Simulator implements FaultTarget {
     this.followerReads = opts.followerReads === true;
     this.load = opts.load ?? null;
     this.inbox = this.ids.map(() => []);
-    this.batch = opts.batch === true;
+    this.batch = opts.batch !== false;
     this.batchItems = this.ids.map(() => 0);
     this.working = this.ids.map(() => false);
     this.freeAt = this.ids.map(() => 0);
@@ -373,7 +378,7 @@ export class Simulator implements FaultTarget {
         ...(opts.followerReads ? { followerReads: true } : {}),
         ...(opts.pipeline === false ? { pipeline: false } : {}),
         ...(opts.shareReadRounds === false ? { shareReadRounds: false } : {}),
-        ...(opts.batch ? { batch: true } : {}),
+        ...(opts.batch !== false ? { batch: true } : {}),
         ...(opts.clockDrift ? { maxClockDrift: opts.clockDrift } : {}),
         ...(opts.spares ? { initialVoters } : {}),
         ...(opts.plantedBugs ? { plantedBugs: opts.plantedBugs } : {}),
@@ -472,12 +477,12 @@ export class Simulator implements FaultTarget {
   }
 
   private tallyCatchUp(n: RaftNode, [promotions, aborts]: number[]): void {
-    const p = n.catchUpPromotions - (promotions as number);
+    const p = n.stats.catchUpPromotions - (promotions as number);
     if (p > 0) {
       this.catchUpPromotions += p;
       this.configChanges += p;
     }
-    this.catchUpAborts += n.catchUpAborts - (aborts as number);
+    this.catchUpAborts += n.stats.catchUpAborts - (aborts as number);
   }
 
   /** Ask a leader to hand leadership to another voter of its configuration (dissertation 3.10). */
@@ -533,7 +538,8 @@ export class Simulator implements FaultTarget {
     this.kv[id] = new KvStore(this.serviceBugs);
     this.appliedChain[id] = EMPTY;
     this.checker.onRestart(id);
-    const node = this.makeNode(id, (this.disks[id] as SimDisk).read());
+    this.written[id] = (this.disks[id] as SimDisk).read();
+    const node = this.makeNode(id, this.written[id]);
     this.nodeList[id] = node;
     node.start();
   }
@@ -567,6 +573,8 @@ export class Simulator implements FaultTarget {
     if (placed.index !== expected) throw new Error(`node ${id} placed at ${placed.index}, expected ${expected}`);
     this.proposals++;
     this.record(`propose ${id} ${command.id} -> ${placed.index}@${placed.term}`);
+    // Called from outside an event (a test), so end the batch here, as an event would.
+    if (this.batch && !this.working[id]) this.endBatch(id);
     if (ack) this.closeOp(op, null);
     return placed;
   }
@@ -589,7 +597,7 @@ export class Simulator implements FaultTarget {
         if (ev.gen !== this.timerGen[ev.node]?.[ev.timer]) return true; // superseded or crashed
         line = `timer ${ev.node} ${ev.timer}`;
         const n = this.node(ev.node);
-        const counts = [n.catchUpPromotions, n.catchUpAborts];
+        const counts = [n.stats.catchUpPromotions, n.stats.catchUpAborts];
         this.handled(ev.node, () => n.onTimer(ev.timer));
         this.tallyCatchUp(n, counts);
         break;
@@ -665,13 +673,24 @@ export class Simulator implements FaultTarget {
     if ((m.type === 'AppendEntriesReply' || m.type === 'InstallSnapshotReply') && m.term === target.view().term) {
       this.office[to]?.heard.set(from, this.now);
     }
-    const wins = target.transferWins;
-    const counts = [target.catchUpPromotions, target.catchUpAborts];
+    const wins = target.stats.transferWins;
+    const counts = [target.stats.catchUpPromotions, target.stats.catchUpAborts];
     target.onMessage(from, m);
-    if (target.transferWins > wins) this.transferWins++;
+    if (target.stats.transferWins > wins) this.transferWins++;
     this.tallyCatchUp(target, counts);
     if (target.snapshotInfo() !== before && m.type === 'InstallSnapshot') this.snapshotsInstalled++;
     return line;
+  }
+
+  /** The node's storage records fold to its own term, vote, log and snapshot. A bug here is ours, not Raft's. */
+  private checkWritten(id: NodeId, w: PersistentState): void {
+    const n = this.nodeList[id] as RaftNode;
+    const v = n.view();
+    const log = n.logEntries();
+    const voteOk = w.votedFor === v.votedFor || this.configs[id]?.plantedBugs?.forgetVoteOnRestart === true;
+    const same = w.currentTerm === v.term && voteOk && w.snapshot === n.snapshotInfo() &&
+      w.log.length === log.length && w.log.every((e, i) => e === log[i]);
+    if (!same) throw new Error(`storage: node ${id}'s records do not fold to its state (term ${w.currentTerm}/${v.term}, log ${w.log.length}/${log.length})`);
   }
 
   /** Batching: end the node's batch if it holds anything, charging its sync as a handler's. */
@@ -915,9 +934,9 @@ export class Simulator implements FaultTarget {
       // Registered before the node is asked, since a single-node cluster answers at once.
       this.pendingReads[target]?.set(token, { client: c, floor: this.highestCommitted });
       c.waiting = { node: target, read: token };
-      const hits = node.leaseHits;
+      const hits = node.stats.leaseHits;
       const accepted = node.read(token);
-      if (node.leaseHits > hits) this.leaseReads++;
+      if (node.stats.leaseHits > hits) this.leaseReads++;
       if (!accepted) {
         this.unwait(c);
         redirect();
@@ -1009,10 +1028,13 @@ export class Simulator implements FaultTarget {
         const real = Math.ceil(ms / (this.clockRate[id] as number));
         this.queue.push(this.now + real, { kind: 'timer', node: id, timer: kind, gen: gens[kind] });
       },
-      persist: (state: PersistentState): void => {
-        // The node hands over a fresh log array and never mutates entries, so no deep copy.
-        // Snapshots are never mutated once taken, so sharing the reference is safe too.
-        (this.disks[id] as SimDisk).write({ ...state });
+      persist: (record: PersistRecord): void => {
+        // The node never mutates entries or snapshots once made, so no deep copy.
+        (this.disks[id] as SimDisk).write(record);
+        // Every record, folded onto what came before, must give exactly the node's state.
+        const folded = applyRecord(this.written[id] ?? null, record);
+        this.written[id] = folded;
+        this.checkWritten(id, folded);
       },
       sync: (): void => {
         (this.syncs as number[])[id] = (this.syncs[id] as number) + 1;

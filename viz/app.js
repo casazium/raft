@@ -37,7 +37,7 @@ const EXAMPLES = [
   { label: 'Lease back after a transfer', seed: 137, profile: 'transfer', bug: 'leaseAfterAbortedTransfer', reads: 'readIndex' },
   { label: 'Catching up new servers', seed: 2, profile: 'catchup', bug: '', reads: 'readIndex' },
   { label: 'Follower reads', seed: 1, profile: 'follower', bug: '', reads: 'readIndex' },
-  { label: 'Follower serves before applying', seed: 1, profile: 'follower', bug: 'followerSkipsApplyWait', reads: 'readIndex' },
+  { label: 'Follower serves before applying', seed: 2, profile: 'follower', bug: 'followerSkipsApplyWait', reads: 'readIndex' },
   { label: 'Stale reply across a cut', seed: 223, profile: 'inflight', bug: 'readStaleAcks', reads: 'readIndex' },
 ];
 const MESSAGE_COLORS = {

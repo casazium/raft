@@ -101,7 +101,7 @@ test('transfer: the lease ends with TimeoutNow and stays ended for the term, eve
   n.onMessage(1, ack(1, 2));
   assert.equal(n.holdsLease(), false, 'the TimeoutNow may still be on its way');
   assert.equal(n.read(1), true, 'reads fall back to ReadIndex');
-  assert.equal(n.leaseHits, 0);
+  assert.equal(n.stats.leaseHits, 0);
 });
 
 test('planted transferKeepsLease and leaseAfterAbortedTransfer', () => {

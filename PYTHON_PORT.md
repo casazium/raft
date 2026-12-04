@@ -1,6 +1,6 @@
 # Python port: scope
 
-Status: proposal, nothing built. Written 2026-12-04 against commit f0438a8.
+Status: proposal. Phase 2 is done (in the commit that changed this line); nothing is built in Python. Written 2026-12-04 against commit f0438a8.
 
 ## What exists to port
 
@@ -20,9 +20,11 @@ Facts that shape the port, checked in the source:
 - Its only randomness is `config.random()` (election timeouts, one read nonce). No
   `Math.random`, no `Date`. So given the same inputs and the same host answers, a node's outputs
   are fully determined.
-- `persist()` is handed the whole log every time (`log.slice()`), and the simulator's disk stores
-  whole states. That is fine for a simulator and unusable for a real disk: a production log
-  needs append, truncate-from and snapshot-replace.
+- `persist()` takes a `PersistRecord` of what changed (term and vote, snapshot, log from an
+  index), one write-ahead-log record, and `applyRecord()` folds records into the state a node
+  restarts from. Until "Before the port" (DECISIONS.md) it was handed the whole log each time.
+- The library API is written down at the top of `RaftNode`; counters are in `stats`, and the
+  inspection methods and planted bugs are marked as being for checkers.
 
 ## Existing Python options
 
@@ -77,10 +79,9 @@ iteration differs).
 ## Phases
 
 1. **Decide** against PySyncObj (above). Everything below assumes the port goes ahead.
-2. **Fix `persist` in TypeScript first**: an incremental storage interface (append entries from
-   an index, truncate, save term and vote, replace snapshot), with the simulator's disk adapted
-   and re-gated. Doing it before the port means the Python version starts from the shape a real
-   disk needs. This moves every pinned seed again, as pipelining did.
+2. **Done: storage records, the API split, and batching on in the simulator** (DECISIONS.md,
+   "Before the port"). Recordings will capture batched runs with incremental storage, the shape
+   the Python host will use. Moving to records changed few runs; two pinned seeds moved.
 3. **Recorder** in the simulator; recordings for every profile and planted bug.
 4. **Port the core**: `types`, `rng`, `node`, planted bugs included, as a pure Python package
    with no I/O. Done when every recording replays exactly.

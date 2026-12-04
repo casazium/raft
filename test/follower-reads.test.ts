@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { RaftNode, defaultTimings, type PlantedBugs, type RaftConfig } from '../src/node.ts';
-import type { AppendEntries, Host, LogEntry, Message, NodeId, PersistentState, ReadIndex, ReadIndexReply, TimerKind } from '../src/types.ts';
+import { applyRecord, type AppendEntries, type Host, type LogEntry, type Message, type NodeId, type PersistentState, type ReadIndex, type ReadIndexReply, type TimerKind } from '../src/types.ts';
 import { Simulator } from '../sim/simulator.ts';
 import { profiles, soak } from '../sim/scenario.ts';
 
@@ -22,7 +22,7 @@ function rig(): Rig {
     now: () => r.clock.t,
     send: (to, msg) => r.sent.push({ to, msg }),
     setTimer: (kind) => r.timers.push(kind),
-    persist: (state) => void (r.persisted = structuredClone(state)),
+    persist: (rec) => void (r.persisted = applyRecord(r.persisted, structuredClone(rec))),
     sync: () => {},
     apply: () => {},
     snapshot: () => null,
@@ -143,7 +143,7 @@ test('the leader answers after committing an entry of its term and hearing from 
   const round = Math.max(...r.sent.map((s) => (s.msg.type === 'AppendEntries' ? s.msg.round : 0)));
   n.onMessage(2, { type: 'AppendEntriesReply', term: 1, success: true, matchIndex: 1, round });
   assert.deepEqual(answers(r), [{ type: 'ReadIndexReply', term: 1, id: 'a.1', index: 1 }]);
-  assert.equal(n.readIndexesGiven, 1);
+  assert.equal(n.stats.readIndexesGiven, 1);
 });
 
 test('a server that is not leader, or a leader asked about an older term, refuses', () => {
@@ -206,16 +206,19 @@ test('fault-free: followers serve reads, and every read passes the freshness che
   }
 });
 
-test('planted readIdsRestart is found by random faults: follower seed 30594', () => {
+test('planted readIdsRestart is found by random faults: follower seed 2394', () => {
   // With pipelining, 2 of 10,000 (2068, 3954); before it, 4 (5337, 6690, 6961, 8441). With shared
   // read rounds too, none in seeds 1-30,000 and 5 in 30,001-60,000 (30594, 32680, 43143, 55861,
-  // 56740). Why it became rarer is not traced.
-  assert.match(soak(30594, { ...profiles.follower, plantedBugs: { readIdsRestart: true } }).violation ?? '', /read freshness/);
-  assert.equal(soak(30594, profiles.follower).violation, null);
+  // 56740). With the simulator batching by default, 1 in seeds 1-15,000 (2394). Why the rate moves
+  // is not traced.
+  assert.match(soak(2394, { ...profiles.follower, plantedBugs: { readIdsRestart: true } }).violation ?? '', /read freshness/);
+  assert.equal(soak(2394, profiles.follower).violation, null);
 });
 
 test('planted followerSkipsApplyWait and followerOwnCommit are caught by read freshness', () => {
-  assert.match(soak(1, { ...profiles.follower, plantedBugs: { followerSkipsApplyWait: true } }).violation ?? '', /read freshness/);
+  // followerSkipsApplyWait was seed 1 until the simulator batched by default; now seed 2.
+  assert.match(soak(2, { ...profiles.follower, plantedBugs: { followerSkipsApplyWait: true } }).violation ?? '', /read freshness/);
+  assert.equal(soak(2, profiles.follower).violation, null);
   assert.match(soak(1, { ...profiles.follower, plantedBugs: { followerOwnCommit: true } }).violation ?? '', /read freshness/);
   assert.equal(soak(1, profiles.follower).violation, null);
 });

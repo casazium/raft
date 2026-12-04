@@ -171,6 +171,37 @@ export interface PersistentState {
   snapshot: Snapshot | null;
 }
 
+/**
+ * One Host.persist() call: what changed since the last one, and nothing else. A real disk
+ * appends it to a write-ahead log as one atomic record; any prefix of the records, folded in
+ * order with applyRecord, is a state the node was in. Parts apply in field order.
+ */
+export interface PersistRecord {
+  /** Present when the term or the vote changed: both, as they now stand. */
+  termVote?: { currentTerm: number; votedFor: NodeId | null };
+  /** A new snapshot. Stored entries up to its lastIncludedIndex are dropped; later ones stay. */
+  snapshot?: Snapshot;
+  /** From index `from` on, the log is exactly `entries`: anything stored from there is replaced. */
+  log?: { from: number; entries: LogEntry[] };
+}
+
+/** Fold a record into stored state (null: nothing stored yet). Returns a new state. */
+export function applyRecord(state: PersistentState | null, r: PersistRecord): PersistentState {
+  let { currentTerm, votedFor, log, snapshot } = state ?? { currentTerm: 0, votedFor: null, log: [], snapshot: null };
+  if (r.termVote) ({ currentTerm, votedFor } = r.termVote);
+  if (r.snapshot) {
+    const base = snapshot?.lastIncludedIndex ?? 0;
+    log = log.slice(Math.max(0, r.snapshot.lastIncludedIndex - base));
+    snapshot = r.snapshot;
+  }
+  if (r.log) {
+    const keep = r.log.from - (snapshot?.lastIncludedIndex ?? 0) - 1;
+    if (keep < 0 || keep > log.length) throw new Error(`log record from ${r.log.from} does not meet the stored log`);
+    log = [...log.slice(0, keep), ...r.log.entries];
+  }
+  return { currentTerm, votedFor, log, snapshot };
+}
+
 /** Everything a node may do to the outside world. The node never touches a clock, socket or disk. */
 export interface Host {
   send(to: NodeId, msg: Message): void;
@@ -181,8 +212,8 @@ export interface Host {
   now(): number;
   /** Arm a timer; replaces any pending timer of the same kind. */
   setTimer(kind: TimerKind, ms: number): void;
-  /** Write state to stable storage. Not durable until sync(). */
-  persist(state: PersistentState): void;
+  /** Append a record to stable storage (see PersistRecord). Not durable until sync(). */
+  persist(record: PersistRecord): void;
   /** Make every earlier persist() durable. The node calls it before any send that depends on them. */
   sync(): void;
   /** Hand a committed entry to the state machine. Called in index order, exactly once per index. */

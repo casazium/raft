@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { RaftNode, defaultTimings, type PlantedBugs, type RaftConfig } from '../src/node.ts';
-import type { Host, Message, NodeId, PersistentState, RequestVote, TimerKind } from '../src/types.ts';
+import { applyRecord, type Host, type Message, type NodeId, type PersistentState, type RequestVote, type TimerKind } from '../src/types.ts';
 import { Simulator, type SimOptions } from '../sim/simulator.ts';
 
 interface Recorder {
@@ -18,7 +18,7 @@ function recorder(): Recorder {
     now: () => 0,
     send: (to, msg) => r.sent.push({ to, msg }),
     setTimer: (kind) => r.timers.push(kind),
-    persist: (s) => (r.persisted = s),
+    persist: (rec) => (r.persisted = applyRecord(r.persisted, rec)),
     sync: () => {},
     apply: () => {},
     snapshot: () => 'state',

@@ -10,6 +10,7 @@ import type {
   NodeId,
   NodeView,
   PersistentState,
+  PersistRecord,
   ReadIndex,
   ReadIndexReply,
   RequestVote,
@@ -169,11 +170,36 @@ export const defaultTimings = {
   snapshotThreshold: 32,
 } as const;
 
+/** RaftNode.stats: counts for metrics. */
+export interface NodeStats {
+  /** ReadIndex requests this node answered for followers. */
+  readIndexesGiven: number;
+  /** Reads served on a lease, with no round trip. */
+  leaseHits: number;
+  /** TimeoutNow messages sent, and elections won after receiving one. */
+  timeoutNowsSent: number;
+  transferWins: number;
+  /** Catch-ups that ended in a placed configuration change, and catch-ups given up. */
+  catchUpPromotions: number;
+  catchUpAborts: number;
+}
+
 /**
- * One Raft server as a pure state machine. Inputs: start(), propose(), onMessage(), onTimer().
- * Outputs: calls on the Host. Rule references are to figure 2 of the Raft paper.
- * Log indices are 1-based, as in the paper. Entries up to snapshot.lastIncludedIndex are
- * compacted away (section 7); log[i - snapshotIndex - 1] holds index i.
+ * One Raft server as a pure state machine: no I/O, no clock, no randomness of its own.
+ * Rule references are to figure 2 of the Raft paper. Log indices are 1-based, as in the paper.
+ * Entries up to snapshot.lastIncludedIndex are compacted away (section 7); log[i - snapshotIndex
+ * - 1] holds index i.
+ *
+ * The library API:
+ * - Construct with the state read back from storage (folded with applyRecord), then start().
+ * - Inputs: onMessage(), onTimer(), and the client and operator calls propose(), read(),
+ *   changeConfig(), addServer(), transferLeadership().
+ * - Outputs: calls on the Host. With config.batch, also endBatch() after each batch of inputs.
+ * - Status: view(), stats.
+ *
+ * Inspection, for checkers and tools rather than applications: logEntries(), snapshotInfo(),
+ * holdsLease(), drainLogChanges(). config.plantedBugs exists only to test the checkers; a
+ * production host never sets it.
  */
 export class RaftNode {
   readonly id: NodeId;
@@ -230,16 +256,12 @@ export class RaftNode {
   /** Follower reads: request ids are `${readNonce}.${readSeq}`. The nonce is drawn at construction. */
   private readNonce = '';
   private readSeq = 0;
-  /** For the simulator's counters: ReadIndex requests this node answered for followers. */
-  readIndexesGiven = 0;
   /**
    * Lease reads: local clock time each round was sent (or, under leaseFromReply, confirmed), and
    * the round current when the configuration last changed; rounds up to it no longer count.
    */
   private roundSentAt = new Map<number, number>();
   private leaseFloorRound = 0;
-  /** Reads served on a lease, with no round trip. For the simulator's counters. */
-  leaseHits = 0;
   /**
    * Leadership transfer (dissertation 3.10): the server being handed leadership, or null; whether
    * TimeoutNow has gone out in this attempt; and whether it has gone out at all in this term. Once
@@ -249,9 +271,6 @@ export class RaftNode {
   private transferTarget: NodeId | null = null;
   private timeoutNowSent = false;
   private leaseRevoked = false;
-  /** For the simulator's counters: TimeoutNow messages sent, and elections won after receiving one. */
-  timeoutNowsSent = 0;
-  transferWins = 0;
   /** This node's current candidacy was started by TimeoutNow. */
   private campaignByTransfer = false;
   /**
@@ -260,9 +279,16 @@ export class RaftNode {
    * server's matchIndex at the last progress check.
    */
   private catchUp: { id: NodeId; round: number; end: number; startedAt: number; checked: number } | null = null;
-  /** For the simulator's counters: catch-ups that ended in a placed configuration change, and aborts. */
-  catchUpPromotions = 0;
-  catchUpAborts = 0;
+
+  /** Counts since this node object was made. Metrics only: nothing in the protocol reads them. */
+  readonly stats: NodeStats = {
+    readIndexesGiven: 0,
+    leaseHits: 0,
+    timeoutNowsSent: 0,
+    transferWins: 0,
+    catchUpPromotions: 0,
+    catchUpAborts: 0,
+  };
 
   /** Leading, with a lease that has not run out on this node's clock. For checkers. */
   holdsLease(): boolean {
@@ -281,6 +307,14 @@ export class RaftNode {
   private logDirtyFrom = 1;
   /** State written to the host but not yet synced. */
   private unsynced = false;
+  /**
+   * What storage holds once every record so far lands: the term, vote and snapshot last written,
+   * and the lowest log index changed since the last record. persist() writes only the difference.
+   */
+  private writtenTerm = 0;
+  private writtenVote: NodeId | null = null;
+  private writtenSnapshot: Snapshot | null = null;
+  private persistFrom = Infinity;
   /** Batching: what this batch would send, the peers owed an AppendEntries, and the lowest log index written since the last sync. */
   private outbox: { to: NodeId; msg: Message }[] = [];
   private readonly appendOwed = new Set<NodeId>();
@@ -305,6 +339,9 @@ export class RaftNode {
       this.votedFor = persisted.votedFor;
       this.log = persisted.log.slice();
       this.snapshot = persisted.snapshot;
+      this.writtenTerm = persisted.currentTerm;
+      this.writtenVote = persisted.votedFor;
+      this.writtenSnapshot = persisted.snapshot;
     }
     // Everything in the snapshot was committed and applied before it was taken.
     this.commitIndex = this.snapIndex;
@@ -417,7 +454,7 @@ export class RaftNode {
     const rm = remote ? { remote } : {};
     // Lease (6.4.1): no newer leader can exist yet, so commitIndex covers every committed entry.
     if (this.config.leaseReads && this.termCommitted() && this.leaseValid()) {
-      this.leaseHits++;
+      this.stats.leaseHits++;
       this.reads.push({ token, index: this.commitIndex, round: 0, ...rm });
       this.serveReads();
       return;
@@ -682,7 +719,7 @@ export class RaftNode {
   }
 
   private becomeLeader(): void {
-    if (this.campaignByTransfer) this.transferWins++;
+    if (this.campaignByTransfer) this.stats.transferWins++;
     this.campaignByTransfer = false;
     this.transferTarget = null;
     this.timeoutNowSent = false;
@@ -1071,7 +1108,7 @@ export class RaftNode {
     const now = this.host.now();
     if (now - c.startedAt < this.config.electionTimeoutMinMs) {
       this.catchUp = null;
-      if (!this.promote(from)) this.catchUpAborts++;
+      if (!this.promote(from)) this.stats.catchUpAborts++;
       return;
     }
     if (c.round >= 10) return this.abortCatchUp();
@@ -1092,12 +1129,12 @@ export class RaftNode {
 
   private abortCatchUp(): void {
     this.catchUp = null;
-    this.catchUpAborts++;
+    this.stats.catchUpAborts++;
   }
 
   private promote(id: NodeId): boolean {
     const placed = this.changeConfig([...this.voters, id]) !== null;
-    if (placed) this.catchUpPromotions++;
+    if (placed) this.stats.catchUpPromotions++;
     return placed;
   }
 
@@ -1141,7 +1178,7 @@ export class RaftNode {
     const target = this.transferTarget as NodeId;
     this.timeoutNowSent = true;
     this.leaseRevoked = true;
-    this.timeoutNowsSent++;
+    this.stats.timeoutNowsSent++;
     const msg: TimeoutNow = { type: 'TimeoutNow', term: this.currentTerm, leaderId: this.id };
     this.send(target, msg);
   }
@@ -1214,7 +1251,7 @@ export class RaftNode {
         this.host.readReady(r.token);
         continue;
       }
-      this.readIndexesGiven++;
+      this.stats.readIndexesGiven++;
       const reply: ReadIndexReply = { type: 'ReadIndexReply', term: this.currentTerm, id: r.remote.id, index: r.index };
       this.send(r.remote.to, reply);
     }
@@ -1297,9 +1334,26 @@ export class RaftNode {
     this.host.setTimer('election', lo + Math.floor(this.config.random() * (hi - lo + 1)));
   }
 
+  /** Write what changed since the last record: term and vote, snapshot, log from the first change. */
   private persist(): void {
     const votedFor = this.bugs.forgetVoteOnRestart ? null : this.votedFor;
-    this.host.persist({ currentTerm: this.currentTerm, votedFor, log: this.log.slice(), snapshot: this.snapshot });
+    const record: PersistRecord = {};
+    if (this.currentTerm !== this.writtenTerm || votedFor !== this.writtenVote) {
+      record.termVote = { currentTerm: this.currentTerm, votedFor };
+      this.writtenTerm = this.currentTerm;
+      this.writtenVote = votedFor;
+    }
+    if (this.snapshot !== this.writtenSnapshot && this.snapshot !== null) {
+      record.snapshot = this.snapshot;
+      this.writtenSnapshot = this.snapshot;
+    }
+    if (this.persistFrom !== Infinity) {
+      const from = Math.max(this.persistFrom, this.snapIndex + 1);
+      record.log = { from, entries: this.log.slice(from - this.snapIndex - 1) };
+      this.persistFrom = Infinity;
+    }
+    if (!record.termVote && !record.snapshot && !record.log) return;
+    this.host.persist(record);
     this.unsynced = true;
   }
 
@@ -1358,6 +1412,7 @@ export class RaftNode {
   private markDirty(index: number): void {
     if (index < this.logDirtyFrom) this.logDirtyFrom = index;
     if (index < this.unsyncedFrom) this.unsyncedFrom = index;
+    if (index < this.persistFrom) this.persistFrom = index;
   }
 
   /** Majority of the current configuration's voters. */

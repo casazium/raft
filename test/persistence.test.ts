@@ -3,13 +3,13 @@ import { test } from 'node:test';
 import type { KvCommand } from '../src/kv.ts';
 import { RaftNode, defaultTimings, type PlantedBugs } from '../src/node.ts';
 import { Rng } from '../src/rng.ts';
-import type { Host, Message, NodeId, PersistentState } from '../src/types.ts';
+import { applyRecord, type Host, type Message, type NodeId, type PersistentState, type PersistRecord } from '../src/types.ts';
 import { SimDisk } from '../sim/disk.ts';
 import { Simulator } from '../sim/simulator.ts';
 
 // --- The disk model ----------------------------------------------------------
 
-const state = (term: number): PersistentState => ({ currentTerm: term, votedFor: null, log: [], snapshot: null });
+const state = (term: number): PersistRecord => ({ termVote: { currentTerm: term, votedFor: null } });
 
 test('disk: synced writes survive a power failure, unsynced ones may not', () => {
   const d = new SimDisk();
@@ -160,4 +160,40 @@ test('every committed write survives a blackout of the whole cluster', () => {
       for (const w of committedBefore) assert.ok(sim.kv[id]?.appliedIds.has(w), `seed ${seed}: node ${id} lost ${w}`);
     }
   }
+});
+
+// --- Storage records ---------------------------------------------------------------
+
+test('applyRecord: a snapshot drops the entries it covers, and a log record replaces from its index', () => {
+  const e = (term: number, command: string) => ({ term, command });
+  let s = applyRecord(null, { termVote: { currentTerm: 2, votedFor: 1 }, log: { from: 1, entries: [e(1, 'a'), e(1, 'b'), e(2, 'c')] } });
+  assert.deepEqual(s.log.map((x) => x.command), ['a', 'b', 'c']);
+  s = applyRecord(s, { log: { from: 3, entries: [e(2, 'C'), e(2, 'd')] } });
+  assert.deepEqual(s.log.map((x) => x.command), ['a', 'b', 'C', 'd']);
+  s = applyRecord(s, { snapshot: { lastIncludedIndex: 2, lastIncludedTerm: 1, config: [0, 1, 2], data: null } });
+  assert.deepEqual(s.log.map((x) => x.command), ['C', 'd'], 'indices 3 and 4 stay');
+  s = applyRecord(s, { log: { from: 5, entries: [e(2, 'e')] } });
+  assert.deepEqual(s.log.map((x) => x.command), ['C', 'd', 'e']);
+  assert.deepEqual([s.currentTerm, s.votedFor], [2, 1]);
+  assert.throws(() => applyRecord(s, { log: { from: 7, entries: [] } }), /does not meet/, 'a gap is refused');
+});
+
+test('a node writes only what changed: a vote is term and vote, a write is its one entry', () => {
+  const records: PersistRecord[] = [];
+  const host: Host = {
+    now: () => 0, send: () => {}, setTimer: () => {}, readReady: () => {}, sync: () => {},
+    persist: (rec) => records.push(rec), apply: () => {}, snapshot: () => null, restore: () => {},
+  };
+  const n = new RaftNode(0, [0, 1, 2], host, { ...defaultTimings, random: () => 0.5, preVote: false, noopOnElection: false });
+  n.start();
+  n.onTimer('election');
+  assert.deepEqual(records, [{ termVote: { currentTerm: 1, votedFor: 0 } }]);
+  n.onMessage(1, { type: 'RequestVoteReply', term: 1, voteGranted: true });
+  records.length = 0;
+  n.propose('x');
+  n.propose('y');
+  assert.deepEqual(records, [
+    { log: { from: 1, entries: [{ term: 1, command: 'x' }] } },
+    { log: { from: 2, entries: [{ term: 1, command: 'y' }] } },
+  ]);
 });

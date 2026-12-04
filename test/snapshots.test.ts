@@ -137,6 +137,7 @@ function follower(r: Recorder, bugs?: PlantedBugs, log = [1, 1, 2, 3, 3]): RaftN
     log: log.map((t, i) => entry(t, `e${i + 1}`)),
     snapshot: null,
   };
+  r.disk = new SimDisk(persisted);
   return new RaftNode(1, [0, 1, 2], r.host, { ...defaultTimings, random: () => 0.5, preVote: false, ...(bugs ? { plantedBugs: bugs } : {}) }, persisted);
 }
 
@@ -228,12 +229,14 @@ test('AppendEntries reaching back into the snapshot is trimmed, not refused', ()
 test('a leader sends the snapshot when a follower needs entries it has compacted', () => {
   const r = recorder();
   // Node 0 with a snapshot through 4, becoming leader of a three-node cluster.
-  const n = new RaftNode(0, [0, 1, 2], r.host, { ...defaultTimings, random: () => 0.5, preVote: false }, {
+  const stored: PersistentState = {
     currentTerm: 3,
     votedFor: null,
     log: [entry(3, 'e5')],
     snapshot: { lastIncludedIndex: 4, lastIncludedTerm: 3, config: [0, 1, 2], data: 'snap@4' },
-  });
+  };
+  r.disk = new SimDisk(stored);
+  const n = new RaftNode(0, [0, 1, 2], r.host, { ...defaultTimings, random: () => 0.5, preVote: false }, stored);
   n.start();
   n.onTimer('election');
   n.onMessage(1, { type: 'RequestVoteReply', term: 4, voteGranted: true });

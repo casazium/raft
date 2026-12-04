@@ -1,5 +1,5 @@
 import type { Rng } from '../src/rng.ts';
-import type { PersistentState } from '../src/types.ts';
+import { applyRecord, type PersistentState, type PersistRecord } from '../src/types.ts';
 
 /**
  * How a node goes down.
@@ -11,28 +11,33 @@ import type { PersistentState } from '../src/types.ts';
 export type CrashMode = 'process' | 'power';
 
 /**
- * One node's stable storage. A write is buffered until sync(); only a crash decides how much
- * of the buffer survives. Each write is a whole PersistentState, so whatever survives is a
- * state the node really was in at some moment, never a torn mix of two.
+ * One node's stable storage: a write-ahead log of PersistRecords. A record is buffered until
+ * sync(); only a crash decides how much of the buffer survives. Records are atomic and land in
+ * order, so whatever survives folds to a state the node really was in at some moment, never a
+ * torn mix of two.
  */
 export class SimDisk {
-  private durable: PersistentState | null = null;
-  private pending: PersistentState[] = [];
+  private durable: PersistentState | null;
+  private pending: PersistRecord[] = [];
+
+  /** Optionally holding a state already, as a node restarted from it would find its disk. */
+  constructor(initial: PersistentState | null = null) {
+    this.durable = initial;
+  }
 
   writes = 0;
   syncs = 0;
   /** Unsynced writes dropped by power failures, across the run. */
   lost = 0;
 
-  write(state: PersistentState): void {
-    this.pending.push(state);
+  write(record: PersistRecord): void {
+    this.pending.push(record);
     this.writes++;
   }
 
   sync(): void {
     if (this.pending.length === 0) return;
-    this.durable = this.pending[this.pending.length - 1] as PersistentState;
-    this.pending = [];
+    this.land(this.pending.length);
     this.syncs++;
   }
 
@@ -43,11 +48,16 @@ export class SimDisk {
   /** Apply a crash to the buffer. Returns how many unsynced writes were lost. */
   crash(mode: CrashMode, rng: Rng): number {
     const kept = mode === 'process' ? this.pending.length : rng.int(0, this.pending.length);
-    if (kept > 0) this.durable = this.pending[kept - 1] as PersistentState;
     const dropped = this.pending.length - kept;
+    this.land(kept);
     this.lost += dropped;
-    this.pending = [];
     return dropped;
+  }
+
+  /** The first `n` pending records reach the platter; the rest are gone. */
+  private land(n: number): void {
+    for (const r of this.pending.slice(0, n)) this.durable = applyRecord(this.durable, r);
+    this.pending = [];
   }
 
   /** What a restarting node reads back. Only meaningful after crash(). */

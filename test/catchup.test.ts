@@ -102,7 +102,7 @@ test('a round shorter than an election timeout ends in the configuration change'
   n.onMessage(3, ack(2));
   assert.equal(n.view().catchUp, null);
   assert.deepEqual(n.view().voters, [0, 1, 2, 3], 'round 2 took 50 ms: added');
-  assert.equal(n.catchUpPromotions, 1);
+  assert.equal(n.stats.catchUpPromotions, 1);
 });
 
 test('given up after 10 long rounds, or an election timeout with no progress', () => {
@@ -115,7 +115,7 @@ test('given up after 10 long rounds, or an election timeout with no progress', (
     n.onMessage(3, ack(n.view().lastLogIndex - 1));
   }
   assert.equal(n.view().catchUp, null);
-  assert.equal(n.catchUpAborts, 1);
+  assert.equal(n.stats.catchUpAborts, 1);
   assert.deepEqual(n.view().voters, [0, 1, 2]);
   assert.notEqual(n.propose('after'), null, 'writes go on');
 
@@ -126,7 +126,7 @@ test('given up after 10 long rounds, or an election timeout with no progress', (
   assert.notEqual(m.view().catchUp, null);
   m.onTimer('catchUp');
   assert.equal(m.view().catchUp, null, 'still nothing: given up');
-  assert.equal(m.catchUpAborts, 1);
+  assert.equal(m.stats.catchUpAborts, 1);
 });
 
 test('planted promoteBeforeCaughtUp places the change at once', () => {

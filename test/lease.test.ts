@@ -61,13 +61,13 @@ test('a leader answers reads on its lease until s + min x (1 - d) / (1 + d), the
   r.sent.length = 0;
   assert.equal(n.read(1), true);
   assert.deepEqual(r.ready, [1], 'answered at once');
-  assert.equal(n.leaseHits, 1);
+  assert.equal(n.stats.leaseHits, 1);
   assert.equal(r.sent.length, 0, 'no round trip');
 
   r.clock.t = 1_000 + LEASE;
   assert.equal(n.read(2), true);
   assert.deepEqual(r.ready, [1], 'lease over: waits for a round');
-  assert.equal(n.leaseHits, 1);
+  assert.equal(n.stats.leaseHits, 1);
   assert.ok(r.sent.some((s) => s.msg.type === 'AppendEntries' && s.msg.round === 2));
   n.onMessage(2, ack(1, 2));
   assert.deepEqual(r.ready, [1, 2]);
@@ -83,7 +83,7 @@ test('the lease counts from when the round was sent, not when the replies came',
   r.clock.t = 1_000 + LEASE; // node 1's reply took the whole lease to arrive
   n.onMessage(1, ack(1, 2));
   n.read(1);
-  assert.equal(n.leaseHits, 0);
+  assert.equal(n.stats.leaseHits, 0);
 });
 
 test('planted leaseFromReply: a slow reply starts a fresh lease', () => {
@@ -93,7 +93,7 @@ test('planted leaseFromReply: a slow reply starts a fresh lease', () => {
   r.clock.t = 1_000 + LEASE;
   n.onMessage(1, ack(1, 2));
   n.read(1);
-  assert.equal(n.leaseHits, 1);
+  assert.equal(n.stats.leaseHits, 1);
 });
 
 test('planted leaseIgnoresDrift: the full election timeout', () => {
@@ -101,7 +101,7 @@ test('planted leaseIgnoresDrift: the full election timeout', () => {
   const n = leader(r, { leaseIgnoresDrift: true });
   r.clock.t = 1_000 + LEASE + 10;
   n.read(1);
-  assert.equal(n.leaseHits, 1);
+  assert.equal(n.stats.leaseHits, 1);
 });
 
 test('no lease before the leader has committed an entry of its term', () => {
@@ -114,7 +114,7 @@ test('no lease before the leader has committed an entry of its term', () => {
   n.onMessage(1, ack(0, 1)); // answers round 1 but does not have the no-op yet
   assert.equal(n.view().commitIndex, 0);
   n.read(1);
-  assert.equal(n.leaseHits, 0);
+  assert.equal(n.stats.leaseHits, 0);
 });
 
 test('a configuration change ends the lease; rounds under the new configuration start one', () => {
@@ -127,12 +127,12 @@ test('a configuration change ends the lease; rounds under the new configuration 
   m.onMessage(1, ack(1, 1));
   assert.ok(m.changeConfig([0, 1, 2, 3]));
   m.read(1);
-  assert.equal(m.leaseHits, 0, 'round 1 was answered under the old configuration');
+  assert.equal(m.stats.leaseHits, 0, 'round 1 was answered under the old configuration');
   m.onTimer('heartbeat'); // round 3 (the read took round 2)
   m.onMessage(1, ack(2, 3));
   m.onMessage(3, ack(2, 3));
   m.read(2);
-  assert.equal(m.leaseHits, 1, 'a majority of {0,1,2,3} answered a round sent after the change');
+  assert.equal(m.stats.leaseHits, 1, 'a majority of {0,1,2,3} answered a round sent after the change');
 });
 
 test('with leases, a restarted server refuses votes for a minimum election timeout', () => {

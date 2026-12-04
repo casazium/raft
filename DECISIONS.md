@@ -87,7 +87,9 @@ Settled with the owner on 2026-11-28, before any code was written.
   snapshots constantly in flight and others rarely; `snapshotThreshold: 0` turns compaction off.
 - **The snapshot and the shortened log are one `persist()`.** The disk model already writes whole
   states atomically, so a power failure leaves either the old log or the new snapshot, never a
-  snapshot without its log or the reverse.
+  snapshot without its log or the reverse. (Since "Before the port", `persist()` writes a record
+  of what changed rather than a whole state; the snapshot and any log change are still one
+  record, landing or lost together.)
 - **InstallSnapshot is sent whole**: no `offset`/`done` chunking, as the simulator has no message
   size limit. The reply echoes `lastIncludedIndex` as `matchIndex`, so duplicated and reordered
   replies are safe; figure 13's reply carries only the term.
@@ -1107,3 +1109,76 @@ Settled with the owner on 2026-11-28, before any code was written.
   that serve reads on leases and complete the most operations; the rest have 1 to 15. There is
   no unbatched run with this workload to compare, so whether batching or the heavier workload
   causes them is not known.
+
+## Before the port: API, storage records, batching in the simulator
+
+The three changes `PYTHON_PORT.md` asked for before a port, so that the port copies the final
+shape.
+
+- **API.** The library surface is now written down at the top of `RaftNode`. The changes:
+  - The six counters (`readIndexesGiven`, `leaseHits`, `timeoutNowsSent`, `transferWins`,
+    `catchUpPromotions`, `catchUpAborts`) moved into one `stats: NodeStats` object. They are
+    metrics, which a library may expose; nothing in the protocol reads them.
+  - `logEntries()`, `snapshotInfo()`, `holdsLease()` and `drainLogChanges()` stay, documented as
+    inspection for checkers and tools. `config.plantedBugs` stays, documented as test-only: replay
+    of planted-bug runs needs the port to carry them too.
+- **Storage records.** `Host.persist()` took the whole state each time (a copy of the log),
+  which no real disk can afford. It now takes a `PersistRecord` of what changed since the last
+  call: the term and vote if either changed, a new snapshot, and the log from the first changed
+  index (`{ from, entries }`, replacing whatever was stored from there). A real disk appends it to
+  a write-ahead log as one atomic record. `applyRecord()` folds records into the
+  `PersistentState` a restarting node is built from.
+  - The node tracks what it last wrote and the lowest log index changed since (from the same
+    `markDirty` calls the checker uses), and writes nothing when nothing changed, which also saves
+    a sync.
+  - The simulator's disk keeps unsynced records and, on a power failure, folds a random prefix of
+    them, as it did with whole states. A snapshot and a log change in the same `persist()` are one
+    record, so they still land or vanish together.
+  - **The simulator checks every record:** it folds each one onto everything the node wrote
+    before and requires the result to equal the node's own term, vote, snapshot and log, entry by
+    entry, and throws otherwise. Logs are compacted at 4-64 entries, so this costs about what the
+    old whole-log copy did, and it runs in every gate. Replayed against a node made to drop the
+    last entry of each log record, seed 1 of the default profile threw on node 0's first log record.
+  - One snapshot test, and a helper several others use, built a node from stored state while
+    giving it an empty disk. That only worked while writes were whole states; `SimDisk` now takes an initial state.
+- **Batching defaults.** `RaftConfig.batch` stays off by default: a host that does not know about
+  batches would otherwise send nothing at all. The simulator now turns it on unless told not to,
+  since it always ends batches and this is the path a production host would take, so every
+  profile, gate and future recording runs it. Unit tests that drive a node directly keep testing
+  the unbatched path. `Simulator.propose()`, called by tests from outside any event, now ends the
+  node's batch itself; without that a single-node cluster's write waited for the next event to be
+  committed, which is the batched rule working, but not what the caller meant.
+- **Pipelining with batching on** (load model 0.1/0.1/1, seed 1, 5 s after 1 s, leader reads),
+  found because the pipelining test's throughput comparison failed once the simulator batched:
+
+  | Clients | Pipelined: writes/s, write p50 | Not pipelined: writes/s, write p50 |
+  | --- | --- | --- |
+  | 1 | 44, 16 ms | 50, 14 ms |
+  | 5 | 183, 17 ms | 243, 12 ms |
+  | 20 | 694, 17 ms | 843, 13 ms |
+  | 50 | 1,542, 19 ms | 1,766, 16 ms |
+  | 100 | 2,815, 21 ms | 2,869, 21 ms |
+  | 200 | 4,661, 25 ms | 3,446, 42 ms |
+
+  With batching, not pipelining is faster up to about 100 clients, and pipelining wins only near
+  saturation. The dissertation expects some of this: "Pipelining also works against batching to
+  some degree." Pipelining stays the default, since it wins where throughput matters most; the
+  pipelining test now compares with batching off, so it still measures pipelining alone. Why
+  unpipelined replication is faster at low load is not traced.
+- **Moved seeds: few.** Event counts in the gate are within 0.01% of the batching gate without
+  load, and the `readStaleAcks` seeds 223, 3634, 4529 and 5107 still catch at the same steps.
+  Which runs changed, and why so few, is not traced. Re-found:
+  - `followerSkipsApplyWait`, follower: seed 1 to 2 (test and visualizer example).
+    `followerOwnCommit` still catches at 1.
+  - `readIdsRestart`, follower: 30594 to 2394, the one catch in seeds 1-15,000.
+
+  The other 19 visualizer examples still reproduce at their seeds, each clean without its bug.
+- **Gates: 10,000 seeds per profile, all eight, 0 failing, 0 unsettled, 0 inconclusive**, with
+  every storage record checked:
+  - simulator defaults (batching on, no load): default 66,380,960 events and 3,342,664 committed
+    writes; follower 68,004,731 and 2,431,268; the other six within 0.01% of the batching gate's
+    events;
+  - batching with load (`messageMs` 0.05, `requestMs` 0.05, `syncMs` 0.5).
+
+  The 20-client gate with load was not re-run for this change; its 931 inconclusive seeds (see
+  Batching) are still open.

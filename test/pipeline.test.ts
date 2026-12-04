@@ -109,8 +109,9 @@ test('pipelining under back-to-back clients: few messages per entry, and far mor
   const off = perEntry(false);
   assert.ok(on < 20 && off > 50, `${on.toFixed(1)} messages per entry pipelined, ${off.toFixed(1)} not`);
   const writes = (pipeline: boolean) => {
+    // Batching off: with it, pipelining wins only near saturation (DECISIONS, Batching).
     const sim = new Simulator({
-      seed: 1, ...quiet, pipeline,
+      seed: 1, ...quiet, pipeline, batch: false,
       workload: { clients: 20, minIntervalMs: 0, maxIntervalMs: 0 },
       load: { messageMs: 0.1, requestMs: 0.1, syncMs: 1 },
     });

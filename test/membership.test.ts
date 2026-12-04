@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { KvCommand } from '../src/kv.ts';
 import { RaftNode, defaultTimings, type RaftConfig } from '../src/node.ts';
-import type { AppendEntriesReply, Host, LogEntry, Message, NodeId, PersistentState } from '../src/types.ts';
+import { applyRecord, type AppendEntriesReply, type Host, type LogEntry, type Message, type NodeId, type PersistentState } from '../src/types.ts';
 import { Simulator } from '../sim/simulator.ts';
 
 interface Recorder {
@@ -18,7 +18,7 @@ function recorder(): Recorder {
     now: () => 0,
     send: (to, msg) => r.sent.push({ to, msg }),
     setTimer: () => {},
-    persist: (s) => (r.persisted = s),
+    persist: (rec) => (r.persisted = applyRecord(r.persisted, rec)),
     sync: () => {},
     apply: () => {},
     snapshot: () => 'state',
