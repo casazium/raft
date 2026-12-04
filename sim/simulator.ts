@@ -116,10 +116,26 @@ export interface SimOptions {
   /** RaftConfig.preVote and RaftConfig.checkQuorum. Default true. */
   preVote?: boolean;
   checkQuorum?: boolean;
+  /**
+   * What a server's work costs, in ms of real time. Without it (the default) a server handles
+   * any number of messages and requests at once, for nothing. With it, each server works through
+   * incoming messages and client requests one at a time, in arrival order, and each disk sync
+   * holds back what the handler sends until the sync is done. Sending and timers cost nothing.
+   */
+  load?: LoadOptions;
   /** Keep a human-readable line per event (slower; for replaying a failing seed). */
   traceLog?: boolean;
   /** Stop by throwing SimHalt once this many events have run. For visualizers scrubbing a run. */
   haltAtStep?: number;
+}
+
+export interface LoadOptions {
+  /** Handling one incoming message. */
+  messageMs: number;
+  /** Taking one client request: parsing it, and answering it later. */
+  requestMs: number;
+  /** One disk sync. */
+  syncMs: number;
 }
 
 /** Thrown by step() when SimOptions.haltAtStep is reached. Not a failure. */
@@ -148,8 +164,15 @@ export interface SimSnapshotData {
   chain: Chain;
 }
 
+/** An item in a node's inbox, with load on. */
+type Work =
+  | { kind: 'msg'; from: NodeId; msg: Message; sentAt: number }
+  | { kind: 'req'; client: number; gen: number };
+
 type SimEvent =
   | { kind: 'deliver'; from: NodeId; to: NodeId; msg: Message; sentAt: number }
+  /** With load on: `node` finishes the item at the head of its inbox and handles it. */
+  | { kind: 'work'; node: NodeId; life: number }
   | { kind: 'timer'; node: NodeId; timer: TimerKind; gen: number }
   | { kind: 'nemesis' }
   | { kind: 'client'; client: number; gen: number };
@@ -257,6 +280,21 @@ export class Simulator implements FaultTarget {
   private nodeList: RaftNode[];
   private readonly up: boolean[];
   private readonly queue = new EventQueue<SimEvent>();
+  private readonly load: LoadOptions | null;
+  /**
+   * With load on: per node, the messages and client requests waiting for it, whether it is working
+   * through them, when it last became free, and its life (bumped on crash, so a crashed node's
+   * work is not finished by its next incarnation).
+   */
+  private readonly inbox: Work[][];
+  private readonly working: boolean[];
+  private readonly freeAt: number[];
+  private readonly life: number[];
+  /** With load on: syncs per node, and the sends of the handler now running, held until its syncs end. */
+  private readonly syncs: number[];
+  private held: { node: NodeId; sends: { to: NodeId; msg: Message; delay: number }[] } | null = null;
+  /** With load on: busy time per node, for utilisation. */
+  readonly busyMs: number[];
   private readonly timerGen: Array<Record<TimerKind, number>>;
   private readonly configs: RaftConfig[];
   private readonly nemesis: Nemesis | null;
@@ -291,6 +329,13 @@ export class Simulator implements FaultTarget {
     this.timerGen = this.ids.map(() => ({ election: 0, heartbeat: 0, contact: 0, quorum: 0, transfer: 0, catchUp: 0 }));
     this.catchUpAdds = opts.catchUp === true;
     this.followerReads = opts.followerReads === true;
+    this.load = opts.load ?? null;
+    this.inbox = this.ids.map(() => []);
+    this.working = this.ids.map(() => false);
+    this.freeAt = this.ids.map(() => 0);
+    this.life = this.ids.map(() => 0);
+    this.syncs = this.ids.map(() => 0);
+    this.busyMs = this.ids.map(() => 0);
 
     const root = new Rng(opts.seed);
     this.network = new Network(root.fork(), { ...defaultNetwork, ...opts.network });
@@ -442,6 +487,11 @@ export class Simulator implements FaultTarget {
     this.crashes++;
     if (mode === 'power') this.powerFailures++;
     this.cancelTimers(id);
+    // Its queued messages and requests go with it.
+    (this.life as number[])[id] = (this.life[id] as number) + 1;
+    (this.inbox[id] as Work[]).length = 0;
+    this.working[id] = false;
+    this.freeAt[id] = this.now;
     // The node's clients lose their connection: whatever they were waiting on stays open.
     this.pending[id]?.clear();
     this.pendingReads[id]?.clear();
@@ -520,7 +570,7 @@ export class Simulator implements FaultTarget {
         line = `timer ${ev.node} ${ev.timer}`;
         const n = this.node(ev.node);
         const counts = [n.catchUpPromotions, n.catchUpAborts];
-        n.onTimer(ev.timer);
+        this.handled(ev.node, () => n.onTimer(ev.timer));
         this.tallyCatchUp(n, counts);
         break;
       }
@@ -533,21 +583,26 @@ export class Simulator implements FaultTarget {
           line = `lost ${ev.from}>${ev.to} ${ev.msg.type}`;
           break;
         }
-        line = `recv ${ev.from}>${ev.to} ${describe(ev.msg)}`;
-        const target = this.node(ev.to);
-        const before = target.snapshotInfo();
-        const m = ev.msg;
-        if ((m.type === 'AppendEntriesReply' || m.type === 'InstallSnapshotReply') && m.term === target.view().term) {
-          this.office[ev.to]?.heard.set(ev.from, this.now);
+        if (this.load) {
+          this.enqueue(ev.to, { kind: 'msg', from: ev.from, msg: ev.msg, sentAt: ev.sentAt });
+          return true;
         }
-        const wins = target.transferWins;
-        const counts = [target.catchUpPromotions, target.catchUpAborts];
-        target.onMessage(ev.from, ev.msg);
-        if (target.transferWins > wins) this.transferWins++;
-        this.tallyCatchUp(target, counts);
-        if (target.snapshotInfo() !== before) {
-          if (ev.msg.type === 'InstallSnapshot') this.snapshotsInstalled++;
+        line = this.handleMessage(ev.from, ev.to, ev.msg);
+        break;
+      }
+      case 'work': {
+        if (ev.life !== this.life[ev.node] || !this.isUp(ev.node)) return true; // crashed meanwhile
+        const box = this.inbox[ev.node] as Work[];
+        const w = box.shift() as Work;
+        if (w.kind === 'msg') line = this.handled(ev.node, () => this.handleMessage(w.from, ev.node, w.msg));
+        else {
+          const c = this.clients[w.client] as Client;
+          // The client gave up while the request waited (its timeout ran out): drop it.
+          line = w.gen === c.gen ? this.handled(ev.node, () => this.serve(c, ev.node)) : `drop ${c.name} request at ${ev.node} (client gave up)`;
         }
+        this.freeAt[ev.node] = Math.max(this.freeAt[ev.node] as number, this.now);
+        this.working[ev.node] = false;
+        if (box.length > 0) this.startWork(ev.node);
         break;
       }
       case 'nemesis': {
@@ -572,6 +627,65 @@ export class Simulator implements FaultTarget {
     if (violation) throw new InvariantViolation(this.seed, this.now, this.steps, violation);
     if (this.steps >= this.haltAtStep) throw new SimHalt(this.steps);
     return true;
+  }
+
+  /** Hand a message to its node: updates CheckQuorum's outside record, and the counters. */
+  private handleMessage(from: NodeId, to: NodeId, m: Message): string {
+    const line = `recv ${from}>${to} ${describe(m)}`;
+    const target = this.node(to);
+    const before = target.snapshotInfo();
+    if ((m.type === 'AppendEntriesReply' || m.type === 'InstallSnapshotReply') && m.term === target.view().term) {
+      this.office[to]?.heard.set(from, this.now);
+    }
+    const wins = target.transferWins;
+    const counts = [target.catchUpPromotions, target.catchUpAborts];
+    target.onMessage(from, m);
+    if (target.transferWins > wins) this.transferWins++;
+    this.tallyCatchUp(target, counts);
+    if (target.snapshotInfo() !== before && m.type === 'InstallSnapshot') this.snapshotsInstalled++;
+    return line;
+  }
+
+  // --- Load ------------------------------------------------------------------------
+
+  /** With load on: queue a message or request at a node, and start on it if the node is idle. */
+  private enqueue(id: NodeId, w: Work): void {
+    (this.inbox[id] as Work[]).push(w);
+    if (!this.working[id]) this.startWork(id);
+  }
+
+  /** Begin the head of the node's inbox once the node is free; it is handled when the work is done. */
+  private startWork(id: NodeId): void {
+    const load = this.load as LoadOptions;
+    const head = (this.inbox[id] as Work[])[0] as Work;
+    const cost = head.kind === 'msg' ? load.messageMs : load.requestMs;
+    const start = Math.max(this.now, this.freeAt[id] as number);
+    this.working[id] = true;
+    (this.busyMs as number[])[id] = (this.busyMs[id] as number) + cost;
+    this.queue.push(start + cost, { kind: 'work', node: id, life: this.life[id] as number });
+  }
+
+  /**
+   * Run a node's handler. With load on, what it sends is held until the disk syncs it made are
+   * done, and the node is busy until then: Raft persists before it replies.
+   */
+  private handled<T>(id: NodeId, f: () => T): T {
+    if (!this.load) return f();
+    const before = this.syncs[id] as number;
+    const outer = this.held;
+    const held = { node: id, sends: [] as { to: NodeId; msg: Message; delay: number }[] };
+    this.held = held;
+    try {
+      return f();
+    } finally {
+      this.held = outer;
+      const extra = ((this.syncs[id] as number) - before) * this.load.syncMs;
+      if (extra > 0) {
+        this.freeAt[id] = Math.max(this.freeAt[id] as number, this.now) + extra;
+        (this.busyMs as number[])[id] = (this.busyMs[id] as number) + extra;
+      }
+      for (const s of held.sends) this.queue.push(this.now + extra + s.delay, { kind: 'deliver', from: id, to: s.to, msg: s.msg, sentAt: this.now });
+    }
   }
 
   /**
@@ -726,13 +840,26 @@ export class Simulator implements FaultTarget {
     const cmd = c.command as KvCommand;
     // With follower reads, any server may take a read: spread them over the cluster.
     const target = this.followerReads && cmd.op === 'get' ? this.workloadRng.pick(this.ids) : c.guess;
-    const tag = `client ${c.name} ${cmd.op} ${cmd.key} #${cmd.seq} -> ${target}`;
-    const retry = (): void => this.scheduleClient(c, this.workloadRng.int(RETRY_MIN_MS, RETRY_MAX_MS));
     if (!this.isUp(target)) {
       c.guess = this.workloadRng.pick(this.ids);
-      retry();
-      return `${tag} down`;
+      this.scheduleClient(c, this.workloadRng.int(RETRY_MIN_MS, RETRY_MAX_MS));
+      return `client ${c.name} ${cmd.op} ${cmd.key} #${cmd.seq} -> ${target} down`;
     }
+    if (this.load) {
+      // Waits its turn at the node. The timeout runs from now; if it runs out first, the client
+      // retries elsewhere and the node drops the request when it gets to it.
+      this.scheduleClient(c, (this.workload as WorkloadOptions).timeoutMs);
+      this.enqueue(target, { kind: 'req', client: c.index, gen: c.gen });
+      return `client ${c.name} ${cmd.op} ${cmd.key} #${cmd.seq} -> ${target} queued`;
+    }
+    return this.serve(c, target);
+  }
+
+  /** The node takes the client's request. Without load, at once; with it, at its turn. */
+  private serve(c: Client, target: NodeId): string {
+    const cmd = c.command as KvCommand;
+    const tag = `client ${c.name} ${cmd.op} ${cmd.key} #${cmd.seq} -> ${target}`;
+    const retry = (): void => this.scheduleClient(c, this.workloadRng.int(RETRY_MIN_MS, RETRY_MAX_MS));
     const node = this.node(target);
     const redirect = (): void => {
       const hint = node.view().leaderId;
@@ -834,7 +961,8 @@ export class Simulator implements FaultTarget {
         if (msg.type === 'TimeoutNow') this.timeoutNows++;
         if (msg.type === 'ReadIndex') this.readIndexRequests++;
         for (const delay of this.network.plan(id, to)) {
-          this.queue.push(this.now + delay, { kind: 'deliver', from: id, to, msg: structuredClone(msg), sentAt: this.now });
+          if (this.held?.node === id) this.held.sends.push({ to, msg: structuredClone(msg), delay });
+          else this.queue.push(this.now + delay, { kind: 'deliver', from: id, to, msg: structuredClone(msg), sentAt: this.now });
         }
       },
       now: (): number => (this.clockOffset[id] as number) + (this.clockRate[id] as number) * this.now,
@@ -851,6 +979,7 @@ export class Simulator implements FaultTarget {
         (this.disks[id] as SimDisk).write({ ...state });
       },
       sync: (): void => {
+        (this.syncs as number[])[id] = (this.syncs[id] as number) + 1;
         (this.disks[id] as SimDisk).sync();
       },
       apply: (index: number, entry: LogEntry): void => {
@@ -936,6 +1065,7 @@ export class Simulator implements FaultTarget {
       call: this.historyClock++,
       ret: null,
       result: null,
+      callMs: this.now,
     };
     this.history.push(op);
     return op;
@@ -943,6 +1073,7 @@ export class Simulator implements FaultTarget {
 
   private closeOp(op: HistoryOp, result: string | null): void {
     op.ret = this.historyClock++;
+    op.retMs = this.now;
     op.result = op.kind === 'get' ? result : null;
   }
 

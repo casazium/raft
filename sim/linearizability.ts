@@ -22,6 +22,9 @@ export interface HistoryOp {
   ret: number | null;
   /** What a get returned (null for a missing key). Unused for writes. */
   result: string | null;
+  /** Simulated ms of the call and the return, for latency. Not used by the check. */
+  callMs?: number;
+  retMs?: number;
 }
 
 export interface LinearizabilityResult {
