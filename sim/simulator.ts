@@ -113,6 +113,8 @@ export interface SimOptions {
   followerReads?: boolean;
   /** RaftConfig.pipeline (dissertation 10.2.2). Default true. */
   pipeline?: boolean;
+  /** RaftConfig.shareReadRounds (dissertation 6.4). Default true. */
+  shareReadRounds?: boolean;
   /** RaftConfig.noopOnElection. Default true. */
   noopOnElection?: boolean;
   /** RaftConfig.preVote and RaftConfig.checkQuorum. Default true. */
@@ -357,6 +359,7 @@ export class Simulator implements FaultTarget {
         ...(opts.reads === 'lease' ? { leaseReads: true } : {}),
         ...(opts.followerReads ? { followerReads: true } : {}),
         ...(opts.pipeline === false ? { pipeline: false } : {}),
+        ...(opts.shareReadRounds === false ? { shareReadRounds: false } : {}),
         ...(opts.clockDrift ? { maxClockDrift: opts.clockDrift } : {}),
         ...(opts.spares ? { initialVoters } : {}),
         ...(opts.plantedBugs ? { plantedBugs: opts.plantedBugs } : {}),

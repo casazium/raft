@@ -221,13 +221,13 @@ test('planted leaseFromReply: a late reply restarts the lease', () => {
   // Not found in 4,000 lease-profile seeds; caught with uniform clocks and faults every 30-300 ms.
   // Traced: leader 3's confirmed round advanced on replies delivered late (slow path), the planted
   // lease restarted from their arrival, and node 0 won term 7 inside it. That was seed 2586; with
-  // pipelining the first catch is 4391, not traced.
+  // pipelining the first catch was 4391, and with shared read rounds it is 6488, neither traced.
   const opts = {
     reads: 'lease',
     clockDrift: 0.2,
     spares: 2,
     nemesis: { reconfigure: true, bounce: true, minIntervalMs: 30, maxIntervalMs: 300 },
   } as const;
-  assert.match(soak(4391, { ...opts, plantedBugs: { leaseFromReply: true } }).violation ?? '', /lease overlap/);
-  assert.equal(soak(4391, opts).violation, null);
+  assert.match(soak(6488, { ...opts, plantedBugs: { leaseFromReply: true } }).violation ?? '', /lease overlap/);
+  assert.equal(soak(6488, opts).violation, null);
 });

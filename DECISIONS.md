@@ -857,7 +857,8 @@ Settled with the owner on 2026-11-28, before any code was written.
     their reads are slower. Every read starts a round of AppendEntries to every peer, whichever
     server the client asked, so a follower's ReadIndex request costs the leader what serving the
     read itself would. What would change that: batching (one sync for many writes; 10.2.2) and
-    reads sharing a round (6.4 lets a leader confirm many reads with one round). Not done here.
+    reads sharing a round (6.4 lets a leader confirm many reads with one round). Shared rounds
+    are done (next section) and do not change this: see the measurements there.
 - **Profile `pipeline`** (removed once pipelining became the default): the follower-reads mix (two spares, membership changes, follower reads)
   with new servers caught up first and pipelining on, so the replication paths that use `nextIndex`
   (catch-up, snapshots, membership) all run pipelined. Every other profile is unchanged: 300 seeds
@@ -928,3 +929,97 @@ Settled with the owner on 2026-11-28, before any code was written.
   Against inflight's gate before pipelining: 22% fewer events (86,797,681), 12% fewer committed
   writes (3,849,327) and 92 operations never answered against 1,521. Fewer events is the flood
   gone. Fewer writes and far fewer unanswered operations are not traced.
+
+## Shared read rounds (dissertation section 6.4)
+
+- **What the dissertation says.** After the ReadIndex steps: "To improve efficiency further, the
+  leader can amortize the cost of confirming its leadership: it can use a single round of
+  heartbeats for any number of read-only queries that it has accumulated." Step 3 is what a shared
+  round must keep: the leader "issues a new round of heartbeats" for the query, so a round only
+  confirms reads that arrived before it was sent.
+- **Design.** Before this, every read started a round and sent AppendEntries to every peer. Now a
+  read that arrives while a round is unanswered (the leader's confirmed round is behind its latest)
+  is marked for the next round, which is not yet sent. That round goes out as soon as the one in
+  flight is answered, or with the next heartbeat, whichever comes first. So at most one round is in
+  flight, and a burst of reads during one costs one more round between them. A read that arrives
+  with no round in flight starts one at once, as before. Lease reads are unchanged: there every
+  heartbeat already starts a round. On by default; `RaftConfig.shareReadRounds` and
+  `SimOptions.shareReadRounds` set to `false` send a round per read.
+- **Planted bug `readJoinsSentRound`:** a read joins the round already in flight, which was sent
+  before it arrived. **Random seeds did not find it:** 0 in 10,000 seeds each of default, inflight
+  and PreVote-and-CheckQuorum-off, and 0 in 20,000 of follower; nor did 4,080 runs of `readStaleAcks`'s
+  scripted cut with one or two slow replies, seeds 1-20. It needs a round to stay unanswered
+  across a whole election and a commit, which those faults rarely arrange. A scripted form does:
+  five servers, PreVote and CheckQuorum off, messages in flight crossing cuts; the moment a client
+  reads on the leader, the replies of three followers over the next 20 ms are delayed, and the
+  leader and the fourth are cut off from them. 44 of 240 seed-and-delay pairs (seeds 1-30, delays
+  200-900 ms) catch it, each clean without the bug. The test (seed 2, 300 ms) is traced in its
+  comment.
+- **Unit tests:** reads during an unanswered round share the next; a later read does not join a
+  round sent before it; a heartbeat carries a waiting round; with the option off every read sends
+  a round. With 20 back-to-back clients and no load, seed 1, the simulator sends fewer than 0.85
+  times the messages per answered operation with sharing than without.
+- **Throughput, load model on** (`messageMs` 0.1, `requestMs` 0.1, `syncMs` 1; seed 1, 5 s after a
+  1 s warm-up, the same harness as the pipelining tables). Writes and reads a second; read p50 / p99:
+
+  | Clients | Leader reads, a round each | Leader reads, shared | Follower reads, a round each | Follower reads, shared |
+  | --- | --- | --- | --- | --- |
+  | 1 | 44 w, 20 r; 14 / 21 ms | 44 w, 20 r; 14 / 21 ms | 35 w, 16 r; 29 / 52 ms | 35 w, 16 r; 29 / 52 ms |
+  | 5 | 207 w, 91 r; 16 / 24 ms | 181 w, 85 r; 21 / 37 ms | 167 w, 78 r; 29 / 46 ms | 160 w, 67 r; 33 / 56 ms |
+  | 20 | 584 w, 268 r; 23 / 30 ms | 541 w, 260 r; 30 / 42 ms | 516 w, 257 r; 36 / 55 ms | 490 w, 231 r; 42 / 66 ms |
+  | 50 | 591 w, 290 r; 55 / 69 ms | 631 w, 299 r; 61 / 89 ms | 590 w, 278 r; 67 / 89 ms | 632 w, 303 r; 72 / 106 ms |
+  | 200 | 573 w, 278 r; 224 / 244 ms | 616 w, 309 r; 225 / 265 ms | 565 w, 289 r; 231 / 486 ms | 614 w, 311 r; 225 / 709 ms |
+
+  - **At saturation, 6-9% more operations** (925-930 a second against 851-881 from 50 clients
+    on), and write latency falls (50 clients, write p50 57 to 49 ms) since the leader spends less
+    on reads.
+  - **Below saturation, reads are slower**: a read that arrives during a round waits for that
+    round and the next (20 clients, leader reads, p50 23 to 30 ms). Fewer operations complete at 5
+    and 20 clients for the same reason, since each client waits for its read before sending again.
+  - **Follower reads still do not raise throughput.** Shared, 632 writes a second against 631 for
+    leader reads at 50 clients. A follower's ReadIndex request still costs the leader a request
+    and a share of a round; the leader's remaining cost is mostly writes. Inferred from the costs,
+    as in the pipelining section, not profiled.
+  - The gain is small because reads were a small part of the leader's work. By the costs in the
+    pipelining section (inferred, not profiled), a read cost it about 0.5 ms and a write about
+    1.5 ms, 1 ms of it the sync; at 50 clients, 290 reads a second come to about 0.15 s per s.
+    Sharing rounds saves part of that. The sync is the larger cost; batching syncs (10.2.2) is
+    not done.
+- **Every run moved again**, so pinned seeds were searched for again the same way: from seed 1,
+  the first seed whose violation matches and whose control is clean.
+
+  | Bug | Mix | Pipelining | With shared read rounds |
+  | --- | --- | --- | --- |
+  | `readStaleAcks` | default, PreVote and CheckQuorum off | 1 in 10,000: 5972 | 1 in 10,000: 5107 |
+  | `readStaleAcks` | inflight | 5 in 10,000: 38 first | 3 in 10,000: 223, 3634, 4529 |
+  | `readStaleAcks` | scripted, two slow replies | 2 of 3,740 over seeds 1-20 | 0 of 3,740 over seeds 1-20; 7 of 7,480 over 21-60 (25, 39, 54); pinned 25, 200/300 |
+  | `countLearnerAcks` | catchup, crossing cuts | 1 in 10,000: 3494 | 2 in 10,000: 5327, 7052 |
+  | `readIdsRestart` | follower | 2 in 10,000: 2068, 3954 | 0 in 30,000; 5 in 30,001-60,000, 30594 first |
+  | `leaseFromReply` | lease mix, faults every 30-300 ms | 4391 | 6488 |
+  | `transferKeepsLease` | transfer | 7 | 3 |
+  | `leaseAfterAbortedTransfer` | transfer | 1143 | 137 |
+
+  Visualizer examples: `discardLogOnInstall` default 152 to 591, `multiServerChange` membership
+  733 to 329 (also the README's replay example), `leaseAfterAbortedTransfer` 1143 to 137,
+  `readStaleAcks` inflight 38 to 223. The other sixteen still reproduce at their seeds, and every
+  bug example's seed was checked clean without its bug.
+  - `readIdsRestart` went from 2 in 10,000 to none in 30,000. Not traced; the other counts are
+    single runs, too small to read.
+  - None of the new random seeds is traced. The scripted `readStaleAcks` run is, in its test
+    comment.
+- **Gate: 10,000 seeds per profile, 0 failing, 0 inconclusive.**
+
+  | Profile | Events | Committed writes | Never answered |
+  | --- | --- | --- | --- |
+  | default | 66,382,982 | 3,342,354 | 110 |
+  | sparse | 29,495,936 | 202,948 | 361 |
+  | membership | 73,613,112 | 3,424,911 | 621 |
+  | lease | 68,879,319 | 3,824,320 | 502 |
+  | catchup | 73,083,152 | 3,477,685 | 692 |
+  | transfer | 69,933,865 | 3,935,779 | 518 |
+  | follower | 68,099,905 | 2,436,133 | 5,392 |
+  | inflight | 66,241,715 | 3,339,220 | 146 |
+
+  Against the pipelining gate, events are within 2% everywhere, and operations never answered are
+  up in the other seven (inflight 92 to 146, membership 525 to 621, default 90 to 110) and down in
+  follower (5,550 to 5,392). Not traced.

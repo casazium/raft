@@ -132,11 +132,12 @@ test('readStaleAcks serves a stale read', () => {
   // anything of term 2 does. The bug counts it as answering the current round. Over 10,000 default
   // seeds with PreVote and CheckQuorum off it is caught 4 times (417, 852, 2036, 9665); PreVote
   // alone, once (5552); CheckQuorum alone and both, none. Why CheckQuorum: see the next test.
-  // With pipelining, both off: once in 10,000 (5972), not traced.
+  // With pipelining, both off: once in 10,000 (5972); with shared read rounds too, once (5107).
+  // Neither traced.
   const classic = { preVote: false, checkQuorum: false } as const;
-  const r = soak(5972, { ...classic, plantedBugs: { readStaleAcks: true } });
+  const r = soak(5107, { ...classic, plantedBugs: { readStaleAcks: true } });
   assert.match(r.violation ?? '', /read freshness:/);
-  assert.equal(soak(5972, classic).violation, null, 'the same seed is clean without the bug');
+  assert.equal(soak(5107, classic).violation, null, 'the same seed is clean without the bug');
 });
 
 /**
@@ -183,26 +184,28 @@ function slowRepliesAcrossCut(seed: number, delays: readonly number[], bugs?: Pl
 }
 
 test('readStaleAcks with PreVote and CheckQuorum on: two slow replies line it up', () => {
-  // Traced, with pipelining. Leader 0 is cut off with node 1 at about 750 ms. Node 2's slow reply
-  // arrives at 894 and, with node 1's, carries 0 through its quorum check at 941, where it would
-  // otherwise step down: 0 stays leader until the check at 1,091. Meanwhile node 4's election timer
-  // fires at 901; it wins term 2 and commits index 15. A client reads on 0 at 985, and node 3's
-  // slow reply, sent before the cut, confirms that read under the bug at 1,051.
+  // Traced, with pipelining and shared read rounds. Leader 1 is cut off with node 0 at about 717 ms.
+  // Node 2's slow reply arrives at 916 and, with node 0's, carries 1 through its quorum check at
+  // 940, where it would otherwise step down. Meanwhile node 4 wins term 2 at 919 and commits index 19
+  // at 942. A client reads on 1 at 959, and node 3's slow reply, sent before the cut, lands at 1,001
+  // and confirms that read under the bug.
   // Without CheckQuorum one slow reply after a heal is enough, since the cut-off leader never steps
   // down. With it, a cut-off leader is gone within two checks, 300 ms, and by default the
   // simulator's cuts drop messages still in flight. So it takes a cut that leaves links into the
   // leader up, plus two slow replies. Searched over seeds 1-20 here, before pipelining: one slow
   // reply, 0 of 920 delays caught it; two, 1 of 3,800 (seed 13, 200/300); three, 0 of 4,380. With
-  // pipelining, two: 2 of 3,740 (seed 13, 150/250 and 150/300).
-  assert.match(slowRepliesAcrossCut(13, [150, 300], { readStaleAcks: true }) ?? '', /read freshness: node 0 served read #15/);
-  assert.equal(slowRepliesAcrossCut(13, [150, 300]), null, 'the same run is clean without the bug');
+  // pipelining, two: 2 of 3,740 (seed 13, 150/250 and 150/300). With shared read rounds too, two:
+  // 0 of 3,740 over seeds 1-20, and 7 of 7,480 over seeds 21-60 (seeds 25, 39 and 54).
+  assert.match(slowRepliesAcrossCut(25, [200, 300], { readStaleAcks: true }) ?? '', /read freshness: node 1 served read #14/);
+  assert.equal(slowRepliesAcrossCut(25, [200, 300]), null, 'the same run is clean without the bug');
 });
 
-test('readStaleAcks is found by random faults once in-flight messages cross cuts: inflight seed 38', () => {
+test('readStaleAcks is found by random faults once in-flight messages cross cuts: inflight seed 223', () => {
   // inflight is the default mix with that one change. Caught at seeds 877 and 6190 of 10,000,
-  // against none in 26,000 default seeds; with pipelining, 5 of 10,000 (38, 1318, 2089, 5390, 8230).
-  assert.match(soak(38, { ...profiles.inflight, plantedBugs: { readStaleAcks: true } }).violation ?? '', /read freshness/);
-  assert.equal(soak(38, profiles.inflight).violation, null, 'the same seed is clean without the bug');
+  // against none in 26,000 default seeds; with pipelining, 5 of 10,000 (38, 1318, 2089, 5390, 8230);
+  // with shared read rounds too, 3 (223, 3634, 4529).
+  assert.match(soak(223, { ...profiles.inflight, plantedBugs: { readStaleAcks: true } }).violation ?? '', /read freshness/);
+  assert.equal(soak(223, profiles.inflight).violation, null, 'the same seed is clean without the bug');
 });
 
 // --- Membership changes (dissertation chapter 4) ------------------------------------------

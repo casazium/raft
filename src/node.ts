@@ -68,6 +68,8 @@ export interface PlantedBugs {
   noContactOnStart?: boolean;
   /** Keep serving reads on the lease after telling another server to campaign. */
   transferKeepsLease?: boolean;
+  /** Let a read join the round already in flight, though that round was sent before it arrived. */
+  readJoinsSentRound?: boolean;
   /** Let the lease count again once a transfer is given up, though the TimeoutNow may still arrive. */
   leaseAfterAbortedTransfer?: boolean;
   /** Send TimeoutNow at once, without first bringing the target's log up to date. */
@@ -136,6 +138,13 @@ export interface RaftConfig {
    * ahead of its log until the log reaches it. Default true; false keeps nextIndex until a reply.
    */
   pipeline?: boolean;
+  /**
+   * Shared read rounds (dissertation 6.4: "it can use a single round of heartbeats for any number of
+   * read-only queries that it has accumulated"). A read that arrives while a round is unanswered
+   * waits for the next one, which goes out when that round is answered or at the next heartbeat,
+   * so at most one round is in flight. Default true; false sends a round for every read.
+   */
+  shareReadRounds?: boolean;
   /** Uniform in [0, 1). Seeded in the simulator. */
   random: () => number;
   plantedBugs?: PlantedBugs;
@@ -397,10 +406,22 @@ export class RaftNode {
       this.serveReads();
       return;
     }
+    const index = this.termCommitted() ? this.commitIndex : null;
+    // A round is unanswered: the read needs one sent after it arrived, so it waits for the next.
+    if (this.config.shareReadRounds !== false && this.confirmedRound() < this.round) {
+      const round = this.bugs.readJoinsSentRound ? this.round : this.round + 1;
+      this.reads.push({ token, index, round, ...rm });
+      return this.serveReads();
+    }
     this.startRound();
-    this.reads.push({ token, index: this.termCommitted() ? this.commitIndex : null, round: this.round, ...rm });
+    this.reads.push({ token, index, round: this.round, ...rm });
     for (const p of this.peers()) this.sendAppendEntries(p);
     this.serveReads();
+  }
+
+  /** Some read waits for a round not yet sent. */
+  private readsAwaitRound(): boolean {
+    return this.reads.some((r) => r.round > this.round);
   }
 
   /** A follower asks for a read index. Not leader of its term: say so, and it drops the read. */
@@ -469,7 +490,7 @@ export class RaftNode {
     }
     if (this.role === 'leader') {
       // With leases, every heartbeat is a round, so the lease is renewed continuously.
-      if (this.config.leaseReads) this.startRound();
+      if (this.config.leaseReads || this.readsAwaitRound()) this.startRound();
       if (this.config.pipeline !== false) this.rewindStalled();
       for (const p of this.replicaTargets()) this.sendAppendEntries(p);
       this.host.setTimer('heartbeat', this.config.heartbeatIntervalMs);
@@ -1161,6 +1182,11 @@ export class RaftNode {
         (r.round <= confirmed || this.bugs.readWithoutQuorum === true) &&
         (r.remote !== undefined || this.lastApplied >= r.index),
     );
+    // The round in flight is answered and reads wait for the next: send it.
+    if (confirmed >= this.round && this.readsAwaitRound()) {
+      this.startRound();
+      for (const p of this.peers()) this.sendAppendEntries(p);
+    }
     if (ready.length === 0) return;
     this.reads = this.reads.filter((r) => !ready.includes(r));
     for (const r of ready) {

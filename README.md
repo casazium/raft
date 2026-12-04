@@ -10,7 +10,7 @@ Requires Node 24+ (runs `.ts` directly; no build step).
 npm install
 npm run check                          # type-check + tests
 npm run soak -- --seeds 10000          # every fault profile; --save records failures as regressions
-npm run replay -- 733 --profile membership --bug multiServerChange   # trace one seed
+npm run replay -- 329 --profile membership --bug multiServerChange   # trace one seed
 npm run viz                            # build viz/dist/raft-viz.html; open it in a browser
 npm run viz:serve                      # or build and serve it at http://localhost:4180/
 ```
@@ -19,10 +19,10 @@ The visualizer runs the real simulator in the page. Pick a seed, profile and pla
 one of the example buttons), then scrub, step or play through the run: node roles and terms,
 messages in flight on each directed link, cut links, every node's log with its snapshot and
 commit point, and the event trace. Faults and any violation are marked on the timeline. Links
-carry the run in the hash, e.g. `#seed=733&profile=membership&bug=multiServerChange`.
+carry the run in the hash, e.g. `#seed=329&profile=membership&bug=multiServerChange`.
 `reads=log` (`--reads log` for replay) runs as before ReadIndex: reads as log entries and no
 leader no-op. The forgotten-vote bug is found in that mode. PreVote and CheckQuorum are on everywhere; replay's
-`--classic` turns both off, which is where random seeds still find `readStaleAcks` (seed 5972; with both on, the `inflight` profile does, at seeds 38, 1318, 2089, 5390 and 8230). Profiles: `default`, `sparse` (few
+`--classic` turns both off, which is where random seeds still find `readStaleAcks` (seed 5107; with both on, the `inflight` profile does, at seeds 223, 3634 and 4529). Profiles: `default`, `sparse` (few
 writes, frequent faults) and `membership` (two spare servers, and the leader asked to add or remove
 one among the faults), `lease` (lease reads, drifting clocks, restarts), `catchup` (new servers caught up before they vote),
 `transfer` (leadership transfers on the lease mix), `follower` (clients read from any server) and
@@ -64,4 +64,5 @@ servers outside the configuration are drawn dashed.
 | In-flight messages across cuts | Done: `inflight` profile; a cut stops what is sent while it stands, but not what was already on the way. Random seeds then find `readStaleAcks` with PreVote and CheckQuorum on |
 | Load model | Done: `SimOptions.load` gives messages, client requests and disk syncs a cost, so a server can saturate; off by default |
 | Pipelining | Done, on by default: the leader sends each entry once and followers hold requests that arrive early (dissertation 10.2.2); `pipeline: false` sends from `nextIndex` until a reply moves it, as before |
+| Shared read rounds | Done, on by default: a read that arrives while a leadership-check round is unanswered waits for the next round, so at most one is in flight (dissertation 6.4); `shareReadRounds: false` sends a round per read |
 | Browser visualizer | Done: `npm run viz` |

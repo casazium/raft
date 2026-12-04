@@ -277,9 +277,10 @@ test('planted countLearnerAcks: the leader and the server it is catching up comm
   assert.ok(caught >= 8, `caught ${caught} of 10`);
 });
 
-test('planted countLearnerAcks is found by random faults once in-flight messages cross cuts: seed 3494', () => {
-  // With pipelining, once in 10,000 (3494); before it, 5366 and 8215.
+test('planted countLearnerAcks is found by random faults once in-flight messages cross cuts: seed 5327', () => {
+  // With shared read rounds, 2 of 10,000 (5327, 7052); pipelining alone, once (3494); before it,
+  // 5366 and 8215.
   const crossing = { ...profiles.catchup, network: { inFlightCrossesCuts: true } };
-  assert.match(soak(3494, { ...crossing, plantedBugs: { countLearnerAcks: true } }).violation ?? '', /leader completeness/);
-  assert.equal(soak(3494, crossing).violation, null);
+  assert.match(soak(5327, { ...crossing, plantedBugs: { countLearnerAcks: true } }).violation ?? '', /leader completeness/);
+  assert.equal(soak(5327, crossing).violation, null);
 });
