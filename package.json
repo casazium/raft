@@ -10,6 +10,7 @@
   "scripts": {
     "test": "node --test \"test/**/*.test.ts\"",
     "test:replay": "node --import ./test/replay-preload.ts --test \"test/**/*.test.ts\"",
+    "test:python": "cd python && python3 -m unittest discover -s tests -t .",
     "typecheck": "tsc",
     "check": "npm run typecheck && npm test",
     "soak": "node scripts/soak.ts",

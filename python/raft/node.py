@@ -1,0 +1,1275 @@
+"""One Raft server as a pure state machine, ported from src/node.ts.
+
+No I/O, no clock, no randomness of its own: given the same constructor arguments, the same calls
+and the same host answers, it makes exactly the calls on its host that the TypeScript node makes.
+Recordings of the TypeScript node (sim/recording.ts) check that (see raft.replay). Comments on the
+protocol are in src/node.ts; this file keeps its structure and method order so the two can be
+read side by side, and keeps only the comments that explain something Python-specific.
+
+Messages, entries, snapshots and storage records are dicts in the wire format (raft.types).
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass, field
+from typing import Any, Callable, Optional, Sequence
+
+from .types import (
+    Host,
+    LogEntry,
+    Message,
+    NodeId,
+    PersistentState,
+    PersistRecord,
+    Role,
+    Snapshot,
+    TimerKind,
+    is_config_command,
+)
+
+INF = math.inf
+
+#: Planted bugs (src/node.ts, PlantedBugs): deliberately broken behaviour, used only to prove the
+#: checkers catch it. Keyed by the TypeScript names so recordings carry them unchanged.
+PLANTED_BUGS = (
+    "voteTwicePerTerm", "countStaleVotes", "commitOldTermEntries", "skipPrevLogCheck", "lazySync",
+    "forgetVoteOnRestart", "installStaleSnapshot", "discardLogOnInstall", "snapshotWrongTerm",
+    "readBeforeTermCommit", "readWithoutQuorum", "readStaleAcks", "multiServerChange",
+    "changeBeforeTermCommit", "snapshotDropsConfig", "countNonVoterVotes", "preVoteElects",
+    "preVoteBumpsTerm", "checkQuorumNeverResets", "leaseIgnoresDrift", "leaseFromReply",
+    "noContactOnStart", "transferKeepsLease", "readJoinsSentRound", "batchCountsUnsynced",
+    "leaseAfterAbortedTransfer", "transferBeforeCaughtUp", "transferWithoutFlag",
+    "promoteBeforeCaughtUp", "countLearnerAcks", "followerSkipsApplyWait", "followerOwnCommit",
+    "readIdsRestart",
+)
+
+DEFAULT_TIMINGS = {
+    "election_timeout_min_ms": 150,
+    "election_timeout_max_ms": 300,
+    "heartbeat_interval_ms": 50,
+    "max_entries_per_message": 64,
+    "snapshot_threshold": 32,
+}
+
+
+@dataclass
+class RaftConfig:
+    """src/node.ts RaftConfig, in snake_case. Defaults are the TypeScript ones."""
+
+    random: Callable[[], float]
+    election_timeout_min_ms: int = 150
+    election_timeout_max_ms: int = 300
+    heartbeat_interval_ms: int = 50
+    max_entries_per_message: int = 64
+    snapshot_threshold: int = 32
+    noop_on_election: bool = True
+    initial_voters: Optional[Sequence[NodeId]] = None
+    pre_vote: bool = True
+    check_quorum: bool = True
+    lease_reads: bool = False
+    follower_reads: bool = False
+    max_clock_drift: float = 0
+    pipeline: bool = True
+    share_read_rounds: bool = True
+    batch: bool = False
+    planted_bugs: dict[str, bool] = field(default_factory=dict)
+
+    @classmethod
+    def from_json(cls, d: dict[str, Any], random: Callable[[], float]) -> "RaftConfig":
+        """From the TypeScript form (camelCase keys, as in a recording's header)."""
+        kw: dict[str, Any] = {}
+        names = {f for f in cls.__dataclass_fields__}
+        for k, v in d.items():
+            name = re.sub(r"([A-Z])", lambda m: "_" + m.group(1).lower(), k)
+            if name not in names or name == "random":
+                raise ValueError(f"unknown config key {k}")
+            kw[name] = v
+        for b in kw.get("planted_bugs", {}):
+            if b not in PLANTED_BUGS:
+                raise ValueError(f"unknown planted bug {b}")
+        return cls(random=random, **kw)
+
+
+@dataclass
+class NodeStats:
+    """Counts for metrics. Nothing in the protocol reads them."""
+
+    read_indexes_given: int = 0
+    lease_hits: int = 0
+    timeout_nows_sent: int = 0
+    transfer_wins: int = 0
+    catch_up_promotions: int = 0
+    catch_up_aborts: int = 0
+
+
+@dataclass(frozen=True)
+class NodeView:
+    """A read-only view of a node, for checkers and tools."""
+
+    id: NodeId
+    role: Role
+    term: int
+    voted_for: Optional[NodeId]
+    leader_id: Optional[NodeId]
+    last_log_index: int
+    snapshot_index: int
+    voters: tuple[NodeId, ...]
+    config_index: int
+    commit_index: int
+    last_applied: int
+    pre_voting: bool
+    transfer_target: Optional[NodeId]
+    catch_up: Optional[tuple[NodeId, int]]
+
+
+def _base36(n: int) -> str:
+    """Number.prototype.toString(36) for a non-negative integer."""
+    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    if n == 0:
+        return "0"
+    out = []
+    while n:
+        n, r = divmod(n, 36)
+        out.append(digits[r])
+    return "".join(reversed(out))
+
+
+class _Read:
+    """A read waiting on this leader. remote: a follower's request, (to, id)."""
+
+    __slots__ = ("token", "index", "round", "remote")
+
+    def __init__(self, token: int, index: Optional[int], round: int, remote: Optional[tuple[NodeId, str]]) -> None:
+        self.token = token
+        self.index = index
+        self.round = round
+        self.remote = remote
+
+
+class _FollowerRead:
+    __slots__ = ("id", "token", "index")
+
+    def __init__(self, id: str, token: int, index: Optional[int]) -> None:
+        self.id = id
+        self.token = token
+        self.index = index
+
+
+class _CatchUp:
+    __slots__ = ("id", "round", "end", "started_at", "checked")
+
+    def __init__(self, id: NodeId, round: int, end: int, started_at: float, checked: int) -> None:
+        self.id = id
+        self.round = round
+        self.end = end
+        self.started_at = started_at
+        self.checked = checked
+
+
+class RaftNode:
+    """One Raft server (src/node.ts RaftNode).
+
+    The library API:
+    - Construct with the state read back from storage (folded with apply_record), then start().
+    - Inputs: on_message(), on_timer(), and the client and operator calls propose(), read(),
+      change_config(), add_server(), transfer_leadership().
+    - Outputs: calls on the Host. With config.batch, also end_batch() after each batch of inputs.
+    - Status: view(), stats.
+
+    Inspection, for checkers and tools: log_entries(), snapshot_info(), holds_lease(),
+    drain_log_changes(), batch_pending(). config.planted_bugs is test-only.
+    """
+
+    def __init__(
+        self,
+        id: NodeId,
+        cluster: Sequence[NodeId],
+        host: Host,
+        config: RaftConfig,
+        persisted: Optional[PersistentState] = None,
+    ) -> None:
+        self.id = id
+        self._cluster = list(cluster)
+        self._initial_voters = list(config.initial_voters if config.initial_voters is not None else cluster)
+        self._host = host
+        self._config = config
+        self._bugs = config.planted_bugs or {}
+
+        self._current_term = 0
+        self._voted_for: Optional[NodeId] = None
+        self._log: list[LogEntry] = []
+        self._snapshot: Optional[Snapshot] = None
+
+        self._commit_index = 0
+        self._last_applied = 0
+        self._role: Role = "follower"
+        self._leader_id: Optional[NodeId] = None
+        self._votes: set[NodeId] = set()
+        self._voters: list[NodeId] = []
+        self._config_index = 0
+        self._leader_contact = False
+        self._pre_votes: Optional[set[NodeId]] = None
+        self._pre_vote_term = 0
+
+        self._next_index: dict[NodeId, int] = {}
+        self._match_index: dict[NodeId, int] = {}
+        self._match_at_heartbeat: dict[NodeId, int] = {}
+        self._early: dict[int, Message] = {}
+        self._early_term = 0
+        self._draining = False
+        self._round = 0
+        self._acked_round: dict[NodeId, int] = {}
+        self._reads: list[_Read] = []
+        self._follower_reads: list[_FollowerRead] = []
+        self._read_nonce = ""
+        self._read_seq = 0
+        self._round_sent_at: dict[int, float] = {}
+        self._lease_floor_round = 0
+        self._transfer_target: Optional[NodeId] = None
+        self._timeout_now_sent = False
+        self._lease_revoked = False
+        self._campaign_by_transfer = False
+        self._catch_up: Optional[_CatchUp] = None
+
+        self.stats = NodeStats()
+
+        self._recent_active: set[NodeId] = set()
+        self._log_dirty_from: float = 1
+        self._unsynced = False
+        self._written_term = 0
+        self._written_vote: Optional[NodeId] = None
+        self._written_snapshot: Optional[Snapshot] = None
+        self._persist_from: float = INF
+        self._outbox: list[tuple[NodeId, Message]] = []
+        # Insertion-ordered, as a JavaScript Set is: the order owed AppendEntries go out in.
+        self._append_owed: dict[NodeId, None] = {}
+        self._unsynced_from: float = INF
+        self._ending_batch = False
+
+        if persisted is not None:
+            self._current_term = persisted["currentTerm"]
+            self._voted_for = persisted["votedFor"]
+            self._log = list(persisted["log"])
+            self._snapshot = persisted["snapshot"]
+            self._written_term = persisted["currentTerm"]
+            self._written_vote = persisted["votedFor"]
+            self._written_snapshot = persisted["snapshot"]
+        self._commit_index = self._snap_index
+        self._last_applied = self._snap_index
+        self._refresh_config()
+        if config.follower_reads and not self._bugs.get("readIdsRestart"):
+            self._read_nonce = _base36(math.floor(config.random() * 2**32))
+
+    # --- Inspection ------------------------------------------------------------
+
+    def holds_lease(self) -> bool:
+        """Leading, with a lease that has not run out on this node's clock. Reads the clock."""
+        return self._config.lease_reads is True and self._role == "leader" and self._lease_valid()
+
+    def _lease_valid(self) -> bool:
+        if self._lease_revoked and not self._bugs.get("transferKeepsLease"):
+            return False
+        return self._host.now() < self._lease_expiry()
+
+    def view(self) -> NodeView:
+        c = self._catch_up
+        return NodeView(
+            id=self.id,
+            role=self._role,
+            term=self._current_term,
+            voted_for=self._voted_for,
+            leader_id=self._leader_id,
+            last_log_index=self._last_log_index(),
+            snapshot_index=self._snap_index,
+            voters=tuple(self._voters),
+            config_index=self._config_index,
+            commit_index=self._commit_index,
+            last_applied=self._last_applied,
+            pre_voting=self._pre_votes is not None,
+            transfer_target=self._transfer_target,
+            catch_up=(c.id, c.round) if c else None,
+        )
+
+    def log_entries(self) -> Sequence[LogEntry]:
+        """The log after the snapshot. Do not modify."""
+        return self._log
+
+    def snapshot_info(self) -> Optional[Snapshot]:
+        return self._snapshot
+
+    def drain_log_changes(self) -> Optional[int]:
+        """Lowest log index that may differ from what the caller saw at the last drain, or None."""
+        f = self._log_dirty_from
+        self._log_dirty_from = INF
+        return None if f == INF else int(f)
+
+    # --- Inputs ----------------------------------------------------------------
+
+    def start(self) -> None:
+        if self._snapshot:
+            self._host.restore(self._snapshot)
+        self._reset_election_timer()
+        if self._config.lease_reads and not self._bugs.get("noContactOnStart"):
+            self._leader_contact = True
+            self._host.set_timer("contact", self._config.election_timeout_min_ms)
+
+    def propose(self, command: Any) -> Optional[dict[str, int]]:
+        """Client request: where the command was placed, {"index", "term"}, or None if not leader."""
+        if self._role != "leader" or self._transfer_target is not None:
+            return None
+        self._log.append({"term": self._current_term, "command": command})
+        index = self._last_log_index()
+        self._mark_dirty(index)
+        self._persist()
+        self._flush()
+        self._advance_commit_index()
+        for p in self._replica_targets():
+            self._send_append_entries(p)
+        return {"index": index, "term": self._current_term}
+
+    def read(self, token: int) -> bool:
+        """Linearizable read (ReadIndex); host.read_ready(token) fires when it may be served."""
+        if self._role == "leader":
+            self._leader_read(token)
+            return True
+        if not self._config.follower_reads or self._role != "follower" or self._leader_id is None:
+            return False
+        if self._bugs.get("followerOwnCommit"):
+            self._follower_reads.append(_FollowerRead("", token, self._commit_index))
+            self._serve_reads()
+            return True
+        self._read_seq += 1
+        rid = f"{self._read_nonce}.{self._read_seq}"
+        self._follower_reads.append(_FollowerRead(rid, token, None))
+        self._send(self._leader_id, {"type": "ReadIndex", "term": self._current_term, "id": rid})
+        return True
+
+    def _leader_read(self, token: int, remote: Optional[tuple[NodeId, str]] = None) -> None:
+        if self._config.lease_reads and self._term_committed() and self._lease_valid():
+            self.stats.lease_hits += 1
+            self._reads.append(_Read(token, self._commit_index, 0, remote))
+            self._serve_reads()
+            return
+        index = self._commit_index if self._term_committed() else None
+        if self._config.share_read_rounds is not False and self._confirmed_round() < self._round:
+            rnd = self._round if self._bugs.get("readJoinsSentRound") else self._round + 1
+            self._reads.append(_Read(token, index, rnd, remote))
+            self._serve_reads()
+            return
+        self._start_round()
+        self._reads.append(_Read(token, index, self._round, remote))
+        for p in self._peers():
+            self._send_append_entries(p)
+        self._serve_reads()
+
+    def _reads_await_round(self) -> bool:
+        return any(r.round > self._round for r in self._reads)
+
+    def _handle_read_index(self, frm: NodeId, m: Message) -> None:
+        if m["term"] < self._current_term or self._role != "leader":
+            self._send(frm, {"type": "ReadIndexReply", "term": self._current_term, "id": m["id"], "index": None})
+            return
+        self._leader_read(0, (frm, m["id"]))
+
+    def _handle_read_index_reply(self, m: Message) -> None:
+        if m["term"] != self._current_term:
+            return
+        r = next((f for f in self._follower_reads if f.id == m["id"] and f.index is None), None)
+        if r is None:
+            return
+        if m["index"] is None:
+            self._follower_reads = [f for f in self._follower_reads if f is not r]
+        else:
+            r.index = m["index"]
+        self._serve_reads()
+
+    def change_config(self, voters: Sequence[NodeId]) -> Optional[dict[str, int]]:
+        """Single-server membership change (dissertation 4.1): where it was placed, or None if refused."""
+        if self._role != "leader" or self._transfer_target is not None:
+            return None
+        if not self._bugs.get("changeBeforeTermCommit") and self._term_at(self._commit_index) != self._current_term:
+            return None
+        if self._config_index > self._commit_index:
+            return None
+        nxt = sorted(dict.fromkeys(voters))
+        if len(nxt) == 0 or any(v not in self._cluster for v in nxt):
+            return None
+        changed = sum(1 for v in nxt if v not in self._voters) + sum(1 for v in self._voters if v not in nxt)
+        if changed == 0 or (changed > 1 and not self._bugs.get("multiServerChange")):
+            return None
+        self._log.append({"term": self._current_term, "command": {"config": nxt}})
+        index = self._last_log_index()
+        self._mark_dirty(index)
+        self._refresh_config()
+        self._persist()
+        self._flush()
+        self._advance_commit_index()
+        for p in self._peers():
+            self._send_append_entries(p)
+        return {"index": index, "term": self._current_term}
+
+    def on_timer(self, kind: TimerKind) -> None:
+        if self._bugs.get("lazySync"):
+            self._flush(True)
+        if kind == "contact":
+            self._leader_contact = False
+            return
+        if kind == "quorum":
+            return self._check_quorum()
+        if kind == "transfer":
+            return self._abort_transfer()
+        if kind == "catchUp":
+            return self._check_catch_up()
+        if kind == "election":
+            if self._role != "leader":
+                if not self._is_voter(self.id):
+                    self._reset_election_timer()
+                elif self._config.pre_vote is not False:
+                    self._start_pre_vote()
+                else:
+                    self._start_election()
+            return
+        if self._role == "leader":
+            if self._config.lease_reads or self._reads_await_round():
+                self._start_round()
+            if self._config.pipeline is not False:
+                self._rewind_stalled()
+            for p in self._replica_targets():
+                self._send_append_entries(p)
+            self._host.set_timer("heartbeat", self._config.heartbeat_interval_ms)
+
+    def on_message(self, frm: NodeId, msg: Message) -> None:
+        t = msg["type"]
+        if t == "RequestVote" and msg.get("preVote"):
+            return self._handle_pre_vote(msg)
+        if t == "RequestVoteReply" and msg.get("preVote"):
+            return self._handle_pre_vote_reply(frm, msg)
+        if (
+            t == "RequestVote"
+            and not msg.get("transfer")
+            and msg["term"] > self._current_term
+            and (self._leader_contact or self._role == "leader")
+        ):
+            self._send(msg["candidateId"], {"type": "RequestVoteReply", "term": self._current_term, "voteGranted": False})
+            return
+        if msg["term"] > self._current_term:
+            self._adopt_term(msg["term"])
+        if t == "RequestVote":
+            self._handle_request_vote(msg)
+        elif t == "RequestVoteReply":
+            self._handle_request_vote_reply(frm, msg)
+        elif t == "AppendEntries":
+            self._handle_append_entries(msg)
+        elif t == "AppendEntriesReply":
+            self._handle_append_entries_reply(frm, msg)
+        elif t == "InstallSnapshot":
+            self._handle_install_snapshot(msg)
+        elif t == "InstallSnapshotReply":
+            self._handle_install_snapshot_reply(frm, msg)
+        elif t == "TimeoutNow":
+            self._handle_timeout_now(msg)
+        elif t == "ReadIndex":
+            self._handle_read_index(frm, msg)
+        elif t == "ReadIndexReply":
+            self._handle_read_index_reply(msg)
+
+    # --- Elections -------------------------------------------------------------
+
+    def _start_pre_vote(self) -> None:
+        if self._bugs.get("preVoteBumpsTerm"):
+            self._current_term += 1
+            self._voted_for = None
+            self._persist()
+        self._pre_vote_term = self._current_term if self._bugs.get("preVoteBumpsTerm") else self._current_term + 1
+        self._pre_votes = {self.id}
+        self._leader_id = None
+        self._reset_election_timer()
+        if self._count_votes(self._pre_votes) >= self._majority():
+            return self._pre_vote_won()
+        req = {
+            "type": "RequestVote",
+            "term": self._pre_vote_term,
+            "candidateId": self.id,
+            "lastLogIndex": self._last_log_index(),
+            "lastLogTerm": self._last_log_term(),
+            "preVote": True,
+        }
+        targets = [p for p in self._cluster if p != self.id] if self._bugs.get("countNonVoterVotes") else self._peers()
+        for p in targets:
+            self._send(p, req)
+
+    def _handle_pre_vote(self, m: Message) -> None:
+        grant = (
+            m["term"] > self._current_term
+            and not self._leader_contact
+            and self._role != "leader"
+            and self._candidate_up_to_date(m["lastLogIndex"], m["lastLogTerm"])
+        )
+        self._send(
+            m["candidateId"],
+            {"type": "RequestVoteReply", "term": m["term"] if grant else self._current_term, "voteGranted": grant, "preVote": True},
+        )
+
+    def _handle_pre_vote_reply(self, frm: NodeId, m: Message) -> None:
+        if not m["voteGranted"]:
+            if m["term"] > self._current_term:
+                self._adopt_term(m["term"])
+            return
+        if self._pre_votes is None or m["term"] != self._pre_vote_term:
+            return
+        self._pre_votes.add(frm)
+        if self._count_votes(self._pre_votes) >= self._majority():
+            self._pre_vote_won()
+
+    def _pre_vote_won(self) -> None:
+        self._pre_votes = None
+        if self._bugs.get("preVoteElects"):
+            self._current_term = self._pre_vote_term
+            self._voted_for = self.id
+            self._persist()
+            return self._become_leader()
+        self._start_election()
+
+    def _start_election(self, by_transfer: bool = False) -> None:
+        self._campaign_by_transfer = by_transfer
+        self._pre_votes = None
+        self._follower_reads = []
+        self._current_term += 1
+        self._role = "candidate"
+        self._voted_for = self.id
+        self._leader_id = None
+        self._persist()
+        self._votes = {self.id}
+        self._reset_election_timer()
+        if self._count_votes(self._votes) >= self._majority():
+            self._become_leader()
+            return
+        req: Message = {
+            "type": "RequestVote",
+            "term": self._current_term,
+            "candidateId": self.id,
+            "lastLogIndex": self._last_log_index(),
+            "lastLogTerm": self._last_log_term(),
+        }
+        if by_transfer and not self._bugs.get("transferWithoutFlag"):
+            req["transfer"] = True
+        targets = [p for p in self._cluster if p != self.id] if self._bugs.get("countNonVoterVotes") else self._peers()
+        for p in targets:
+            self._send(p, req)
+
+    def _handle_request_vote(self, m: Message) -> None:
+        grant = False
+        if m["term"] == self._current_term:
+            free = self._voted_for is None or self._voted_for == m["candidateId"] or self._bugs.get("voteTwicePerTerm") is True
+            if free and self._candidate_up_to_date(m["lastLogIndex"], m["lastLogTerm"]):
+                grant = True
+                if self._voted_for != m["candidateId"]:
+                    self._voted_for = m["candidateId"]
+                    self._persist()
+                self._reset_election_timer()
+        self._send(m["candidateId"], {"type": "RequestVoteReply", "term": self._current_term, "voteGranted": grant})
+
+    def _handle_request_vote_reply(self, frm: NodeId, m: Message) -> None:
+        if self._role != "candidate":
+            return
+        if m["term"] != self._current_term and self._bugs.get("countStaleVotes") is not True:
+            return
+        if not m["voteGranted"]:
+            return
+        self._votes.add(frm)
+        if self._count_votes(self._votes) >= self._majority():
+            self._become_leader()
+
+    def _become_leader(self) -> None:
+        if self._campaign_by_transfer:
+            self.stats.transfer_wins += 1
+        self._campaign_by_transfer = False
+        self._transfer_target = None
+        self._timeout_now_sent = False
+        self._lease_revoked = False
+        self._catch_up = None
+        self._role = "leader"
+        self._leader_id = self.id
+        self._votes.clear()
+        self._pre_votes = None
+        self._recent_active.clear()
+        if self._config.check_quorum is not False:
+            self._host.set_timer("quorum", self._config.election_timeout_min_ms)
+        self._round = 0
+        self._round_sent_at.clear()
+        self._lease_floor_round = 0
+        self._reads = []
+        self._next_index.clear()
+        self._match_index.clear()
+        self._match_at_heartbeat.clear()
+        self._acked_round.clear()
+        self._track_peers()
+        if self._config.noop_on_election is not False:
+            self._log.append({"term": self._current_term, "command": None})
+            self._mark_dirty(self._last_log_index())
+            self._track_peers()
+            self._persist()
+            self._flush()
+            self._advance_commit_index()
+        for p in self._peers():
+            self._send_append_entries(p)
+        self._host.set_timer("heartbeat", self._config.heartbeat_interval_ms)
+
+    def _candidate_up_to_date(self, last_index: int, last_term: int) -> bool:
+        my_term = self._last_log_term()
+        return last_term > my_term or (last_term == my_term and last_index >= self._last_log_index())
+
+    # --- Replication -----------------------------------------------------------
+
+    def _send_append_entries(self, peer: NodeId) -> None:
+        if self._config.batch and not self._ending_batch:
+            self._append_owed[peer] = None
+            return
+        nxt = self._next_index.get(peer, self._last_log_index() + 1)
+        if nxt <= self._snap_index:
+            self._send(
+                peer,
+                {"type": "InstallSnapshot", "term": self._current_term, "leaderId": self.id, "snapshot": self._snapshot, "round": self._round},
+            )
+            return
+        prev_log_index = nxt - 1
+        frm = prev_log_index - self._snap_index
+        msg = {
+            "type": "AppendEntries",
+            "term": self._current_term,
+            "leaderId": self.id,
+            "prevLogIndex": prev_log_index,
+            "prevLogTerm": self._term_at(prev_log_index),
+            "entries": self._log[frm : frm + self._config.max_entries_per_message],
+            "leaderCommit": self._commit_index,
+            "round": self._round,
+        }
+        if self._config.pipeline is not False:
+            self._next_index[peer] = nxt + len(msg["entries"])
+        self._send(peer, msg)
+
+    def _rewind_stalled(self) -> None:
+        for p in self._replica_targets():
+            match = self._match_index.get(p, 0)
+            nxt = self._next_index.get(p)
+            if nxt is not None and nxt > match + 1 and self._match_at_heartbeat.get(p) == match:
+                self._next_index[p] = match + 1
+            self._match_at_heartbeat[p] = match
+
+    def _follow_leader(self, leader_id: NodeId) -> None:
+        self._role = "follower"
+        self._votes.clear()
+        self._pre_votes = None
+        self._campaign_by_transfer = False
+        self._leader_id = leader_id
+        self._reset_election_timer()
+        self._leader_contact = True
+        self._host.set_timer("contact", self._config.election_timeout_min_ms)
+
+    def _handle_append_entries(self, m: Message) -> None:
+        if m["term"] < self._current_term:
+            return self._reply_append({**m, "round": 0}, False)
+        if self._role == "leader":
+            return
+        self._follow_leader(m["leaderId"])
+
+        prev_log_index = m["prevLogIndex"]
+        prev_log_term = m["prevLogTerm"]
+        entries = m["entries"]
+        if prev_log_index < self._snap_index:
+            skip = self._snap_index - prev_log_index
+            if skip >= len(entries):
+                return self._reply_append(m, True, prev_log_index + len(entries))
+            entries = entries[skip:]
+            prev_log_index = self._snap_index
+            prev_log_term = self._snap_term
+
+        if not self._bugs.get("skipPrevLogCheck"):
+            if self._config.pipeline is not False and prev_log_index > self._last_log_index():
+                return self._hold_early(m)
+            if prev_log_index > self._last_log_index() or self._term_at(prev_log_index) != prev_log_term:
+                return self._reply_append(m, False)
+
+        base = min(prev_log_index, self._last_log_index()) if self._bugs.get("skipPrevLogCheck") else prev_log_index
+        changed = False
+        for k, incoming in enumerate(entries):
+            index = base + 1 + k
+            if index <= self._last_log_index():
+                if self._term_at(index) == incoming["term"]:
+                    continue
+                del self._log[index - self._snap_index - 1 :]
+            self._mark_dirty(index)
+            self._log.extend(entries[k:])
+            changed = True
+            break
+        if changed:
+            self._refresh_config()
+            self._persist()
+
+        last_new = base + len(entries)
+        if m["leaderCommit"] > self._commit_index:
+            self._commit_index = max(self._commit_index, min(m["leaderCommit"], last_new))
+            self._apply_committed()
+        self._reply_append(m, True, last_new)
+        if self._config.pipeline is not False:
+            self._drain_early()
+
+    def _hold_early(self, m: Message) -> None:
+        if m["term"] != self._early_term:
+            self._early.clear()
+            self._early_term = m["term"]
+        held = self._early.get(m["prevLogIndex"])
+        if held is not None:
+            if len(m["entries"]) > len(held["entries"]):
+                self._early[m["prevLogIndex"]] = m
+        elif len(self._early) < self._config.max_entries_per_message:
+            self._early[m["prevLogIndex"]] = m
+
+    def _drain_early(self) -> None:
+        if self._draining:
+            return
+        self._draining = True
+        while True:
+            if self._early_term != self._current_term or self._role != "follower":
+                self._early.clear()
+                break
+            first: Optional[int] = None
+            for k in self._early:
+                if k <= self._last_log_index() and (first is None or k < first):
+                    first = k
+            if first is None:
+                break
+            m = self._early.pop(first)
+            self._handle_append_entries(m)
+        self._draining = False
+
+    def _reply_append(self, req: Message, success: bool, match_index: int = 0) -> None:
+        self._send(
+            req["leaderId"],
+            {
+                "type": "AppendEntriesReply",
+                "term": self._current_term,
+                "success": success,
+                "matchIndex": match_index if success else self._last_log_index(),
+                "round": req["round"],
+                "prevLogIndex": req["prevLogIndex"],
+            },
+        )
+
+    def _handle_install_snapshot(self, m: Message) -> None:
+        if m["term"] < self._current_term:
+            return self._reply_snapshot({**m, "round": 0}, 0)
+        if self._role == "leader":
+            return
+        self._follow_leader(m["leaderId"])
+        snap = m["snapshot"]
+        index = snap["lastIncludedIndex"]
+        if index <= self._commit_index and not self._bugs.get("installStaleSnapshot"):
+            return self._reply_snapshot(m, index)
+        keep = (
+            not self._bugs.get("discardLogOnInstall")
+            and index > self._snap_index
+            and index <= self._last_log_index()
+            and self._term_at(index) == snap["lastIncludedTerm"]
+        )
+        self._mark_dirty(min(self._commit_index, index) + 1)
+        self._log = self._log[index - self._snap_index :] if keep else []
+        self._snapshot = snap
+        self._commit_index = index
+        self._last_applied = index
+        self._refresh_config()
+        self._persist()
+        self._host.restore(snap)
+        self._reply_snapshot(m, index)
+        self._serve_reads()
+
+    def _reply_snapshot(self, req: Message, match_index: int) -> None:
+        self._send(
+            req["leaderId"],
+            {"type": "InstallSnapshotReply", "term": self._current_term, "matchIndex": match_index, "round": req["round"]},
+        )
+
+    def _handle_install_snapshot_reply(self, frm: NodeId, m: Message) -> None:
+        if self._role != "leader" or m["term"] != self._current_term:
+            return
+        self._ack_round(frm, m["round"])
+        match = max(self._match_index.get(frm, 0), m["matchIndex"])
+        self._match_index[frm] = match
+        self._next_index[frm] = max(self._next_index.get(frm, 1), match + 1)
+        self._advance_commit_index()
+        if self._next_index.get(frm, 1) <= self._last_log_index():
+            self._send_append_entries(frm)
+        self._serve_reads()
+        self._maybe_send_timeout_now()
+        self._catch_up_progress(frm)
+
+    def _handle_append_entries_reply(self, frm: NodeId, m: Message) -> None:
+        if self._role != "leader" or m["term"] != self._current_term:
+            return
+        self._ack_round(frm, m["round"])
+        match = self._match_index.get(frm, 0)
+        nxt = self._next_index.get(frm, 1)
+        if m["success"]:
+            new_match = max(match, m["matchIndex"])
+            self._match_index[frm] = new_match
+            self._next_index[frm] = max(nxt, new_match + 1)
+            self._advance_commit_index()
+            if self._next_index.get(frm, 1) <= self._last_log_index():
+                self._send_append_entries(frm)
+            self._serve_reads()
+            self._maybe_send_timeout_now()
+            self._catch_up_progress(frm)
+            return
+        if self._config.pipeline is not False:
+            prev = m.get("prevLogIndex")
+            if prev is None:
+                prev = nxt - 1
+            if prev <= match:
+                return self._serve_reads()
+            backed = max(match + 1, min(prev, m["matchIndex"] + 1))
+            if backed < nxt:
+                self._next_index[frm] = backed
+                self._send_append_entries(frm)
+            return self._serve_reads()
+        backed = max(match + 1, min(nxt - 1, m["matchIndex"] + 1))
+        self._next_index[frm] = max(1, backed)
+        self._send_append_entries(frm)
+        self._serve_reads()
+
+    # --- Reads (dissertation section 6.4) ----------------------------------------
+
+    def _ack_round(self, frm: NodeId, round: int) -> None:
+        self._recent_active.add(frm)
+        echoed = self._round if self._bugs.get("readStaleAcks") else round
+        if echoed > self._acked_round.get(frm, 0):
+            self._acked_round[frm] = echoed
+        if self._bugs.get("leaseFromReply") and self._config.lease_reads:
+            c = self._confirmed_round()
+            if c > 0 and -c not in self._round_sent_at:
+                self._round_sent_at[-c] = self._host.now()
+
+    def _start_round(self) -> None:
+        self._round += 1
+        if self._config.lease_reads:
+            self._round_sent_at[self._round] = self._host.now()
+
+    def _confirmed_round(self) -> int:
+        rounds = [self._acked_round.get(p, 0) for p in self._peers()]
+        if self._is_voter(self.id):
+            rounds.append(self._round)
+        rounds.sort(reverse=True)
+        k = self._majority() - 1
+        return rounds[k] if k < len(rounds) else 0
+
+    def _lease_expiry(self) -> float:
+        r = self._confirmed_round()
+        if r <= self._lease_floor_round:
+            return -INF
+        start = self._round_sent_at.get(-r) if self._bugs.get("leaseFromReply") else self._round_sent_at.get(r)
+        if start is None:
+            return -INF
+        d = 0 if self._bugs.get("leaseIgnoresDrift") else (self._config.max_clock_drift or 0)
+        return start + (self._config.election_timeout_min_ms * (1 - d)) / (1 + d)
+
+    # --- Catching up a new server (dissertation 4.2.1) ---------------------------
+
+    def add_server(self, id: NodeId) -> bool:
+        """Add a server as a voter once it has caught up. False if refused."""
+        if self._role != "leader" or self._transfer_target is not None or self._catch_up is not None:
+            return False
+        if self._is_voter(id) or id not in self._cluster:
+            return False
+        if self._term_at(self._commit_index) != self._current_term or self._config_index > self._commit_index:
+            return False
+        if self._bugs.get("promoteBeforeCaughtUp"):
+            return self._promote(id)
+        now = self._host.now()
+        self._catch_up = _CatchUp(id, 1, self._last_log_index(), now, -1)
+        if id not in self._next_index:
+            self._next_index[id] = self._last_log_index() + 1
+            self._match_index[id] = 0
+        self._host.set_timer("catchUp", self._config.election_timeout_min_ms)
+        self._send_append_entries(id)
+        return True
+
+    def _catch_up_progress(self, frm: NodeId) -> None:
+        c = self._catch_up
+        if self._role != "leader" or c is None or c.id != frm:
+            return
+        if self._match_index.get(frm, 0) < c.end:
+            return
+        now = self._host.now()
+        if now - c.started_at < self._config.election_timeout_min_ms:
+            self._catch_up = None
+            if not self._promote(frm):
+                self.stats.catch_up_aborts += 1
+            return
+        if c.round >= 10:
+            return self._abort_catch_up()
+        c.round += 1
+        c.end = self._last_log_index()
+        c.started_at = now
+
+    def _check_catch_up(self) -> None:
+        c = self._catch_up
+        if self._role != "leader" or c is None:
+            return
+        match = self._match_index.get(c.id, 0)
+        if match <= c.checked:
+            return self._abort_catch_up()
+        c.checked = match
+        self._host.set_timer("catchUp", self._config.election_timeout_min_ms)
+
+    def _abort_catch_up(self) -> None:
+        self._catch_up = None
+        self.stats.catch_up_aborts += 1
+
+    def _promote(self, id: NodeId) -> bool:
+        placed = self.change_config([*self._voters, id]) is not None
+        if placed:
+            self.stats.catch_up_promotions += 1
+        return placed
+
+    # --- Leadership transfer (dissertation 3.10) ---------------------------------
+
+    def transfer_leadership(self, target: NodeId) -> bool:
+        """Hand leadership to another voter. False if refused."""
+        if self._role != "leader" or self._transfer_target is not None:
+            return False
+        if target == self.id or not self._is_voter(target):
+            return False
+        self._transfer_target = target
+        self._timeout_now_sent = False
+        self._host.set_timer("transfer", self._config.election_timeout_max_ms)
+        if self._bugs.get("transferBeforeCaughtUp"):
+            self._send_timeout_now()
+        else:
+            self._maybe_send_timeout_now()
+            if not self._timeout_now_sent:
+                self._send_append_entries(target)
+        return True
+
+    def _maybe_send_timeout_now(self) -> None:
+        if self._role != "leader" or self._transfer_target is None or self._timeout_now_sent:
+            return
+        if not self._is_voter(self._transfer_target):
+            return self._abort_transfer()
+        if self._match_index.get(self._transfer_target, 0) < self._last_log_index():
+            return
+        self._send_timeout_now()
+
+    def _send_timeout_now(self) -> None:
+        target = self._transfer_target
+        self._timeout_now_sent = True
+        self._lease_revoked = True
+        self.stats.timeout_nows_sent += 1
+        self._send(target, {"type": "TimeoutNow", "term": self._current_term, "leaderId": self.id})  # type: ignore[arg-type]
+
+    def _abort_transfer(self) -> None:
+        self._transfer_target = None
+        self._timeout_now_sent = False
+        if self._bugs.get("leaseAfterAbortedTransfer"):
+            self._lease_revoked = False
+
+    def _handle_timeout_now(self, m: Message) -> None:
+        if m["term"] != self._current_term or self._role == "leader" or not self._is_voter(self.id):
+            return
+        self._start_election(True)
+
+    def _check_quorum(self) -> None:
+        if self._role != "leader":
+            return
+        heard = 1 if self._is_voter(self.id) else 0
+        for p in self._peers():
+            if p in self._recent_active:
+                heard += 1
+        if not self._bugs.get("checkQuorumNeverResets"):
+            self._recent_active.clear()
+        if heard < self._majority():
+            return self._step_down()
+        self._host.set_timer("quorum", self._config.election_timeout_min_ms)
+
+    def _term_committed(self) -> bool:
+        return self._bugs.get("readBeforeTermCommit") is True or self._term_at(self._commit_index) == self._current_term
+
+    def _serve_reads(self) -> None:
+        if self._follower_reads:
+            ready_f = [
+                f
+                for f in self._follower_reads
+                if f.index is not None and (self._last_applied >= f.index or self._bugs.get("followerSkipsApplyWait") is True)
+            ]
+            if ready_f:
+                done = {id(f) for f in ready_f}
+                self._follower_reads = [f for f in self._follower_reads if id(f) not in done]
+                for f in ready_f:
+                    self._host.read_ready(f.token)
+        if self._role != "leader" or not self._reads:
+            return
+        if self._term_committed():
+            for r in self._reads:
+                if r.index is None:
+                    r.index = self._commit_index
+        confirmed = self._confirmed_round()
+        ready = [
+            r
+            for r in self._reads
+            if r.index is not None
+            and (r.round <= confirmed or self._bugs.get("readWithoutQuorum") is True)
+            and (r.remote is not None or self._last_applied >= r.index)
+        ]
+        if confirmed >= self._round and self._reads_await_round():
+            self._start_round()
+            for p in self._peers():
+                self._send_append_entries(p)
+        if not ready:
+            return
+        done = {id(r) for r in ready}
+        self._reads = [r for r in self._reads if id(r) not in done]
+        for r in ready:
+            if r.remote is None:
+                self._host.read_ready(r.token)
+                continue
+            self.stats.read_indexes_given += 1
+            to, rid = r.remote
+            self._send(to, {"type": "ReadIndexReply", "term": self._current_term, "id": rid, "index": r.index})
+
+    def _advance_commit_index(self) -> None:
+        if self._role != "leader":
+            return
+        n = self._last_log_index()
+        while n > self._commit_index:
+            if self._term_at(n) != self._current_term and not self._bugs.get("commitOldTermEntries"):
+                break
+            durable = not self._config.batch or n < self._unsynced_from or self._bugs.get("batchCountsUnsynced") is True
+            count = 1 if self._is_voter(self.id) and durable else 0
+            for p in self._peers():
+                if self._match_index.get(p, 0) >= n:
+                    count += 1
+            if (
+                self._bugs.get("countLearnerAcks")
+                and self._catch_up is not None
+                and self._match_index.get(self._catch_up.id, 0) >= n
+            ):
+                count += 1
+            if count >= self._majority():
+                self._commit_index = n
+                self._apply_committed()
+                if self._role == "leader" and not self._is_voter(self.id) and self._commit_index >= self._config_index:
+                    self._step_down()
+                return
+            n -= 1
+
+    def _apply_committed(self) -> None:
+        while self._last_applied < self._commit_index:
+            self._last_applied += 1
+            i = self._last_applied - self._snap_index - 1
+            # src/node.ts indexes past the end as undefined, which a recording writes as null.
+            self._host.apply(self._last_applied, self._log[i] if 0 <= i < len(self._log) else None)  # type: ignore[arg-type]
+        self._maybe_compact()
+        self._serve_reads()
+
+    def _maybe_compact(self) -> None:
+        threshold = self._config.snapshot_threshold
+        if threshold <= 0 or self._last_applied - self._snap_index < threshold:
+            return
+        index = self._last_applied
+        term = self._current_term if self._bugs.get("snapshotWrongTerm") else self._term_at(index)
+        config = list(self._initial_voters) if self._bugs.get("snapshotDropsConfig") else self._config_at(index)
+        self._log = self._log[index - self._snap_index :]
+        self._snapshot = {"lastIncludedIndex": index, "lastIncludedTerm": term, "config": config, "data": self._host.snapshot()}
+        self._persist()
+
+    # --- Helpers ---------------------------------------------------------------
+
+    def _adopt_term(self, term: int) -> None:
+        was_leader = self._role == "leader"
+        self._current_term = term
+        self._voted_for = None
+        self._role = "follower"
+        self._leader_id = None
+        self._votes.clear()
+        self._pre_votes = None
+        self._transfer_target = None
+        self._campaign_by_transfer = False
+        self._catch_up = None
+        self._reads = []
+        self._follower_reads = []
+        self._persist()
+        if was_leader:
+            self._reset_election_timer()
+
+    def _reset_election_timer(self) -> None:
+        lo = self._config.election_timeout_min_ms
+        hi = self._config.election_timeout_max_ms
+        self._host.set_timer("election", lo + math.floor(self._config.random() * (hi - lo + 1)))
+
+    def _persist(self) -> None:
+        voted_for = None if self._bugs.get("forgetVoteOnRestart") else self._voted_for
+        record: PersistRecord = {}
+        if self._current_term != self._written_term or voted_for != self._written_vote:
+            record["termVote"] = {"currentTerm": self._current_term, "votedFor": voted_for}
+            self._written_term = self._current_term
+            self._written_vote = voted_for
+        if self._snapshot is not self._written_snapshot and self._snapshot is not None:
+            record["snapshot"] = self._snapshot
+            self._written_snapshot = self._snapshot
+        if self._persist_from != INF:
+            frm = int(max(self._persist_from, self._snap_index + 1))
+            record["log"] = {"from": frm, "entries": self._log[frm - self._snap_index - 1 :]}
+            self._persist_from = INF
+        if not record:
+            return
+        self._host.persist(record)
+        self._unsynced = True
+
+    def _send(self, to: NodeId, msg: Message) -> None:
+        if self._config.batch:
+            self._outbox.append((to, msg))
+            return
+        self._flush()
+        self._host.send(to, msg)
+
+    def batch_pending(self) -> bool:
+        """Batching: anything held, owed or unsynced, so the host should end the batch."""
+        return len(self._outbox) > 0 or len(self._append_owed) > 0 or self._unsynced
+
+    def end_batch(self) -> None:
+        """Batching: send owed AppendEntries, sync once, then release every held message."""
+        if not self._config.batch:
+            return
+        self._ending_batch = True
+        try:
+            owed = list(self._append_owed)
+            self._append_owed.clear()
+            if self._role == "leader":
+                for p in owed:
+                    self._send_append_entries(p)
+            self._flush()
+            self._advance_commit_index()
+            self._flush()
+            out = self._outbox
+            self._outbox = []
+            for to, msg in out:
+                self._host.send(to, msg)
+        finally:
+            self._ending_batch = False
+
+    def _flush(self, timer_tick: bool = False) -> None:
+        if self._config.batch and not self._ending_batch:
+            return
+        if not self._unsynced:
+            return
+        if self._bugs.get("lazySync") and not timer_tick:
+            return
+        self._host.sync()
+        self._unsynced = False
+        self._unsynced_from = INF
+
+    def _mark_dirty(self, index: int) -> None:
+        if index < self._log_dirty_from:
+            self._log_dirty_from = index
+        if index < self._unsynced_from:
+            self._unsynced_from = index
+        if index < self._persist_from:
+            self._persist_from = index
+
+    def _majority(self) -> int:
+        return len(self._voters) // 2 + 1
+
+    # --- Membership (dissertation chapter 4) ---------------------------------------
+
+    def _is_voter(self, id: NodeId) -> bool:
+        return id in self._voters
+
+    def _peers(self) -> list[NodeId]:
+        return [p for p in self._voters if p != self.id]
+
+    def _replica_targets(self) -> list[NodeId]:
+        c = self._catch_up.id if self._catch_up is not None else None
+        return self._peers() if c is None or self._is_voter(c) else [*self._peers(), c]
+
+    def _count_votes(self, votes: set[NodeId]) -> int:
+        if self._bugs.get("countNonVoterVotes"):
+            return len(votes)
+        return sum(1 for v in votes if self._is_voter(v))
+
+    def _entry(self, index: int) -> Optional[LogEntry]:
+        """log[index] for index past the snapshot, or None past the end (undefined in src/node.ts)."""
+        i = index - self._snap_index - 1
+        return self._log[i] if 0 <= i < len(self._log) else None
+
+    def _config_at(self, index: int) -> list[NodeId]:
+        i = index
+        while i > self._snap_index:
+            e = self._entry(i)
+            c = e["command"] if e is not None else None
+            if is_config_command(c):
+                return list(c["config"])
+            i -= 1
+        return list(self._snapshot["config"] if self._snapshot else self._initial_voters)
+
+    def _refresh_config(self) -> None:
+        index = self._snap_index
+        voters: Optional[list[NodeId]] = None
+        i = self._last_log_index()
+        while i > self._snap_index:
+            e = self._entry(i)
+            c = e["command"] if e is not None else None
+            if is_config_command(c):
+                index = i
+                voters = list(c["config"])
+                break
+            i -= 1
+        if voters is None:
+            voters = list(self._snapshot["config"] if self._snapshot else self._initial_voters)
+            index = self._snap_index if self._snapshot else 0
+        changed = self._config_index != index or self._voters != voters
+        self._voters = voters
+        self._config_index = index
+        if changed:
+            self._lease_floor_round = self._round
+        if self._role == "leader":
+            self._track_peers()
+
+    def _track_peers(self) -> None:
+        for p in self._peers():
+            if p in self._next_index:
+                continue
+            self._next_index[p] = self._last_log_index() + 1
+            self._match_index[p] = 0
+            self._acked_round[p] = 0
+
+    def _step_down(self) -> None:
+        self._role = "follower"
+        self._transfer_target = None
+        self._catch_up = None
+        self._recent_active.clear()
+        self._leader_id = None
+        self._reads = []
+        self._reset_election_timer()
+
+    @property
+    def _snap_index(self) -> int:
+        return self._snapshot["lastIncludedIndex"] if self._snapshot else 0
+
+    @property
+    def _snap_term(self) -> int:
+        return self._snapshot["lastIncludedTerm"] if self._snapshot else 0
+
+    def _term_at(self, index: int) -> int:
+        base = self._snap_index
+        if index == base:
+            return self._snap_term
+        if index < base:
+            raise RuntimeError(f"node {self.id}: term of index {index} asked for, compacted into snapshot {base}")
+        e = self._entry(index)
+        return e["term"] if e is not None else 0
+
+    def _last_log_index(self) -> int:
+        return self._snap_index + len(self._log)
+
+    def _last_log_term(self) -> int:
+        return self._term_at(self._last_log_index())

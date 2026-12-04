@@ -1,6 +1,6 @@
 # Python port: scope
 
-Status: proposal. Phases 2 and 3 are done (phase 3 in the commit that changed this line); nothing is built in Python. Written 2026-12-04 against commit f0438a8.
+Status: in progress. Phases 2-4 are done (phase 4 in the commit that changed this line): the core is ported to `python/` and replays every recording tried. Written 2026-12-04 against commit f0438a8.
 
 ## What exists to port
 
@@ -86,8 +86,10 @@ iteration differs).
 3. **Done: recorder** in the simulator (`sim/recording.ts`), a TypeScript replayer that proves
    recordings complete, `npm run record` for profile recordings and `RECORD_DIR=...
    npm run test:replay` for the planted-bug runs (DECISIONS.md, "Recorder").
-4. **Port the core**: `types`, `rng`, `node`, planted bugs included, as a pure Python package
-   with no I/O. Done when every recording replays exactly.
+4. **Done: port the core**: `types`, `rng`, `node`, planted bugs included, as a pure Python
+   package with no I/O (`python/raft`). Every recording made so far replays exactly: 20 seeds of each
+   profile and all 28,962 planted-bug incarnations from the test suite (DECISIONS.md, "Python
+   core").
 5. **Production host** for Python: asyncio TCP transport with framing and a serializer;
    append-only log file with fsync, plus snapshot files written by atomic replace; timers on a
    monotonic clock; the batch loop from `batch: true` (drain the inbox, call `end_batch()`).
@@ -108,11 +110,13 @@ that the operator has to state.
 ## Open questions for you
 
 - Is PySyncObj enough for the application you have in mind?
-- Python version floor, and asyncio or threads?
+- Python version floor, and asyncio or threads? The core is tested on 3.11 and 3.15, the two
+  installed here; 3.11 is a placeholder floor, not a decision.
 - Does a protocol change land in TypeScript first and get ported, or does Python become the
   main copy? Recording and replay only work while TypeScript stays the reference.
 
 ## Not estimated
 
-How fast the Python node runs relative to the TypeScript one, and how long phases 4-7 take. I have
-no measurement for either.
+How fast the Python node runs relative to the TypeScript one, and how long phases 5-7 take. I have
+no measurement for either: replay time includes parsing and comparing JSON, so it does not
+measure the node.

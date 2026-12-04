@@ -2,3 +2,4 @@ node_modules/
 *.log
 viz/dist/
 recordings/
+__pycache__/

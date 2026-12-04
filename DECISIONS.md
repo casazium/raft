@@ -1255,3 +1255,50 @@ recordings complete by replaying them into a fresh TypeScript node before any Py
 - **Not done.** The recordings carry `config.plantedBugs` by name, so a port needs the same names.
   Recorded runs use the simulator's `KvStore` snapshot data (`{kv, chain}`) as opaque JSON; a port
   only passes it back.
+
+## Python core
+
+Phase 4 of `PYTHON_PORT.md`: `python/raft` ports `src/types.ts`, `src/rng.ts` and `src/node.ts`,
+standard library only, tested on Python 3.11 and 3.15.
+
+- **Shape.** `RaftNode` keeps the TypeScript methods in the same order, renamed to snake_case
+  (`on_message`, `end_batch`, `holds_lease`); `RaftConfig` is a dataclass with the same defaults
+  and `from_json` for the TypeScript form; `view()` returns a frozen `NodeView`. Messages, log
+  entries, snapshots and storage records stay dicts in the TypeScript wire format, camelCase keys
+  and all: they are data that crosses the boundary, and keeping them identical is what lets a
+  recording be compared byte for byte. Planted bugs keep their TypeScript names for the same
+  reason.
+- **Where JavaScript and Python differ, and what the port does:**
+  - `Set` iteration order is insertion order; the one set whose order reaches an output, the
+    peers owed an AppendEntries in a batch, is an insertion-ordered dict. The others are only
+    tested for membership or counted.
+  - Reading past the end of an array gives `undefined`; Python raises or, for negative indices,
+    wraps. Every log access past the snapshot goes through one bounds-checked helper, and
+    `apply` passes `None` where TypeScript passes `undefined`, which a recording writes as `null`.
+  - `toString(36)` for the follower-read nonce is a small function; the 32-bit arithmetic in
+    `rng.py` masks after each step, checked against vectors from `rng.ts` for seven seeds
+    including negative and above 2^32.
+  - Numbers: `raft/jsjson.py` writes them as JavaScript does (`150`, not `150.0`; exponents from
+    1e21 and below 1e-6). The replayer compares with `json.dumps` first and, on a difference,
+    re-encodes exactly before calling it a mismatch.
+- **Replayed exactly** (`python3 -m raft.replay`, all cores):
+  - 20 seeds of each of the eight profiles from `npm run record`: 160 files, 2,397 incarnations,
+    10,370,985 lines, the same line count the TypeScript replayer reported for them.
+  - Every incarnation with a planted bug that `npm run test:replay` ran (`RECORD_DIR`): 28,962
+    files, 102,736,875 lines, 11 ending at a host call that threw; again the TypeScript counts.
+  - Every recording replayed on the first full run; nothing in the port needed fixing after it
+    was written. That is unusual enough to check, hence the next point.
+- **The comparison bites.** Removing a planted bug from the header must change what the node
+  does in some recording of it, or the port's version of the bug was never run. All 33 bugs pass:
+  in a sample of up to 40 files per bug, 30 bugs diverged in 1-40 of them; the other three
+  diverged once all their files were tried (`discardLogOnInstall` in 215 of 7,198,
+  `readBeforeTermCommit` in 8 of 715, `snapshotWrongTerm` in 1 of 292). The tests also break
+  the core on purpose (majority off by one, a hex nonce, a lease that never runs out) and alter
+  recordings (a changed term in a send, an extra line, a throw before the end), and each fails.
+- **Fixtures.** `python/tests/fixtures` holds 2.0 MB: seed 1 of each profile, and for each
+  planted bug the smallest recording that diverges without it (five end at a throw). So
+  `npm run test:python` needs no Node; it took about 6 s. Its README says how they were made and
+  that a behaviour change in `src/node.ts` makes them stale.
+- **Not done:** no type checker has run over the Python (none installed; phase 8). Nothing
+  measures the Python node's speed: replay time is mostly JSON. No host, transport, storage or
+  state machine (phases 5 and 6).
