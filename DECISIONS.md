@@ -7,7 +7,7 @@ Settled with the owner on 2026-11-28, before any code was written.
 | Language | TypeScript on Node |
 | Visualizer | Browser, replaying a seed's event trace |
 | Scope of Phase 4 | Stop at snapshots; membership changes are out |
-| Location | Standalone repository at `/Volumes/sidecar/raft` |
+| Location | https://github.com/casazium/raft (public since 2026-12-05) |
 
 ## Implementation choices
 
@@ -1558,9 +1558,10 @@ Phase 8 of `PYTHON_PORT.md`: `python/pyproject.toml`, `MANIFEST.in`, `LICENSE`, 
 - **Types:** `mypy --strict` (2.4.1) passes over the package and the tests, for macOS and for
   `--platform linux`. Settings are in `pyproject.toml`; `npm run typecheck:python` runs it from `python/.venv`
   (git-ignored), which `npm run setup:python` creates from `python/requirements-dev.txt`: mypy
-  2.4.1 and its five dependencies, all pinned, so a mypy release changes nothing until that file
-  does. Without the venv the script fails (exit 127). It is not part of `npm run check`, which
-  runs no Python, so it stays true only if someone runs it. Turning it on found 39 errors. Most were missing annotations. The ones that mattered:
+  2.4.1, `build` 1.6.1 and setuptools 79.0.1 with their dependencies, all pinned, so a release
+  changes nothing until that file does. `npm run build:python` builds with `--no-isolation`, so
+  it uses that setuptools rather than fetching the latest. Without the venv the script fails (exit 127). `npm run check` runs it, and the Python
+  tests, after the TypeScript checks. Turning it on found 39 errors. Most were missing annotations. The ones that mattered:
   - `Rng.chance(p: float)` was annotated with the method `Rng.float`, not the builtin
     (`builtins.float` now).
   - `Host.apply` was declared to take a `LogEntry`, but the node passes None when it commits
@@ -1588,7 +1589,7 @@ Phase 8 of `PYTHON_PORT.md`: `python/pyproject.toml`, `MANIFEST.in`, `LICENSE`, 
   unpacked sdist on 3.11 (47 s); the source tree on 3.11 (49 s) and 3.15 (46 s).
   `python -m raft_kv.replay` from the wheel replays all 41 fixtures exactly. No temp directories
   were left.
-- **Not done:** uploading (`twine upload`, by the owner); no `[project.urls]`, since the
-  repository has no public home; nothing run on Linux, though only the sync falls back from
+- **Not done:** uploading (`twine upload`, by the owner); `[project.urls]` was added once the
+  repository went public (casazium/raft); nothing run on Linux, though only the sync falls back from
   `F_FULLFSYNC` to `fsync` there. The real-process tests need macOS (`F_GETPATH`,
   `st_birthtime`).

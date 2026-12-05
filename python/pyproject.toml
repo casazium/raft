@@ -28,6 +28,10 @@ classifiers = [
 ]
 dependencies = []
 
+[project.urls]
+Repository = "https://github.com/casazium/raft"
+Documentation = "https://github.com/casazium/raft/tree/main/python#readme"
+
 [tool.setuptools]
 packages = ["raft_kv"]
 

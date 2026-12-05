@@ -4,11 +4,13 @@ Raft consensus in TypeScript, tested under a deterministic simulator that drops,
 duplicates and reorders messages, partitions the network (including one-way cuts) and
 replays any run exactly from its seed. Choices are recorded in `DECISIONS.md`.
 
-Requires Node 24+ (runs `.ts` directly; no build step).
+Requires Node 24+ (runs `.ts` directly; no build step). `npm run check` also checks the Python
+port, so it needs Python 3.11+ and, for the real-process tests, macOS.
 
 ```bash
 npm install
-npm run check                          # type-check + tests
+npm run setup:python                   # once: python/.venv with pinned mypy
+npm run check                          # type-check + tests, TypeScript and Python
 npm run soak -- --seeds 10000          # every fault profile; --save records failures as regressions
 npm run replay -- 329 --profile membership --bug multiServerChange   # trace one seed
 npm run test:replay                    # the tests, every node recorded and replayed into a twin

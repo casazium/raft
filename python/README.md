@@ -25,7 +25,7 @@ python3 -m unittest discover -s tests -t .      # or: npm run test:python, from 
 python3 -m raft_kv.replay ../recordings         # replay recordings made by `npm run record`
 npm run setup:python                            # once: .venv with the pinned tools in requirements-dev.txt
 npm run typecheck:python                        # mypy --strict over the package and tests
-python3 -m build                                # sdist (tests included) and wheel
+npm run build:python                            # sdist (tests included) and wheel in dist/, pinned setuptools
 ```
 
 ## Use

@@ -1,9 +1,14 @@
 # Development tools for python/: pip install -r requirements-dev.txt into python/.venv
 # (npm run setup:python does it). Every package pinned, so a new release changes nothing
-# until this file does. The package itself has no dependencies.
+# until this file does. The package itself has no dependencies. setuptools is the build backend:
+# npm run build:python builds with --no-isolation against this one instead of fetching the latest.
 mypy==2.4.1
 ast_serialize==0.13.1
 librt==0.17.0
 mypy_extensions==1.2.0
 pathspec==1.1.1
 typing_extensions==4.16.0
+build==1.6.1
+packaging==26.4
+pyproject_hooks==1.3.3
+setuptools==79.0.1
