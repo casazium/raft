@@ -1549,7 +1549,8 @@ Phase 8 of `PYTHON_PORT.md`: `python/pyproject.toml`, `MANIFEST.in`, `LICENSE`, 
   `python/raft_kv`), since a wheel named `raft-kv` that installs `raft` would collide with the
   existing project. `raft-kv` was free that day; nothing reserves it until the first upload.
   The wire hello keeps its `"raft"` key: that is protocol, not the package name.
-- **License:** MIT, in `python/LICENSE` (the package's). The repository root has no license file.
+- **License:** MIT, in `LICENSE` at the root and a copy in `python/LICENSE` (the sdist is built from
+  `python/`, so the package needs its own).
 - **Floor: Python 3.11.** `asyncio.timeout()` is new in 3.11, and the client, server and transport
   use it at seven places. `mypy --python-version 3.10 raft_kv` fails at exactly those seven (18
   errors with the tests, which use it too), and 3.11 to 3.15 pass. A Python 3.9 venv refuses the wheel (`requires-python = ">=3.11"`). No 3.10 interpreter
