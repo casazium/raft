@@ -1,5 +1,7 @@
 # raft
 
+[![CI](https://github.com/casazium/raft/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/casazium/raft/actions/workflows/ci.yml?query=branch%3Amain)
+
 Raft consensus in TypeScript, tested under a deterministic simulator that drops, delays,
 duplicates and reorders messages, partitions the network (including one-way cuts) and
 replays any run exactly from its seed. Choices are recorded in `DECISIONS.md`.
