@@ -9,6 +9,7 @@ import asyncio
 import os
 import random
 import shutil
+import sys
 import unittest
 from typing import Optional
 
@@ -23,6 +24,8 @@ SEED = int(os.environ.get("RAFT_PROC_SEED", str(random.randrange(1 << 30))))
 BUGS = [b for b in os.environ.get("RAFT_PROC_BUGS", "").split(",") if b]
 
 
+# The sync journal in kv_server.py reads F_GETPATH and st_birthtime, which only macOS has.
+@unittest.skipUnless(sys.platform == "darwin", "needs macOS (kv_server.py's sync journal)")
 class ProcessTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.clusters: list[ProcCluster] = []

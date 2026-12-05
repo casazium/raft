@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  typescript:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+  python:
+    # macOS runs everything, the real-process tests included (they need macOS); Linux runs the rest.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+        python: ["3.11", "3.15"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: python
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      # The same pinned tools as npm run setup:python, in the same place.
+      - run: python -m venv .venv && .venv/bin/python -m pip install --disable-pip-version-check -r requirements-dev.txt
+      - run: .venv/bin/python -m mypy
+      - run: python -m unittest discover -s tests -t . -v
+      # Build with the pinned setuptools, then run the suite again against the installed wheel,
+      # from outside the source tree so raft_kv comes from site-packages.
+      - run: .venv/bin/python -m build --no-isolation --outdir dist .
+      - name: Test the installed wheel
+        run: |
+          python -m venv "$RUNNER_TEMP/wheel"
+          "$RUNNER_TEMP/wheel/bin/python" -m pip install --disable-pip-version-check dist/*.whl
+          mkdir "$RUNNER_TEMP/t" && cp -R tests "$RUNNER_TEMP/t/"
+          cd "$RUNNER_TEMP/t"
+          "$RUNNER_TEMP/wheel/bin/python" -I -m unittest discover -s tests -t .
