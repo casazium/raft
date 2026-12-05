@@ -23,7 +23,8 @@ From a checkout, in `python/`:
 ```bash
 python3 -m unittest discover -s tests -t .      # or: npm run test:python, from the root
 python3 -m raft_kv.replay ../recordings         # replay recordings made by `npm run record`
-python3 -m mypy                                 # or: npm run typecheck:python; strict, package and tests
+npm run setup:python                            # once: .venv with the pinned tools in requirements-dev.txt
+npm run typecheck:python                        # mypy --strict over the package and tests
 python3 -m build                                # sdist (tests included) and wheel
 ```
 
