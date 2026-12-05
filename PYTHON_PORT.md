@@ -1,6 +1,6 @@
 # Python port: scope
 
-Status: in progress. Phases 2-5 are done (phase 5 in the commit that changed this line): the core is ported to `python/` and replays every recording tried, and runs as a server over TCP with a log on disk. Written 2026-12-04 against commit f0438a8.
+Status: in progress. Phases 2-6 are done (phase 6 in the commit that changed this line): the core is ported to `python/` and replays every recording tried, runs as a server over TCP with a log on disk, and serves remote clients with sessions. Written 2026-12-04 against commit f0438a8.
 
 ## What exists to port
 
@@ -94,9 +94,13 @@ iteration differs).
    `server.py`; DECISIONS.md, "Python host"): asyncio TCP with a checked wire format; a log file
    synced with `F_FULLFSYNC`/`fsync`, with sync marks, and checkpoints by atomic replace; timers on
    the loop's monotonic clock; the batch loop. Server ids mapped to addresses. Client calls are
-   in-process only. Left for later: chunked InstallSnapshot for snapshots over the frame limit.
-6. **Application API**: a state-machine interface in place of the demo store, with client
-   sessions (from `kv.ts`), and a client that finds the leader and retries.
+   in-process only (phase 6 added remote clients). Left for later: chunked InstallSnapshot for
+   snapshots over the frame limit.
+6. **Done: application API** (`python/raft/session.py`, `errors.py`, `client.py`; DECISIONS.md,
+   "Application API"): any state machine behind a replicated session table (from `kv.ts`), with
+   ids handed out by the log; a client protocol on the servers' port; a client that finds the
+   leader, retries, and gets each command applied once. Snapshot resends are limited in the
+   transport rather than chunked, so the node and replay are unchanged.
 7. **Real-process tests**: a small cluster on one machine, killing processes and partitioning
    with a proxy, with the linearizability checker run on the client history. The simulator
    cannot cover the transport, the file format or fsync.

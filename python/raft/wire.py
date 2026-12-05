@@ -26,7 +26,9 @@ def _str(v: Any) -> bool:
 
 
 def _entries(v: Any) -> bool:
-    return type(v) is list and all(type(e) is dict and e.keys() == {"term", "command"} and _nat(e["term"]) for e in v)
+    return type(v) is list and all(
+        type(e) is dict and e.keys() == {"term", "command"} and _nat(e["term"]) and within_depth(e["command"], MAX_DEPTH + 4) for e in v
+    )
 
 
 def _snapshot(v: Any) -> bool:
@@ -63,6 +65,28 @@ SHAPES: dict[str, tuple[dict[str, _Check], dict[str, _Check]]] = {
     "ReadIndex": ({"term": _nat, "id": _str}, {}),
     "ReadIndexReply": ({"term": _nat, "id": _str, "index": _index_or_null}, {}),
 }
+
+
+#: Deepest nesting accepted in a command or query: a deeply nested value parses at the top of the
+#: stack but overflows it when encoded deep inside the node (RecursionError on 3.11, ~1,000 levels).
+MAX_DEPTH = 64
+
+
+def within_depth(v: Any, limit: int = MAX_DEPTH) -> bool:
+    """Whether v nests lists and objects no deeper than limit. Iterative, so any depth is safe to ask."""
+    stack = [(v, 1)]
+    while stack:
+        x, d = stack.pop()
+        if type(x) is dict:
+            items: Any = x.values()
+        elif type(x) is list:
+            items = x
+        else:
+            continue
+        if d > limit:
+            return False
+        stack.extend((y, d + 1) for y in items)
+    return True
 
 
 def check_message(frm: NodeId, msg: Any) -> None:

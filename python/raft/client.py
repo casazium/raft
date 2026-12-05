@@ -1,0 +1,260 @@
+"""A client for a cluster of raft.server.Server: finds the leader, retries, and uses sessions.
+
+    async with Client([("10.0.0.1", 7001), ("10.0.0.2", 7001), ("10.0.0.3", 7001)]) as c:
+        await c.call({"add": 2})        # applied once, whatever the retries; returns apply()'s result
+        await c.query("n")              # linearizable; answered by the state machine's query()
+
+A command goes out in a session (raft.session): the client registers a session, numbers
+its commands, and retries one with the same number, at whichever server it now believes leads,
+until some server answers it. Retrying is therefore safe however the earlier attempts went, and
+`call` either returns the result, raises the command's own failure (CommandFailed), or raises
+OutcomeUnknown when it gives up: when its timeout runs out, or when the session was evicted
+(SessionExpired). Each session holds one command at a time, so the client opens up to `sessions`
+of them and that many calls can be outstanding at once.
+
+Queries need no session: a read changes nothing, so it is simply retried.
+
+Where to send: the server that last answered, or that a NotLeader answer named; otherwise the next
+address in turn. The addresses are the servers' own, as in Server(addresses=...).
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from typing import Any, Optional, Sequence
+
+from .errors import (
+    BY_KIND, BadRequest, BadResult, CommandFailed, OutcomeUnknown, QueryFailed, RaftError, ReadAborted, SessionExpired,
+    StaleCommand,
+)
+from .transport import HELLO_VERSION, MAX_FRAME, encode, read_frame
+
+Address = tuple[str, int]
+
+#: Answers after which the same request is simply sent again (to the leader, if one was named).
+_RETRY = {"NotLeader", "ProposalLost", "OutcomeUnknown", "ReadAborted", "ServerStopped"}
+
+
+class _Conn:
+    """One connection to one server, with requests matched to responses by id."""
+
+    def __init__(self, address: Address, max_frame: int) -> None:
+        self.address = address
+        self.max_frame = max_frame
+        self.reader: Optional[asyncio.StreamReader] = None
+        self.writer: Optional[asyncio.StreamWriter] = None
+        self.pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self.next_id = 0
+        self.task: Optional[asyncio.Task[None]] = None
+        self.closed = False
+
+    async def open(self, timeout: float) -> None:
+        async with asyncio.timeout(timeout):
+            self.reader, self.writer = await asyncio.open_connection(*self.address)
+        self.writer.write(encode({"raft": HELLO_VERSION, "client": True}))
+        self.task = asyncio.create_task(self._read())
+
+    async def _read(self) -> None:
+        assert self.reader is not None
+        err: BaseException = ConnectionError(f"connection to {self.address} closed")
+        try:
+            while True:
+                resp = await read_frame(self.reader, self.max_frame)
+                if resp is None:
+                    break
+                fut = self.pending.pop(resp.get("id"), None) if type(resp) is dict else None
+                if fut is not None and not fut.done():
+                    fut.set_result(resp)
+        except (OSError, ValueError) as e:
+            err = ConnectionError(f"connection to {self.address}: {e}")
+        finally:
+            self.closed = True
+            for fut in self.pending.values():
+                if not fut.done():
+                    fut.set_exception(err)
+            self.pending.clear()
+
+    async def request(self, req: dict[str, Any], timeout: float) -> dict[str, Any]:
+        assert self.writer is not None
+        if self.closed:
+            raise ConnectionError(f"connection to {self.address} closed")
+        self.next_id += 1
+        rid = self.next_id
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self.pending[rid] = fut
+        try:
+            self.writer.write(encode({**req, "id": rid}))
+            async with asyncio.timeout(timeout):
+                await self.writer.drain()
+                return await fut
+        finally:
+            self.pending.pop(rid, None)
+
+    async def close(self) -> None:
+        self.closed = True
+        if self.writer is not None:
+            self.writer.close()
+        if self.task is not None:
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
+
+
+class _Session:
+    def __init__(self) -> None:
+        self.id: Optional[str] = None  # handed out by the cluster at registration
+        self.seq = 0
+
+
+class Client:
+    """Talks to a cluster. Use it from one event loop; close() (or `async with`) when done."""
+
+    def __init__(
+        self,
+        addresses: Sequence[Address],
+        *,
+        sessions: int = 16,
+        attempt_timeout: float = 2.0,
+        connect_timeout: float = 1.0,
+        retry_pause: float = 0.05,
+        max_frame: int = MAX_FRAME,
+    ) -> None:
+        if not addresses:
+            raise ValueError("no server addresses")
+        self.addresses = [tuple(a) for a in addresses]
+        self.attempt_timeout = attempt_timeout
+        self.connect_timeout = connect_timeout
+        self.retry_pause = retry_pause
+        self.max_frame = max_frame
+        self._target: Address = self.addresses[0]  # type: ignore[assignment]
+        self._turn = 0
+        self._conns: dict[Address, _Conn] = {}
+        self._dialing: dict[Address, asyncio.Lock] = {}
+        self._free: deque[_Session] = deque()
+        self._slots = asyncio.Semaphore(sessions)
+        self.attempts = 0
+        self.redirects = 0
+
+    async def __aenter__(self) -> "Client":
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        conns, self._conns = list(self._conns.values()), {}
+        for c in conns:
+            await c.close()
+
+    # --- Calls -------------------------------------------------------------------
+
+    async def call(self, command: Any, timeout: float = 10.0) -> Any:
+        """Apply a command once; return the state machine's result.
+
+        Raises CommandFailed (the state machine raised), BadResult (applied, but the result was
+        not JSON), OutcomeUnknown (gave up, or SessionExpired),
+        StaleCommand or BadRequest (a client or server bug).
+        """
+        async with self._slots:
+            s = self._free.popleft() if self._free else _Session()
+            ok = False
+            try:
+                async with asyncio.timeout(timeout):
+                    if s.id is None:
+                        s.id = await self._send({"op": "register"})
+                    s.seq += 1
+                    result = await self._send({"op": "command", "client": s.id, "seq": s.seq, "command": command})
+                    ok = True
+                    return result
+            except TimeoutError:
+                raise OutcomeUnknown(f"no answer within {timeout} s") from None
+            except (CommandFailed, BadResult):
+                ok = True  # a final answer, recorded by the session: the session itself is fine
+                raise
+            finally:
+                # A session is reused only after a final answer. One whose command was left unknown
+                # is dropped: reusing it would be safe (a late copy would only be answered as stale),
+                # but a fresh session keeps each session to commands whose outcome its client knows.
+                # The servers evict dropped sessions in time (Server max_sessions).
+                if ok:
+                    self._free.append(s)
+
+    async def query(self, query: Any, timeout: float = 10.0) -> Any:
+        """A linearizable read, answered by the state machine's query(query). Raises QueryFailed or
+        ReadAborted (gave up)."""
+        try:
+            async with asyncio.timeout(timeout):
+                return await self._send({"op": "query", "query": query})
+        except TimeoutError:
+            raise ReadAborted(f"no answer within {timeout} s") from None
+
+    # --- Sending, with retries ----------------------------------------------------
+
+    async def _send(self, req: dict[str, Any]) -> Any:
+        """Send until a final answer; the caller's timeout bounds it."""
+        redirects = 0
+        while True:
+            target = self._target
+            self.attempts += 1
+            try:
+                conn = await self._conn(target)
+                resp = await conn.request({**req, "timeout": self.attempt_timeout}, self.attempt_timeout + 0.5)
+            except (OSError, ConnectionError, TimeoutError):
+                self._next_target(target)
+                await asyncio.sleep(self.retry_pause)
+                continue
+            if "error" not in resp:
+                return resp.get("ok")
+            kind = resp["error"]
+            if kind == "SessionExpired":
+                raise SessionExpired(resp.get("message", ""))
+            if kind not in _RETRY:
+                raise BY_KIND.get(kind, RaftError)(resp.get("message", ""))
+            addr = resp.get("address")
+            if kind == "NotLeader" and isinstance(addr, list) and len(addr) == 2 and tuple(addr) != target:
+                self._target = (str(addr[0]), int(addr[1]))
+                self.redirects += 1
+                redirects += 1
+                if redirects > 1:  # servers naming each other: their views are stale, so wait a little
+                    await asyncio.sleep(self.retry_pause)
+                continue
+            if kind in ("NotLeader", "ServerStopped"):
+                self._next_target(target)
+            await asyncio.sleep(self.retry_pause)
+
+    def _next_target(self, failed: Address) -> None:
+        if self._target != failed:
+            return  # someone already moved on
+        self._turn = (self._turn + 1) % len(self.addresses)
+        nxt = self.addresses[self._turn]
+        if nxt == failed:
+            self._turn = (self._turn + 1) % len(self.addresses)
+            nxt = self.addresses[self._turn]
+        self._target = nxt  # type: ignore[assignment]
+
+    async def _conn(self, address: Address) -> _Conn:
+        # One dial at a time per address, so concurrent calls share a connection.
+        async with self._dialing.setdefault(address, asyncio.Lock()):
+            return await self._dial(address)
+
+    async def _dial(self, address: Address) -> _Conn:
+        c = self._conns.get(address)
+        if c is not None and not c.closed:
+            return c
+        if c is not None:
+            await c.close()
+        c = _Conn(address, self.max_frame)
+        self._conns[address] = c
+        try:
+            await c.open(self.connect_timeout)
+        except BaseException:
+            self._conns.pop(address, None)
+            await c.close()
+            raise
+        return c
+
+
+__all__ = [
+    "Client", "BadResult", "CommandFailed", "OutcomeUnknown", "SessionExpired", "StaleCommand", "ReadAborted", "QueryFailed",
+    "BadRequest",
+]

@@ -34,34 +34,67 @@ on the event loop's monotonic clock, and your state machine.
 
 ```python
 from raft.server import Server
+from raft.client import Client
 
-class Counter:                                   # deterministic; JSON-ready snapshots
+class Counter:                                   # deterministic; JSON-ready snapshots and results
     def __init__(self): self.n = 0
-    def apply(self, command): self.n += command["add"]; return self.n
+    def apply(self, command):
+        if command["add"] < 0: raise ValueError("no negatives")   # raising must change nothing
+        self.n += command["add"]; return self.n
     def snapshot(self): return {"n": self.n}
     def restore(self, data): self.n = data["n"]
+    def query(self, q): return self.n            # optional: answers remote clients' reads
 
 addresses = {1: ("10.0.0.1", 7001), 2: ("10.0.0.2", 7001), 3: ("10.0.0.3", 7001)}
 server = Server(1, addresses, "/var/lib/raft/1", Counter())
 await server.start()
-await server.propose({"add": 2})                 # the state machine's return value, once committed
-await server.read(lambda sm: sm.n)               # linearizable
+
+# From any process: finds the leader, retries, and applies each call once.
+async with Client(list(addresses.values())) as c:
+    await c.call({"add": 2})                     # apply()'s result
+    await c.query("n")                           # linearizable, answered by query()
+
+# In the server's own process (no session, so a retry would apply again):
+await server.propose({"add": 2})
+await server.read(lambda sm: sm.n)
 ```
 
-`propose` and `read` raise `NotLeader` (with the leader's id and address when known),
-`ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerStopped`. They are for code in the same
-process: a client protocol, sessions and a client that finds the leader are phase 6 of
-`PYTHON_PORT.md`. Things to know:
+Clients use the servers' own port. A `call` goes out in a session (dissertation 6.3): the client
+registers one, the cluster hands out its id from a counter in the log, and the client numbers its
+commands and resends each with the same number until a server answers. The session table is part
+of the replicated state, so a command that reaches the log twice is applied once and the repeat
+gets the first answer. What `call` can raise:
+
+- `CommandFailed`: `apply()` raised. It changed nothing, on every replica, and a retry gets the
+  same error.
+- `BadResult`: the command took effect but its result was not JSON-ready, so it is lost.
+- `OutcomeUnknown`: the timeout ran out; the command may or may not take effect. Its subclass
+  `SessionExpired`: the session was evicted (least recently used, past `max_sessions`, 10,000 by
+  default) before this command arrived, so whether an earlier copy applied cannot be known.
+- `BadRequest`: refused as malformed: nested deeper than 64, or a command over
+  `server.max_command_bytes` (`max_frame` / (2 x `max_entries_per_message`), 512 KiB by
+  default, so a full AppendEntries always fits a frame).
+
+`query` raises `QueryFailed` (no `query()`, or it raised) or `ReadAborted` (timeout). In process,
+`propose`, `register`, `propose_in_session` and `read` raise `NotLeader` (with the leader's id and
+address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerStopped`;
+`raft.client` retries those itself. Things to know:
 
 - **Never restart a server under its id with an empty or older data directory.** Raft assumes
   persisted state survives: such a server can vote twice in a term, and the leader will not catch
   it up. A replaced machine joins under a new id (`add_server`), and the old id is removed.
-- Snapshots and commands go through JSON: dict keys become strings, tuples become lists.
+- Snapshots, commands and results go through JSON: dict keys become strings, tuples become lists.
+- The log format changed in phase 6: entries are envelopes (`{"command": c}` and the session
+  forms) and snapshots carry the session table. Data directories from phase 5 do not open as
+  intended; there is no migration.
 - `sync_mode="full"` (default) uses `F_FULLFSYNC` where the OS has it (macOS); `"fsync"` is much
   faster there and does not survive the drive losing power with data in its cache.
-- No authentication or encryption between servers: run them on a network only they can reach.
+- No authentication or encryption, between servers or from clients: run them on a network only
+  they and trusted clients can reach. Any client can register sessions until it has evicted
+  everyone else's.
 - A snapshot larger than the transport's `max_frame` (64 MiB) cannot be sent; chunking is not
-  implemented.
+  implemented. A lagging follower is sent the same snapshot at most once a second per
+  connection, not on every heartbeat.
 
 Design, tests and measurements: `DECISIONS.md`, "Python host".
 

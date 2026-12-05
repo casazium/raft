@@ -1,0 +1,279 @@
+"""raft.client against clusters on localhost: redirects, failover, and each command applied once."""
+
+import asyncio
+import logging
+import os
+import random
+import shutil
+import tempfile
+import unittest
+from typing import Any, Optional
+
+from raft import RaftConfig
+from raft.client import Client
+from raft.errors import BadRequest, BadResult, CommandFailed, OutcomeUnknown, QueryFailed, SessionExpired
+from raft.server import Server
+from raft.transport import encode, read_frame
+
+from .test_transport import free_ports, until
+
+logging.getLogger("raft.server").setLevel(logging.CRITICAL)
+
+
+class Tokens:
+    """Applies {"add": token}, keeping every token in order; a token applied twice is visible."""
+
+    def __init__(self) -> None:
+        self.tokens: list[str] = []
+
+    def apply(self, c: Any) -> Any:
+        if c == "fail":
+            raise ValueError("asked to fail")
+        if c == "set":
+            self.tokens.append("set")
+            return {1}  # applied, but not JSON
+        self.tokens.append(c["add"])
+        return len(self.tokens)
+
+    def snapshot(self) -> Any:
+        return list(self.tokens)
+
+    def restore(self, data: Any) -> None:
+        self.tokens = list(data)
+
+    def query(self, q: Any) -> Any:
+        if q == "count":
+            return len(self.tokens)
+        if q == "tokens":
+            return list(self.tokens)
+        raise KeyError(q)
+
+
+class ClientTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.root = tempfile.mkdtemp()
+        self.addrs = {i: ("127.0.0.1", p) for i, p in zip((1, 2, 3), free_ports(3))}
+        self.servers: dict[int, Server] = {}
+        self.clients: list[Client] = []
+
+    async def asyncTearDown(self) -> None:
+        for c in self.clients:
+            await c.close()
+        for s in list(self.servers.values()):
+            await s.stop()
+        shutil.rmtree(self.root, True)
+
+    async def start(self, i: int, **kw: Any) -> Server:
+        s = Server(i, self.addrs, os.path.join(self.root, str(i)), Tokens(), RaftConfig(random=random.random, batch=True),
+                   sync_mode="fsync", transport_options={"backoff_max": 0.05}, **kw)
+        await s.start()
+        self.servers[i] = s
+        return s
+
+    async def cluster(self, **kw: Any) -> None:
+        for i in self.addrs:
+            await self.start(i, **kw)
+
+    def client(self, **kw: Any) -> Client:
+        c = Client(list(self.addrs.values()), **kw)
+        self.clients.append(c)
+        return c
+
+    async def leader(self) -> Server:
+        found: list[Server] = []
+
+        def one() -> bool:
+            found[:] = [s for s in self.servers.values() if s.running and s.view().role == "leader"]
+            return bool(found)
+
+        await until(one)
+        return max(found, key=lambda s: s.view().term)
+
+    def tokens(self, i: int) -> list[str]:
+        return self.servers[i].state_machine.tokens  # type: ignore[attr-defined]
+
+    async def test_calls_and_queries_reach_the_leader_from_any_first_address(self) -> None:
+        await self.cluster()
+        leader = await self.leader()
+        follower = next(a for i, a in self.addrs.items() if i != leader.id)
+        c = Client([follower] + [a for a in self.addrs.values() if a != follower])
+        self.clients.append(c)
+        results = await asyncio.gather(*[c.call({"add": f"t{n}"}) for n in range(100)])
+        self.assertEqual(sorted(results), list(range(1, 101)))
+        self.assertGreaterEqual(c.redirects, 1)  # the follower named the leader
+        self.assertEqual(await c.query("count"), 100)
+        self.assertEqual(sorted(await c.query("tokens")), sorted(f"t{n}" for n in range(100)))
+        with self.assertRaises(QueryFailed):
+            await c.query("nothing")
+        with self.assertRaises(CommandFailed):
+            await c.call("fail")
+        self.assertEqual(await c.call({"add": "after"}), 101)  # a failed command leaves the session usable
+
+    async def test_a_retry_after_a_lost_answer_is_not_applied_again(self) -> None:
+        # Servers answer each odd-numbered command late the first time, after the client's attempt
+        # timeout: so the client sends those twice, and the log holds the repeats.
+        await self.cluster()
+        delayed: set[tuple[str, int]] = set()
+        for s in self.servers.values():
+            real = s.propose_in_session
+
+            async def slow(client: str, seq: int, command: Any, timeout: Optional[float] = 5.0, real: Any = real) -> Any:
+                r = await real(client, seq, command, timeout)
+                if seq % 2 and (client, seq) not in delayed:
+                    # Odd commands: the first answer arrives after the client gave up on it.
+                    delayed.add((client, seq))
+                    await asyncio.sleep(1.0)
+                return r
+
+            s.propose_in_session = slow  # type: ignore[method-assign]
+        c = self.client(attempt_timeout=0.2)  # waits 0.7 s per attempt in all (the server's 0.2 + 0.5)
+        results = await asyncio.gather(*[c.call({"add": f"t{n}"}) for n in range(40)])
+        leader = await self.leader()
+        await until(lambda: all(len(self.tokens(i)) == 40 for i in self.servers))
+        for i in self.servers:
+            self.assertEqual(sorted(self.tokens(i)), sorted(f"t{n}" for n in range(40)))  # each once
+        self.assertGreater(leader.sessions.duplicates, 0)  # repeats reached the log, and were skipped
+        self.assertEqual(sorted(results), list(range(1, 41)))
+        self.assertGreaterEqual(len(delayed), 16)
+        self.assertGreater(c.attempts, 40 + 16)
+
+    async def test_commands_go_on_through_leader_failures_and_none_applies_twice(self) -> None:
+        await self.cluster()
+        c = self.client(attempt_timeout=0.5)
+        done: list[str] = []
+        unknown: list[str] = []
+        stop = False
+
+        async def writer(w: int) -> None:
+            n = 0
+            while not stop:
+                t = f"w{w}-{n}"
+                n += 1
+                try:
+                    await c.call({"add": t}, timeout=5)
+                    done.append(t)
+                except OutcomeUnknown:
+                    unknown.append(t)
+
+        tasks = [asyncio.create_task(writer(w)) for w in range(4)]
+        for _ in range(3):
+            await asyncio.sleep(0.3)
+            old = await self.leader()
+            await old.stop()
+            del self.servers[old.id]
+            await asyncio.sleep(0.3)
+            await self.start(old.id)
+        await asyncio.sleep(0.3)
+        stop = True
+        await asyncio.gather(*tasks)
+        await until(lambda: len({len(self.tokens(i)) for i in self.servers}) == 1, 10)
+        applied = self.tokens(next(iter(self.servers)))
+        self.assertEqual(len(applied), len(set(applied)), "a token applied twice")
+        self.assertTrue(set(done) <= set(applied), "an acknowledged command is missing")
+        self.assertTrue(set(applied) <= set(done) | set(unknown), "a command nobody sent")
+        self.assertGreater(len(done), 50)
+        for i in self.servers:
+            self.assertEqual(self.tokens(i), applied)
+
+    async def test_an_evicted_session_is_reported_not_reapplied(self) -> None:
+        await self.cluster(max_sessions=1)
+        a, b = self.client(sessions=1), self.client(sessions=1)
+        await a.call({"add": "a1"})
+        await b.call({"add": "b1"})  # registering b evicts a
+        with self.assertRaises(SessionExpired):
+            await a.call({"add": "a2"})
+        self.assertIsInstance(SessionExpired("x"), OutcomeUnknown)
+        self.assertEqual(await a.call({"add": "a3"}), 3)  # a fresh session
+        leader = await self.leader()
+        self.assertEqual(leader.state_machine.tokens, ["a1", "b1", "a3"])  # type: ignore[attr-defined]
+
+    async def test_malformed_requests_get_bad_request_and_the_connection_survives(self) -> None:
+        await self.cluster()
+        leader = await self.leader()
+        r, w = await asyncio.open_connection(*self.addrs[leader.id])
+        w.write(encode({"raft": 1, "client": True}))
+        reqs = [
+            {"id": 1, "op": "nope"},
+            {"id": 2, "op": "command", "client": "c", "seq": 0, "command": 1},
+            {"id": 3, "op": "command", "client": "c", "seq": 1},
+            {"id": 4, "op": "register", "client": "mine"},  # ids are handed out, not chosen
+            {"id": 5, "op": "query", "query": "count", "timeout": 1e9},
+            {"op": "query", "query": "count"},
+            [1, 2],
+        ]
+        for q in reqs:
+            w.write(encode(q))
+        await w.drain()
+        got: list[dict[str, Any]] = []
+        async with asyncio.timeout(5):
+            while len(got) < len(reqs):
+                got.append(await read_frame(r, 1 << 20))
+        self.assertEqual(sorted((str(x["id"]), x["error"]) for x in got),
+                         sorted([(str(i), "BadRequest") for i in (1, 2, 3, 4, 5)] + [("None", "BadRequest")] * 2))
+        # The connection still works.
+        async with asyncio.timeout(5):
+            w.write(encode({"id": 6, "op": "register"}))
+            reg = await read_frame(r, 1 << 20)
+            w.write(encode({"id": 7, "op": "command", "client": reg["ok"], "seq": 1, "command": {"add": "ok"}}))
+            self.assertEqual(await read_frame(r, 1 << 20), {"id": 7, "ok": 1})
+        w.close()
+        self.assertTrue(leader.running)
+        with self.assertRaises(ValueError):  # refused by the client before it is sent
+            await self.client().call({"x": float("nan")})
+
+    async def test_deep_or_oversized_commands_are_refused_and_stop_nothing(self) -> None:
+        # The review's reproduction: ~980 levels parsed fine at the protocol boundary and then
+        # overflowed the stack when the node persisted it, stopping the leader and a follower.
+        await self.cluster()
+        c = self.client()
+        leader = await self.leader()
+        for depth in (65, 980, 100_000):
+            r, w = await asyncio.open_connection(*self.addrs[leader.id])
+            w.write(encode({"raft": 1, "client": True}))
+            text = '{"id":1,"op":"command","client":"1","seq":1,"command":' + "[" * depth + "]" * depth + "}"
+            w.write(len(text).to_bytes(4, "big") + text.encode())
+            await w.drain()
+            async with asyncio.timeout(5):
+                resp = await read_frame(r, 1 << 20)
+            w.close()
+            if resp is not None:  # at 100,000 levels the frame does not even parse: the connection closes
+                self.assertEqual(resp["error"], "BadRequest", depth)
+        with self.assertRaises(BadRequest):
+            await c.call({"add": "x" * (leader.max_command_bytes + 1)})
+        with self.assertRaises(BadRequest):
+            await c.query([[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[["deep"]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]])
+        self.assertEqual(await c.call({"add": "y" * (leader.max_command_bytes - 100)}), 1)
+        self.assertTrue(all(s.running for s in self.servers.values()), [s.failure for s in self.servers.values()])
+        # A full AppendEntries of the largest commands fits a frame.
+        self.assertLessEqual(leader.max_command_bytes * leader.config.max_entries_per_message * 2, leader.transport.max_frame)
+
+    async def test_a_result_that_is_not_json_is_reported_as_applied(self) -> None:
+        await self.cluster()
+        c = self.client(sessions=1)
+        with self.assertRaises(BadResult):
+            await c.call("set")
+        with self.assertRaises(CommandFailed):
+            await c.call("fail")
+        self.assertEqual(await c.call({"add": "a"}), 2)
+        leader = await self.leader()
+        self.assertEqual(len(leader.sessions), 1)  # one session throughout: final answers keep it
+        self.assertEqual(leader.state_machine.tokens, ["set", "a"])  # type: ignore[attr-defined]
+
+    async def test_a_lagging_follower_gets_one_snapshot_per_interval_not_one_per_heartbeat(self) -> None:
+        await self.cluster()
+        c = self.client()
+        leader = await self.leader()
+        lagging = next(i for i in self.servers if i != leader.id)
+        await self.servers.pop(lagging).stop()
+        for n in range(100):  # compaction (threshold 32) moves the leader's log past the follower
+            await c.call({"add": f"t{n}"})
+        leader.transport.snapshot_resend = 60.0
+        # Its address is unreachable while it is down, so nothing is "sent on this connection"
+        # yet; bring it back and let it catch up.
+        await self.start(lagging)
+        await until(lambda: len(self.tokens(lagging)) == 100, 10)
+        self.assertGreater(leader.transport.snapshots_suppressed, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

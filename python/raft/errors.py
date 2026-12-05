@@ -1,0 +1,98 @@
+"""Errors a call on a Server, or on a Client, can raise. Each has a `kind`, its name on the wire."""
+
+from __future__ import annotations
+
+from typing import Optional
+
+from .types import NodeId
+
+Address = tuple[str, int]
+
+
+class RaftError(Exception):
+    """Base of the errors a call can raise."""
+
+    kind = "RaftError"
+
+
+class NotLeader(RaftError):
+    """This server cannot take the request. leader_id and leader_address: who can, if known."""
+
+    kind = "NotLeader"
+
+    def __init__(self, leader_id: Optional[NodeId], leader_address: Optional[Address]) -> None:
+        super().__init__(f"not the leader; leader is {leader_id}")
+        self.leader_id = leader_id
+        self.leader_address = leader_address
+
+
+class ProposalLost(RaftError):
+    """An entry of another term committed at the proposal's index, so the command never takes effect."""
+
+    kind = "ProposalLost"
+
+
+class OutcomeUnknown(RaftError):
+    """The command may or may not take effect: a timeout, or the index arrived inside a snapshot."""
+
+    kind = "OutcomeUnknown"
+
+
+class SessionExpired(OutcomeUnknown):
+    """The command's session is not in the session table (never registered, or evicted), so it was
+    not applied now, and whether an earlier copy of it was cannot be known."""
+
+    kind = "SessionExpired"
+
+
+class StaleCommand(RaftError):
+    """A command older than its session's latest: its client already heard back about it."""
+
+    kind = "StaleCommand"
+
+
+class CommandFailed(RaftError):
+    """The state machine raised while applying the command, so it changed nothing. Every replica
+    raised the same way, and a retry of it gets this same error."""
+
+    kind = "CommandFailed"
+
+
+class BadResult(RaftError):
+    """The command took effect, but the state machine's result was not JSON-ready, so it is lost."""
+
+    kind = "BadResult"
+
+
+class ReadAborted(RaftError):
+    """The read cannot complete here (leadership or term changed, or a timeout). Retrying it is safe."""
+
+    kind = "ReadAborted"
+
+
+class ServerStopped(RaftError):
+    """The server stopped, or had failed, before the call completed."""
+
+    kind = "ServerStopped"
+
+
+class BadRequest(RaftError):
+    """The server could not make sense of a client's request."""
+
+    kind = "BadRequest"
+
+
+class QueryFailed(RaftError):
+    """The state machine raised while answering a query, or has no query()."""
+
+    kind = "QueryFailed"
+
+
+#: Wire name -> class, for a client turning an error response back into an exception.
+BY_KIND: dict[str, type[RaftError]] = {
+    c.kind: c
+    for c in (
+        NotLeader, ProposalLost, OutcomeUnknown, SessionExpired, StaleCommand, CommandFailed, BadResult,
+        ReadAborted, ServerStopped, BadRequest, QueryFailed,
+    )
+}

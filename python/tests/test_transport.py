@@ -53,6 +53,30 @@ class FrameTest(unittest.IsolatedAsyncioTestCase):
             encode({"x": float("inf")})
 
 
+class SnapshotResendTest(unittest.IsolatedAsyncioTestCase):
+    async def test_the_same_snapshot_goes_once_per_interval_and_anything_new_at_once(self) -> None:
+        addrs = {1: ("127.0.0.1", free_ports(1)[0]), 2: ("127.0.0.1", 1)}
+        t = Transport(1, addrs, lambda f, m: None, snapshot_resend=0.2)
+        q = t._peers[2].queue
+
+        def snap(term: int, index: int, rnd: int) -> dict[str, Any]:
+            s = {"lastIncludedIndex": index, "lastIncludedTerm": 1, "config": [1, 2], "data": None}
+            return {"type": "InstallSnapshot", "term": term, "leaderId": 1, "snapshot": s, "round": rnd}
+
+        for rnd in range(5):
+            t.send(2, snap(1, 10, rnd))  # every heartbeat: one copy goes
+        self.assertEqual((len(q), t.snapshots_suppressed), (1, 4))
+        t.send(2, snap(1, 20, 9))  # a newer snapshot
+        t.send(2, snap(2, 20, 9))  # a new term
+        self.assertEqual(len(q), 3)
+        await asyncio.sleep(0.25)
+        t.send(2, snap(2, 20, 10))  # the interval has passed: a lost copy is replaced
+        self.assertEqual(len(q), 4)
+        t._peers[2].connects += 1
+        t.send(2, snap(2, 20, 11))  # a new connection: the last copy may have died with the old one
+        self.assertEqual(len(q), 5)
+
+
 class TransportTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         p1, p2 = free_ports(2)

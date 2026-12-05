@@ -4,7 +4,8 @@ The host behind the node:
 - storage: raft.storage, a log file synced with fsync and checkpoints written by atomic replace;
 - transport: raft.transport, TCP between servers, the address of each server given up front;
 - timers: the event loop's monotonic clock, which is also what now() reads;
-- the state machine: an object with apply(command), snapshot() and restore(data) (StateMachine).
+- the state machine: an object with apply(command), snapshot() and restore(data) (StateMachine),
+  behind a replicated table of client sessions (raft.session), so a retried command applies once.
 
 Every input reaches the node through one inbox, drained in order. With RaftConfig.batch on (the
 default here), the server ends a batch with node.end_batch() once the inbox is empty, or after
@@ -14,9 +15,17 @@ meanwhile waits in the sockets and becomes the next batch. Once INBOX_MAX inputs
 connections stop reading until the inbox drains below it, so a server that is behind leaves
 messages in the sockets rather than in memory, and its timers are not stuck behind a long queue.
 
-Client calls (propose, read, and the membership calls) are for code in the same process; a client
-protocol, sessions that make retried commands exactly-once, and a client that finds the leader are
-PYTHON_PORT.md phase 6.
+Client calls: propose, read and the membership calls, for code in the same process; and remote
+clients (raft.client) on the same port as the servers, which say so in their hello and then send
+requests with ids and get one response each, in any order:
+
+    {"id": n, "op": "register"}                            -> ok: the new session's id, handed out by the log
+    {"id": n, "op": "command", "client": c, "seq": s, "command": ...}
+    {"id": n, "op": "query", "query": ...}                 answered by state_machine.query(q)
+    -> {"id": n, "ok": result}  or  {"id": n, "error": kind, "message": ...}, NotLeader adding "leader" and "address"
+
+A request may carry "timeout" in seconds (at most MAX_REQUEST_TIMEOUT). At most CLIENT_IN_FLIGHT
+requests per connection are worked on at once; past that the server stops reading from it.
 
 If the node or the storage raises, the server stops itself (fail-stop) and `failure` holds the
 error: a node whose state is half-updated must not keep talking.
@@ -31,10 +40,21 @@ import random as _random
 from collections import deque
 from typing import Any, Callable, Optional, Protocol, Sequence
 
+from .errors import (
+    BY_KIND, BadRequest, BadResult, CommandFailed, NotLeader, OutcomeUnknown, ProposalLost, QueryFailed, RaftError,
+    ReadAborted, ServerStopped, SessionExpired, StaleCommand,
+)
 from .node import NodeView, RaftConfig, RaftNode
+from .session import Outcome, Sessions, StateMachine, valid_client_id
+from .wire import MAX_DEPTH, within_depth
 from .storage import Storage
-from .transport import Address, Transport
+from .transport import MAX_FRAME, Address, Transport, encode, read_frame
 from .types import LogEntry, Message, NodeId, PersistRecord, Snapshot, TimerKind, is_config_command
+
+__all__ = [
+    "Server", "StateMachine", "RaftError", "NotLeader", "ProposalLost", "OutcomeUnknown", "SessionExpired",
+    "StaleCommand", "CommandFailed", "BadResult", "ReadAborted", "ServerStopped", "BadRequest", "QueryFailed",
+]
 
 log = logging.getLogger("raft.server")
 
@@ -42,57 +62,16 @@ log = logging.getLogger("raft.server")
 BATCH_MAX = 64
 #: Inputs waiting past which the server stops reading from its peers.
 INBOX_MAX = 1024
-
-
-class StateMachine(Protocol):
-    """The replicated application. Every server applies the same commands in the same order.
-
-    apply() must be deterministic and must not mutate its argument. If it raises, the exception is
-    what the proposer gets back and the server carries on, so it must leave the state as it was.
-    snapshot() returns JSON-ready data for everything applied so far; restore() replaces the state
-    with such data.
-    """
-
-    def apply(self, command: Any) -> Any: ...
-
-    def snapshot(self) -> Any: ...
-
-    def restore(self, data: Any) -> None: ...
-
-
-class RaftError(Exception):
-    """Base of the errors a client call can raise."""
-
-
-class NotLeader(RaftError):
-    """This server cannot take the request. leader_id and leader_address: who can, if known."""
-
-    def __init__(self, leader_id: Optional[NodeId], leader_address: Optional[Address]) -> None:
-        super().__init__(f"not the leader; leader is {leader_id}")
-        self.leader_id = leader_id
-        self.leader_address = leader_address
-
-
-class ProposalLost(RaftError):
-    """An entry of another term committed at the proposal's index, so the command never takes effect."""
-
-
-class OutcomeUnknown(RaftError):
-    """The command may or may not take effect: a timeout, or the index arrived inside a snapshot."""
-
-
-class ReadAborted(RaftError):
-    """The read cannot complete here (leadership or term changed). Retrying it is safe."""
-
-
-class ServerStopped(RaftError):
-    """The server stopped, or had failed, before the call completed."""
+#: Remote clients: requests worked on at once per connection, and the longest timeout one may ask for.
+CLIENT_IN_FLIGHT = 128
+MAX_REQUEST_TIMEOUT = 60.0
 
 
 class _Proposal:
-    def __init__(self, term: int, fut: "asyncio.Future[Any]") -> None:
+    def __init__(self, term: int, fut: "asyncio.Future[Any]", local: bool) -> None:
         self.term = term
         self.fut = fut
+        self.local = local  # an in-process propose(): gets the application's own exception
 
 
 class _PendingRead:
@@ -117,18 +96,28 @@ class Server:
         config: Optional[RaftConfig] = None,
         *,
         sync_mode: str = "full",
+        max_sessions: int = 10_000,
         transport_options: Optional[dict[str, Any]] = None,
     ) -> None:
         self.id = id
         self.addresses = dict(addresses)
         self.state_machine = state_machine
+        self.sessions = Sessions(state_machine)
+        if max_sessions < 1:
+            raise ValueError("max_sessions must be at least 1")
+        self.max_sessions = max_sessions
         cfg = config if config is not None else RaftConfig(random=_random.random, batch=True)
         if cfg.planted_bugs:
             raise ValueError("planted bugs are for the simulator's checkers, not a server")
         self.config = cfg
         self.storage = Storage(data_dir, id, sync_mode)
+        max_frame = (transport_options or {}).get("max_frame", MAX_FRAME)
+        #: The largest command, encoded. A full AppendEntries (max_entries_per_message of them) then
+        #: stays under half the transport's frame limit, so it is never dropped as too large.
+        self.max_command_bytes = max_frame // (2 * cfg.max_entries_per_message)
         self.transport = Transport(
-            id, self.addresses, self._on_message, on_error=self._transport_error, flow=self._flow, **(transport_options or {})
+            id, self.addresses, self._on_message, on_error=self._transport_error, flow=self._flow,
+            on_client=self._serve_client, **(transport_options or {})
         )
         self.node: Optional[RaftNode] = None
         self.failure: Optional[BaseException] = None
@@ -204,24 +193,49 @@ class Server:
     # --- Client calls ------------------------------------------------------------
 
     async def propose(self, command: Any, timeout: Optional[float] = 5.0) -> Any:
-        """Replicate a command; returns what the state machine's apply() returned for it.
+        """Replicate a command; returns what the state machine's apply() returned for it, or raises
+        what it raised. Not deduplicated: a retry after OutcomeUnknown may apply it twice (remote
+        clients use sessions instead).
 
         Raises NotLeader, ProposalLost, OutcomeUnknown (including on timeout) or ServerStopped.
         """
-        if command is None or is_config_command(command):
-            raise ValueError("None and {'config': [...]} commands are reserved for the protocol")
-        command = _json_copy(command)  # also refuses what storage or the wire could not carry
+        return await self._propose_entry({"command": self._command_copy(command)}, timeout, local=True)
+
+    async def register(self, timeout: Optional[float] = 5.0) -> str:
+        """Open a session (raft.session); returns its id. The entry carries this server's
+        max_sessions, which is what eviction then uses on every replica."""
+        return await self._propose_entry({"register": {"max": self.max_sessions}}, timeout)
+
+    async def propose_in_session(self, client: str, seq: int, command: Any, timeout: Optional[float] = 5.0) -> Any:
+        """Apply command number `seq` of `client`'s session, once however often it is sent.
+
+        Raises SessionExpired, StaleCommand or CommandFailed besides what propose() raises.
+        """
+        if not valid_client_id(client) or type(seq) is not int or seq < 1:
+            raise ValueError("a session command needs a valid client id and a seq from 1")
+        return await self._propose_entry({"session": {"client": client, "seq": seq}, "command": self._command_copy(command)}, timeout)
+
+    def _command_copy(self, command: Any) -> Any:
+        """A copy through JSON, refusing what the log, the wire or the node's stack could not carry."""
+        if not within_depth(command):
+            raise ValueError(f"a command nested deeper than {MAX_DEPTH}")
+        text = json.dumps(command, allow_nan=False)
+        if len(text.encode("utf-8")) > self.max_command_bytes:
+            raise ValueError(f"a command over {self.max_command_bytes} bytes")
+        return json.loads(text)
+
+    async def _propose_entry(self, entry: dict[str, Any], timeout: Optional[float], local: bool = False) -> Any:
         fut = self._future()
 
         def go() -> None:
             if fut.done():  # the caller gave up before the inbox reached this: propose nothing
                 return
             node = self._node()
-            placed = node.propose(command)
+            placed = node.propose(entry)
             if placed is None:
                 fut.set_exception(self._not_leader())
                 return
-            self._track(placed, fut)
+            self._track(placed, fut, local)
 
         self._enqueue(go)
         return await self._wait(fut, timeout, OutcomeUnknown, lambda: self._drop_proposal(fut))
@@ -329,10 +343,10 @@ class Server:
                 if not r.fut.done():
                     r.fut.set_exception(ReadAborted(f"term or role changed (now term {v.term}, {v.role})"))
 
-    def _track(self, placed: dict[str, int], fut: "asyncio.Future[Any]") -> None:
+    def _track(self, placed: dict[str, int], fut: "asyncio.Future[Any]", local: bool = False) -> None:
         # Decided only when the index applies: an entry this server no longer holds may still be
         # on another server that wins an election and commits it.
-        self._proposals.setdefault(placed["index"], []).append(_Proposal(placed["term"], fut))
+        self._proposals.setdefault(placed["index"], []).append(_Proposal(placed["term"], fut, local))
 
     async def _flow(self) -> None:
         assert self._room is not None
@@ -373,28 +387,26 @@ class Server:
 
     def _apply(self, index: int, entry: LogEntry) -> None:
         cmd = entry["command"] if entry is not None else None
-        result: Any = None
-        error: Optional[BaseException] = None
+        out = Outcome()
         if cmd is not None and not is_config_command(cmd):
-            try:
-                result = self.state_machine.apply(_json_copy(cmd))
-            except Exception as e:
-                error = e
+            out = self.sessions.apply(_json_copy(cmd))  # a copy: the log's entry must not change
         for p in self._proposals.pop(index, []):
             if p.fut.done():
                 continue
             if entry["term"] != p.term:
                 p.fut.set_exception(ProposalLost(f"index {index} went to an entry of term {entry['term']}"))
-            elif error is not None:
-                p.fut.set_exception(error)
+            elif out.error is None:
+                p.fut.set_result(_json_copy(out.result))  # not the object the session table keeps
+            elif p.local and out.exc is not None:
+                p.fut.set_exception(out.exc)
             else:
-                p.fut.set_result(result)
+                p.fut.set_exception(BY_KIND.get(out.error[0], CommandFailed)(out.error[1]))
 
     def _snapshot(self) -> Any:
-        return _json_copy(self.state_machine.snapshot())
+        return _json_copy(self.sessions.snapshot())
 
     def _restore(self, snap: Snapshot) -> None:
-        self.state_machine.restore(_json_copy(snap["data"]))
+        self.sessions.restore(_json_copy(snap["data"]))
         for index in [i for i in self._proposals if i <= snap["lastIncludedIndex"]]:
             for p in self._proposals.pop(index):
                 if not p.fut.done():
@@ -411,6 +423,70 @@ class Server:
 
     def _transport_error(self, what: str) -> None:
         log.debug("server %s: %s", self.id, what)
+
+    # --- Remote clients -----------------------------------------------------------
+
+    async def _serve_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """One client connection: read requests, answer each when it completes. Runs inside the
+        transport's connection task, so stop() cancels it."""
+        slots = asyncio.Semaphore(CLIENT_IN_FLIGHT)
+        tasks: set[asyncio.Task[None]] = set()
+        lock = asyncio.Lock()
+
+        async def answer(req: Any) -> None:
+            try:
+                resp = await self._client_request(req)
+                async with lock:
+                    writer.write(encode(resp))
+                    await writer.drain()
+            except (OSError, ConnectionError):
+                pass  # the client went away; its request's fate is what it would have been
+            finally:
+                slots.release()
+
+        try:
+            while True:
+                req = await read_frame(reader, self.transport.max_frame)
+                if req is None:
+                    return
+                await slots.acquire()
+                t = asyncio.create_task(answer(req))
+                tasks.add(t)
+                t.add_done_callback(tasks.discard)
+        finally:
+            for t in list(tasks):
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _client_request(self, req: Any) -> dict[str, Any]:
+        rid = req.get("id") if type(req) is dict else None
+        try:
+            if type(rid) is not int:
+                raise BadRequest("a request is an object with an integer id")
+            timeout = req.get("timeout", 5.0)
+            if type(timeout) not in (int, float) or not 0 < timeout <= MAX_REQUEST_TIMEOUT:
+                raise BadRequest(f"timeout must be in (0, {MAX_REQUEST_TIMEOUT}]")
+            op = req.get("op")
+            if op == "register" and req.keys() <= {"id", "op", "timeout"}:
+                return {"id": rid, "ok": await self.register(timeout)}
+            if op == "command" and req.keys() <= {"id", "op", "client", "seq", "command", "timeout"} and "command" in req:
+                c, seq = req.get("client"), req.get("seq")
+                if not valid_client_id(c) or type(seq) is not int or seq < 1:
+                    raise BadRequest("a command needs a client id and a seq from 1")
+                return {"id": rid, "ok": await self.propose_in_session(c, seq, req["command"], timeout)}
+            if op == "query" and req.keys() <= {"id", "op", "query", "timeout"} and "query" in req:
+                if not within_depth(req["query"]):
+                    raise BadRequest(f"a query nested deeper than {MAX_DEPTH}")
+                return {"id": rid, "ok": await self.read(lambda sm: _query(sm, req["query"]), timeout)}
+            raise BadRequest(f"unknown or malformed request {str(op)[:40]!r}")
+        except RaftError as e:
+            resp: dict[str, Any] = {"id": rid, "error": e.kind, "message": str(e)}
+            if isinstance(e, NotLeader) and e.leader_id is not None:
+                resp["leader"] = e.leader_id
+                resp["address"] = list(e.leader_address) if e.leader_address else None
+            return resp
+        except (TypeError, ValueError, RecursionError) as e:  # a command that is not JSON, and the like
+            return {"id": rid, "error": BadRequest.kind, "message": str(e)[:200]}
 
     # --- Helpers -------------------------------------------------------------------
 
@@ -500,6 +576,15 @@ class _Host:
 
     def read_ready(self, token: int) -> None:
         self._s._read_ready(token)
+
+
+def _query(sm: Any, q: Any) -> Any:
+    if not hasattr(sm, "query"):
+        raise QueryFailed("this state machine has no query()")
+    try:
+        return _json_copy(sm.query(q))
+    except Exception as e:
+        raise QueryFailed(f"{type(e).__name__}: {e}") from None
 
 
 def _json_copy(v: Any) -> Any:

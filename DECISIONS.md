@@ -1377,4 +1377,74 @@ put the Python node behind a real host. Standard library only, asyncio, tested o
   InstallSnapshot, figure 13, is not implemented). `OutcomeUnknown` from a snapshot covering a
   proposal is untested. A read with `timeout=None` whose ReadIndex message is lost waits until the
   term changes. No client protocol, sessions or leader-finding client (phase 6), and no
-  multi-process or partition tests (phase 7).
+  multi-process or partition tests (phase 7). (Phase 6 limited the snapshot resend and tested the
+  snapshot case: "Application API" below.)
+
+## Application API
+
+Phase 6 of `PYTHON_PORT.md`: `python/raft/session.py`, `errors.py` and `client.py`, and a client
+protocol in `server.py`. Any state machine with `apply`, `snapshot` and `restore` (and optionally
+`query`) runs behind a replicated session table, and a client in another process finds the leader,
+retries, and gets each command applied once.
+
+- **Sessions in the log, around the application.** Entries are envelopes: `{"command": c}` for
+  in-process `propose()`, `{"register": {"max": m}}`, and `{"session": {"client": id, "seq": n},
+  "command": c}`. The table (dissertation 6.3) holds per session the latest seq and its outcome; a
+  repeat of the latest gets the recorded outcome, an older one `StaleCommand`, an unknown session
+  `SessionExpired`. Outcomes include failures: `apply()` raising is `CommandFailed` for the command
+  and every repeat, never a second attempt. A result that is not JSON-ready is `BadResult`: applied,
+  result lost. `src/kv.ts` does the same inside the simulator's store; here it wraps any state
+  machine, and the snapshot is `{"app", "issued", "sessions"}`.
+- **Ids are handed out by the log**, from a replicated counter, and never reused. The first version
+  let a client pick its id; the review showed an evicted client re-registering the same id, getting
+  seq 0 back, and having a retried command apply a second time. A registration whose answer is lost
+  opens a spare session that is later evicted.
+- **The eviction limit travels in the register entry.** The first version read each server's own
+  `max_sessions` while applying; the review showed two servers configured differently evicting
+  different sessions, so replicas diverged. Now the entry carries the limit, and every replica
+  evicts by the one in the newest register entry. Least recently used, by count; the dissertation
+  expires by time using leader timestamps in the log, which counting does not need.
+- **Protocol.** Clients connect to the servers' port with a hello `{"raft": 1, "client": true}`,
+  then send `register`, `command` and `query` requests with ids and get one response each, in any
+  order; a `NotLeader` error carries the leader's id and address when known. At most 128 requests per connection are worked
+  on at once, then the server stops reading from it. A request's `timeout` is capped at 60 s.
+- **Input limits.** A command or query nested deeper than 64 levels is `BadRequest`. The review
+  sent about 980 levels: the request parsed, then encoding it deep in the node overflowed the stack
+  on 3.11 and fail-stopped the leader and a follower. A frame too deep to parse at all closes only
+  its connection. A command over `max_command_bytes` (`max_frame` / (2 x
+  `max_entries_per_message`), 512 KiB by default) is `BadRequest`, so a full AppendEntries always
+  fits a frame; before, an oversized batch was dropped at the sender every round and the follower
+  timed out into repeated elections.
+- **The client.** `Client.call` registers a session the first time and reuses one only after a
+  final answer (a result, `CommandFailed` or `BadResult`); a session left with an unknown command is
+  dropped. It retries `NotLeader`, `ProposalLost`, `OutcomeUnknown`, `ReadAborted` and
+  `ServerStopped`, follows the address a `NotLeader` names, and pauses after a second redirect in
+  one call, since two servers naming each other means stale views (the first version could spin).
+  Queries need no session and are just retried.
+- **Snapshot resend, in the transport.** The same InstallSnapshot (term, last included index and
+  term) to the same peer on the same connection is dropped if one went less than
+  `snapshot_resend` (1 s) ago. Dropping is always allowed in Raft, and a lost copy is replaced
+  after the interval or on a new connection. This is in the transport, not the node, so replay
+  against the TypeScript recordings is unchanged; chunking (figure 13) would have changed the node.
+- **Found while testing on 3.15:** `Transport.stop()` hung when a peer's connection was accepted
+  just before it: the handler task had not run yet, so it was not among the tasks cancelled, then
+  started reading, and `Server.wait_closed()` waits for every accepted connection. A stopping
+  flag makes such a handler close at once. With the flag disabled the new restore test hung 3 of 3
+  times on 3.15.
+- **Results are copied through JSON** at `apply`, so the recorded outcome, a repeat's answer and
+  the answer after a snapshot all agree, and the session table never aliases the application's
+  objects. A query result is copied too; one that is not JSON is `QueryFailed`.
+- **Tests** (62 Python tests in about 25 s; no failures in 10 repeats on 3.11 and 10 on 3.15):
+  the session table (repeats, stale and evicted sessions, ids never reissued, the limit from the
+  log, failures and BadResult recorded, snapshots); clients against three servers on localhost
+  (redirects from a follower, 40 commands each answered late once and applied once, four writers
+  through three leader failures with no token applied twice, eviction, malformed, deep and
+  oversized requests, BadResult keeping its session, snapshot resends to a lagging follower); the
+  resend interval in the transport; proposals inside a restored snapshot. Seven mutations (resends
+  suppressed forever, a session dropped after a final answer, proposals kept across a restore,
+  repeats applied again, no depth check, no size check, client-chosen ids) each fail a test. One
+  run of ten on 3.11 failed the deep-request test while the mutation script was editing
+  `wire.py` and `server.py` underneath it; that test then passed 20 of 20 alone and the suite 10 of
+  10 with the files untouched.
+- **Not done:** no migration from phase 5's log and snapshot format. Clients are unauthenticated,
+  and any of them can register sessions until it has evicted everyone else's.

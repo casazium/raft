@@ -11,6 +11,17 @@ a queue bounded in messages and in bytes (the oldest dropped past either bound),
 connection that breaks, and the dialer reconnects with a growing backoff. A message larger than
 max_frame is dropped at the sender, since the receiver would refuse it.
 
+A leader whose follower is behind its snapshot sends the whole snapshot again with every heartbeat
+until the follower answers (src/node.ts does this; a simulated network has no message size). Here
+an InstallSnapshot carrying the same snapshot in the same term as one sent to the same peer on the
+same connection less than snapshot_resend seconds ago is dropped before it is even encoded. Only
+its read round differs between copies, so a follower whose copy or reply was lost answers that
+leader's read rounds again after at most snapshot_resend. Dropping is always allowed: the
+node already treats any message as possibly lost.
+
+Remote clients (raft.client) connect to the same port with the hello {"raft": 1, "client": true};
+such a connection is handed to on_client, which reads requests and writes responses on it.
+
 Incoming messages are checked against the message shapes (raft.wire) before they are handed on; a
 connection that sends anything else is closed. When `flow` is given, the reader awaits it after
 each message, so a receiver that is behind leaves later messages in the socket. There is no authentication or encryption: run it on a
@@ -56,7 +67,10 @@ async def read_frame(reader: asyncio.StreamReader, max_frame: int) -> Optional[A
         payload = await reader.readexactly(n)
     except asyncio.IncompleteReadError:
         raise ValueError("connection ended inside a frame") from None
-    return json.loads(payload)
+    try:
+        return json.loads(payload)
+    except RecursionError:
+        raise ValueError("a frame nested too deeply to parse") from None
 
 
 class _Peer:
@@ -72,6 +86,8 @@ class _Peer:
         self.queued_bytes = 0
         self.dropped = 0
         self.connects = 0
+        # The last InstallSnapshot sent: (term, index, term of index), when, on which connection.
+        self.snap_sent: Optional[tuple[tuple[int, int, int], float, int]] = None
 
     def push(self, frame: bytes) -> None:
         self.queue.append(frame)
@@ -134,6 +150,8 @@ class Transport:
         backoff_max: float = 1.0,
         on_error: Optional[Callable[[str], None]] = None,
         flow: Optional[Callable[[], Awaitable[None]]] = None,
+        on_client: Optional[Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]] = None,
+        snapshot_resend: float = 1.0,
     ) -> None:
         if id not in addresses:
             raise ValueError(f"no address for this server, {id}")
@@ -144,6 +162,8 @@ class Transport:
         self.queue_limit = queue_limit
         self.queue_bytes = queue_bytes
         self.flow = flow
+        self.on_client = on_client
+        self.snapshot_resend = snapshot_resend
         self.connect_timeout = connect_timeout
         self.backoff_min = backoff_min
         self.backoff_max = backoff_max
@@ -151,9 +171,11 @@ class Transport:
         self._peers = {p: _Peer(self, p, a) for p, a in self.addresses.items() if p != id}
         self._server: Optional[asyncio.base_events.Server] = None
         self._inbound: set[asyncio.Task[None]] = set()
+        self._stopping = False
         self.received = 0
         self.rejected = 0
         self.too_large = 0
+        self.snapshots_suppressed = 0
 
     async def start(self) -> None:
         host, port = self.addresses[self.id]
@@ -165,6 +187,15 @@ class Transport:
         peer = self._peers.get(to)
         if peer is None:
             raise ValueError(f"no address for server {to}")
+        if msg.get("type") == "InstallSnapshot":
+            snap = msg["snapshot"]
+            key = (msg["term"], snap["lastIncludedIndex"], snap["lastIncludedTerm"])
+            now = asyncio.get_running_loop().time()
+            last = peer.snap_sent
+            if last is not None and last[0] == key and last[2] == peer.connects and now - last[1] < self.snapshot_resend:
+                self.snapshots_suppressed += 1
+                return
+            peer.snap_sent = (key, now, peer.connects)
         frame = encode(msg)
         if len(frame) - _LEN.size > self.max_frame:
             self.too_large += 1
@@ -173,6 +204,10 @@ class Transport:
         peer.push(frame)
 
     async def stop(self) -> None:
+        # A connection accepted just before this has a handler task that has not run yet, so is not
+        # in _inbound to be cancelled; _stopping makes it close as soon as it runs. Without that it
+        # reads on, and on 3.12+ wait_closed() waits for every accepted connection: stop() hangs.
+        self._stopping = True
         if self._server is not None:
             self._server.close()
         tasks = [p.task for p in self._peers.values() if p.task is not None] + list(self._inbound)
@@ -190,10 +225,16 @@ class Transport:
     async def _accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         task = asyncio.current_task()
         assert task is not None
+        if self._stopping:
+            writer.close()
+            return
         self._inbound.add(task)
         try:
             async with asyncio.timeout(self.connect_timeout):
                 hello = await read_frame(reader, 1024)
+            if isinstance(hello, dict) and hello == {"raft": HELLO_VERSION, "client": True} and self.on_client is not None:
+                await self.on_client(reader, writer)
+                return
             if (
                 not isinstance(hello, dict)
                 or hello.get("raft") != HELLO_VERSION

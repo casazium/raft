@@ -177,8 +177,6 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await leader.propose({"k": "a", "v": 1}), None)
         self.assertTrue(all(s.running for s in c.servers.values()))
         with self.assertRaises(ValueError):
-            await leader.propose(None)
-        with self.assertRaises(ValueError):
             await leader.propose({"k": "a", "v": float("nan")})
 
     async def test_membership_add_a_new_server_then_remove_an_old_one(self) -> None:
@@ -265,6 +263,19 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(newer.result(), None)
         with self.assertRaises(ProposalLost):
             older.result()
+
+    async def test_proposals_inside_a_restored_snapshot_are_unknown(self) -> None:
+        c = await self.make()
+        s = next(iter(c.servers.values()))
+        loop = asyncio.get_running_loop()
+        inside, after = loop.create_future(), loop.create_future()
+        s._track({"index": 5, "term": 1}, inside)
+        s._track({"index": 9, "term": 1}, after)
+        s._restore({"lastIncludedIndex": 7, "lastIncludedTerm": 1, "config": c.ids, "data": s._snapshot()})
+        with self.assertRaises(OutcomeUnknown):
+            inside.result()
+        self.assertFalse(after.done())
+        after.cancel()
 
     async def test_a_timer_re_armed_before_its_firing_is_handled_is_dropped(self) -> None:
         c = await self.make()

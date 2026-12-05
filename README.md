@@ -75,5 +75,6 @@ servers outside the configuration are drawn dashed.
 | Batching | Done; off by default in `RaftConfig`, on by default in the simulator: `batch: true` holds a server's sends until the host ends the batch, then sends one AppendEntries per peer, syncs once and releases everything (dissertation 10.2.2); the simulator ends a batch when a busy server's inbox empties |
 | Recorder | Done, for the Python port (`PYTHON_PORT.md` phase 3): `recordNodes` records every node incarnation at its boundary, and a replayer reproduces each one exactly; `npm run test:replay` replays every simulator the tests make |
 | Python core | Done (`PYTHON_PORT.md` phase 4): `python/raft` ports `types`, `rng` and `node`, planted bugs included, and replays every recording tried of the TypeScript node byte for byte (20 seeds of each profile, every planted-bug run in the test suite) |
-| Python host | Done (`PYTHON_PORT.md` phase 5): `raft.Server` runs the node over TCP with a log and checkpoints on disk, tested with clusters on localhost; client calls are in-process only, and there is no client protocol, sessions or multi-process test yet |
+| Python host | Done (`PYTHON_PORT.md` phase 5): `raft.Server` runs the node over TCP with a log and checkpoints on disk, tested with clusters on localhost |
+| Python application API | Done (`PYTHON_PORT.md` phase 6): any state machine behind replicated client sessions; `raft.client.Client` finds the leader, retries, and gets each command applied once; no multi-process test yet |
 | Browser visualizer | Done: `npm run viz` |
