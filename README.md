@@ -76,5 +76,6 @@ servers outside the configuration are drawn dashed.
 | Recorder | Done, for the Python port (`PYTHON_PORT.md` phase 3): `recordNodes` records every node incarnation at its boundary, and a replayer reproduces each one exactly; `npm run test:replay` replays every simulator the tests make |
 | Python core | Done (`PYTHON_PORT.md` phase 4): `python/raft` ports `types`, `rng` and `node`, planted bugs included, and replays every recording tried of the TypeScript node byte for byte (20 seeds of each profile, every planted-bug run in the test suite) |
 | Python host | Done (`PYTHON_PORT.md` phase 5): `raft.Server` runs the node over TCP with a log and checkpoints on disk, tested with clusters on localhost |
-| Python application API | Done (`PYTHON_PORT.md` phase 6): any state machine behind replicated client sessions; `raft.client.Client` finds the leader, retries, and gets each command applied once; no multi-process test yet |
+| Python application API | Done (`PYTHON_PORT.md` phase 6): any state machine behind replicated client sessions; `raft.client.Client` finds the leader, retries, and gets each command applied once |
+| Python real-process tests | Done (`PYTHON_PORT.md` phase 7): three server processes killed, paused, power-cut and partitioned through a proxy, with client histories checked for linearizability |
 | Browser visualizer | Done: `npm run viz` |

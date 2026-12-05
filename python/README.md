@@ -107,5 +107,12 @@ and requires every call it makes, and every return value, to be the recorded lin
 replayed from `npm run record` and `RECORD_DIR=... npm run test:replay` output. Results are in
 `DECISIONS.md`, "Python core".
 
+The server, client and storage are tested with real processes as well (`tests/test_processes.py`,
+`tests/cluster.py`): three `tests/kv_server.py` processes behind a proxy that cuts connections
+between chosen servers, with servers killed, paused, restarted and power-cut (unsynced data
+dropped) while clients run, and every client history checked by `raft/linearizability.py`, a port
+of the simulator's checker. `RAFT_PROC_SECONDS`, `RAFT_PROC_SEED` and `RAFT_PROC_BUGS` lengthen,
+repeat or sabotage the fault run. Results are in `DECISIONS.md`, "Real-process tests".
+
 `raft/jsjson.py` writes JSON as JavaScript does (`150`, not `150.0`; JavaScript's exponent
 thresholds), so the comparison is on bytes rather than on parsed values.

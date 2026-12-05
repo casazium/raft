@@ -1,0 +1,454 @@
+"""A cluster of real server processes on localhost, a proxy that partitions it, and a workload that
+records a client history for raft.linearizability.
+
+Each server is `python -m tests.kv_server` in its own process, listening on its own port. Every
+other server, and every client, reaches it through its proxy: the proxy reads the connection's
+hello to learn who is calling (a server's hello names it; a client's says "client"), then forwards
+the bytes, unless that ordered pair is cut. A cut connection is not refused: it is accepted and
+its bytes are read and discarded (a blackhole), so the sender learns of it only by timing out, as
+across a real partition. Cutting or healing a pair closes its open connections, so no stream is
+left half-forwarded. Clients are never cut.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import random
+import signal
+import sys
+import tempfile
+from typing import Any, Optional
+
+from raft.client import Client
+from raft.errors import OutcomeUnknown, QueryFailed, RaftError, ReadAborted
+from raft.transport import encode, read_frame
+
+from .test_transport import free_ports
+
+PYTHON_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+CLIENT = 0  # the "sender" of a client connection
+
+
+class Proxy:
+    """Stands in front of one server."""
+
+    def __init__(self, to: int, upstream: tuple[str, int], port: int, cut: set[tuple[int, int]]) -> None:
+        self.to = to
+        self.upstream = upstream
+        self.port = port
+        self.cut = cut  # shared: (from, to) pairs whose traffic is discarded
+        self.conns: list[tuple[int, bool, list[asyncio.StreamWriter], set[asyncio.Task[None]]]] = []
+        self._server: Optional[asyncio.base_events.Server] = None
+        self.blackholed = 0
+
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(self._accept, "127.0.0.1", self.port)
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+        for c in list(self.conns):
+            self._close(c)
+        tasks = [t for c in self.conns for t in c[3]]
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self.conns.clear()
+
+    def refresh(self) -> None:
+        """Close every connection whose cut state no longer matches, so it is made again."""
+        for c in list(self.conns):
+            frm, held, _, _ = c
+            if held != ((frm, self.to) in self.cut):
+                self._close(c)
+
+    def _close(self, c: Any) -> None:
+        for w in c[2]:
+            w.close()
+        for t in c[3]:
+            t.cancel()
+
+    async def _accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            async with asyncio.timeout(2):
+                hello = await read_frame(reader, 1024)
+        except (OSError, ValueError, TimeoutError):
+            writer.close()
+            return
+        if not isinstance(hello, dict):
+            writer.close()
+            return
+        frm = CLIENT if hello.get("client") is True else hello.get("from")
+        if type(frm) is not int:
+            writer.close()
+            return
+        tasks: set[asyncio.Task[None]] = set()
+        if (frm, self.to) in self.cut:
+            c = (frm, True, [writer], tasks)
+            self.blackholed += 1
+            tasks.add(asyncio.current_task())  # type: ignore[arg-type]
+            self.conns.append(c)
+            try:
+                while await reader.read(65536):
+                    pass
+            except (OSError, asyncio.CancelledError):
+                pass
+            finally:
+                writer.close()
+                if c in self.conns:
+                    self.conns.remove(c)
+            return
+        try:
+            async with asyncio.timeout(2):
+                ur, uw = await asyncio.open_connection(*self.upstream)
+        except (OSError, TimeoutError):
+            writer.close()
+            return
+        if (frm, self.to) in self.cut:  # cut while this was connecting
+            uw.close()
+            writer.close()
+            return
+        uw.write(encode(hello))
+        c = (frm, False, [writer, uw], tasks)
+        self.conns.append(c)
+        a = asyncio.create_task(self._pump(reader, uw))
+        b = asyncio.create_task(self._pump(ur, writer))
+        tasks.update((a, b))
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            self._close(c)
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if c in self.conns:
+                self.conns.remove(c)
+
+    @staticmethod
+    async def _pump(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        try:
+            while True:
+                data = await r.read(65536)
+                if not data:
+                    break
+                w.write(data)
+                await w.drain()
+        except OSError:
+            pass
+        finally:
+            w.close()
+
+
+class ProcCluster:
+    def __init__(self, n: int = 3, *, sync_mode: str = "fsync", planted_bugs: Optional[list[str]] = None,
+                 skip_sync: bool = False) -> None:
+        self.ids = list(range(1, n + 1))
+        self.root = tempfile.mkdtemp(prefix="raft-proc-")
+        ports = free_ports(2 * n)
+        self.real = {i: ("127.0.0.1", ports[k]) for k, i in enumerate(self.ids)}
+        self.front = {i: ("127.0.0.1", ports[n + k]) for k, i in enumerate(self.ids)}
+        self.cut: set[tuple[int, int]] = set()
+        self.proxies = {i: Proxy(i, self.real[i], self.front[i][1], self.cut) for i in self.ids}
+        self.sync_mode = sync_mode
+        self.planted_bugs = planted_bugs or []
+        self.skip_sync = skip_sync
+        self.procs: dict[int, asyncio.subprocess.Process] = {}
+        self.paused: set[int] = set()
+        self.roles: dict[int, tuple[str, int]] = {}
+        self.unexpected_exits: list[tuple[int, Optional[int]]] = []
+        self.faults: list[str] = []
+        self._watchers: dict[int, asyncio.Task[None]] = {}
+        self._killing: set[int] = set()
+        self.cuts = 0
+
+    async def start(self) -> None:
+        for p in self.proxies.values():
+            await p.start()
+        for i in self.ids:
+            await self.start_server(i)
+
+    async def start_server(self, i: int) -> None:
+        addresses = {k: self.real[k] if k == i else self.front[k] for k in self.ids}
+        spec = {"id": i, "addresses": addresses, "dir": os.path.join(self.root, str(i)),
+                "sync_mode": self.sync_mode, "planted_bugs": self.planted_bugs,
+                "journal": self.journal(i), "skip_sync": self.skip_sync}
+        err = open(os.path.join(self.root, f"stderr-{i}.log"), "ab")
+        p = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "tests.kv_server", json.dumps(spec), cwd=PYTHON_DIR,
+            stdout=asyncio.subprocess.PIPE, stderr=err,
+        )
+        err.close()
+        assert p.stdout is not None
+        try:
+            async with asyncio.timeout(10):
+                line = await p.stdout.readline()
+        except BaseException:
+            line = b""
+        if line.strip() != b"ready":
+            if p.returncode is None:
+                p.kill()
+            await p.wait()
+            raise RuntimeError(f"server {i} did not start: {line!r}; see {self.root}/stderr-{i}.log")
+        self.procs[i] = p
+        self.roles.pop(i, None)
+        self._watchers[i] = asyncio.create_task(self._watch(i, p))
+
+    async def _watch(self, i: int, p: asyncio.subprocess.Process) -> None:
+        assert p.stdout is not None
+        while True:
+            line = await p.stdout.readline()
+            if not line:
+                break
+            parts = line.decode().split()
+            if len(parts) == 3 and parts[0] == "role":
+                self.roles[i] = (parts[1], int(parts[2]))
+        code = await p.wait()
+        if i not in self._killing:
+            self.unexpected_exits.append((i, code))
+
+    async def kill(self, i: int) -> None:
+        p = self.procs.pop(i)
+        self._killing.add(i)
+        if p.returncode is None:
+            try:
+                p.send_signal(signal.SIGKILL)
+            except ProcessLookupError:
+                pass  # exited on its own just now: _watch records it
+        await p.wait()
+        await self._watchers.pop(i)
+        self._killing.discard(i)
+        self.paused.discard(i)
+        self.roles.pop(i, None)
+        self.faults.append(f"kill {i}")
+
+    def journal(self, i: int) -> str:
+        return os.path.join(self.root, f"synced-{i}.jsonl")
+
+    async def power_cut(self, i: int) -> None:
+        """Kill server i and then lose everything its syncs did not make durable, as a power cut
+        would: delete each file in its data directory that the last directory sync did not list,
+        and cut each listed file back to the size it had at its last sync. The disk may keep more
+        than that after a real cut; this is the most it may lose."""
+        await self.kill(i)
+        self.faults[-1] = f"power cut {i}"
+        data = os.path.realpath(os.path.join(self.root, str(i)))
+        sizes: dict[tuple[float, ...], int] = {}
+        names: Optional[dict[str, list[float]]] = None
+        with open(self.journal(i)) as f:
+            for line in f:
+                r = json.loads(line)
+                if "file" in r:
+                    sizes[tuple(r["file"])] = r["size"]
+                elif os.path.realpath(r["dir"]) == data:
+                    names = r["names"]
+        for name in os.listdir(data):
+            path = os.path.join(data, name)
+            st = os.stat(path)
+            ident = (st.st_ino, st.st_birthtime)  # type: ignore[attr-defined]
+            if names is None or tuple(names.get(name, ())) != ident:
+                os.unlink(path)  # its directory entry was never synced
+            else:
+                os.truncate(path, min(st.st_size, sizes.get(ident, 0)))
+        self.cuts += 1
+
+    def reap(self) -> None:
+        """Forget servers that exited on their own (they are in unexpected_exits), so they restart."""
+        for i, p in list(self.procs.items()):
+            if p.returncode is not None:
+                del self.procs[i]
+                self.paused.discard(i)
+                self.roles.pop(i, None)
+
+    def pause(self, i: int) -> None:
+        self.procs[i].send_signal(signal.SIGSTOP)
+        self.paused.add(i)
+        self.faults.append(f"pause {i}")
+
+    def resume(self, i: int) -> None:
+        if i in self.paused and i in self.procs and self.procs[i].returncode is None:
+            self.procs[i].send_signal(signal.SIGCONT)
+        self.paused.discard(i)
+
+    def partition(self, *groups: list[int]) -> None:
+        """Cut every pair of servers in different groups, both ways."""
+        side = {i: g for g, members in enumerate(groups) for i in members}
+        self.cut.clear()
+        self.cut.update((a, b) for a in self.ids for b in self.ids if a != b and side.get(a) != side.get(b))
+        for p in self.proxies.values():
+            p.refresh()
+        self.faults.append(f"partition {groups}")
+
+    def heal(self) -> None:
+        self.cut.clear()
+        for p in self.proxies.values():
+            p.refresh()
+
+    def leader(self) -> Optional[int]:
+        """The live, unpaused server that last said it leads, in the highest term."""
+        ls = [(t, i) for i, (r, t) in self.roles.items() if r == "leader" and i in self.procs and i not in self.paused]
+        return max(ls)[1] if ls else None
+
+    async def wait_leader(self, timeout: float = 10.0) -> int:
+        async with asyncio.timeout(timeout):
+            while True:
+                l = self.leader()
+                if l is not None:
+                    return l
+                await asyncio.sleep(0.02)
+
+    async def stop(self) -> None:
+        try:
+            for i in list(self.procs):
+                self.resume(i)
+                await self.kill(i)
+        finally:
+            for p in self.proxies.values():
+                await p.stop()
+
+    def addresses(self, first: Optional[int] = None) -> list[tuple[str, int]]:
+        ids = sorted(self.ids, key=lambda i: (i != first, i))
+        return [self.front[i] for i in ids]
+
+
+class History:
+    """Client operations in the order the test process saw their calls and returns."""
+
+    def __init__(self) -> None:
+        self.ops: list[dict[str, Any]] = []
+        self.t = 0
+        self.errors: list[str] = []
+        self._n = 0
+
+    def tick(self) -> int:
+        self.t += 1
+        return self.t
+
+    def value(self) -> str:
+        self._n += 1
+        return f"{self._n},"
+
+    async def write(self, c: Client, kind: str, key: str, timeout: float = 3.0) -> None:
+        v = self.value()
+        op = {"id": v, "key": key, "kind": kind, "value": v, "call": self.tick(), "ret": None, "result": None}
+        self.ops.append(op)
+        try:
+            await c.call({"op": kind, "key": key, "value": v}, timeout=timeout)
+            op["ret"] = self.tick()
+        except OutcomeUnknown:
+            pass  # stays open: may or may not have taken effect
+        except RaftError as e:
+            self.errors.append(f"{kind} {key}: {e.kind} {e}")
+
+    async def read(self, c: Client, key: str, via_log: bool = False, timeout: float = 3.0) -> Optional[str]:
+        op = {"id": f"r{self.t}", "key": key, "kind": "get", "value": "", "call": self.tick(), "ret": None, "result": None}
+        self.ops.append(op)
+        try:
+            if via_log:
+                r = await c.call({"op": "get", "key": key}, timeout=timeout)
+            else:
+                r = await c.query({"get": key}, timeout=timeout)
+        except (OutcomeUnknown, ReadAborted):
+            return None
+        except (RaftError, QueryFailed) as e:
+            self.errors.append(f"get {key}: {e.kind} {e}")
+            return None
+        op["ret"] = self.tick()
+        op["result"] = r
+        return r
+
+
+async def workload(h: History, c: Client, keys: list[str], stop: asyncio.Event, rnd: random.Random) -> None:
+    while not stop.is_set():
+        key = rnd.choice(keys)
+        x = rnd.random()
+        # Some calls give up quickly, so faults leave operations whose outcome is unknown.
+        timeout = 0.3 if rnd.random() < 0.3 else 3.0
+        if x < 0.45:
+            await h.write(c, "append", key, timeout)
+        elif x < 0.5:
+            await h.write(c, "put", key, timeout)
+        else:
+            await h.read(c, key, via_log=x > 0.9, timeout=timeout)
+
+
+FAULTS = ("kill", "kill_leader", "power_cut", "power_cut_leader", "pause", "pause_leader", "partition",
+          "isolate_leader", "restart", "power_cut_all")
+
+
+async def recover(c: ProcCluster) -> None:
+    """Heal, resume, and restart every server that is down."""
+    c.reap()
+    c.heal()
+    for i in list(c.paused):
+        c.resume(i)
+    for i in c.ids:
+        if i not in c.procs:
+            await c.start_server(i)
+
+
+async def nemesis(c: ProcCluster, rnd: random.Random, seconds: float, every_kind: bool = True) -> list[str]:
+    """Faults for `seconds`, one every 0.2-0.8 s. Faults pile up: each step either applies one more
+    on top of those in force or, with probability 0.3 (and always after three in a row), ends them
+    all. So a server can be killed during a partition, restarted onto the minority side, or paused
+    while another is down. Every fault kind comes once per round, in a shuffled order; a kind that
+    has nothing to act on (no leader, no dead server to restart) goes to the back of the round and is
+    not counted until it does something. With every_kind, it runs past `seconds` until each kind has
+    been applied once (at most 3 x seconds). Returns the faults applied, in order."""
+    loop = asyncio.get_running_loop()
+    end = loop.time() + seconds
+    applied: list[str] = []
+    order: list[str] = []
+    piled = 0
+    cap = loop.time() + 3 * seconds
+
+    def more() -> bool:
+        now = loop.time()
+        return now < end or (every_kind and now < cap and not set(FAULTS) <= set(applied))
+
+    while more():
+        await asyncio.sleep(rnd.uniform(0.2, 0.8))
+        if piled >= 3 or (piled and rnd.random() < 0.3):
+            await recover(c)
+            piled = 0
+            continue
+        if not order:
+            order = list(FAULTS)
+            rnd.shuffle(order)
+        kind = order.pop()
+        c.reap()
+        live = [i for i in c.ids if i in c.procs]
+        running = [i for i in live if i not in c.paused]
+        leader = c.leader()
+        if kind in ("kill", "power_cut", "pause"):
+            target = rnd.choice(running) if running else None
+        elif kind in ("kill_leader", "power_cut_leader", "pause_leader", "isolate_leader"):
+            target = leader
+        else:
+            target = None
+        if kind in ("kill", "kill_leader") and target is not None:
+            c.resume(target)
+            await c.kill(target)
+        elif kind in ("power_cut", "power_cut_leader") and target is not None:
+            c.resume(target)
+            await c.power_cut(target)
+        elif kind in ("pause", "pause_leader") and target is not None:
+            c.pause(target)
+        elif kind == "partition":
+            ids = c.ids[:]
+            rnd.shuffle(ids)
+            k = rnd.randint(1, len(ids) - 1)
+            c.partition(ids[:k], ids[k:])
+        elif kind == "isolate_leader" and target is not None:
+            c.partition([target], [i for i in c.ids if i != target])
+        elif kind == "restart" and len(live) < len(c.ids):
+            await c.start_server(rnd.choice([i for i in c.ids if i not in c.procs]))  # cut or not
+        elif kind == "power_cut_all" and live:
+            for i in live:
+                c.resume(i)
+                await c.power_cut(i)
+        else:
+            if order:
+                order.insert(0, kind)  # nothing to act on now: try it again later in this round
+            continue
+        applied.append(kind)
+        piled += 1
+    return applied

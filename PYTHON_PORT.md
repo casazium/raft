@@ -1,6 +1,6 @@
 # Python port: scope
 
-Status: in progress. Phases 2-6 are done (phase 6 in the commit that changed this line): the core is ported to `python/` and replays every recording tried, runs as a server over TCP with a log on disk, and serves remote clients with sessions. Written 2026-12-04 against commit f0438a8.
+Status: in progress. Phases 2-7 are done (phase 7 in the commit that changed this line): the core is ported to `python/` and replays every recording tried, runs as a server over TCP with a log on disk, serves remote clients with sessions, and is tested as real processes under faults. Written 2026-12-04 against commit f0438a8.
 
 ## What exists to port
 
@@ -101,9 +101,11 @@ iteration differs).
    ids handed out by the log; a client protocol on the servers' port; a client that finds the
    leader, retries, and gets each command applied once. Snapshot resends are limited in the
    transport rather than chunked, so the node and replay are unchanged.
-7. **Real-process tests**: a small cluster on one machine, killing processes and partitioning
-   with a proxy, with the linearizability checker run on the client history. The simulator
-   cannot cover the transport, the file format or fsync.
+7. **Done: real-process tests** (`python/tests/test_processes.py`, `cluster.py`, `kv_server.py`;
+   `python/raft/linearizability.py`; DECISIONS.md, "Real-process tests"): three server processes
+   on one machine, killed, paused, restarted, partitioned through a proxy, and power-cut (a sync
+   journal says what survives), with the linearizability checker, ported, run on the client
+   history.
 8. **Package**: PyPI, type hints checked with mypy, a minimum Python version.
 
 ## What stays out at first

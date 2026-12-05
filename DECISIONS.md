@@ -1420,7 +1420,8 @@ retries, and gets each command applied once.
   dropped. It retries `NotLeader`, `ProposalLost`, `OutcomeUnknown`, `ReadAborted` and
   `ServerStopped`, follows the address a `NotLeader` names, and pauses after a second redirect in
   one call, since two servers naming each other means stale views (the first version could spin).
-  Queries need no session and are just retried.
+  Queries need no session and are just retried. (Phase 7 added: after a server answers
+  `OutcomeUnknown` the client tries the next address; see "Real-process tests".)
 - **Snapshot resend, in the transport.** The same InstallSnapshot (term, last included index and
   term) to the same peer on the same connection is dropped if one went less than
   `snapshot_resend` (1 s) ago. Dropping is always allowed in Raft, and a lost copy is replaced
@@ -1448,3 +1449,93 @@ retries, and gets each command applied once.
   10 with the files untouched.
 - **Not done:** no migration from phase 5's log and snapshot format. Clients are unauthenticated,
   and any of them can register sessions until it has evicted everyone else's.
+
+## Real-process tests
+
+Phase 7 of `PYTHON_PORT.md`: `python/tests/test_processes.py`, `cluster.py` and `kv_server.py`,
+and `python/raft/linearizability.py`. Three servers run as separate processes on localhost; the
+test process runs the clients, a proxy in front of each server, and the faults, and checks the
+client history.
+
+- **The checker** is a port of `sim/linearizability.ts` (Wing & Gong with Lowe's memoization;
+  open operations may be placed after their call or left out). It agrees with the TypeScript on
+  400 random histories whose verdicts the TypeScript produced (`lin_vectors.ts`, 238
+  linearizable and 162 not), and on its hand-built cases. A review mutated it 25 ways. One mutant
+  the tests missed gives wrong verdicts: checking only the first key (every vector has one key).
+  It now has a test, and so does the order of events at one position. The review also reported
+  that dropping the clause that keeps an open write of `""` changes a verdict. Checked: it does
+  not, on the review's own example or on 200,000 random small histories, because `""` is in every
+  read's result, so the clause is redundant. The other mutants missed (no memo, the budget off by
+  one) change only how long a search runs. One deliberate difference: the TypeScript's memo key
+  writes a missing value as `"\u0000"`, so it cannot tell that from the string `"\u0000"`.
+- **The proxy** stands in front of each server and reads each connection's hello to learn the
+  sender, so it can cut any ordered pair of servers. A cut connection is accepted and its bytes
+  are discarded rather than refused, so the sender finds out only by timing out, as across a real
+  partition. Cutting or healing a pair closes its open connections, so no stream is left
+  half-forwarded. Clients are never cut.
+- **Power cuts.** SIGKILL leaves the operating system's page cache intact, so data that was
+  written but never synced survives it. The review showed it: with every sync turned into a
+  no-op, the whole-cluster kill test still passed. So the test server wraps `os.fsync` and
+  `F_FULLFSYNC`. After each real sync returns, it appends to a journal what that sync made
+  durable: the file's identity (inode and birth time) and size, or a directory's
+  name→identity listing. A power cut is a SIGKILL, then every file in the data directory is
+  cut back to what the journal shows: files absent from the last directory listing are
+  deleted, and the rest are truncated to their last synced size. This is the most a real cut
+  may lose. It models whole-write loss, not torn sectors or reordered writes inside a sync, and
+  unlinked files can't be brought back, so an unlink that a real cut would undo stays done. The
+  journal line is written before the sync returns to storage, so it covers everything that was
+  acknowledged.
+- **Faults.** One every 0.2-0.8 s, in rounds that hold every kind once:
+  - kill a server, or the leader;
+  - cut the power to a server, the leader, or all three;
+  - pause (SIGSTOP) a server, or the leader;
+  - a random partition, or the leader isolated;
+  - restart a dead server without healing anything first.
+
+  Faults pile up: each step adds one, or, with probability 0.3 (and always after three), ends
+  them all. A kind with nothing to act on is retried later, and kinds are counted only when they
+  act. The run goes on until every kind has acted. The first version healed everything after
+  each fault, so nothing ever overlapped.
+- **Clients.** Six, each doing appends and puts of unique `n,` tokens and reads on three keys.
+  Most reads are ReadIndex queries; some go through the log. 30% of calls give up after 0.3 s,
+  so faults leave operations whose outcome is unknown. Three clients find the leader; three are
+  pinned to one server each. In-flight calls and timeouts are recorded as open, and any other
+  error fails the test.
+- **Client change, found here.** An isolated leader that keeps answering `OutcomeUnknown` held
+  every client: `Client` resent to the same server after that answer. Now it tries the next
+  address, which the session makes safe. A test writes through a client that starts at a cut-off
+  leader that never steps down: it gets through, and with the change reverted it does not.
+- **What the harness can catch, measured.** The fault run is not a protocol-bug finder. The
+  simulator is, over thousands of seeds. Run for 15 s against the node's planted bugs, 2 seeds
+  each (32 runs):
+  - `lazySync` (acknowledge before syncing) was caught by the checker on both seeds;
+  - `readWithoutQuorum` together with `checkQuorumNeverResets` was caught on 1 of 2;
+  - none of `readWithoutQuorum` alone, `batchCountsUnsynced`, `voteTwicePerTerm`,
+    `forgetVoteOnRestart`, `skipPrevLogCheck`, `commitOldTermEntries`, `followerOwnCommit`,
+    `readBeforeTermCommit`, `readStaleAcks`, `installStaleSnapshot`, `discardLogOnInstall`,
+    `snapshotWrongTerm`, `noContactOnStart` or `preVoteElects` was caught.
+
+  Before power cuts, pinned clients, overlapping faults and the client change, the review's
+  runs caught none of 7.
+
+  So two targeted tests carry the proof that the harness can fail:
+  - Every server's power is cut. With real syncs nothing acknowledged is lost; with sync()
+    planted as a no-op, acknowledged writes are lost and the checker rejects the history.
+  - The leader is isolated and a write is acknowledged through the majority. With the two read
+    bugs planted, the old leader serves the old value and the checker rejects the history. On a
+    correct node, the same steps get no read at all from the old leader, then the new value once
+    the partition heals.
+- **Found while testing:** 100 fully concurrent appends make a history too wide for the checker
+  to decide: it reports inconclusive, which counts as a failure, not a pass. Durability tests
+  write one at a time per key.
+- **Tests** (3 process tests in `npm run test:python`; the whole Python suite, 75 tests, took
+  46-66 s). The suite passed 5 of 5 repeats on 3.11 and 5 of 5 on 3.15. Each fault run did 11-28
+  faults, every kind at least once, over 6,400-23,500 operations, with nothing left running or
+  on disk afterwards. Three 60-second runs passed before the review: 144 faults, about 182,000
+  operations. That was the earlier, non-overlapping schedule. Mutations, each caught by a named
+  test:
+  - a power cut that drops nothing;
+  - the client staying on a server that answers `OutcomeUnknown`;
+  - the checker checking only its first key.
+- **Not tested:** torn or reordered writes inside a sync; a drive that ignores `F_FULLFSYNC`;
+  more than one machine; clock skew; clients cut off from servers.
