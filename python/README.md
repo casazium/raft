@@ -1,19 +1,36 @@
-# raft (Python)
+# raft-kv
 
-A port of the TypeScript core in `../src` (`types.ts`, `rng.ts`, `node.ts`): one Raft server as a
-pure state machine, with no I/O, clock or randomness of its own; and a server that runs it over TCP
-with a log on disk (below). Standard library only. Tested on Python 3.11 and 3.15.
+Raft consensus in Python, imported as `raft_kv`. A port of a TypeScript core (`src/types.ts`,
+`rng.ts`, `node.ts` in the repository it comes from): one Raft server as a pure state machine, with
+no I/O, clock or randomness of its own; and a server that runs it over TCP with a log on disk
+(below). Standard library only, no dependencies.
+
+- **Python 3.11 or newer.** The server relies on `asyncio.timeout()`, new in 3.11. Tested on 3.11
+  and 3.15.
+- **Tested on macOS only.** It needs `fcntl`, so not Windows. Linux should work, since only the
+  sync falls back from `F_FULLFSYNC` to `fsync`, but nothing has run there.
+- **Typed** (`py.typed`), and checked with `mypy --strict`.
+
+Files named below (`DECISIONS.md`, `src/`, `tests/`, `npm` scripts) are in the source repository,
+not in the wheel; the sdist carries `tests/`.
 
 ```bash
-cd python
+pip install raft-kv                              # once published; until then, the wheel from `python -m build`
+```
+
+From a checkout, in `python/`:
+
+```bash
 python3 -m unittest discover -s tests -t .      # or: npm run test:python, from the root
-python3 -m raft.replay ../recordings           # replay recordings made by `npm run record`
+python3 -m raft_kv.replay ../recordings         # replay recordings made by `npm run record`
+mypy                                            # settings in pyproject.toml: strict, package and tests
+python3 -m build                                # sdist (tests included) and wheel
 ```
 
 ## Use
 
 ```python
-from raft import RaftConfig, RaftNode, apply_record
+from raft_kv import RaftConfig, RaftNode, apply_record
 
 node = RaftNode(my_id, cluster, host, RaftConfig(random=random.random), stored_state)
 node.start()
@@ -22,19 +39,19 @@ node.start()
 # and node.end_batch() after each batch of inputs when RaftConfig.batch is on.
 ```
 
-`host` implements `raft.Host`: `send`, `now`, `set_timer`, `persist`, `sync`, `apply`, `snapshot`,
+`host` implements `raft_kv.Host`: `send`, `now`, `set_timer`, `persist`, `sync`, `apply`, `snapshot`,
 `restore`, `read_ready`. Messages, log entries, snapshots and storage records are plain dicts in the
 TypeScript wire format (camelCase keys, JSON-ready), so a recording's bytes are the same in both
 languages; `apply_record` folds storage records into the state a restarting node is built from.
 ## Server
 
-`raft.server.Server` is that host, on asyncio: TCP between servers (`raft.transport`, messages
-checked against their shapes by `raft.wire`), a log and checkpoints on disk (`raft.storage`), timers
+`raft_kv.server.Server` is that host, on asyncio: TCP between servers (`raft_kv.transport`, messages
+checked against their shapes by `raft_kv.wire`), a log and checkpoints on disk (`raft_kv.storage`), timers
 on the event loop's monotonic clock, and your state machine.
 
 ```python
-from raft.server import Server
-from raft.client import Client
+from raft_kv.server import Server
+from raft_kv.client import Client
 
 class Counter:                                   # deterministic; JSON-ready snapshots and results
     def __init__(self): self.n = 0
@@ -78,7 +95,7 @@ gets the first answer. What `call` can raise:
 `query` raises `QueryFailed` (no `query()`, or it raised) or `ReadAborted` (timeout). In process,
 `propose`, `register`, `propose_in_session` and `read` raise `NotLeader` (with the leader's id and
 address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerStopped`;
-`raft.client` retries those itself. Things to know:
+`raft_kv.client` retries those itself. Things to know:
 
 - **Never restart a server under its id with an empty or older data directory.** Raft assumes
   persisted state survives: such a server can vote twice in a term, and the leader will not catch
@@ -101,7 +118,7 @@ Design, tests and measurements: `DECISIONS.md`, "Python host".
 ## How it is tested
 
 Not by its own simulator. The TypeScript simulator records each node at its boundary, and
-`raft.replay` feeds a recording's inputs into this node, answers its questions from the recording,
+`raft_kv.replay` feeds a recording's inputs into this node, answers its questions from the recording,
 and requires every call it makes, and every return value, to be the recorded line byte for byte.
 `tests/fixtures` holds one recording per fault profile and one per planted bug; larger runs are
 replayed from `npm run record` and `RECORD_DIR=... npm run test:replay` output. Results are in
@@ -110,9 +127,10 @@ replayed from `npm run record` and `RECORD_DIR=... npm run test:replay` output. 
 The server, client and storage are tested with real processes as well (`tests/test_processes.py`,
 `tests/cluster.py`): three `tests/kv_server.py` processes behind a proxy that cuts connections
 between chosen servers, with servers killed, paused, restarted and power-cut (unsynced data
-dropped) while clients run, and every client history checked by `raft/linearizability.py`, a port
+dropped) while clients run, and every client history checked by `raft_kv/linearizability.py`, a port
 of the simulator's checker. `RAFT_PROC_SECONDS`, `RAFT_PROC_SEED` and `RAFT_PROC_BUGS` lengthen,
-repeat or sabotage the fault run. Results are in `DECISIONS.md`, "Real-process tests".
+repeat or sabotage the fault run. These tests need macOS: the sync journal reads `F_GETPATH` and
+`st_birthtime`. Results are in `DECISIONS.md`, "Real-process tests".
 
-`raft/jsjson.py` writes JSON as JavaScript does (`150`, not `150.0`; JavaScript's exponent
+`raft_kv/jsjson.py` writes JSON as JavaScript does (`150`, not `150.0`; JavaScript's exponent
 thresholds), so the comparison is on bytes rather than on parsed values.

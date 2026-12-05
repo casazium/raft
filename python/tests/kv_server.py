@@ -17,8 +17,8 @@ import signal
 import sys
 from typing import Any
 
-from raft import RaftConfig
-from raft.server import Server
+from raft_kv import RaftConfig
+from raft_kv.server import Server
 
 
 class Kv:
@@ -59,12 +59,12 @@ def journal_syncs(path: str) -> None:
     real_fsync, real_fcntl = os.fsync, fcntl.fcntl
 
     def ident(st: os.stat_result) -> list[float]:
-        return [st.st_ino, st.st_birthtime]  # type: ignore[attr-defined]
+        return [st.st_ino, st.st_birthtime]  # type: ignore[attr-defined, unused-ignore]  # macOS only
 
     def record(fd: int) -> None:
         st = os.fstat(fd)
         if stat.S_ISDIR(st.st_mode):
-            d = real_fcntl(fd, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0").decode()  # type: ignore[attr-defined]
+            d = real_fcntl(fd, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0").decode()  # type: ignore[attr-defined, unused-ignore]
             names = {n: ident(os.stat(os.path.join(d, n))) for n in os.listdir(d)}
             out.write(json.dumps({"dir": d, "names": names}) + "\n")
         else:
@@ -81,8 +81,8 @@ def journal_syncs(path: str) -> None:
             record(fd if isinstance(fd, int) else fd.fileno())
         return r
 
-    os.fsync = fsync  # type: ignore[assignment]
-    fcntl.fcntl = fcntl_  # type: ignore[assignment]
+    os.fsync = fsync
+    fcntl.fcntl = fcntl_
 
 
 async def main(spec: dict[str, Any]) -> None:
@@ -98,9 +98,9 @@ async def main(spec: dict[str, Any]) -> None:
         journal_syncs(spec["journal"])
     if spec.get("skip_sync"):
         # A planted storage bug: sync() returns without reaching the disk.
-        import raft.storage
+        import raft_kv.storage
 
-        raft.storage._full_sync = lambda fd, mode="full": None  # type: ignore[assignment]
+        raft_kv.storage._full_sync = lambda fd, mode="full": None
     await server.start()
     print("ready", flush=True)
     stop = asyncio.Event()

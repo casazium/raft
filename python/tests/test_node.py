@@ -1,9 +1,9 @@
 """The Python API used directly, with no recording: what an application would do."""
 
 import unittest
-from typing import Any
+from typing import Any, Optional
 
-from raft import RaftConfig, RaftNode
+from raft_kv import RaftConfig, RaftNode
 
 
 class Host:
@@ -33,7 +33,8 @@ class Host:
     def sync(self) -> None:
         self.calls.append("sync")
 
-    def apply(self, index: int, entry: dict[str, Any]) -> None:
+    def apply(self, index: int, entry: Optional[dict[str, Any]]) -> None:
+        assert entry is not None  # a correct node never commits past its log
         self.calls.append("apply")
         self.applied.append((index, entry["command"]))
 

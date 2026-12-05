@@ -2,11 +2,11 @@
 
 No I/O, no clock, no randomness of its own: given the same constructor arguments, the same calls
 and the same host answers, it makes exactly the calls on its host that the TypeScript node makes.
-Recordings of the TypeScript node (sim/recording.ts) check that (see raft.replay). Comments on the
+Recordings of the TypeScript node (sim/recording.ts) check that (see raft_kv.replay). Comments on the
 protocol are in src/node.ts; this file keeps its structure and method order so the two can be
 read side by side, and keeps only the comments that explain something Python-specific.
 
-Messages, entries, snapshots and storage records are dicts in the wire format (raft.types).
+Messages, entries, snapshots and storage records are dicts in the wire format (raft_kv.types).
 """
 
 from __future__ import annotations
@@ -636,7 +636,7 @@ class RaftNode:
             return
         prev_log_index = nxt - 1
         frm = prev_log_index - self._snap_index
-        msg = {
+        msg: dict[str, Any] = {
             "type": "AppendEntries",
             "term": self._current_term,
             "leaderId": self.id,
@@ -1067,7 +1067,7 @@ class RaftNode:
             self._last_applied += 1
             i = self._last_applied - self._snap_index - 1
             # src/node.ts indexes past the end as undefined, which a recording writes as null.
-            self._host.apply(self._last_applied, self._log[i] if 0 <= i < len(self._log) else None)  # type: ignore[arg-type]
+            self._host.apply(self._last_applied, self._log[i] if 0 <= i < len(self._log) else None)
         self._maybe_compact()
         self._serve_reads()
 

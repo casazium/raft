@@ -1,7 +1,7 @@
 import json
 import unittest
 
-from raft.jsjson import dumps, number
+from raft_kv.jsjson import dumps, number
 
 
 class JsJsonTest(unittest.TestCase):

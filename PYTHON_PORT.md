@@ -1,6 +1,6 @@
 # Python port: scope
 
-Status: in progress. Phases 2-7 are done (phase 7 in the commit that changed this line): the core is ported to `python/` and replays every recording tried, runs as a server over TCP with a log on disk, serves remote clients with sessions, and is tested as real processes under faults. Written 2026-12-04 against commit f0438a8.
+Status: done. Phases 2-8 are done (phase 8 in the commit that changed this line): the core is ported to `python/` and replays every recording tried, runs as a server over TCP with a log on disk, serves remote clients with sessions, is tested as real processes under faults, and builds as the typed package `raft-kv` (not uploaded). Written 2026-12-04 against commit f0438a8.
 
 ## What exists to port
 
@@ -87,26 +87,28 @@ iteration differs).
    recordings complete, `npm run record` for profile recordings and `RECORD_DIR=...
    npm run test:replay` for the planted-bug runs (DECISIONS.md, "Recorder").
 4. **Done: port the core**: `types`, `rng`, `node`, planted bugs included, as a pure Python
-   package with no I/O (`python/raft`). Every recording made so far replays exactly: 20 seeds of each
+   package with no I/O (`python/raft_kv`). Every recording made so far replays exactly: 20 seeds of each
    profile and all 28,962 planted-bug incarnations from the test suite (DECISIONS.md, "Python
    core").
-5. **Done: production host** for Python (`python/raft/storage.py`, `wire.py`, `transport.py`,
+5. **Done: production host** for Python (`python/raft_kv/storage.py`, `wire.py`, `transport.py`,
    `server.py`; DECISIONS.md, "Python host"): asyncio TCP with a checked wire format; a log file
    synced with `F_FULLFSYNC`/`fsync`, with sync marks, and checkpoints by atomic replace; timers on
    the loop's monotonic clock; the batch loop. Server ids mapped to addresses. Client calls are
    in-process only (phase 6 added remote clients). Left for later: chunked InstallSnapshot for
    snapshots over the frame limit.
-6. **Done: application API** (`python/raft/session.py`, `errors.py`, `client.py`; DECISIONS.md,
+6. **Done: application API** (`python/raft_kv/session.py`, `errors.py`, `client.py`; DECISIONS.md,
    "Application API"): any state machine behind a replicated session table (from `kv.ts`), with
    ids handed out by the log; a client protocol on the servers' port; a client that finds the
    leader, retries, and gets each command applied once. Snapshot resends are limited in the
    transport rather than chunked, so the node and replay are unchanged.
 7. **Done: real-process tests** (`python/tests/test_processes.py`, `cluster.py`, `kv_server.py`;
-   `python/raft/linearizability.py`; DECISIONS.md, "Real-process tests"): three server processes
+   `python/raft_kv/linearizability.py`; DECISIONS.md, "Real-process tests"): three server processes
    on one machine, killed, paused, restarted, partitioned through a proxy, and power-cut (a sync
    journal says what survives), with the linearizability checker, ported, run on the client
    history.
-8. **Package**: PyPI, type hints checked with mypy, a minimum Python version.
+8. **Done: package** (`python/pyproject.toml`; DECISIONS.md, "Packaging"): `raft-kv` on PyPI,
+   imported as `raft_kv` (`raft` was taken), MIT; `mypy --strict` clean over the package and tests;
+   Python 3.11 or newer. The sdist and wheel are built and tested; uploading is left to the owner.
 
 ## What stays out at first
 

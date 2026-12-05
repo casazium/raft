@@ -1,4 +1,4 @@
-"""raft.client against clusters on localhost: redirects, failover, and each command applied once."""
+"""raft_kv.client against clusters on localhost: redirects, failover, and each command applied once."""
 
 import asyncio
 import logging
@@ -7,17 +7,17 @@ import random
 import shutil
 import tempfile
 import unittest
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
-from raft import RaftConfig
-from raft.client import Client
-from raft.errors import BadRequest, BadResult, CommandFailed, OutcomeUnknown, QueryFailed, SessionExpired
-from raft.server import Server
-from raft.transport import encode, read_frame
+from raft_kv import RaftConfig
+from raft_kv.client import Client
+from raft_kv.errors import BadRequest, BadResult, CommandFailed, OutcomeUnknown, QueryFailed, SessionExpired
+from raft_kv.server import Server
+from raft_kv.transport import encode, read_frame
 
 from .test_transport import free_ports, until
 
-logging.getLogger("raft.server").setLevel(logging.CRITICAL)
+logging.getLogger("raft_kv.server").setLevel(logging.CRITICAL)
 
 
 class Tokens:
@@ -90,7 +90,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         return max(found, key=lambda s: s.view().term)
 
     def tokens(self, i: int) -> list[str]:
-        return self.servers[i].state_machine.tokens  # type: ignore[attr-defined]
+        return cast(list[str], self.servers[i].state_machine.tokens)  # type: ignore[attr-defined]
 
     async def test_calls_and_queries_reach_the_leader_from_any_first_address(self) -> None:
         await self.cluster()
@@ -204,7 +204,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         for q in reqs:
             w.write(encode(q))
         await w.drain()
-        got: list[dict[str, Any]] = []
+        got: list[Any] = []
         async with asyncio.timeout(5):
             while len(got) < len(reqs):
                 got.append(await read_frame(r, 1 << 20))
@@ -214,6 +214,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         async with asyncio.timeout(5):
             w.write(encode({"id": 6, "op": "register"}))
             reg = await read_frame(r, 1 << 20)
+            assert reg is not None
             w.write(encode({"id": 7, "op": "command", "client": reg["ok"], "seq": 1, "command": {"add": "ok"}}))
             self.assertEqual(await read_frame(r, 1 << 20), {"id": 7, "ok": 1})
         w.close()

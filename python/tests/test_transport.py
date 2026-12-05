@@ -1,11 +1,11 @@
-"""raft.transport: frames, the hello, delivery between two transports, and reconnecting."""
+"""raft_kv.transport: frames, the hello, delivery between two transports, and reconnecting."""
 
 import asyncio
 import socket
 import unittest
 from typing import Any
 
-from raft.transport import Transport, encode, read_frame
+from raft_kv.transport import Transport, encode, read_frame
 
 
 def free_ports(n: int) -> list[int]:
@@ -27,7 +27,7 @@ async def until(cond: Any, timeout: float = 5.0) -> None:
 
 
 def msg(n: int, frm: int) -> dict[str, Any]:
-    """A well-formed message (raft.wire), numbered by its term."""
+    """A well-formed message (raft_kv.wire), numbered by its term."""
     return {"type": "TimeoutNow", "term": n, "leaderId": frm}
 
 
@@ -92,7 +92,10 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
             await t.stop()
 
     def make(self, i: int) -> Transport:
-        return Transport(i, self.addrs, lambda frm, m, i=i: self.got[i].append((frm, m)), on_error=self.errors.append, backoff_max=0.05)
+        def deliver(frm: int, m: Any) -> None:
+            self.got[i].append((frm, m))
+
+        return Transport(i, self.addrs, deliver, on_error=self.errors.append, backoff_max=0.05)
 
     async def test_messages_arrive_in_order_from_the_right_sender(self) -> None:
         for n in range(500):

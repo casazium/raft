@@ -5,8 +5,8 @@ import os
 import unittest
 from unittest import mock
 
-from raft import PLANTED_BUGS, node
-from raft.replay import THROW, ReplayMismatch, incarnations, replay, replay_file
+from raft_kv import PLANTED_BUGS, node
+from raft_kv.replay import THROW, ReplayMismatch, incarnations, replay, replay_file
 
 FIX = os.path.join(os.path.dirname(__file__), "fixtures")
 PROFILES = ["default", "sparse", "membership", "lease", "catchup", "transfer", "follower", "inflight"]

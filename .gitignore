@@ -3,3 +3,6 @@ node_modules/
 viz/dist/
 recordings/
 __pycache__/
+*.egg-info/
+python/build/
+python/dist/

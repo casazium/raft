@@ -1,9 +1,10 @@
 import unittest
+from typing import Any
 
-from raft import apply_record, is_config_command
+from raft_kv import apply_record, is_config_command
 
 
-def entry(term: int, c: str) -> dict:
+def entry(term: int, c: str) -> dict[str, Any]:
     return {"term": term, "command": c}
 
 

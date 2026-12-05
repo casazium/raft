@@ -1258,7 +1258,7 @@ recordings complete by replaying them into a fresh TypeScript node before any Py
 
 ## Python core
 
-Phase 4 of `PYTHON_PORT.md`: `python/raft` ports `src/types.ts`, `src/rng.ts` and `src/node.ts`,
+Phase 4 of `PYTHON_PORT.md`: `python/raft_kv` ports `src/types.ts`, `src/rng.ts` and `src/node.ts`,
 standard library only, tested on Python 3.11 and 3.15.
 
 - **Shape.** `RaftNode` keeps the TypeScript methods in the same order, renamed to snake_case
@@ -1278,10 +1278,10 @@ standard library only, tested on Python 3.11 and 3.15.
   - `toString(36)` for the follower-read nonce is a small function; the 32-bit arithmetic in
     `rng.py` masks after each step, checked against vectors from `rng.ts` for seven seeds
     including negative and above 2^32.
-  - Numbers: `raft/jsjson.py` writes them as JavaScript does (`150`, not `150.0`; exponents from
+  - Numbers: `raft_kv/jsjson.py` writes them as JavaScript does (`150`, not `150.0`; exponents from
     1e21 and below 1e-6). The replayer compares with `json.dumps` first and, on a difference,
     re-encodes exactly before calling it a mismatch.
-- **Replayed exactly** (`python3 -m raft.replay`, all cores):
+- **Replayed exactly** (`python3 -m raft_kv.replay`, all cores):
   - 20 seeds of each of the eight profiles from `npm run record`: 160 files, 2,397 incarnations,
     10,370,985 lines, the same line count the TypeScript replayer reported for them.
   - Every incarnation with a planted bug that `npm run test:replay` ran (`RECORD_DIR`): 28,962
@@ -1299,13 +1299,13 @@ standard library only, tested on Python 3.11 and 3.15.
   planted bug the smallest recording that diverges without it (five end at a throw). So
   `npm run test:python` needs no Node; it took about 6 s. Its README says how they were made and
   that a behaviour change in `src/node.ts` makes them stale.
-- **Not done:** no type checker has run over the Python (none installed; phase 8). Nothing
+- **Not done:** no type checker has run over the Python (none installed; done in phase 8, "Packaging"). Nothing
   measures the Python node's speed: replay time is mostly JSON. No host, transport, storage or
   state machine (phases 5 and 6).
 
 ## Python host
 
-Phase 5 of `PYTHON_PORT.md`: `python/raft/storage.py`, `wire.py`, `transport.py` and `server.py`
+Phase 5 of `PYTHON_PORT.md`: `python/raft_kv/storage.py`, `wire.py`, `transport.py` and `server.py`
 put the Python node behind a real host. Standard library only, asyncio, tested on 3.11 and 3.15.
 
 - **Storage.** A data directory holds `checkpoint-N` (the whole stored state, one frame, written to
@@ -1329,7 +1329,7 @@ put the Python node behind a real host. Standard library only, asyncio, tested o
   never reached the disk still reads as a torn write.
 - **Wire.** One TCP connection per direction per pair of servers, opened with a hello naming the
   sender, then length-prefixed JSON. Every incoming message is checked against the nine shapes in
-  `src/types.ts` (`raft/wire.py`), including that `leaderId`/`candidateId` is the sender, before
+  `src/types.ts` (`raft_kv/wire.py`), including that `leaderId`/`candidateId` is the sender, before
   the node sees it: the node trusts its inputs, and in the first version one `{"type":
   "AppendEntries"}` from anything that could reach the port stopped the server. Every message the
   TypeScript node sent in the fixtures passes (`test_wire`). Delivery is best effort: a per-peer
@@ -1382,7 +1382,7 @@ put the Python node behind a real host. Standard library only, asyncio, tested o
 
 ## Application API
 
-Phase 6 of `PYTHON_PORT.md`: `python/raft/session.py`, `errors.py` and `client.py`, and a client
+Phase 6 of `PYTHON_PORT.md`: `python/raft_kv/session.py`, `errors.py` and `client.py`, and a client
 protocol in `server.py`. Any state machine with `apply`, `snapshot` and `restore` (and optionally
 `query`) runs behind a replicated session table, and a client in another process finds the leader,
 retries, and gets each command applied once.
@@ -1453,7 +1453,7 @@ retries, and gets each command applied once.
 ## Real-process tests
 
 Phase 7 of `PYTHON_PORT.md`: `python/tests/test_processes.py`, `cluster.py` and `kv_server.py`,
-and `python/raft/linearizability.py`. Three servers run as separate processes on localhost; the
+and `python/raft_kv/linearizability.py`. Three servers run as separate processes on localhost; the
 test process runs the clients, a proxy in front of each server, and the faults, and checks the
 client history.
 
@@ -1539,3 +1539,53 @@ client history.
   - the checker checking only its first key.
 - **Not tested:** torn or reordered writes inside a sync; a drive that ignores `F_FULLFSYNC`;
   more than one machine; clock skew; clients cut off from servers.
+
+## Packaging
+
+Phase 8 of `PYTHON_PORT.md`: `python/pyproject.toml`, `MANIFEST.in`, `LICENSE`, `raft_kv/py.typed`.
+
+- **Name.** `raft` was taken on PyPI, and so were `pyraft` and `asyncraft` (checked 2026-12-05).
+  The distribution is `raft-kv` and the package is renamed to match (`python/raft` became
+  `python/raft_kv`), since a wheel named `raft-kv` that installs `raft` would collide with the
+  existing project. `raft-kv` was free that day; nothing reserves it until the first upload.
+  The wire hello keeps its `"raft"` key: that is protocol, not the package name.
+- **License:** MIT, in `python/LICENSE` (the package's). The repository root has no license file.
+- **Floor: Python 3.11.** `asyncio.timeout()` is new in 3.11, and the client, server and transport
+  use it at seven places. `mypy --python-version 3.10 raft_kv` fails at exactly those seven (18
+  errors with the tests, which use it too), and 3.11 to 3.15 pass. A Python 3.9 venv refuses the wheel (`requires-python = ">=3.11"`). No 3.10 interpreter
+  is installed, so the floor is shown by the type checker, not by running 3.10.
+- **Types:** `mypy --strict` (2.4.1) passes over the package and the tests, for macOS and for
+  `--platform linux`. Settings are in `pyproject.toml`; run `mypy` in `python/`. mypy lives only
+  in a throwaway venv here, so nothing in `npm` or CI runs it: it is true of this commit and can
+  drift. Turning it on found 39 errors. Most were missing annotations. The ones that mattered:
+  - `Rng.chance(p: float)` was annotated with the method `Rng.float`, not the builtin
+    (`builtins.float` now).
+  - `Host.apply` was declared to take a `LogEntry`, but the node passes None when it commits
+    past the end of its log, which only a broken node does (planted bugs; `src/node.ts` passes
+    undefined there). It is `Optional` now. That made mypy point at `Server._apply`, which would
+    have raised TypeError on such an index with a proposal waiting. It now fails the proposal with
+    `ProposalLost`.
+  - `is_config_command` is a `TypeGuard`.
+- **Found by the review, fixed:**
+  - `wire.check_message` raised TypeError, not ValueError, for an unhashable `type`
+    (`{"type": []}`). The transport's inbound handler catches only `OSError`/`ValueError`/
+    `TimeoutError`, so such a frame skipped `on_error`. Test added; it fails without the fix.
+  - The rename missed five references in the docs, and a sixth (`raft.Host`) the review missed
+    too, found by a wider grep.
+  - The `pyproject.toml` comment gave the floor's reason as 3.10's `wait_for`; it is
+    `asyncio.timeout`.
+- **Behaviour change:** the client now ignores a response whose `id` is not an int. Before, an
+  unhashable id raised out of the read loop and failed every pending call, and `true` matched
+  request 1. Servers echo the client's int, so normal traffic is unchanged.
+- **What ships.** The wheel holds `raft_kv/*.py`, `py.typed` and the license. The sdist adds the
+  README and `tests/` with all 41 fixtures (the `.ts` vector generators are left out: they import
+  `../src`).
+- **Tests.** All 75 pass on every path, run once each: the installed wheel on 3.11 (45 s) and 3.15
+  (48 s), with `tests/` copied outside the source tree so `raft_kv` comes from site-packages; the
+  unpacked sdist on 3.11 (47 s); the source tree on 3.11 (49 s) and 3.15 (46 s).
+  `python -m raft_kv.replay` from the wheel replays all 41 fixtures exactly. No temp directories
+  were left.
+- **Not done:** uploading (`twine upload`, by the owner); no `[project.urls]`, since the
+  repository has no public home; nothing run on Linux, though only the sync falls back from
+  `F_FULLFSYNC` to `fsync` there. The real-process tests need macOS (`F_GETPATH`,
+  `st_birthtime`).

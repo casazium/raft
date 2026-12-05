@@ -19,10 +19,10 @@ its read round differs between copies, so a follower whose copy or reply was los
 leader's read rounds again after at most snapshot_resend. Dropping is always allowed: the
 node already treats any message as possibly lost.
 
-Remote clients (raft.client) connect to the same port with the hello {"raft": 1, "client": true};
+Remote clients (raft_kv.client) connect to the same port with the hello {"raft": 1, "client": true};
 such a connection is handed to on_client, which reads requests and writes responses on it.
 
-Incoming messages are checked against the message shapes (raft.wire) before they are handed on; a
+Incoming messages are checked against the message shapes (raft_kv.wire) before they are handed on; a
 connection that sends anything else is closed. When `flow` is given, the reader awaits it after
 each message, so a receiver that is behind leaves later messages in the socket. There is no authentication or encryption: run it on a
 network only the cluster can reach.

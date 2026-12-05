@@ -93,7 +93,8 @@ def check_message(frm: NodeId, msg: Any) -> None:
     """Raise ValueError unless msg is a well-formed message from `frm`."""
     if type(msg) is not dict:
         raise ValueError("a message that is not an object")
-    shape = SHAPES.get(msg.get("type"))  # type: ignore[arg-type]
+    t = msg.get("type")
+    shape = SHAPES.get(t) if type(t) is str else None  # an unhashable type would raise TypeError
     if shape is None:
         raise ValueError(f"unknown message type {msg.get('type')!r}")
     required, optional = shape

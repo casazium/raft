@@ -1,11 +1,11 @@
 """A Raft server: a RaftNode with a real host, on asyncio.
 
 The host behind the node:
-- storage: raft.storage, a log file synced with fsync and checkpoints written by atomic replace;
-- transport: raft.transport, TCP between servers, the address of each server given up front;
+- storage: raft_kv.storage, a log file synced with fsync and checkpoints written by atomic replace;
+- transport: raft_kv.transport, TCP between servers, the address of each server given up front;
 - timers: the event loop's monotonic clock, which is also what now() reads;
 - the state machine: an object with apply(command), snapshot() and restore(data) (StateMachine),
-  behind a replicated table of client sessions (raft.session), so a retried command applies once.
+  behind a replicated table of client sessions (raft_kv.session), so a retried command applies once.
 
 Every input reaches the node through one inbox, drained in order. With RaftConfig.batch on (the
 default here), the server ends a batch with node.end_batch() once the inbox is empty, or after
@@ -16,7 +16,7 @@ connections stop reading until the inbox drains below it, so a server that is be
 messages in the sockets rather than in memory, and its timers are not stuck behind a long queue.
 
 Client calls: propose, read and the membership calls, for code in the same process; and remote
-clients (raft.client) on the same port as the servers, which say so in their hello and then send
+clients (raft_kv.client) on the same port as the servers, which say so in their hello and then send
 requests with ids and get one response each, in any order:
 
     {"id": n, "op": "register"}                            -> ok: the new session's id, handed out by the log
@@ -38,7 +38,7 @@ import json
 import logging
 import random as _random
 from collections import deque
-from typing import Any, Callable, Optional, Protocol, Sequence
+from typing import Any, Callable, Optional, Protocol, Sequence, cast
 
 from .errors import (
     BY_KIND, BadRequest, BadResult, CommandFailed, NotLeader, OutcomeUnknown, ProposalLost, QueryFailed, RaftError,
@@ -56,7 +56,7 @@ __all__ = [
     "StaleCommand", "CommandFailed", "BadResult", "ReadAborted", "ServerStopped", "BadRequest", "QueryFailed",
 ]
 
-log = logging.getLogger("raft.server")
+log = logging.getLogger("raft_kv.server")
 
 #: Batching: the most inputs in one batch, so a server under load still ends batches and sends.
 BATCH_MAX = 64
@@ -202,9 +202,9 @@ class Server:
         return await self._propose_entry({"command": self._command_copy(command)}, timeout, local=True)
 
     async def register(self, timeout: Optional[float] = 5.0) -> str:
-        """Open a session (raft.session); returns its id. The entry carries this server's
+        """Open a session (raft_kv.session); returns its id. The entry carries this server's
         max_sessions, which is what eviction then uses on every replica."""
-        return await self._propose_entry({"register": {"max": self.max_sessions}}, timeout)
+        return cast(str, await self._propose_entry({"register": {"max": self.max_sessions}}, timeout))
 
     async def propose_in_session(self, client: str, seq: int, command: Any, timeout: Optional[float] = 5.0) -> Any:
         """Apply command number `seq` of `client`'s session, once however often it is sent.
@@ -385,7 +385,7 @@ class Server:
 
         self._timers[kind] = self._loop.call_later(ms / 1000, fire)
 
-    def _apply(self, index: int, entry: LogEntry) -> None:
+    def _apply(self, index: int, entry: Optional[LogEntry]) -> None:
         cmd = entry["command"] if entry is not None else None
         out = Outcome()
         if cmd is not None and not is_config_command(cmd):
@@ -393,8 +393,8 @@ class Server:
         for p in self._proposals.pop(index, []):
             if p.fut.done():
                 continue
-            if entry["term"] != p.term:
-                p.fut.set_exception(ProposalLost(f"index {index} went to an entry of term {entry['term']}"))
+            if entry is None or entry["term"] != p.term:
+                p.fut.set_exception(ProposalLost(f"index {index} went to {'no entry' if entry is None else 'an entry of term ' + str(entry['term'])}"))
             elif out.error is None:
                 p.fut.set_result(_json_copy(out.result))  # not the object the session table keeps
             elif p.local and out.exc is not None:
@@ -565,7 +565,7 @@ class _Host:
     def sync(self) -> None:
         self._s.storage.sync()
 
-    def apply(self, index: int, entry: LogEntry) -> None:
+    def apply(self, index: int, entry: Optional[LogEntry]) -> None:
         self._s._apply(index, entry)
 
     def snapshot(self) -> Any:

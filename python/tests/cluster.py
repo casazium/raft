@@ -1,5 +1,5 @@
 """A cluster of real server processes on localhost, a proxy that partitions it, and a workload that
-records a client history for raft.linearizability.
+records a client history for raft_kv.linearizability.
 
 Each server is `python -m tests.kv_server` in its own process, listening on its own port. Every
 other server, and every client, reaches it through its proxy: the proxy reads the connection's
@@ -19,11 +19,11 @@ import random
 import signal
 import sys
 import tempfile
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
-from raft.client import Client
-from raft.errors import OutcomeUnknown, QueryFailed, RaftError, ReadAborted
-from raft.transport import encode, read_frame
+from raft_kv.client import Client
+from raft_kv.errors import OutcomeUnknown, QueryFailed, RaftError, ReadAborted
+from raft_kv.transport import encode, read_frame
 
 from .test_transport import free_ports
 
@@ -243,7 +243,7 @@ class ProcCluster:
         for name in os.listdir(data):
             path = os.path.join(data, name)
             st = os.stat(path)
-            ident = (st.st_ino, st.st_birthtime)  # type: ignore[attr-defined]
+            ident = (st.st_ino, st.st_birthtime)  # type: ignore[attr-defined, unused-ignore]
             if names is None or tuple(names.get(name, ())) != ident:
                 os.unlink(path)  # its directory entry was never synced
             else:
@@ -353,7 +353,7 @@ class History:
             return None
         op["ret"] = self.tick()
         op["result"] = r
-        return r
+        return cast(Optional[str], r)
 
 
 async def workload(h: History, c: Client, keys: list[str], stop: asyncio.Event, rnd: random.Random) -> None:

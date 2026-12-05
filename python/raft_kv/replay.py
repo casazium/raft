@@ -5,7 +5,7 @@ the recording, and every call it makes on the host, and every return value, must
 line byte for byte. A file holds one or more incarnations, each starting at its "new" line; it may
 be gzipped, in one member or several.
 
-    python -m raft.replay [-j N] PATH...     # files, or directories searched for *.jsonl[.gz]
+    python -m raft_kv.replay [-j N] PATH...     # files, or directories searched for *.jsonl[.gz]
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import json
 import os
 import sys
 from concurrent.futures import ProcessPoolExecutor
-from typing import Any, Iterable, Iterator, Optional
+from typing import Any, Iterable, Iterator, Optional, cast
 
 from . import jsjson
 from .node import RaftConfig, RaftNode
@@ -91,7 +91,7 @@ class _Host:
         self._r.out(["send", to, msg])
 
     def now(self) -> float:
-        return self._r.answer("now")
+        return cast(float, self._r.answer("now"))
 
     def set_timer(self, kind: str, ms: int) -> None:
         self._r.out(["timer", kind, ms])
@@ -150,7 +150,7 @@ def incarnations(path: str) -> Iterator[list[str]]:
     """The incarnations in a recording file, each as its lines."""
     opener = gzip.open if path.endswith(".gz") else open
     cur: list[str] = []
-    with opener(path, "rt", encoding="utf-8") as f:  # type: ignore[operator]
+    with opener(path, "rt", encoding="utf-8") as f:
         for line in f:
             line = line.rstrip("\n")
             if not line:
@@ -195,7 +195,7 @@ def _clip(s: Optional[str]) -> str:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    ap = argparse.ArgumentParser(prog="python -m raft.replay", description=__doc__.split("\n\n")[0])
+    ap = argparse.ArgumentParser(prog="python -m raft_kv.replay", description=__doc__.split("\n\n")[0])
     ap.add_argument("paths", nargs="+")
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1)
     ap.add_argument("--max-failures", type=int, default=10)

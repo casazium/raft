@@ -82,10 +82,10 @@ def check_key(all_ops: list[Op], budget: int = 2_000_000) -> Optional[bool]:
     events.sort(key=lambda e: (e[0], e[1]))
     head = _Entry(-1, False)
     tail = head
-    for _, _, entry in events:
-        entry.prev = tail
-        tail.next = entry
-        tail = entry
+    for _, _, ev in events:
+        ev.prev = tail
+        tail.next = ev
+        tail = ev
     returns_left = sum(1 for o in ops if o["ret"] is not None)
 
     def lift(e: _Entry) -> None:
@@ -114,7 +114,7 @@ def check_key(all_ops: list[Op], budget: int = 2_000_000) -> Optional[bool]:
     memo: set[tuple[int, State, bool]] = set()
     stack: list[tuple[_Entry, State]] = []
     state: State = None
-    entry = head.next
+    entry: Optional[_Entry] = head.next
     steps = 0
     while returns_left > 0:
         steps += 1

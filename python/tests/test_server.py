@@ -1,4 +1,4 @@
-"""raft.server: clusters of real servers on localhost, in one process, over TCP and real files."""
+"""raft_kv.server: clusters of real servers on localhost, in one process, over TCP and real files."""
 
 import asyncio
 from collections import deque
@@ -10,13 +10,13 @@ import tempfile
 import unittest
 from typing import Any, Optional
 
-from raft import RaftConfig
-from raft.server import INBOX_MAX, NotLeader, OutcomeUnknown, ProposalLost, ReadAborted, Server, ServerStopped
-from raft.transport import Transport, encode
+from raft_kv import RaftConfig
+from raft_kv.server import INBOX_MAX, NotLeader, OutcomeUnknown, ProposalLost, ReadAborted, Server, ServerStopped
+from raft_kv.transport import Transport, encode
 
 from .test_transport import free_ports, until
 
-logging.getLogger("raft.server").setLevel(logging.CRITICAL)
+logging.getLogger("raft_kv.server").setLevel(logging.CRITICAL)
 
 
 class KV:
@@ -239,9 +239,9 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
             for t in calls:
                 t.cancel()
             timed_out = [s.propose({"k": "x", "v": 2}, timeout=0.0001), s.read(lambda sm: 0, timeout=0.0001)]
-            for t, exc in zip(timed_out, (OutcomeUnknown, ReadAborted)):
+            for co, exc in zip(timed_out, (OutcomeUnknown, ReadAborted)):
                 with self.assertRaises(exc):
-                    await t
+                    await co
         await until(lambda: not leader._inbox and not follower._inbox)
         self.assertTrue(leader.running and follower.running, (leader.failure, follower.failure))
         self.assertEqual(await leader.propose({"k": "a", "v": 1}), None)
@@ -281,7 +281,8 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         c = await self.make()
         s = next(iter(c.servers.values()))
         fired: list[str] = []
-        s.node.on_timer = fired.append  # type: ignore[assignment,method-assign]
+        assert s.node is not None
+        s.node.on_timer = fired.append  # type: ignore[assignment, method-assign]
         s._set_timer("transfer", 60_000)
         handle = s._timers["transfer"]
         fire = handle._callback  # type: ignore[attr-defined]

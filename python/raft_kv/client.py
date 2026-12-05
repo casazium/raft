@@ -1,10 +1,10 @@
-"""A client for a cluster of raft.server.Server: finds the leader, retries, and uses sessions.
+"""A client for a cluster of raft_kv.server.Server: finds the leader, retries, and uses sessions.
 
     async with Client([("10.0.0.1", 7001), ("10.0.0.2", 7001), ("10.0.0.3", 7001)]) as c:
         await c.call({"add": 2})        # applied once, whatever the retries; returns apply()'s result
         await c.query("n")              # linearizable; answered by the state machine's query()
 
-A command goes out in a session (raft.session): the client registers a session, numbers
+A command goes out in a session (raft_kv.session): the client registers a session, numbers
 its commands, and retries one with the same number, at whichever server it now believes leads,
 until some server answers it. Retrying is therefore safe however the earlier attempts went, and
 `call` either returns the result, raises the command's own failure (CommandFailed), or raises
@@ -64,7 +64,8 @@ class _Conn:
                 resp = await read_frame(self.reader, self.max_frame)
                 if resp is None:
                     break
-                fut = self.pending.pop(resp.get("id"), None) if type(resp) is dict else None
+                rid = resp.get("id") if type(resp) is dict else None
+                fut = self.pending.pop(rid, None) if type(rid) is int else None
                 if fut is not None and not fut.done():
                     fut.set_result(resp)
         except (OSError, ValueError) as e:

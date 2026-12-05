@@ -123,7 +123,7 @@ class Sessions:
             if seq < s[0]:
                 return Outcome(error=("StaleCommand", f"seq {seq} is older than {s[0]}, already answered"))
             rec = s[1]
-            return Outcome(error=tuple(rec["error"])) if "error" in rec else Outcome(result=rec["ok"])  # type: ignore[arg-type]
+            return Outcome(error=tuple(rec["error"])) if "error" in rec else Outcome(result=rec["ok"])
         out = self._run(entry["command"])
         s[0] = seq
         s[1] = {"error": list(out.error)} if out.error else {"ok": out.result}

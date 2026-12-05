@@ -8,7 +8,7 @@ Layout of a data directory, for generation N:
 
 A frame is a 4-byte big-endian payload length, a 4-byte CRC-32 of the payload, a 4-byte CRC-32 of
 those eight bytes, then the payload, which is compact UTF-8 JSON. The state at start is checkpoint-N
-folded with every record in log-N (raft.types.apply_record).
+folded with every record in log-N (raft_kv.types.apply_record).
 
 persist() appends a record with write(2) and does not wait for the disk. sync() is one F_FULLFSYNC
 on macOS, whose fsync(2) page says plain fsync may leave data in the drive's cache, or one fsync
@@ -326,7 +326,7 @@ def _copy_state(state: Optional[PersistentState]) -> Optional[PersistentState]:
 
 
 def _fold(state: Optional[PersistentState], r: PersistRecord) -> PersistentState:
-    """raft.types.apply_record, changing the log in place so a long log is not copied per record.
+    """raft_kv.types.apply_record, changing the log in place so a long log is not copied per record.
 
     A record that does not meet the stored log raises ValueError and changes nothing.
     """

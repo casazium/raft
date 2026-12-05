@@ -7,7 +7,7 @@ same bytes cross the boundary in TypeScript and in Python. The aliases below nam
 
 from __future__ import annotations
 
-from typing import Any, Literal, Optional, Protocol
+from typing import Any, Literal, Optional, Protocol, TypeGuard
 
 NodeId = int
 Role = Literal["follower", "candidate", "leader"]
@@ -26,7 +26,7 @@ PersistentState = dict[str, Any]
 PersistRecord = dict[str, Any]
 
 
-def is_config_command(c: Any) -> bool:
+def is_config_command(c: Any) -> TypeGuard[dict[str, Any]]:
     """A cluster configuration change: {"config": [NodeId, ...]}."""
     return isinstance(c, dict) and isinstance(c.get("config"), list)
 
@@ -78,8 +78,11 @@ class Host(Protocol):
         """Make every earlier persist() durable."""
         ...
 
-    def apply(self, index: int, entry: LogEntry) -> None:
-        """Hand a committed entry to the state machine, in index order, exactly once per index."""
+    def apply(self, index: int, entry: Optional[LogEntry]) -> None:
+        """Hand a committed entry to the state machine, in index order, exactly once per index.
+
+        None only from a broken node: one that commits past the end of its log (some planted bugs
+        do). src/node.ts passes undefined there, so recordings carry it."""
         ...
 
     def snapshot(self) -> Any:

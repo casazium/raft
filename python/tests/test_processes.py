@@ -12,8 +12,8 @@ import shutil
 import unittest
 from typing import Optional
 
-from raft.client import Client
-from raft.linearizability import check_history
+from raft_kv.client import Client
+from raft_kv.linearizability import check_history
 
 from .cluster import FAULTS, History, ProcCluster, nemesis, recover, workload
 

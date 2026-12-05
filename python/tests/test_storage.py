@@ -1,4 +1,4 @@
-"""raft.storage: what is synced comes back, a torn tail is cut, corruption refuses to open."""
+"""raft_kv.storage: what is synced comes back, a torn tail is cut, corruption refuses to open."""
 
 import json
 import os
@@ -8,11 +8,11 @@ import tempfile
 import unittest
 from typing import Any, Optional
 
-from raft import apply_record
-from raft.replay import incarnations
-from raft.storage import Storage, StorageError, encode_frame, read_frames
+from raft_kv import apply_record
+from raft_kv.replay import incarnations
+from raft_kv.storage import Storage, StorageError, encode_frame, read_frames
 
-# Plain fsync: what is synced is the same, without waiting on the drive's cache (raft.storage.SYNC_MODES).
+# Plain fsync: what is synced is the same, without waiting on the drive's cache (raft_kv.storage.SYNC_MODES).
 SYNC = "fsync"
 FIX = os.path.join(os.path.dirname(__file__), "fixtures")
 PROFILES = ["default", "sparse", "membership", "lease", "catchup", "transfer", "follower", "inflight"]
@@ -163,6 +163,7 @@ class StorageTest(unittest.TestCase):
         with open(self.log_file(), "wb") as f:
             f.write(bad)
         _, state = self.open()
+        assert state is not None
         self.assertEqual(state["currentTerm"], 5)
 
     def test_a_hole_in_unsynced_writes_is_a_torn_write_not_damage(self) -> None:
@@ -209,7 +210,7 @@ class StorageTest(unittest.TestCase):
 
     def test_a_crash_inside_a_checkpoint_leaves_a_readable_directory(self) -> None:
         snap = {"lastIncludedIndex": 3, "lastIncludedTerm": 1, "config": [1, 2, 3], "data": {"x": 1}}
-        recs = [
+        recs: list[dict[str, Any]] = [
             {"termVote": {"currentTerm": 1, "votedFor": 2}, "log": {"from": 1, "entries": [{"term": 1, "command": None}] * 5}},
             {"snapshot": snap},
             {"log": {"from": 6, "entries": [{"term": 1, "command": 6}]}},

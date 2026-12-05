@@ -1,4 +1,4 @@
-"""raft.linearizability: the hand-built cases of test/linearizability.test.ts, and the same verdicts
+"""raft_kv.linearizability: the hand-built cases of test/linearizability.test.ts, and the same verdicts
 as the TypeScript checker on 400 random histories (lin_vectors.json, from lin_vectors.ts)."""
 
 import json
@@ -6,7 +6,7 @@ import os
 import unittest
 from typing import Any, Optional
 
-from raft.linearizability import check_history, check_key
+from raft_kv.linearizability import check_history, check_key
 
 _n = 0
 

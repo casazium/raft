@@ -2,7 +2,7 @@ import json
 import os
 import unittest
 
-from raft import Rng
+from raft_kv import Rng
 
 HERE = os.path.dirname(__file__)
 
@@ -18,8 +18,8 @@ class RngTest(unittest.TestCase):
             self.assertEqual([r.float() for _ in range(4)], v["float"])
             self.assertEqual([r.int(150, 300) for _ in range(4)], v["int"])
             self.assertEqual(r.shuffle([1, 2, 3, 4, 5, 6]), v["shuffle"])
-            f = r.fork()
-            self.assertEqual([f.next_u32(), f.next_u32()], v["forkU32"])
+            fk = r.fork()
+            self.assertEqual([fk.next_u32(), fk.next_u32()], v["forkU32"])
 
 
 if __name__ == "__main__":

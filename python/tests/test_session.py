@@ -1,11 +1,11 @@
-"""raft.session: repeats answered from the table, unknown sessions refused, eviction identical everywhere."""
+"""raft_kv.session: repeats answered from the table, unknown sessions refused, eviction identical everywhere."""
 
 import json
 import random
 import unittest
-from typing import Any
+from typing import Any, cast
 
-from raft.session import Sessions, is_envelope
+from raft_kv.session import Sessions, is_envelope
 
 
 class Log:
@@ -34,7 +34,7 @@ def cmd(client: str, seq: int, c: Any) -> dict[str, Any]:
 
 
 def reg(s: Sessions, max_sessions: int = 10_000) -> str:
-    return s.apply({"register": {"max": max_sessions}}).result
+    return cast(str, s.apply({"register": {"max": max_sessions}}).result)
 
 
 class SessionTest(unittest.TestCase):
@@ -71,7 +71,7 @@ class SessionTest(unittest.TestCase):
         log = [{"register": {"max": 2}}, {"register": {"max": 2}}, cmd("1", 1, "x"), {"register": {"max": 2}}, cmd("2", 1, "y"), cmd("1", 2, "z")]
         outs = [[(o.result, o.error) for o in map(Sessions(Log()).apply, log)] for _ in range(2)]
         self.assertEqual(outs[0], outs[1])
-        self.assertEqual(outs[0][4][1][0], "SessionExpired")  # 2 was least recently used  # type: ignore[index]
+        self.assertEqual(outs[0][4][1][0], "SessionExpired")  # type: ignore[index]  # 2 was least recently used
 
     def test_failures_are_outcomes_too(self) -> None:
         s = Sessions(Log())
@@ -91,6 +91,7 @@ class SessionTest(unittest.TestCase):
     def test_unknown_sessions_and_bad_entries_are_refused(self) -> None:
         s = Sessions(Log())
         self.assertEqual(s.apply(cmd("nobody", 1, "x")).error[0], "SessionExpired")  # type: ignore[index]
+        bad: Any
         for bad in ({"session": {"client": "a", "seq": 0}, "command": 1}, {"session": {"client": "", "seq": 1}, "command": 1},
                     {"register": "a"}, {"register": {"max": 0}}, {"register": {}}, {"command": 1, "x": 2}, [1], None):
             self.assertFalse(is_envelope(bad), bad)

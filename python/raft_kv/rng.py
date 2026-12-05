@@ -6,6 +6,7 @@ int and masked after each operation that could leave that range.
 
 from __future__ import annotations
 
+import builtins
 import math
 from typing import Sequence, TypeVar
 
@@ -55,7 +56,7 @@ class Rng:
         """Uniform integer in [lo, hi] inclusive."""
         return lo + math.floor(self.float() * (hi - lo + 1))
 
-    def chance(self, p: float) -> bool:
+    def chance(self, p: builtins.float) -> bool:
         return self.float() < p
 
     def pick(self, items: Sequence[T]) -> T:

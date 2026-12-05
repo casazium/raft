@@ -1,17 +1,18 @@
-"""raft.wire: every message the node sends passes; anything else is refused."""
+"""raft_kv.wire: every message the node sends passes; anything else is refused."""
 
 import copy
 import json
 import os
 import unittest
+from typing import Any
 
-from raft.replay import incarnations
-from raft.wire import SHAPES, check_message
+from raft_kv.replay import incarnations
+from raft_kv.wire import SHAPES, check_message
 
 from .test_storage import FIX, PROFILES
 
 
-def sent() -> list[tuple[int, dict]]:
+def sent() -> list[tuple[int, dict[str, Any]]]:
     """(sender, message) for every send in the profile fixtures and a sample of the bug fixtures."""
     out = []
     names = [f"profile-{p}-seed1" for p in PROFILES] + [f[:-9] for f in sorted(os.listdir(FIX)) if f.startswith("bug-")]
@@ -38,6 +39,7 @@ class WireTest(unittest.TestCase):
             for k in list(m):
                 if k == "type":
                     continue
+                bad: Any
                 for bad in ("x", -1, None, 1.5, True, [], {}):
                     mm = copy.deepcopy(m)
                     mm[k] = bad
@@ -60,10 +62,11 @@ class WireTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     check_message(frm + 100, m)  # names someone else as its sender
         self.assertGreater(refused, 200)
-        for bad in ([], "x", {"type": "Nope", "term": 1}, {"term": 1}):
+        for bad in ([], "x", {"type": "Nope", "term": 1}, {"term": 1}, {"type": []}, {"type": {}}, {"type": None}):
             with self.assertRaises(ValueError):
                 check_message(1, bad)
         entries = one["AppendEntries"]
+        e: Any
         for e in ([{"term": 1}], [{"term": "1", "command": None}], [{"term": 1, "command": None, "x": 1}], {}):
             with self.assertRaises(ValueError):
                 check_message(entries[0], {**entries[1], "entries": e})
