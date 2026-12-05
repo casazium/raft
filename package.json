@@ -12,6 +12,7 @@
     "test:replay": "node --import ./test/replay-preload.ts --test \"test/**/*.test.ts\"",
     "test:python": "cd python && python3 -m unittest discover -s tests -t .",
     "typecheck": "tsc",
+    "typecheck:python": "cd python && python3 -m mypy",
     "check": "npm run typecheck && npm test",
     "soak": "node scripts/soak.ts",
     "replay": "node scripts/replay.ts",

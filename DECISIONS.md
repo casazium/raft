@@ -1556,9 +1556,9 @@ Phase 8 of `PYTHON_PORT.md`: `python/pyproject.toml`, `MANIFEST.in`, `LICENSE`, 
   errors with the tests, which use it too), and 3.11 to 3.15 pass. A Python 3.9 venv refuses the wheel (`requires-python = ">=3.11"`). No 3.10 interpreter
   is installed, so the floor is shown by the type checker, not by running 3.10.
 - **Types:** `mypy --strict` (2.4.1) passes over the package and the tests, for macOS and for
-  `--platform linux`. Settings are in `pyproject.toml`; run `mypy` in `python/`. mypy lives only
-  in a throwaway venv here, so nothing in `npm` or CI runs it: it is true of this commit and can
-  drift. Turning it on found 39 errors. Most were missing annotations. The ones that mattered:
+  `--platform linux`. Settings are in `pyproject.toml`; `npm run typecheck:python` runs it (`python3 -m mypy` in
+  `python/`). It is not part of `npm run check`, because mypy is not installed by default and the
+  script fails without it ("No module named mypy", exit 1). So it stays true only if someone runs it. Turning it on found 39 errors. Most were missing annotations. The ones that mattered:
   - `Rng.chance(p: float)` was annotated with the method `Rng.float`, not the builtin
     (`builtins.float` now).
   - `Host.apply` was declared to take a `LogEntry`, but the node passes None when it commits
