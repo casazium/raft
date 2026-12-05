@@ -1,5 +1,7 @@
 # raft-kv
 
+[![CI](https://github.com/casazium/raft/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/casazium/raft/actions/workflows/ci.yml?query=branch%3Amain)
+
 Raft consensus in Python, imported as `raft_kv`. A port of a TypeScript core (`src/types.ts`,
 `rng.ts`, `node.ts` in the repository it comes from): one Raft server as a pure state machine, with
 no I/O, clock or randomness of its own; and a server that runs it over TCP with a log on disk
