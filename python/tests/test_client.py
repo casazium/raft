@@ -215,6 +215,9 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             w.write(encode({"id": 6, "op": "register"}))
             reg = await read_frame(r, 1 << 20)
             assert reg is not None
+            # Failed once on a GitHub Linux runner (3.15) with an error reply, cause unknown: say what it was.
+            self.assertIn("ok", reg, f"register answered {reg!r}; servers (id, role, term): "
+                          f"{[(s.id, s.view().role, s.view().term) for s in self.servers.values()]}")
             w.write(encode({"id": 7, "op": "command", "client": reg["ok"], "seq": 1, "command": {"add": "ok"}}))
             self.assertEqual(await read_frame(r, 1 << 20), {"id": 7, "ok": 1})
         w.close()
