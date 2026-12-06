@@ -1,5 +1,6 @@
 """Real server processes (tests/cluster.py): killed with SIGKILL, paused with SIGSTOP, partitioned by
-a proxy, with every client history checked for linearizability.
+a proxy, with every client history checked for linearizability, and every server's wall clock off
+by its own offset and drift while floods of registrations try to push sessions in use out.
 
 RAFT_PROC_SECONDS sets how long the fault run lasts (default 12); RAFT_PROC_SEED its seed;
 RAFT_PROC_BUGS planted node bugs to run it with (it should then fail).
@@ -16,12 +17,23 @@ from typing import Optional
 from raft_kv.client import Client
 from raft_kv.linearizability import check_history
 
-from .cluster import FAULTS, History, ProcCluster, nemesis, recover, workload
+from .cluster import (
+    FAULTS, History, ProcCluster, TracedClient, eviction_violations, flood, nemesis, recover, register, workload,
+)
 
 SECONDS = float(os.environ.get("RAFT_PROC_SECONDS", "12"))
 SEED = int(os.environ.get("RAFT_PROC_SEED", str(random.randrange(1 << 30))))
 #: Planted node bugs for the fault run (comma-separated), to measure what it catches: it should fail.
 BUGS = [b for b in os.environ.get("RAFT_PROC_BUGS", "").split(",") if b]
+
+#: Session settings for the runs with floods: small enough that the table fills and evicts within
+#: seconds. A session counts as in use if it was used within IDLE.
+IDLE = 1.5
+MAX_SESSIONS = 16
+#: Clock skew in the fault run: each server's offset and drift drawn from these, so any two agree
+#: to within 0.4 s plus 2 ms per second of the run, well within IDLE.
+OFFSET = 0.2
+DRIFT = 1e-3
 
 
 # The sync journal (kv_server.py) needs a directory's path from its fd and a file's birth time:
@@ -50,6 +62,11 @@ class ProcessTest(unittest.IsolatedAsyncioTestCase):
         self.clients.append(c)
         return c
 
+    def traced(self, addresses: list[tuple[str, int]], **kw: object) -> TracedClient:
+        c = TracedClient(addresses, **kw)
+        self.clients.append(c)
+        return c
+
     def assert_linearizable(self, h: History, c: ProcCluster) -> dict[str, object]:
         r = check_history(h.ops)
         self.assertEqual(h.errors, [])
@@ -67,24 +84,45 @@ class ProcessTest(unittest.IsolatedAsyncioTestCase):
 
     async def fault_run(self) -> None:
         rnd = random.Random(SEED)
-        c = await self.cluster(planted_bugs=BUGS, cut_seed=SEED ^ 0x5EED)
+        clocks = {i: (rnd.uniform(-OFFSET, OFFSET), rnd.uniform(-DRIFT, DRIFT)) for i in (1, 2, 3)}
+        c = await self.cluster(planted_bugs=BUGS, cut_seed=SEED ^ 0x5EED, clocks=clocks,
+                               max_sessions=MAX_SESSIONS, session_idle=IDLE)
         await c.wait_leader()
         h = History()
         keys = ["a", "b", "c"]
         stop = asyncio.Event()
         # Three clients find the leader; three are pinned, one to each server, so some client keeps
-        # talking to whichever server ends up on the minority side.
-        clients = [self.client(c.addresses(1 + k), attempt_timeout=0.5) for k in range(3)]
-        clients += [self.client([c.front[i]], attempt_timeout=0.5) for i in c.ids]
+        # talking to whichever server ends up on the minority side. Three more find the leader but
+        # wait up to 0.6 s between operations: their sessions are in use, yet idle long enough
+        # that a wrong clock would make them look evictable.
+        clients = [self.traced(c.addresses(1 + k), attempt_timeout=0.5) for k in range(3)]
+        clients += [self.traced([c.front[i]], attempt_timeout=0.5) for i in c.ids]
+        slow = [self.traced(c.addresses(1 + k), attempt_timeout=0.5) for k in range(3)]
         tasks = [asyncio.create_task(workload(h, cl, keys, stop, random.Random(rnd.random()))) for cl in clients]
+        tasks += [asyncio.create_task(workload(h, cl, keys, stop, random.Random(rnd.random()), pause=(0.05, 0.6)))
+                  for cl in slow]
+        floods: dict[str, int] = {}
+        tasks.append(asyncio.create_task(flood(c.addresses(), MAX_SESSIONS, stop, random.Random(rnd.random()),
+                                               (1.0, 2.5), floods)))
         kinds = await nemesis(c, rnd, SECONDS)
         stop.set()
         await asyncio.gather(*tasks)
+        # The floods did fill the table: some registrations were refused, and more got through
+        # than the table holds, so it evicted. (At the default 12 s, 16 runs measured 11-65 refused and
+        # 23-59 through; a run of a few seconds may see too few floods for this.)
+        self.assertGreater(floods.get("refused", 0), 0, floods)
+        self.assertGreater(floods.get("registered", 0), MAX_SESSIONS, floods)
         # Final reads through the log, after every fault is over.
         await recover(c)
         await c.wait_leader()
         for k in keys:
-            self.assertIsNotNone(await h.read(clients[0], k, via_log=True, timeout=10), k)
+            # A read through the log needs a session. If the client has none left, registering
+            # can be refused (SessionLimit) until the last flood's sessions go idle, so retry
+            # while it comes back empty for any reason; a RaftError is still in h.errors.
+            got = None
+            async with asyncio.timeout(20):
+                while got is None:
+                    got = await h.read(clients[0], k, via_log=True, timeout=10)
         r = self.assert_linearizable(h, c)
         writes = [o for o in h.ops if o["kind"] != "get" and o["ret"] is not None]
         self.assertGreater(len(writes), 100)
@@ -93,10 +131,68 @@ class ProcessTest(unittest.IsolatedAsyncioTestCase):
         # many of them storage then had to cut varies, so it is printed rather than asserted.
         self.assertIsNotNone(c.cut_rnd)
         self.assertGreaterEqual(len(c.tails), c.cuts)
+        # No session in use was evicted, by the bound the skew allows (cluster.eviction_violations).
+        # This check does not see whether the skew reaches the log at all: a server stamping
+        # time.time() instead of its wall_clock passes it. The clock-ahead test below does.
+        spread = c.clock_spread()
+        self.assertEqual(eviction_violations(clients + slow, IDLE, spread, c.max_drift()), [])
+        gaps = sorted(came - used for cl in clients + slow for _, came, used in cl.expiries)
         tails = {k: c.tails.count(k) for k in sorted(set(c.tails)) if k != "synced"}
         print(f"\n  seed {SEED}: {len(kinds)} faults ({', '.join(f'{k} {kinds.count(k)}' for k in sorted(set(kinds)))}), "
               f"{r['ops']} ops, {len(writes)} acknowledged writes, {r['open']} open; "
-              f"unsynced tails left by power cuts {tails}, cut on restart {len(c.truncations())}", end=" ")
+              f"unsynced tails left by power cuts {tails}, cut on restart {len(c.truncations())}; "
+              f"clocks {spread * 1000:.0f} ms apart, floods {floods}, {h.refused} calls refused, "
+              f"{len(gaps)} sessions expired" + (f", the soonest {gaps[0]:.2f} s after use began "
+              f"(the bound: {(IDLE - spread - 0.001) / (1 + c.max_drift()):.2f})" if gaps else ""), end=" ")
+
+    async def test_a_leader_clock_ahead_lets_a_flood_evict_sessions_in_use_and_is_caught(self) -> None:
+        # The fault run's eviction check has to be able to fail. Server 3's clock is 5 s ahead,
+        # far past the IDLE the rule needs clocks to agree within. Each time it takes over as
+        # leader, the table's clock jumps to its time, every session looks idle, and a flood
+        # sent at once evicts sessions in use, whose clients then get SessionExpired sooner than
+        # the rule allows. The same steps with every clock right are the control. This is also
+        # the only test that sees whether a server's skewed clock reaches the log at all.
+        for ahead in (0.0, 5.0):
+            with self.subTest(ahead=ahead):
+                c = await self.cluster(clocks={3: (ahead, 0.0)}, max_sessions=8, session_idle=IDLE)
+                h = History()
+                stop = asyncio.Event()
+                clients = [self.traced(c.addresses(1 + k), attempt_timeout=0.5) for k in range(3)]
+                tasks = [asyncio.create_task(workload(h, cl, ["a", "b"], stop, random.Random(SEED + k), pause=(0.3, 0.9)))
+                         for k, cl in enumerate(clients)]
+                flooder = self.client(c.addresses(3), attempt_timeout=0.5)
+                floods: dict[str, int] = {}
+                takeovers = 0
+                was = None
+                async with asyncio.timeout(150):
+                    # The control takes over 3 times. With the clock ahead, a flood beats a client's
+                    # next command after some takeovers and not others (all 8 of 8 runs with 3
+                    # takeovers found at least one, the fewest 1), so it goes on until one is
+                    # found, up to 6.
+                    while takeovers < 3 or (ahead and takeovers < 6 and not eviction_violations(clients, IDLE, 0.0)):
+                        now = await c.wait_leader()
+                        if now == 3 and was != 3:
+                            takeovers += 1
+                            await asyncio.gather(*(register(flooder, floods) for _ in range(8)))
+                        await asyncio.sleep(1.2)  # the clients use their sessions under this leader
+                        await c.kill(now)
+                        await c.start_server(now)
+                        was = now
+                stop.set()
+                await asyncio.gather(*tasks)
+                # Checked as the fault run checks clocks it knows agree: with no spread. (With the
+                # true spread, 5 s, the bound allows any expiry, which is the point: past IDLE
+                # the rule promises nothing.)
+                found = eviction_violations(clients, IDLE, 0.0)
+                self.assertEqual(h.errors, [])
+                self.assertGreater(floods.get("registered", 0), 0, floods)
+                if ahead:
+                    self.assertNotEqual(found, [])
+                else:
+                    self.assertEqual(found, [])
+                    self.assertTrue(check_history(h.ops)["ok"])
+                print(f"\n  ahead {ahead:g} s: {takeovers} takeovers by server 3, floods {floods}, "
+                      f"{len(found)} evictions the rule forbids", end=" ")
 
     async def test_acknowledged_writes_survive_cutting_the_power_to_every_server(self) -> None:
         # A power cut loses what no sync covered (cluster.py, power_cut); SIGKILL alone does not,

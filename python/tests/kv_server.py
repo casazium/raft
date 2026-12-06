@@ -1,7 +1,8 @@
 """One server of a real-process test cluster: `python -m tests.kv_server SPEC`, from python/.
 
 SPEC is JSON: {"id", "addresses": {id: [host, port]}, "dir", "sync_mode", "planted_bugs": [...],
-"journal": path of the sync journal (see journal_syncs), "skip_sync": bool (a planted storage bug)}.
+"journal": path of the sync journal (see journal_syncs), "skip_sync": bool (a planted storage bug),
+"max_sessions", "session_idle" (Server's), "clock": {"offset": s, "drift": r, "epoch": t} (skewed_clock)}.
 Prints "ready" once listening, then "role ROLE TERM" whenever either changes, and runs until
 killed. The state machine is a key-value store
 of strings: commands {"op": "put" | "append", "key", "value"} and {"op": "get", "key"} (a read
@@ -15,6 +16,7 @@ import os
 import random
 import signal
 import sys
+import time
 from typing import Any, Callable
 
 from raft_kv import RaftConfig
@@ -123,10 +125,24 @@ def journal_syncs(path: str) -> Callable[[], None]:
     return restore
 
 
+def skewed_clock(offset: float, drift: float, epoch: float, now: Callable[[], float] = time.time) -> Callable[[], float]:
+    """A wall clock `offset` seconds off the real one at `epoch`, gaining `drift` seconds per second
+    since (negative: behind, losing). The harness gives a restarted server the same epoch, so its
+    clock carries on where it was, as a machine's would."""
+    def clock() -> float:
+        t = now()
+        return t + offset + (t - epoch) * drift
+    return clock
+
+
 async def main(spec: dict[str, Any]) -> None:
     addresses = {int(i): (a[0], a[1]) for i, a in spec["addresses"].items()}
     config = RaftConfig(random=random.random, batch=True)
-    server = Server(spec["id"], addresses, spec["dir"], Kv(), config, sync_mode=spec.get("sync_mode", "full"))
+    limits = {k: spec[k] for k in ("max_sessions", "session_idle") if spec.get(k) is not None}
+    server = Server(spec["id"], addresses, spec["dir"], Kv(), config, sync_mode=spec.get("sync_mode", "full"), **limits)
+    if spec.get("clock"):
+        k = spec["clock"]
+        server.wall_clock = skewed_clock(k["offset"], k["drift"], k["epoch"])
     bugs = spec.get("planted_bugs") or []
     if bugs:
         # Server refuses planted bugs; this test-only process sets them after the check, to show

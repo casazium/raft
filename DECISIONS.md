@@ -1582,8 +1582,8 @@ client history.
   - the client staying on a server that answers `OutcomeUnknown`;
   - the checker checking only its first key.
 - **Not tested:** torn or reordered writes inside a sync (tested since 2026-12-06: "Torn tails
-  after a power cut"); a drive that ignores `F_FULLFSYNC`; more than one machine; clock skew;
-  clients cut off from servers.
+  after a power cut"); a drive that ignores `F_FULLFSYNC`; more than one machine; clock skew
+  (tested since 2026-12-06: "Clock skew in the fault run"); clients cut off from servers.
 
 ## Packaging
 
@@ -1872,3 +1872,65 @@ last synced size.
   "No mark scan" is caught only by `test_storage.py`, as above. The `skip_sync` negative test
   is unchanged in meaning: with no sync journalled, the cut deletes every file before any tail
   is damaged.
+
+## Clock skew in the fault run
+
+Dated 2026-12-06. Since "Sessions in use are not evicted", eviction runs on the leaders' wall
+clocks: each register and command entry carries the proposing server's `at`. Only unit tests
+with a hand-set clock exercised that. The real-process run gave every server the true time and
+a table of 10,000 sessions, which it never filled.
+
+- **The setup** (`tests/test_processes.py`, `tests/cluster.py`, `tests/kv_server.py`). Each
+  server's `wall_clock` is the real one plus an offset drawn from ±0.2 s and a drift from
+  ±1 ms per second (`kv_server.skewed_clock`). The epoch is fixed per cluster, so a restarted
+  server's clock carries on where it was. The table holds 16 sessions, idle after 1.5 s. On top
+  of the existing clients:
+  - three slow clients that wait up to 0.6 s between operations, so their sessions are in use
+    but idle long enough for a wrong clock to matter;
+  - a flood that every 1-2.5 s registers 16 sessions at once and never uses them.
+
+  A call refused with `SessionLimit` is dropped from the history, since that comes only from
+  registering, before the command is sent. The review checked this in `client.py` and
+  `server.py`.
+- **The check** (`cluster.eviction_violations`). Each client records, per session, when it
+  began sending the latest call that came back answered. When `SessionExpired` comes back, the
+  rule allows it only if the table's clock was `idle` past the session's last use. The
+  table's clock is some server's clock no later than that answer. The last use is at least some
+  server's clock at the recorded time. So an expiry sooner than
+  (idle − spread − 1 ms) / (1 + drift) after it is one the rule forbids. Here spread is the
+  most any two clocks disagreed over the run, drift the fastest gain, and the 1 ms is for
+  rounding down to whole milliseconds. The review found the first version left out the drift
+  term (about 1 ms, never seen to matter) and nothing else wrong in the bound.
+- **The negative test** (`test_a_leader_clock_ahead_lets_a_flood_evict_sessions_in_use_and_is_caught`).
+  Server 3's clock is 5 s ahead. Leaders are killed until server 3 takes over, and then 8
+  registrations are sent at once. The table's clock jumps to server 3's time, every session
+  looks idle, and the flood evicts sessions in use. The check, given no spread (as if the clocks
+  agreed), then finds expiries it forbids. The control runs the same steps with every clock
+  right and finds none.
+  - Before the "up to 6 takeovers" change, 8 of 8 runs found at least one in 3 takeovers, the
+    fewest 1. The ahead case now goes on until it finds one, up to 6 takeovers.
+  - It is the only test that sees whether the skew reaches the log at all.
+- **Measured.** In 16 fault runs at 12 s:
+  - clocks were 28-354 ms apart;
+  - floods got 23-59 registrations through and 11-65 refused;
+  - the soonest expiry in each of the last 10 runs came 1.69-2.79 s after use, against bounds
+    of 1.14-1.47 s.
+
+  The suite now takes about 75-90 s on this Mac, up from about 50 s, mostly the new test.
+- **Mutants.**
+  - Caught by the fault run:
+    - eviction ignoring `idle`;
+    - commands not refreshing last use;
+    - `session_idle` not reaching the server.
+  - Caught by the negative test:
+    - the skewed clock not applied;
+    - the check never reporting.
+  - The review's own mutants:
+    - `idle` halved, caught;
+    - `idle` short by 0.4 s, caught (2 of 2);
+    - `_at` reading `time.time()`, caught only by the negative test;
+    - the negative test without its flood, which finds nothing.
+  - Not caught: dropping the least-recently-used reorder. That causes only extra refusals, and
+    nothing asserts against over-refusal.
+- **Not tested:** a clock stepped during a run (the check assumes `time.time()` is not);
+  offsets beyond `idle`, other than the one negative case; clients cut off from servers.

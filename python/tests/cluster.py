@@ -19,10 +19,11 @@ import random
 import signal
 import sys
 import tempfile
+import time
 from typing import Any, Optional, cast
 
 from raft_kv.client import Client
-from raft_kv.errors import OutcomeUnknown, QueryFailed, RaftError, ReadAborted
+from raft_kv.errors import OutcomeUnknown, QueryFailed, RaftError, ReadAborted, SessionExpired, SessionLimit
 from raft_kv.transport import encode, read_frame
 
 from .fileid import ident_path
@@ -207,7 +208,9 @@ def cut_to_journal(data: str, journal: str, rnd: Optional[random.Random] = None)
 
 class ProcCluster:
     def __init__(self, n: int = 3, *, sync_mode: str = "fsync", planted_bugs: Optional[list[str]] = None,
-                 skip_sync: bool = False, torn: bool = True, cut_seed: Optional[int] = None) -> None:
+                 skip_sync: bool = False, torn: bool = True, cut_seed: Optional[int] = None,
+                 clocks: Optional[dict[int, tuple[float, float]]] = None, max_sessions: Optional[int] = None,
+                 session_idle: Optional[float] = None) -> None:
         self.ids = list(range(1, n + 1))
         self.root = tempfile.mkdtemp(prefix="raft-proc-")
         ports = free_ports(2 * n)
@@ -230,6 +233,25 @@ class ProcCluster:
         self.cut_rnd = random.Random(cut_seed) if torn else None
         #: What each power cut left of each kept file's tail (TAIL_KINDS), in order.
         self.tails: list[str] = []
+        #: Each server's wall clock (kv_server.skewed_clock): id -> (offset s, drift s/s) from epoch.
+        self.clocks = clocks or {}
+        self.epoch = time.time()
+        self.max_sessions = max_sessions
+        self.session_idle = session_idle
+
+    def clock_spread(self) -> float:
+        """The most any two servers' wall clocks have disagreed so far, in seconds. Each clock is
+        offset + drift x (time since epoch) off the real one, a straight line, so the widest gap
+        on an interval is at one of its ends."""
+        def spread(t: float) -> float:
+            off = [self.clocks.get(i, (0.0, 0.0)) for i in self.ids]
+            at = [o + d * t for o, d in off]
+            return max(at) - min(at)
+        return max(spread(0.0), spread(time.time() - self.epoch))
+
+    def max_drift(self) -> float:
+        """The fastest any server's clock gains on the real one, in seconds per second (0 if none)."""
+        return max([0.0] + [d for _, d in self.clocks.values()])
 
     async def start(self) -> None:
         for p in self.proxies.values():
@@ -241,7 +263,10 @@ class ProcCluster:
         addresses = {k: self.real[k] if k == i else self.front[k] for k in self.ids}
         spec = {"id": i, "addresses": addresses, "dir": os.path.join(self.root, str(i)),
                 "sync_mode": self.sync_mode, "planted_bugs": self.planted_bugs,
-                "journal": self.journal(i), "skip_sync": self.skip_sync}
+                "journal": self.journal(i), "skip_sync": self.skip_sync,
+                "max_sessions": self.max_sessions, "session_idle": self.session_idle}
+        if i in self.clocks:
+            spec["clock"] = {"offset": self.clocks[i][0], "drift": self.clocks[i][1], "epoch": self.epoch}
         err = open(os.path.join(self.root, f"stderr-{i}.log"), "ab")
         p = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "tests.kv_server", json.dumps(spec), cwd=PYTHON_DIR,
@@ -370,6 +395,81 @@ class ProcCluster:
         return [self.front[i] for i in ids]
 
 
+class TracedClient(Client):
+    """A Client that keeps, for each of its sessions, a lower bound on when the servers last saw it
+    used, and the expiries it hit. A session's last use, in the servers' table, is the table's clock
+    when its register or latest command was applied: at least that entry's `at`, which is the
+    proposing server's wall clock, read after the request was sent. So `used[id]` is when this
+    client began sending the session's latest call that came back answered: the last use is at
+    least some server's clock at that moment or later. An expiry is (id, when SessionExpired came
+    back, used[id] then)."""
+
+    def __init__(self, *a: Any, **kw: Any) -> None:
+        super().__init__(*a, **kw)
+        self.used: dict[str, float] = {}
+        self.expiries: list[tuple[str, float, float]] = []
+
+    async def _send(self, req: dict[str, Any]) -> Any:
+        t = time.time()  # the clock the servers' wall clocks are skewed from
+        sid = req.get("client") if req.get("op") == "command" else None
+        try:
+            r = await super()._send(req)
+        except SessionExpired:
+            assert sid is not None
+            self.expiries.append((sid, time.time(), self.used[sid]))
+            raise
+        if sid is not None:
+            self.used[sid] = max(self.used.get(sid, t), t)
+        elif req.get("op") == "register" and isinstance(r, str):
+            self.used[r] = t
+        return r
+
+
+def eviction_violations(clients: list[TracedClient], idle: float, spread: float, drift: float = 0.0) -> list[str]:
+    """Expiries that the session table's rule forbids, for clocks never more than `spread` apart
+    and none gaining more than `drift` s/s. The table evicts a session only once its clock is `idle`
+    past the session's last use. Its clock is the largest `at` applied (or less, by the hour step
+    cap): server i's clock at some moment no later than the expiry came back. The last use is at
+    least server j's clock at `used` (TracedClient). Clocks only go forward, so eviction needs
+    clock_i(came) - clock_j(used) >= idle. That difference is (came - used) plus the gap between
+    the two clocks at `came` (at most `spread`) plus what clock j gained between (at most
+    drift x (came - used)). So an expiry sooner than (idle - spread) / (1 + drift) after `used`
+    is one the rule forbids. Times are the real time.time() that kv_server.skewed_clock skews, on
+    the same machine, assumed not to be stepped during a run; 1 ms is for the servers' rounding
+    down to whole milliseconds."""
+    out = []
+    for c in clients:
+        for sid, came, used in c.expiries:
+            if came - used < (idle - spread - 0.001) / (1 + drift):
+                out.append(f"session {sid}: expired {came - used:.3f} s after its last use began")
+    return out
+
+
+async def flood(addresses: list[tuple[str, int]], n: int, stop: asyncio.Event, rnd: random.Random,
+                every: tuple[float, float], counts: dict[str, int]) -> None:
+    """Every `every` seconds (uniform), register `n` sessions at once and never use them: a client
+    trying to push others out of the session table. Counts each registration's fate in `counts`."""
+    async with Client(addresses, attempt_timeout=0.5) as c:
+        while not stop.is_set():
+            try:
+                async with asyncio.timeout(rnd.uniform(*every)):
+                    await stop.wait()
+            except TimeoutError:
+                await asyncio.gather(*(register(c, counts) for _ in range(n)))
+
+
+async def register(c: Client, counts: dict[str, int]) -> None:
+    """Register one session and never use it; count "registered", "refused" or "unknown"."""
+    try:
+        async with asyncio.timeout(3):
+            await c._send({"op": "register"})
+        counts["registered"] = counts.get("registered", 0) + 1
+    except SessionLimit:
+        counts["refused"] = counts.get("refused", 0) + 1
+    except (TimeoutError, RaftError):
+        counts["unknown"] = counts.get("unknown", 0) + 1
+
+
 class History:
     """Client operations in the order the test process saw their calls and returns."""
 
@@ -378,6 +478,9 @@ class History:
         self.t = 0
         self.errors: list[str] = []
         self._n = 0
+        #: Writes and reads through the log refused with SessionLimit. That comes only from
+        #: registering, before the command is sent, so nothing was applied: they are dropped from ops.
+        self.refused = 0
 
     def tick(self) -> int:
         self.t += 1
@@ -395,7 +498,11 @@ class History:
             await c.call({"op": kind, "key": key, "value": v}, timeout=timeout)
             op["ret"] = self.tick()
         except OutcomeUnknown:
-            pass  # stays open: may or may not have taken effect
+            pass  # stays open (SessionExpired too): may or may not have taken effect
+        except SessionLimit:
+            self.ops.remove(op)  # raised only from registering, before the command went out
+            self.refused += 1
+            await asyncio.sleep(0.1)  # back off, as a real client would: the table is full of sessions in use
         except RaftError as e:
             self.errors.append(f"{kind} {key}: {e.kind} {e}")
 
@@ -409,6 +516,11 @@ class History:
                 r = await c.query({"get": key}, timeout=timeout)
         except (OutcomeUnknown, ReadAborted):
             return None
+        except SessionLimit:  # a read through the log is a command: the same as write()
+            self.ops.remove(op)
+            self.refused += 1
+            await asyncio.sleep(0.1)
+            return None
         except (RaftError, QueryFailed) as e:
             self.errors.append(f"get {key}: {e.kind} {e}")
             return None
@@ -417,8 +529,12 @@ class History:
         return cast(Optional[str], r)
 
 
-async def workload(h: History, c: Client, keys: list[str], stop: asyncio.Event, rnd: random.Random) -> None:
+async def workload(h: History, c: Client, keys: list[str], stop: asyncio.Event, rnd: random.Random,
+                   pause: Optional[tuple[float, float]] = None) -> None:
+    """Operations one after another until `stop`; with `pause`, a uniform wait between them."""
     while not stop.is_set():
+        if pause is not None:
+            await asyncio.sleep(rnd.uniform(*pause))
         key = rnd.choice(keys)
         x = rnd.random()
         # Some calls give up quickly, so faults leave operations whose outcome is unknown.
