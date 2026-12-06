@@ -1909,13 +1909,27 @@ a table of 10,000 sessions, which it never filled.
   rounding down to whole milliseconds. The review found the first version left out the drift
   term (about 1 ms, never seen to matter) and nothing else wrong in the bound.
 - **The negative test** (`test_a_leader_clock_ahead_lets_a_flood_evict_sessions_in_use_and_is_caught`).
-  Server 3's clock is 5 s ahead. Leaders are killed until server 3 takes over, and then 8
-  registrations are sent at once. The table's clock jumps to server 3's time, every session
-  looks idle, and the flood evicts sessions in use. The check, given no spread (as if the clocks
-  agreed), then finds expiries it forbids. The control runs the same steps with every clock
-  right and finds none.
-  - Before the "up to 6 takeovers" change, 8 of 8 runs found at least one in 3 takeovers, the
-    fewest 1. The ahead case now goes on until it finds one, up to 6 takeovers.
+  Rewritten 2026-12-06 (see "Two more CI flakes"). Server 3's clock is 10 s ahead and the idle
+  time 5 s. Clients use their sessions under another leader. They are then held between calls,
+  server 3 is made leader by partitioning leaders off (at most two cuts), 8 registrations are
+  sent, and the clients go on 3.5 s after they were held. The table's clock jumps to server 3's time, every session
+  looks idle, and the flood evicts them. The check, given no spread (as if the clocks agreed),
+  then finds expiries it forbids. In the control, with every clock right, the same flood is
+  refused, and a second one after the idle time evicts the clients' sessions, which the check
+  must allow.
+  - **The hold is there because of the second review.** Without it, the forbidden expiries came
+    0.5-1.6 s after use, and a check at half strength (2.5 s, not 5) still passed. With it, they
+    come 3.6-4.5 s after use, and that mutant fails 2 of 2.
+  - **Runs with the hold:** 13 of 13 passed, each finding all 3 clients' expiries: 3 alone, 8 at
+    once under CPU load, and 2 full-suite runs. The control's allowed expiries came 5.8-7.4 s
+    after use.
+  - **Mutants caught:**
+    - the skewed clock not applied;
+    - the check never reporting;
+    - register entries not moving the table's clock;
+    - eviction ignoring the idle time.
+  - **The leader change:** in the review's 80 stress runs, half of them under load, `make_leader`
+    got server 3 to lead every time.
   - It is the only test that sees whether the skew reaches the log at all.
 - **Measured.** In 16 fault runs at 12 s:
   - clocks were 28-354 ms apart;
@@ -1923,16 +1937,17 @@ a table of 10,000 sessions, which it never filled.
   - the soonest expiry in each of the last 10 runs came 1.69-2.79 s after use, against bounds
     of 1.14-1.47 s.
 
-  The suite now takes about 75-90 s on this Mac, up from about 50 s, mostly the new test.
+  The suite took about 75-90 s on this Mac, up from about 50 s, mostly the negative test as
+  first written. The rewrite takes about 12 s, and the suite about 65 s.
 - **Mutants.**
   - Caught by the fault run:
     - eviction ignoring `idle`;
     - commands not refreshing last use;
     - `session_idle` not reaching the server.
-  - Caught by the negative test:
+  - Caught by the negative test, as first written and again after the rewrite:
     - the skewed clock not applied;
     - the check never reporting.
-  - The review's own mutants:
+  - The review's own mutants, against the test as first written:
     - `idle` halved, caught;
     - `idle` short by 0.4 s, caught (2 of 2);
     - `_at` reading `time.time()`, caught only by the negative test;
@@ -1985,5 +2000,48 @@ been reproduced here. Each fix guards against every cause found that fits the fa
     membership test, the stop-the-others tests, the inbox-backlog test and the index/term test;
   - the clock-ahead test, whose `wait_leader` relies on role lines polled every 20 ms.
 
-  None of these failed in the CI runs seen during this work.
+  None of these failed in the CI runs seen during this work. The next run failed in two of
+  them, the 300-proposal test and the clock-ahead test (see "Two more CI flakes").
 
+## Two more CI flakes
+
+Dated 2026-12-06. The push of the fixes above (run 47710037839) failed on both macOS jobs, each
+in a test that had passed every earlier run.
+
+- **`test_server.py`, `test_elects_replicates_reads_and_redirects`** (macOS 3.15). It raised
+  `ProposalLost: index 258 went to an entry of term 2`: an election happened during its 300
+  proposals. This test runs its servers in-process on one event loop. A slow machine holds up
+  heartbeats past the 150-300 ms election timeout. The 3.15 log shows the loop stalling.
+  - **Reproduced** by planting blocking stalls in the loop during the proposals. Twenty 0.3 s
+    stalls failed it 10 of 10 times, and so did twenty 0.6 s stalls.
+  - **The fix:** this test now runs with 1000-2000 ms election timeouts. The same planted
+    stalls failed it 0 of 10 times. Stalls of 1.5 s still fail it.
+  - **What it costs:** the test still elects once, but not at the default timings, and no
+    other assertion depends on them. The review found fresh clusters elected in 1.03-1.69 s
+    (25 of 25 in term 1), inside `leader()`'s 5 s.
+- **`test_processes.py`, the clock-ahead negative test** (macOS 3.11). The ahead half found no
+  forbidden eviction in 6 takeovers. The cause is not known: the test printed nothing when it
+  failed. The old test killed leaders until server 3 took over and then flooded at once, so it
+  had several timing dependencies:
+  - the flood had to beat the clients' next calls to server 3;
+  - an expiry had to come within the idle time of the client's last use;
+  - calls that gave up during the leader change dropped their sessions, and evicting a dropped
+    session is no expiry;
+  - after server 3 had led, the table's clock stayed ahead and sessions did not age, so a later
+    takeover could find nothing idle (the review, from `session.py`).
+
+  **The first fix was wrong.** It raised the idle time to 4 s and the takeover cap to 10, on a
+  diagnosis that the time to use was too short. The review showed that diagnosis was a guess.
+  The review could not reproduce the delay experiment I offered as evidence. The fix still
+  failed 1 of 6 times under load: 10 takeovers, a single expiry. Most forbidden expiries came
+  within 1.5 s anyway.
+
+  **The rewrite** removes the races rather than widening the windows (see "The negative test"
+  above). Clients are held between calls. Server 3 takes over by partitions, once per cluster.
+  The flood lands before anyone moves, and the hold puts the forbidden expiries late in the idle
+  time. It prints before asserting. A second review found that the hold was needed. It also
+  found that `make_leader`'s second cut can race if the first winner's entries have not reached
+  server 3, which is why it now waits 0.3 s first; that race was not seen in 80 runs. A mutant that held the
+  clients inside a call instead lost the control's expiries in 1 of 2 runs.
+- **Still not fixed:** the other places listed in "Two CI flakes" that take a leader and then
+  use it.

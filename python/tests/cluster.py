@@ -529,12 +529,42 @@ class History:
         return cast(Optional[str], r)
 
 
+class Gate:
+    """Holds workloads between operations, never inside one. A call held past its timeout gives up
+    and its client drops the session (Client.call), and evicting a dropped session is no expiry."""
+
+    def __init__(self) -> None:
+        self.open = asyncio.Event()
+        self.open.set()
+        self.waiting = 0
+
+    async def through(self) -> None:
+        if not self.open.is_set():
+            self.waiting += 1
+            try:
+                await self.open.wait()
+            finally:
+                self.waiting -= 1
+
+    async def close(self, workloads: int, timeout: float = 10.0) -> None:
+        """Close, and return once `workloads` workloads are held at it."""
+        self.open.clear()
+        async with asyncio.timeout(timeout):
+            while self.waiting < workloads:
+                await asyncio.sleep(0.01)
+
+
 async def workload(h: History, c: Client, keys: list[str], stop: asyncio.Event, rnd: random.Random,
-                   pause: Optional[tuple[float, float]] = None) -> None:
-    """Operations one after another until `stop`; with `pause`, a uniform wait between them."""
+                   pause: Optional[tuple[float, float]] = None, gate: Optional[Gate] = None) -> None:
+    """Operations one after another until `stop`; with `pause`, a uniform wait between them; with
+    `gate`, held there while it is closed."""
     while not stop.is_set():
         if pause is not None:
             await asyncio.sleep(rnd.uniform(*pause))
+        if gate is not None:
+            await gate.through()
+            if stop.is_set():
+                break
         key = rnd.choice(keys)
         x = rnd.random()
         # Some calls give up quickly, so faults leave operations whose outcome is unknown.

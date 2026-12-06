@@ -109,7 +109,13 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         await until(lambda: all(d == want for d in c.states().values()))
 
     async def test_elects_replicates_reads_and_redirects(self) -> None:
-        c = await self.make()
+        # Elections are not what this test checks, and a leader change part way through breaks
+        # it: the proposals' results and the redirects all assume one leader. Its 300 proposals
+        # are in-process, on one event loop, so a slow machine can hold up heartbeats past the
+        # default 150-300 ms and start an election (CI, macOS: ProposalLost at index 258).
+        # Planted 0.3 s and 0.6 s stalls, 20 of each, failed it 10 of 10 times with the defaults
+        # and 0 of 10 with these; 1.5 s stalls still fail it.
+        c = await self.make(election_timeout_min_ms=1000, election_timeout_max_ms=2000)
         leader = await c.leader()
         results = await asyncio.gather(*[leader.propose({"k": str(i % 7), "v": i}) for i in range(300)])
         # Each set returns the value before it: the previous i with the same key, in proposal order.
