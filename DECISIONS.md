@@ -1590,6 +1590,7 @@ Phase 8 of `PYTHON_PORT.md`: `python/pyproject.toml`, `MANIFEST.in`, `LICENSE`, 
   `python -m raft_kv.replay` from the wheel replays all 41 fixtures exactly. No temp directories
   were left.
 - **Not done:** uploading (`twine upload`, by the owner); `[project.urls]` was added once the
-  repository went public (casazium/raft); nothing run on Linux, though only the sync falls back from
-  `F_FULLFSYNC` to `fsync` there. The real-process tests need macOS (`F_GETPATH`,
-  `st_birthtime`).
+  repository went public (casazium/raft). The real-process tests need macOS (`F_GETPATH`,
+  `st_birthtime`), so on Linux, where only the sync differs (`fsync` for `F_FULLFSYNC`), crash and
+  power-cut durability is untested. (Since 2026-12-05, CI runs mypy, the other 72 tests and the
+  built wheel on Linux as well as macOS, 3.11 and 3.15: `.github/workflows/ci.yml`.)

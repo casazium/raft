@@ -9,8 +9,9 @@ no I/O, clock or randomness of its own; and a server that runs it over TCP with 
 
 - **Python 3.11 or newer.** The server relies on `asyncio.timeout()`, new in 3.11. Tested on 3.11
   and 3.15.
-- **Tested on macOS only.** It needs `fcntl`, so not Windows. Linux should work, since only the
-  sync falls back from `F_FULLFSYNC` to `fsync`, but nothing has run there.
+- **macOS and Linux.** CI runs mypy and the tests on both, on 3.11 and 3.15. Linux skips the three
+  real-process tests (below), so crash and power-cut durability is tested on macOS only. On
+  Linux `sync()` uses `fsync` where macOS uses `F_FULLFSYNC`. It needs `fcntl`, so not Windows.
 - **Typed** (`py.typed`), and checked with `mypy --strict`.
 
 Files named below (`DECISIONS.md`, `src/`, `tests/`, `npm` scripts) are in the source repository,
