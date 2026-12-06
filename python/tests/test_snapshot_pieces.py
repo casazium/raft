@@ -1,0 +1,221 @@
+"""Figure 13: snapshots in pieces. The same cases as test/snapshots.test.ts; the replay fixtures check
+the rest against the TypeScript node byte for byte."""
+
+import unittest
+from typing import Any, Optional
+
+from raft_kv import RaftNode
+from raft_kv.types import snapshot_text
+
+from .test_node import Host, config
+
+BIG = {"kv": [["a", "ünï😀"], ["b", "x" * 30]], "n": [1, 2.5, -3]}
+
+
+class Recorder(Host):
+    def __init__(self) -> None:
+        super().__init__()
+        self.restored: list[dict[str, Any]] = []
+
+    def restore(self, snapshot: dict[str, Any]) -> None:
+        self.restored.append(snapshot)
+
+    def last_reply(self) -> dict[str, Any]:
+        to, m = self.sent[-1]
+        assert m["type"] == "InstallSnapshotReply", m
+        return m
+
+
+def follower(h: Recorder) -> RaftNode:
+    """In term 3 with log [1,1,2,3,3] (indices 1..5), commit index 0, as in the TypeScript tests."""
+    log = [{"term": t, "command": f"e{i + 1}"} for i, t in enumerate([1, 1, 2, 3, 3])]
+    return RaftNode(1, [0, 1, 2], h, config(), {"currentTerm": 3, "votedFor": None, "log": log, "snapshot": None})
+
+
+def pieces(index: int, last_term: int, data: Any, size: int, term: int = 3) -> list[dict[str, Any]]:
+    text = snapshot_text(data)
+    out = []
+    offset = 0
+    while offset == 0 or offset < len(text):
+        out.append({
+            "type": "InstallSnapshot", "term": term, "leaderId": 0, "lastIncludedIndex": index, "lastIncludedTerm": last_term,
+            "config": [0, 1, 2], "offset": offset, "data": text[offset : offset + size], "done": offset + size >= len(text),
+            "round": 0,
+        })
+        offset += size
+    return out
+
+
+class PiecesTest(unittest.TestCase):
+    def test_snapshot_text_is_what_typescript_writes(self) -> None:
+        text = snapshot_text({"s": "é😀\x7f\ud800", "n": [1, 0.5, 1e21], "t": '"\\\n'})
+        # The same string is asserted in test/snapshots.test.ts.
+        self.assertEqual(text, '{"s":"\\u00e9\\ud83d\\ude00\\u007f\\ud800","n":[1,0.5,1e+21],"t":"\\"\\\\\\n"}')
+        self.assertTrue(text.isascii() and text.isprintable())
+
+    def test_pieces_install_when_the_last_arrives_and_each_reply_says_where_next(self) -> None:
+        h = Recorder()
+        n = follower(h)
+        ps = pieces(4, 3, BIG, 7)
+        self.assertGreater(len(ps), 5)
+        held = 0
+        for p in ps[:-1]:
+            n.on_message(0, p)
+            held += len(p["data"])
+            self.assertEqual(h.last_reply(), {"type": "InstallSnapshotReply", "term": 3, "matchIndex": 0, "lastIncludedIndex": 4, "offset": held, "round": 0})
+        self.assertEqual(h.restored, [])
+        n.on_message(0, ps[-1])
+        self.assertEqual(h.restored, [{"lastIncludedIndex": 4, "lastIncludedTerm": 3, "config": [0, 1, 2], "data": BIG}])
+        self.assertEqual(n.view().snapshot_index, 4)
+        self.assertEqual(h.last_reply()["matchIndex"], 4)
+        self.assertEqual(h.last_reply()["offset"], len(snapshot_text(BIG)))
+
+    def test_a_gap_or_a_repeat_changes_nothing(self) -> None:
+        h = Recorder()
+        n = follower(h)
+        ps = pieces(4, 3, BIG, 7)
+        n.on_message(0, ps[0])
+        n.on_message(0, ps[2])  # ps[1] lost
+        self.assertEqual(h.last_reply()["offset"], 7)
+        n.on_message(0, ps[1])
+        n.on_message(0, ps[0])  # a repeat of the first: not a restart
+        n.on_message(0, ps[1])
+        self.assertEqual(h.last_reply()["offset"], 14)
+        for p in ps[2:]:
+            n.on_message(0, p)
+        self.assertEqual([s["data"] for s in h.restored], [BIG])
+
+    def test_another_leader_terms_pieces_do_not_continue_the_old_ones(self) -> None:
+        h = Recorder()
+        n = follower(h)
+        old, fresh = pieces(4, 3, BIG, 7, 3), pieces(4, 3, BIG, 7, 4)
+        n.on_message(0, old[0])
+        n.on_message(0, old[1])
+        n.on_message(0, fresh[2])
+        self.assertEqual(h.last_reply()["offset"], 0)
+        for p in fresh:
+            n.on_message(0, p)
+        self.assertEqual([s["data"] for s in h.restored], [BIG])
+
+    def test_text_that_does_not_parse_is_dropped_and_so_is_everything_after_a_restart(self) -> None:
+        h = Recorder()
+        n = follower(h)
+        ps = pieces(4, 3, BIG, 7)
+        for p in ps[:-1]:
+            n.on_message(0, p)
+        n.on_message(0, {**ps[-1], "data": ps[-1]["data"][1:] + "{"})
+        self.assertEqual(h.restored, [])
+        self.assertEqual(h.last_reply()["offset"], 0)
+        n.on_message(0, ps[1])
+        self.assertEqual(h.last_reply()["offset"], 0)
+        h2 = Recorder()
+        follower(h2).on_message(0, ps[3])
+        self.assertEqual(h2.last_reply()["offset"], 0)
+
+    def test_a_leader_sends_one_piece_at_a_time(self) -> None:
+        h = Recorder()
+        stored = {
+            "currentTerm": 3, "votedFor": None, "log": [{"term": 3, "command": "e5"}],
+            "snapshot": {"lastIncludedIndex": 4, "lastIncludedTerm": 3, "config": [0, 1, 2], "data": BIG},
+        }
+        n = RaftNode(0, [0, 1, 2], h, config(snapshot_chunk_size=10), stored)
+        n.start()
+        n.on_timer("election")
+        n.on_message(1, {"type": "RequestVoteReply", "term": 4, "voteGranted": True})
+        text = snapshot_text(BIG)
+
+        def to1() -> list[tuple[int, str, bool]]:
+            return [(m["offset"], m["data"], m["done"]) for to, m in h.sent if m["type"] == "InstallSnapshot"]
+
+        def reply(offset: int, match: int = 0) -> None:
+            n.on_message(1, {"type": "InstallSnapshotReply", "term": 4, "matchIndex": match, "lastIncludedIndex": 4, "offset": offset, "round": 0})
+
+        h.sent.clear()
+        n.on_message(1, {"type": "AppendEntriesReply", "term": 4, "success": False, "matchIndex": 2, "round": 0})
+        self.assertEqual(to1(), [(0, text[:10], False)])
+        h.sent.clear()
+        reply(10)
+        reply(10)  # a repeat: nothing new to send
+        reply(3)
+        self.assertEqual(to1(), [(10, text[10:20], False), (3, text[3:13], False)])
+        h.sent.clear()
+        n.on_timer("heartbeat")
+        self.assertEqual(to1(), [(3, text[3:13], False)])
+        h.sent.clear()
+        reply(0)  # the follower restarted
+        self.assertEqual(to1(), [(0, text[:10], False)])
+        h.sent.clear()
+        reply(len(text) - 4)
+        self.assertEqual(to1(), [(len(text) - 4, text[-4:], True)])
+        h.sent.clear()
+        reply(len(text), 4)
+        self.assertEqual(to1(), [])
+        self.assertEqual(h.sent[-1][1]["type"], "AppendEntries")
+
+    def test_a_late_first_piece_of_an_older_snapshot_does_not_displace_the_newer_one(self) -> None:
+        h = Recorder()
+        n = follower(h)
+        newer, older = pieces(5, 3, BIG, 7), pieces(4, 3, {"old": True}, 7)
+        n.on_message(0, newer[0])
+        n.on_message(0, newer[1])
+        n.on_message(0, older[0])  # delayed from before the leader compacted again
+        self.assertEqual((h.last_reply()["lastIncludedIndex"], h.last_reply()["offset"]), (4, 0))
+        for p in newer[2:]:
+            n.on_message(0, p)
+        self.assertEqual([(s["lastIncludedIndex"], s["data"]) for s in h.restored], [(5, BIG)])
+
+    def test_a_transfer_is_dropped_when_the_follower_catches_up_by_entries_or_the_leader_loses_its_term(self) -> None:
+        n = snapshot_leader(Recorder())
+        n.on_message(2, {"type": "AppendEntriesReply", "term": 4, "success": False, "matchIndex": 2, "round": 0})
+        n.on_message(2, {"type": "InstallSnapshotReply", "term": 4, "matchIndex": 0, "lastIncludedIndex": 4, "offset": 10, "round": 0})
+        self.assertEqual(len(n._snapshot_sent), 1)
+        # Entries sent before the leader moved to the snapshot arrive after all.
+        n.on_message(2, {"type": "AppendEntriesReply", "term": 4, "success": True, "matchIndex": 6, "round": 0})
+        self.assertEqual(len(n._snapshot_sent), 0)
+        m = snapshot_leader(Recorder())
+        m.on_message(2, {"type": "AppendEntriesReply", "term": 4, "success": False, "matchIndex": 2, "round": 0})
+        self.assertEqual(len(m._snapshot_sent), 1)
+        m.on_message(1, {"type": "AppendEntries", "term": 5, "leaderId": 1, "prevLogIndex": 6, "prevLogTerm": 4, "entries": [], "leaderCommit": 6, "round": 1})
+        self.assertEqual(m.view().role, "follower")
+        self.assertEqual(len(m._snapshot_sent), 0)
+
+    def test_a_server_caught_up_by_a_snapshot_in_pieces_is_not_given_up_on_while_pieces_arrive(self) -> None:
+        n = snapshot_leader(Recorder(), [0, 1, 2, 3])
+        self.assertTrue(n.add_server(3))
+        n.on_message(3, {"type": "AppendEntriesReply", "term": 4, "success": False, "matchIndex": 0, "round": 0})
+
+        def piece(offset: int) -> None:
+            n.on_message(3, {"type": "InstallSnapshotReply", "term": 4, "matchIndex": 0, "lastIncludedIndex": 4, "offset": offset, "round": 0})
+
+        for offset in (10, 20, 30, 40):
+            piece(offset)
+            n.on_timer("catchUp")
+            self.assertIsNotNone(n.view().catch_up, f"after the piece ending at {offset}")
+        piece(40)  # a repeat is not progress
+        n.on_timer("catchUp")
+        self.assertIsNone(n.view().catch_up)
+        self.assertEqual(n.stats.catch_up_aborts, 1)
+
+    def test_snapshot_chunk_size_must_be_a_positive_integer(self) -> None:
+        for bad in (0, -1, 1.5, float("nan"), True, 2**53):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                RaftNode(0, [0], Recorder(), config(snapshot_chunk_size=bad))
+
+
+def snapshot_leader(h: Recorder, cluster: Optional[list[int]] = None) -> RaftNode:
+    """Node 0 leading voters {0,1,2} in term 4 from a snapshot through index 4; its no-op (index 6) committed."""
+    stored = {
+        "currentTerm": 3, "votedFor": None, "log": [{"term": 3, "command": "e5"}],
+        "snapshot": {"lastIncludedIndex": 4, "lastIncludedTerm": 3, "config": [0, 1, 2], "data": BIG},
+    }
+    n = RaftNode(0, cluster or [0, 1, 2], h, config(snapshot_chunk_size=10, initial_voters=[0, 1, 2]), stored)
+    n.start()
+    n.on_timer("election")
+    n.on_message(1, {"type": "RequestVoteReply", "term": 4, "voteGranted": True})
+    n.on_message(1, {"type": "AppendEntriesReply", "term": 4, "success": True, "matchIndex": 6, "round": 0})
+    assert n.view().commit_index == 6
+    return n
+
+
+if __name__ == "__main__":
+    unittest.main()

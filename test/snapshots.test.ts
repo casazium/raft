@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import { KvStore, type KvCommand } from '../src/kv.ts';
 import { RaftNode, defaultTimings, type PlantedBugs } from '../src/node.ts';
 import type { Host, InstallSnapshot, LogEntry, Message, NodeId, PersistentState, Snapshot } from '../src/types.ts';
+import { snapshotText } from '../src/types.ts';
 import { SimDisk } from '../sim/disk.ts';
 import { Simulator } from '../sim/simulator.ts';
 
@@ -141,12 +142,18 @@ function follower(r: Recorder, bugs?: PlantedBugs, log = [1, 1, 2, 3, 3]): RaftN
   return new RaftNode(1, [0, 1, 2], r.host, { ...defaultTimings, random: () => 0.5, preVote: false, ...(bugs ? { plantedBugs: bugs } : {}) }, persisted);
 }
 
+/** A whole snapshot in one piece. */
 const install = (index: number, term: number, msgTerm = 3): InstallSnapshot => ({
   type: 'InstallSnapshot',
   round: 0,
   term: msgTerm,
   leaderId: 0,
-  snapshot: { lastIncludedIndex: index, lastIncludedTerm: term, config: [0, 1, 2], data: `snap@${index}` },
+  lastIncludedIndex: index,
+  lastIncludedTerm: term,
+  config: [0, 1, 2],
+  offset: 0,
+  data: snapshotText(`snap@${index}`),
+  done: true,
 });
 
 test('rule 6: a log holding the snapshot’s last entry keeps the entries after it', () => {
@@ -187,7 +194,7 @@ test('a snapshot no newer than commitIndex changes nothing, and still reports th
   assert.equal(r.restored.length, 0);
   assert.equal(n.view().snapshotIndex, 0);
   assert.equal(n.logEntries().length, 5);
-  assert.deepEqual(r.sent.at(-1), { type: 'InstallSnapshotReply', term: 3, matchIndex: 3, round: 0 });
+  assert.deepEqual(r.sent.at(-1), { type: 'InstallSnapshotReply', term: 3, matchIndex: 3, lastIncludedIndex: 3, offset: 0, round: 0 });
 });
 
 test('a snapshot from a stale term is refused', () => {
@@ -195,7 +202,7 @@ test('a snapshot from a stale term is refused', () => {
   const n = follower(r);
   n.onMessage(0, install(4, 3, 2));
   assert.equal(n.view().snapshotIndex, 0);
-  assert.deepEqual(r.sent.at(-1), { type: 'InstallSnapshotReply', term: 3, matchIndex: 0, round: 0 });
+  assert.deepEqual(r.sent.at(-1), { type: 'InstallSnapshotReply', term: 3, matchIndex: 0, lastIncludedIndex: 4, offset: 0, round: 0 });
 });
 
 test('an installed snapshot is durable before the reply leaves the node', () => {
@@ -246,10 +253,224 @@ test('a leader sends the snapshot when a follower needs entries it has compacted
   n.onMessage(1, { type: 'AppendEntriesReply', term: 4, success: false, matchIndex: 2, round: 0 });
   const sent = r.sent.at(-1);
   assert.equal(sent?.type, 'InstallSnapshot');
-  assert.equal((sent as InstallSnapshot).snapshot.lastIncludedIndex, 4);
+  assert.equal((sent as InstallSnapshot).lastIncludedIndex, 4);
   // Its reply moves nextIndex past the snapshot, so ordinary replication resumes.
-  n.onMessage(1, { type: 'InstallSnapshotReply', term: 4, matchIndex: 4, round: 0 });
+  n.onMessage(1, { type: 'InstallSnapshotReply', term: 4, matchIndex: 4, lastIncludedIndex: 4, offset: 8, round: 0 });
   const next = r.sent.at(-1);
   assert.equal(next?.type, 'AppendEntries');
   assert.equal(next?.type === 'AppendEntries' && next.prevLogIndex, 4);
+});
+
+// --- Figure 13: snapshots in pieces ---------------------------------------------------------
+
+/** A snapshot's data cut into InstallSnapshot pieces of `size` characters, from the leader of `term`. */
+function pieces(index: number, lastTerm: number, data: unknown, size: number, term = 3): InstallSnapshot[] {
+  const text = snapshotText(data);
+  const out: InstallSnapshot[] = [];
+  for (let offset = 0; offset === 0 || offset < text.length; offset += size) {
+    out.push({
+      type: 'InstallSnapshot', term, leaderId: 0, round: 0, lastIncludedIndex: index, lastIncludedTerm: lastTerm,
+      config: [0, 1, 2], offset, data: text.slice(offset, offset + size), done: offset + size >= text.length,
+    });
+  }
+  return out;
+}
+
+const big = { kv: [['a', 'ünï😀'], ['b', 'x'.repeat(30)]], n: [1, 2.5, -3] };
+
+function lastReply(r: Recorder) {
+  const m = r.sent.at(-1);
+  assert.equal(m?.type, 'InstallSnapshotReply');
+  return m as Extract<Message, { type: 'InstallSnapshotReply' }>;
+}
+
+test('snapshotText is ASCII JSON, non-ASCII and DEL escaped per UTF-16 unit, as Python writes it', () => {
+  const text = snapshotText({ s: 'é😀\u007f\ud800', n: [1, 0.5, 1e21], t: '"\\\n' });
+  // The same string is asserted in python/tests/test_snapshot_pieces.py.
+  assert.equal(text, '{"s":"\\u00e9\\ud83d\\ude00\\u007f\\ud800","n":[1,0.5,1e+21],"t":"\\"\\\\\\n"}');
+  assert.match(text, /^[\x20-\x7e]*$/);
+  assert.deepEqual(JSON.parse(text), { s: 'é😀\u007f\ud800', n: [1, 0.5, 1e21], t: '"\\\n' });
+  assert.throws(() => snapshotText(undefined), TypeError);
+});
+
+test('a snapshot in pieces installs when the last arrives; each reply says where the next starts', () => {
+  const r = recorder();
+  const n = follower(r);
+  const ps = pieces(4, 3, big, 7);
+  assert.ok(ps.length > 5);
+  let held = 0;
+  for (const p of ps.slice(0, -1)) {
+    n.onMessage(0, p);
+    held += p.data.length;
+    assert.deepEqual(lastReply(r), { type: 'InstallSnapshotReply', term: 3, matchIndex: 0, lastIncludedIndex: 4, offset: held, round: 0 });
+  }
+  assert.equal(r.restored.length, 0);
+  assert.equal(n.view().commitIndex, 0);
+  n.onMessage(0, ps.at(-1) as InstallSnapshot);
+  assert.equal(r.restored.length, 1);
+  assert.deepEqual(r.restored[0], { lastIncludedIndex: 4, lastIncludedTerm: 3, config: [0, 1, 2], data: big });
+  assert.equal(n.view().snapshotIndex, 4);
+  assert.deepEqual(lastReply(r), { type: 'InstallSnapshotReply', term: 3, matchIndex: 4, lastIncludedIndex: 4, offset: snapshotText(big).length, round: 0 });
+});
+
+test('a piece after a gap, or a repeat, changes nothing; the reply asks from what is held', () => {
+  const r = recorder();
+  const n = follower(r);
+  const ps = pieces(4, 3, big, 7);
+  n.onMessage(0, ps[0] as InstallSnapshot);
+  n.onMessage(0, ps[2] as InstallSnapshot); // ps[1] lost
+  assert.equal(lastReply(r).offset, 7);
+  n.onMessage(0, ps[1] as InstallSnapshot);
+  n.onMessage(0, ps[0] as InstallSnapshot); // a repeat of the first: not a restart
+  n.onMessage(0, ps[1] as InstallSnapshot);
+  assert.equal(lastReply(r).offset, 14);
+  for (const p of ps.slice(2)) n.onMessage(0, p);
+  assert.deepEqual(r.restored.map((s) => s.data), [big]);
+});
+
+test('pieces from another leader term do not continue the old ones', () => {
+  const r = recorder();
+  const n = follower(r);
+  const old = pieces(4, 3, big, 7, 3);
+  const fresh = pieces(4, 3, big, 7, 4);
+  n.onMessage(0, old[0] as InstallSnapshot);
+  n.onMessage(0, old[1] as InstallSnapshot);
+  n.onMessage(0, fresh[2] as InstallSnapshot); // the new leader's offset matches, its term does not
+  assert.equal(lastReply(r).offset, 0);
+  for (const p of fresh) n.onMessage(0, p);
+  assert.deepEqual(r.restored.map((s) => s.data), [big]);
+});
+
+test('text that does not parse is dropped and the transfer starts over; so does a restart', () => {
+  const r = recorder();
+  const n = follower(r);
+  const ps = pieces(4, 3, big, 7);
+  const last = ps.at(-1) as InstallSnapshot;
+  for (const p of ps.slice(0, -1)) n.onMessage(0, p);
+  n.onMessage(0, { ...last, data: last.data.slice(1) + '{' });
+  assert.equal(r.restored.length, 0);
+  assert.equal(lastReply(r).offset, 0);
+  n.onMessage(0, ps[1] as InstallSnapshot); // nothing held now
+  assert.equal(lastReply(r).offset, 0);
+  // A restarted follower holds nothing either.
+  const r2 = recorder();
+  const n2 = follower(r2);
+  n2.onMessage(0, ps[3] as InstallSnapshot);
+  assert.equal(lastReply(r2).offset, 0);
+  assert.equal(r2.restored.length, 0);
+});
+
+test('a leader sends one piece at a time: the next on a reply that moves, the same at a heartbeat', () => {
+  const r = recorder();
+  const stored: PersistentState = {
+    currentTerm: 3,
+    votedFor: null,
+    log: [entry(3, 'e5')],
+    snapshot: { lastIncludedIndex: 4, lastIncludedTerm: 3, config: [0, 1, 2], data: big },
+  };
+  r.disk = new SimDisk(stored);
+  const n = new RaftNode(0, [0, 1, 2], r.host, { ...defaultTimings, random: () => 0.5, preVote: false, snapshotChunkSize: 10 }, stored);
+  n.start();
+  n.onTimer('election');
+  n.onMessage(1, { type: 'RequestVoteReply', term: 4, voteGranted: true });
+  const text = snapshotText(big);
+  const to1 = () => r.sent.filter((m): m is InstallSnapshot => m.type === 'InstallSnapshot').map((m) => [m.offset, m.data, m.done]);
+  r.sent.length = 0;
+  n.onMessage(1, { type: 'AppendEntriesReply', term: 4, success: false, matchIndex: 2, round: 0 });
+  assert.deepEqual(to1(), [[0, text.slice(0, 10), false]]);
+  const reply = (offset: number, matchIndex = 0) =>
+    n.onMessage(1, { type: 'InstallSnapshotReply', term: 4, matchIndex, lastIncludedIndex: 4, offset, round: 0 });
+  r.sent.length = 0;
+  reply(10);
+  reply(10); // a repeat: nothing new to send
+  reply(3); // a reply that moves the offset back (say, out of order): the leader follows it
+  assert.deepEqual(to1(), [[10, text.slice(10, 20), false], [3, text.slice(3, 13), false]]);
+  r.sent.length = 0;
+  n.onTimer('heartbeat');
+  assert.deepEqual(to1(), [[3, text.slice(3, 13), false]]); // the current piece again
+  r.sent.length = 0;
+  reply(0); // the follower restarted
+  assert.deepEqual(to1(), [[0, text.slice(0, 10), false]]);
+  r.sent.length = 0;
+  reply(text.length - 4);
+  assert.deepEqual(to1(), [[text.length - 4, text.slice(-4), true]]);
+  r.sent.length = 0;
+  reply(text.length, 4);
+  assert.equal(to1().length, 0);
+  assert.equal(r.sent.at(-1)?.type, 'AppendEntries');
+});
+
+test('a late first piece of an older snapshot does not displace the newer one arriving', () => {
+  const r = recorder();
+  const n = follower(r);
+  const newer = pieces(5, 3, big, 7);
+  const older = pieces(4, 3, { old: true }, 7);
+  n.onMessage(0, newer[0] as InstallSnapshot);
+  n.onMessage(0, newer[1] as InstallSnapshot);
+  n.onMessage(0, older[0] as InstallSnapshot); // delayed from before the leader compacted again
+  assert.deepEqual([lastReply(r).lastIncludedIndex, lastReply(r).offset], [4, 0]);
+  for (const p of newer.slice(2)) n.onMessage(0, p);
+  assert.deepEqual(r.restored.map((s) => [s.lastIncludedIndex, s.data]), [[5, big]]);
+});
+
+/** Node 0 leading voters {0,1,2} in term 4 from a snapshot through index 4; its no-op (index 6) committed. */
+function snapshotLeader(r: Recorder, cluster = [0, 1, 2]): RaftNode {
+  const stored: PersistentState = {
+    currentTerm: 3,
+    votedFor: null,
+    log: [entry(3, 'e5')],
+    snapshot: { lastIncludedIndex: 4, lastIncludedTerm: 3, config: [0, 1, 2], data: big },
+  };
+  r.disk = new SimDisk(stored);
+  const cfg = { ...defaultTimings, random: () => 0.5, preVote: false, snapshotChunkSize: 10, initialVoters: [0, 1, 2] };
+  const n = new RaftNode(0, cluster, r.host, cfg, stored);
+  n.start();
+  n.onTimer('election');
+  n.onMessage(1, { type: 'RequestVoteReply', term: 4, voteGranted: true });
+  n.onMessage(1, { type: 'AppendEntriesReply', term: 4, success: true, matchIndex: 6, round: 0 });
+  assert.equal(n.view().commitIndex, 6);
+  return n;
+}
+
+const held = (n: RaftNode) => (n as unknown as { snapshotSent: Map<NodeId, unknown> }).snapshotSent.size;
+
+test('a transfer is dropped when the follower catches up by entries, or the leader loses its term', () => {
+  const r = recorder();
+  const n = snapshotLeader(r);
+  n.onMessage(2, { type: 'AppendEntriesReply', term: 4, success: false, matchIndex: 2, round: 0 });
+  n.onMessage(2, { type: 'InstallSnapshotReply', term: 4, matchIndex: 0, lastIncludedIndex: 4, offset: 10, round: 0 });
+  assert.equal(held(n), 1);
+  // Entries sent before the leader moved to the snapshot arrive after all.
+  n.onMessage(2, { type: 'AppendEntriesReply', term: 4, success: true, matchIndex: 6, round: 0 });
+  assert.equal(held(n), 0);
+  const m = snapshotLeader(recorder());
+  m.onMessage(2, { type: 'AppendEntriesReply', term: 4, success: false, matchIndex: 2, round: 0 });
+  assert.equal(held(m), 1);
+  m.onMessage(1, { type: 'AppendEntries', term: 5, leaderId: 1, prevLogIndex: 6, prevLogTerm: 4, entries: [], leaderCommit: 6, round: 1 });
+  assert.equal(m.view().role, 'follower');
+  assert.equal(held(m), 0);
+});
+
+test('a server being caught up by a snapshot in pieces is not given up on while pieces arrive', () => {
+  const r = recorder();
+  const n = snapshotLeader(r, [0, 1, 2, 3]);
+  assert.equal(n.addServer(3), true);
+  n.onMessage(3, { type: 'AppendEntriesReply', term: 4, success: false, matchIndex: 0, round: 0 });
+  const piece = (offset: number) =>
+    n.onMessage(3, { type: 'InstallSnapshotReply', term: 4, matchIndex: 0, lastIncludedIndex: 4, offset, round: 0 });
+  for (const offset of [10, 20, 30, 40]) {
+    piece(offset);
+    n.onTimer('catchUp');
+    assert.deepEqual(n.view().catchUp, { id: 3, round: 1 }, `after the piece ending at ${offset}`);
+  }
+  piece(40); // a repeat is not progress
+  n.onTimer('catchUp');
+  assert.equal(n.view().catchUp, null);
+  assert.equal(n.stats.catchUpAborts, 1);
+});
+
+test('snapshotChunkSize must be a positive integer', () => {
+  for (const bad of [0, -1, 1.5, NaN, Infinity]) {
+    assert.throws(() => new RaftNode(0, [0], recorder().host, { ...defaultTimings, random: () => 0.5, snapshotChunkSize: bad }), RangeError, String(bad));
+  }
 });

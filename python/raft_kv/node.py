@@ -11,6 +11,7 @@ Messages, entries, snapshots and storage records are dicts in the wire format (r
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from dataclasses import dataclass, field
@@ -27,6 +28,7 @@ from .types import (
     Snapshot,
     TimerKind,
     is_config_command,
+    snapshot_text,
 )
 
 INF = math.inf
@@ -44,6 +46,9 @@ PLANTED_BUGS = (
     "promoteBeforeCaughtUp", "countLearnerAcks", "followerSkipsApplyWait", "followerOwnCommit",
     "readIdsRestart",
 )
+
+#: RaftConfig.snapshot_chunk_size when unset (src/node.ts DEFAULT_SNAPSHOT_CHUNK).
+DEFAULT_SNAPSHOT_CHUNK = 1 << 20
 
 DEFAULT_TIMINGS = {
     "election_timeout_min_ms": 150,
@@ -74,6 +79,8 @@ class RaftConfig:
     pipeline: bool = True
     share_read_rounds: bool = True
     batch: bool = False
+    #: Figure 13: the most characters of snapshot text (snapshot_text) one InstallSnapshot carries.
+    snapshot_chunk_size: int = DEFAULT_SNAPSHOT_CHUNK
     planted_bugs: dict[str, bool] = field(default_factory=dict)
 
     @classmethod
@@ -158,14 +165,16 @@ class _FollowerRead:
 
 
 class _CatchUp:
-    __slots__ = ("id", "round", "end", "started_at", "checked")
+    __slots__ = ("id", "round", "end", "started_at", "checked", "pieces")
 
     def __init__(self, id: NodeId, round: int, end: int, started_at: float, checked: int) -> None:
         self.id = id
         self.round = round
         self.end = end
         self.started_at = started_at
+        # match_index at the last check, and whether the server has taken snapshot pieces since.
         self.checked = checked
+        self.pieces = False
 
 
 class RaftNode:
@@ -196,11 +205,20 @@ class RaftNode:
         self._host = host
         self._config = config
         self._bugs = config.planted_bugs or {}
+        chunk = config.snapshot_chunk_size
+        if type(chunk) is not int or chunk <= 0 or chunk > 2**53 - 1:
+            raise ValueError(f"snapshot_chunk_size must be a positive integer, not {chunk!r}")
 
         self._current_term = 0
         self._voted_for: Optional[NodeId] = None
         self._log: list[LogEntry] = []
         self._snapshot: Optional[Snapshot] = None
+
+        # snapshot_text of _snapshot, made when it is first sent.
+        self._snapshot_text_cache: Optional[tuple[Snapshot, str]] = None
+        # Figure 13, receiver: the snapshot arriving in pieces, from the leader of "term": its pieces
+        # so far and their total length. In memory only: after a restart the leader starts again.
+        self._incoming: Optional[dict[str, Any]] = None
 
         self._commit_index = 0
         self._last_applied = 0
@@ -216,6 +234,9 @@ class RaftNode:
         self._next_index: dict[NodeId, int] = {}
         self._match_index: dict[NodeId, int] = {}
         self._match_at_heartbeat: dict[NodeId, int] = {}
+        # Figure 13: for each server being sent a snapshot, which one, its text, and where its next
+        # piece starts. A transfer under way keeps its snapshot when a newer one is taken.
+        self._snapshot_sent: dict[NodeId, dict[str, Any]] = {}
         self._early: dict[int, Message] = {}
         self._early_term = 0
         self._draining = False
@@ -604,6 +625,7 @@ class RaftNode:
         self._next_index.clear()
         self._match_index.clear()
         self._match_at_heartbeat.clear()
+        self._snapshot_sent.clear()
         self._acked_round.clear()
         self._track_peers()
         if self._config.noop_on_election is not False:
@@ -629,11 +651,7 @@ class RaftNode:
             return
         nxt = self._next_index.get(peer, self._last_log_index() + 1)
         if nxt <= self._snap_index:
-            self._send(
-                peer,
-                {"type": "InstallSnapshot", "term": self._current_term, "leaderId": self.id, "snapshot": self._snapshot, "round": self._round},
-            )
-            return
+            return self._send_snapshot_piece(peer)
         prev_log_index = nxt - 1
         frm = prev_log_index - self._snap_index
         msg: dict[str, Any] = {
@@ -758,16 +776,76 @@ class RaftNode:
             },
         )
 
+    def _send_snapshot_piece(self, peer: NodeId) -> None:
+        """Figure 13, leader: the piece of the snapshot this server should get next. One piece is in
+        flight at a time; the reply says where the next starts."""
+        current = self._snapshot
+        assert current is not None
+        sent = self._snapshot_sent.get(peer)
+        if sent is not None and sent["offset"] >= len(sent["text"]):
+            sent["offset"] = 0
+        # A transfer under way keeps its snapshot; one not yet started takes the newest.
+        if sent is None or (sent["snapshot"] is not current and sent["offset"] == 0):
+            if self._snapshot_text_cache is None or self._snapshot_text_cache[0] is not current:
+                self._snapshot_text_cache = (current, snapshot_text(current["data"]))
+            sent = {"snapshot": current, "text": self._snapshot_text_cache[1], "offset": 0}
+            self._snapshot_sent[peer] = sent
+        snap, text, offset = sent["snapshot"], sent["text"], sent["offset"]
+        size = self._config.snapshot_chunk_size
+        self._send(
+            peer,
+            {
+                "type": "InstallSnapshot",
+                "term": self._current_term,
+                "leaderId": self.id,
+                "lastIncludedIndex": snap["lastIncludedIndex"],
+                "lastIncludedTerm": snap["lastIncludedTerm"],
+                "config": snap["config"],
+                "offset": offset,
+                "data": text[offset : offset + size],
+                "done": offset + size >= len(text),
+                "round": self._round,
+            },
+        )
+
     def _handle_install_snapshot(self, m: Message) -> None:
+        """Figure 13, receiver (src/node.ts handleInstallSnapshot)."""
         if m["term"] < self._current_term:
-            return self._reply_snapshot({**m, "round": 0}, 0)
+            return self._reply_snapshot({**m, "round": 0}, 0, 0)
         if self._role == "leader":
             return
         self._follow_leader(m["leaderId"])
-        snap = m["snapshot"]
-        index = snap["lastIncludedIndex"]
+        index = m["lastIncludedIndex"]
         if index <= self._commit_index and not self._bugs.get("installStaleSnapshot"):
-            return self._reply_snapshot(m, index)
+            self._incoming = None
+            return self._reply_snapshot(m, index, 0)
+        # 2-5. The same leader term, index and last term mean the same snapshot, so the same text.
+        inc = self._incoming
+        if inc is not None and not (inc["term"] == m["term"] and inc["index"] == index and inc["lastTerm"] == m["lastIncludedTerm"]):
+            inc = None  # another snapshot's pieces: nothing here continues them
+        held = inc["length"] if inc is not None else 0
+        if inc is not None and m["offset"] < held:
+            return self._reply_snapshot(m, 0, held)  # a repeat
+        # A first piece starts again, unless it is a late one of an older snapshot from the same leader.
+        cur = self._incoming
+        older = cur is not None and cur["term"] == m["term"] and index < cur["index"]
+        if m["offset"] == 0 and not older:
+            self._incoming = {"term": m["term"], "index": index, "lastTerm": m["lastIncludedTerm"], "parts": [m["data"]], "length": len(m["data"])}
+        elif inc is not None and m["offset"] == held:
+            inc["parts"].append(m["data"])
+            inc["length"] += len(m["data"])
+        else:
+            return self._reply_snapshot(m, 0, held)  # a gap: ask from what we hold
+        got = self._incoming
+        assert got is not None
+        if not m["done"]:
+            return self._reply_snapshot(m, 0, got["length"])
+        self._incoming = None
+        try:
+            data = json.loads("".join(got["parts"]))
+        except (ValueError, RecursionError):
+            return self._reply_snapshot(m, 0, 0)  # not what the leader sent: start again
+        snap: Snapshot = {"lastIncludedIndex": index, "lastIncludedTerm": m["lastIncludedTerm"], "config": m["config"], "data": data}
         keep = (
             not self._bugs.get("discardLogOnInstall")
             and index > self._snap_index
@@ -782,24 +860,43 @@ class RaftNode:
         self._refresh_config()
         self._persist()
         self._host.restore(snap)
-        self._reply_snapshot(m, index)
+        self._reply_snapshot(m, index, got["length"])
         self._serve_reads()
 
-    def _reply_snapshot(self, req: Message, match_index: int) -> None:
+    def _reply_snapshot(self, req: Message, match_index: int, offset: int) -> None:
         self._send(
             req["leaderId"],
-            {"type": "InstallSnapshotReply", "term": self._current_term, "matchIndex": match_index, "round": req["round"]},
+            {
+                "type": "InstallSnapshotReply",
+                "term": self._current_term,
+                "matchIndex": match_index,
+                "lastIncludedIndex": req["lastIncludedIndex"],
+                "offset": offset,
+                "round": req["round"],
+            },
         )
 
     def _handle_install_snapshot_reply(self, frm: NodeId, m: Message) -> None:
         if self._role != "leader" or m["term"] != self._current_term:
             return
         self._ack_round(frm, m["round"])
-        match = max(self._match_index.get(frm, 0), m["matchIndex"])
+        # Send again only on news: a reply that moves nothing (a repeat, or an answer to a
+        # heartbeat's copy) would otherwise start another chain of sends, one more per heartbeat.
+        sent = self._snapshot_sent.get(frm)
+        moved = sent is not None and sent["snapshot"]["lastIncludedIndex"] == m["lastIncludedIndex"] and m["offset"] != sent["offset"]
+        if sent is not None and moved:
+            if m["offset"] > sent["offset"] and self._catch_up is not None and self._catch_up.id == frm:
+                self._catch_up.pieces = True
+            sent["offset"] = m["offset"]
+        before = self._match_index.get(frm, 0)
+        match = max(before, m["matchIndex"])
         self._match_index[frm] = match
         self._next_index[frm] = max(self._next_index.get(frm, 1), match + 1)
+        if sent is not None and match >= sent["snapshot"]["lastIncludedIndex"]:
+            del self._snapshot_sent[frm]
         self._advance_commit_index()
-        if self._next_index.get(frm, 1) <= self._last_log_index():
+        nxt = self._next_index.get(frm, 1)
+        if nxt <= self._last_log_index() and (nxt > self._snap_index or moved or match > before):
             self._send_append_entries(frm)
         self._serve_reads()
         self._maybe_send_timeout_now()
@@ -815,6 +912,10 @@ class RaftNode:
             new_match = max(match, m["matchIndex"])
             self._match_index[frm] = new_match
             self._next_index[frm] = max(nxt, new_match + 1)
+            # Caught up past a transfer under way (by entries already in flight): drop it and its text.
+            sent = self._snapshot_sent.get(frm)
+            if sent is not None and new_match >= sent["snapshot"]["lastIncludedIndex"]:
+                del self._snapshot_sent[frm]
             self._advance_commit_index()
             if self._next_index.get(frm, 1) <= self._last_log_index():
                 self._send_append_entries(frm)
@@ -917,9 +1018,11 @@ class RaftNode:
         if self._role != "leader" or c is None:
             return
         match = self._match_index.get(c.id, 0)
-        if match <= c.checked:
+        # A snapshot moves match_index only with its last piece, so pieces taken count as progress.
+        if match <= c.checked and not c.pieces:
             return self._abort_catch_up()
         c.checked = match
+        c.pieces = False
         self._host.set_timer("catchUp", self._config.election_timeout_min_ms)
 
     def _abort_catch_up(self) -> None:
@@ -1095,6 +1198,10 @@ class RaftNode:
         self._transfer_target = None
         self._campaign_by_transfer = False
         self._catch_up = None
+        # Transfers belong to a leader term: a later leader starts its own.
+        self._snapshot_sent.clear()
+        self._snapshot_text_cache = None
+        self._incoming = None
         self._reads = []
         self._follower_reads = []
         self._persist()
@@ -1246,6 +1353,8 @@ class RaftNode:
         self._role = "follower"
         self._transfer_target = None
         self._catch_up = None
+        self._snapshot_sent.clear()
+        self._snapshot_text_cache = None
         self._recent_active.clear()
         self._leader_id = None
         self._reads = []

@@ -13,6 +13,7 @@ from typing import Any, Optional
 from raft_kv import RaftConfig
 from raft_kv.server import INBOX_MAX, NotLeader, OutcomeUnknown, ProposalLost, ReadAborted, Server, ServerStopped
 from raft_kv.transport import Transport, encode
+from raft_kv.types import snapshot_text
 
 from .test_transport import free_ports, until
 
@@ -43,16 +44,17 @@ class KV:
 
 
 class Cluster:
-    def __init__(self, ids: list[int], root: str, **config: Any) -> None:
+    def __init__(self, ids: list[int], root: str, transport: Optional[dict[str, Any]] = None, **config: Any) -> None:
         self.ids = ids
         self.root = root
+        self.transport = {"backoff_max": 0.05, **(transport or {})}
         self.config = config
         self.addrs = {i: ("127.0.0.1", p) for i, p in zip(ids, free_ports(len(ids)))}
         self.servers: dict[int, Server] = {}
 
     async def start(self, i: int) -> Server:
         cfg = RaftConfig(random=random.random, batch=True, **self.config)
-        s = Server(i, self.addrs, os.path.join(self.root, str(i)), KV(), cfg, sync_mode="fsync", transport_options={"backoff_max": 0.05})
+        s = Server(i, self.addrs, os.path.join(self.root, str(i)), KV(), cfg, sync_mode="fsync", transport_options=self.transport)
         await s.start()
         self.servers[i] = s
         return s
@@ -97,8 +99,8 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 await self.cluster.stop(i)
         shutil.rmtree(self.root, True)
 
-    async def make(self, n: int = 3, **config: Any) -> Cluster:
-        self.cluster = Cluster(list(range(1, n + 1)), self.root, **config)
+    async def make(self, n: int = 3, transport: Optional[dict[str, Any]] = None, **config: Any) -> Cluster:
+        self.cluster = Cluster(list(range(1, n + 1)), self.root, transport, **config)
         for i in self.cluster.ids:
             await self.cluster.start(i)
         return self.cluster
@@ -141,6 +143,31 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         await self.converged(c, {"a": 199})
         self.assertGreaterEqual(back.view().snapshot_index, 100)
         self.assertEqual(back.state_machine.applied, 200)  # type: ignore[attr-defined]
+
+    async def test_a_snapshot_larger_than_a_frame_reaches_a_lagging_server_in_pieces(self) -> None:
+        # Frames of at most 128 KiB, pieces of 16 KiB, and about 600 KiB of state: before figure 13's
+        # pieces, the whole snapshot went in one InstallSnapshot, over max_frame, and was dropped.
+        frame, piece = 128 << 10, 16 << 10
+        # Four entries a message, so a 10 KB command fits: max_command_bytes is max_frame / (2 x 4).
+        c = await self.make(transport={"max_frame": frame}, snapshot_chunk_size=piece, max_entries_per_message=4)
+        old = await c.leader()
+        lagging = next(i for i in c.ids if i != old.id)
+        await c.stop(lagging)
+        want = {str(i): "x" * 10_000 + str(i) for i in range(60)}
+        for k, v in want.items():
+            await c.propose({"k": k, "v": v})
+        leader = await c.leader()
+        size = len(snapshot_text(leader._snapshot()))
+        self.assertGreater(size, 4 * frame)
+        back = await c.start(lagging)
+        await self.converged(c, want)
+        self.assertGreater(back.view().snapshot_index, 0)  # it came in a snapshot, not as entries
+        self.assertEqual(leader.transport.too_large, 0)
+
+    def test_a_piece_that_cannot_fit_a_frame_is_refused_at_construction(self) -> None:
+        with self.assertRaisesRegex(ValueError, "does not fit max_frame"):
+            Server(1, {1: ("127.0.0.1", 1)}, os.path.join(self.root, "x"), KV(),
+                   RaftConfig(random=random.random, snapshot_chunk_size=64 << 10), transport_options={"max_frame": 128 << 10})
 
     async def test_a_whole_cluster_restart_keeps_every_acknowledged_write(self) -> None:
         c = await self.make()

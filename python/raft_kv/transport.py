@@ -11,13 +11,13 @@ a queue bounded in messages and in bytes (the oldest dropped past either bound),
 connection that breaks, and the dialer reconnects with a growing backoff. A message larger than
 max_frame is dropped at the sender, since the receiver would refuse it.
 
-A leader whose follower is behind its snapshot sends the whole snapshot again with every heartbeat
-until the follower answers (src/node.ts does this; a simulated network has no message size). Here
-an InstallSnapshot carrying the same snapshot in the same term as one sent to the same peer on the
-same connection less than snapshot_resend seconds ago is dropped before it is even encoded. Only
+A leader sends a snapshot in pieces (figure 13, RaftConfig.snapshot_chunk_size), the next when the
+follower answers the last, and the current piece again with every heartbeat until it does. Here an
+InstallSnapshot carrying the same piece (term, snapshot and offset) as one sent to the same peer on
+the same connection less than snapshot_resend seconds ago is dropped before it is even encoded. Only
 its read round differs between copies, so a follower whose copy or reply was lost answers that
-leader's read rounds again after at most snapshot_resend. Dropping is always allowed: the
-node already treats any message as possibly lost.
+leader's read rounds again after at most snapshot_resend. Dropping is always allowed: the node
+already treats any message as possibly lost.
 
 Remote clients (raft_kv.client) connect to the same port with the hello {"raft": 1, "client": true};
 such a connection is handed to on_client, which reads requests and writes responses on it.
@@ -41,7 +41,8 @@ from .wire import check_message
 
 _LEN = struct.Struct(">I")
 HELLO_VERSION = 1
-#: Default bound on one frame. An InstallSnapshot carries the whole snapshot in one message.
+#: Default bound on one frame. An InstallSnapshot carries one piece of a snapshot (Server checks
+#: that a piece fits), so a snapshot's size is not bounded by this.
 MAX_FRAME = 64 << 20
 
 Address = tuple[str, int]
@@ -86,8 +87,8 @@ class _Peer:
         self.queued_bytes = 0
         self.dropped = 0
         self.connects = 0
-        # The last InstallSnapshot sent: (term, index, term of index), when, on which connection.
-        self.snap_sent: Optional[tuple[tuple[int, int, int], float, int]] = None
+        # The last InstallSnapshot sent: (term, index, term of index, offset), when, on which connection.
+        self.snap_sent: Optional[tuple[tuple[int, int, int, int], float, int]] = None
 
     def push(self, frame: bytes) -> None:
         self.queue.append(frame)
@@ -188,8 +189,7 @@ class Transport:
         if peer is None:
             raise ValueError(f"no address for server {to}")
         if msg.get("type") == "InstallSnapshot":
-            snap = msg["snapshot"]
-            key = (msg["term"], snap["lastIncludedIndex"], snap["lastIncludedTerm"])
+            key = (msg["term"], msg["lastIncludedIndex"], msg["lastIncludedTerm"], msg["offset"])
             now = asyncio.get_running_loop().time()
             last = peer.snap_sent
             if last is not None and last[0] == key and last[2] == peer.connects and now - last[1] < self.snapshot_resend:

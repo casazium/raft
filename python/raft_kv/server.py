@@ -51,6 +51,9 @@ from .storage import Storage
 from .transport import MAX_FRAME, Address, Transport, encode, read_frame
 from .types import LogEntry, Message, NodeId, PersistRecord, Snapshot, TimerKind, is_config_command
 
+#: Room for an InstallSnapshot's fields besides its piece of text (term, indices, the configuration).
+SNAPSHOT_PIECE_SLACK = 64 << 10
+
 __all__ = [
     "Server", "StateMachine", "RaftError", "NotLeader", "ProposalLost", "OutcomeUnknown", "SessionExpired",
     "StaleCommand", "CommandFailed", "BadResult", "ReadAborted", "ServerStopped", "BadRequest", "QueryFailed",
@@ -110,8 +113,15 @@ class Server:
         if cfg.planted_bugs:
             raise ValueError("planted bugs are for the simulator's checkers, not a server")
         self.config = cfg
-        self.storage = Storage(data_dir, id, sync_mode)
         max_frame = (transport_options or {}).get("max_frame", MAX_FRAME)
+        # A snapshot piece is ASCII JSON text, which JSON-encodes to at most 2 bytes a character
+        # (a quote or backslash gains a backslash), plus the message's other fields.
+        if 2 * cfg.snapshot_chunk_size + SNAPSHOT_PIECE_SLACK > max_frame:
+            raise ValueError(
+                f"snapshot_chunk_size {cfg.snapshot_chunk_size} does not fit max_frame {max_frame}: "
+                f"2 x size + {SNAPSHOT_PIECE_SLACK} must"
+            )
+        self.storage = Storage(data_dir, id, sync_mode)
         #: The largest command, encoded. A full AppendEntries (max_entries_per_message of them) then
         #: stays under half the transport's frame limit, so it is never dropped as too large.
         self.max_command_bytes = max_frame // (2 * cfg.max_entries_per_message)

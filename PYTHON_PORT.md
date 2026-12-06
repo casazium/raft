@@ -95,12 +95,13 @@ iteration differs).
    synced with `F_FULLFSYNC`/`fsync`, with sync marks, and checkpoints by atomic replace; timers on
    the loop's monotonic clock; the batch loop. Server ids mapped to addresses. Client calls are
    in-process only (phase 6 added remote clients). Left for later: chunked InstallSnapshot for
-   snapshots over the frame limit.
+   snapshots over the frame limit (done 2026-12-05, in both nodes: DECISIONS.md, "Snapshots in
+   pieces").
 6. **Done: application API** (`python/raft_kv/session.py`, `errors.py`, `client.py`; DECISIONS.md,
    "Application API"): any state machine behind a replicated session table (from `kv.ts`), with
    ids handed out by the log; a client protocol on the servers' port; a client that finds the
    leader, retries, and gets each command applied once. Snapshot resends are limited in the
-   transport rather than chunked, so the node and replay are unchanged.
+   transport rather than chunked, so the node and replay are unchanged. (Chunked since 2026-12-05.)
 7. **Done: real-process tests** (`python/tests/test_processes.py`, `cluster.py`, `kv_server.py`;
    `python/raft_kv/linearizability.py`; DECISIONS.md, "Real-process tests"): three server processes
    on one machine, killed, paused, restarted, partitioned through a proxy, and power-cut (a sync

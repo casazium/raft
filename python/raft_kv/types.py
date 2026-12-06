@@ -7,7 +7,10 @@ same bytes cross the boundary in TypeScript and in Python. The aliases below nam
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal, Optional, Protocol, TypeGuard
+
+from . import jsjson
 
 NodeId = int
 Role = Literal["follower", "candidate", "leader"]
@@ -24,6 +27,24 @@ Snapshot = dict[str, Any]
 PersistentState = dict[str, Any]
 # Any of {"termVote": {...}, "snapshot": Snapshot, "log": {"from": int, "entries": [...]}}, in that order.
 PersistRecord = dict[str, Any]
+
+
+def _escape(m: "re.Match[str]") -> str:
+    c = ord(m.group())
+    if c > 0xFFFF:  # two UTF-16 code units, as JavaScript holds it
+        c -= 0x10000
+        return "\\u%04x\\u%04x" % (0xD800 + (c >> 10), 0xDC00 + (c & 0x3FF))
+    return "\\u%04x" % c
+
+
+_NOT_PRINTABLE_ASCII = re.compile("[\x7f-\U0010ffff]")
+
+
+def snapshot_text(data: Any) -> str:
+    """src/types.ts snapshotText: a snapshot's data as the ASCII text InstallSnapshot carries in
+    pieces. JSON.stringify's text (jsjson), with every character outside printable ASCII (and DEL)
+    written as a \\u escape of its UTF-16 code unit."""
+    return _NOT_PRINTABLE_ASCII.sub(_escape, jsjson.dumps(data))
 
 
 def is_config_command(c: Any) -> TypeGuard[dict[str, Any]]:

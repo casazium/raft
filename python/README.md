@@ -113,9 +113,12 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
 - No authentication or encryption, between servers or from clients: run them on a network only
   they and trusted clients can reach. Any client can register sessions until it has evicted
   everyone else's.
-- A snapshot larger than the transport's `max_frame` (64 MiB) cannot be sent; chunking is not
-  implemented. A lagging follower is sent the same snapshot at most once a second per
-  connection, not on every heartbeat.
+- Snapshots go in pieces of `RaftConfig.snapshot_chunk_size` characters (1 MiB by default; figure
+  13), one in flight per follower, so a snapshot of any size reaches a lagging follower; `Server`
+  refuses a piece size whose message could exceed `max_frame`. The state machine's snapshot must be
+  JSON-ready. A follower holds the pieces in memory until the last, and starts over after a
+  restart. The same piece goes to a follower at most once a second per connection, not on every
+  heartbeat.
 
 Design, tests and measurements: `DECISIONS.md`, "Python host".
 

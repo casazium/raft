@@ -105,6 +105,8 @@ export interface SimOptions {
    * in between.
    */
   clockSpread?: 'uniform' | 'extremes';
+  /** RaftConfig.snapshotChunkSize for every node. Default: drawn per seed, 64 to 4096. */
+  snapshotChunkSize?: number;
   /**
    * Membership faults add a server through addServer, which catches it up as a non-voting member
    * first (dissertation 4.2.1), instead of placing the change at once. Default false.
@@ -428,6 +430,14 @@ export class Simulator implements FaultTarget {
       return extremes ? (clockRng.chance(0.5) ? 1 - drift : 1 + drift) : 1 - drift + 2 * drift * clockRng.float();
     });
     this.clockOffset = this.ids.map(() => (drift > 0 ? clockRng.int(0, 100_000) : 0));
+    // Unless fixed by the caller, each seed cuts snapshots into pieces of its own size. The texts
+    // sent are 190 to 6,170 characters, median 2,242 (8 profiles, 10 seeds each), so 64 to 4096
+    // means 1 to about 100 pieces, one per round trip; with large pieces most go whole. At 9 and 10
+    // characters, two seeds of 200 could not finish in the 5 s the soak allows after healing (they
+    // did in 20 s).
+    const chunkRng = root.fork();
+    const chunk = opts.snapshotChunkSize ?? chunkRng.int(64, 4096);
+    for (const c of this.configs) c.snapshotChunkSize = chunk;
 
     this.nodeList = this.ids.map((id) => this.makeNode(id));
     for (const node of this.nodeList) node.start();
@@ -1170,9 +1180,9 @@ export class Simulator implements FaultTarget {
   }
 }
 
-/** A message as one trace line. Snapshot payloads are summarized, not dumped. */
+/** A message as one trace line. Snapshot pieces are summarized, not dumped. */
 function describe(msg: Message): string {
   if (msg.type !== 'InstallSnapshot') return JSON.stringify(msg);
-  const s = msg.snapshot;
-  return `{"type":"InstallSnapshot","term":${msg.term},"leaderId":${msg.leaderId},"lastIncludedIndex":${s.lastIncludedIndex},"lastIncludedTerm":${s.lastIncludedTerm}}`;
+  const m = msg;
+  return `{"type":"InstallSnapshot","term":${m.term},"leaderId":${m.leaderId},"lastIncludedIndex":${m.lastIncludedIndex},"lastIncludedTerm":${m.lastIncludedTerm},"offset":${m.offset},"length":${m.data.length},"done":${m.done}}`;
 }

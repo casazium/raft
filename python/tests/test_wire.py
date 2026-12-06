@@ -49,7 +49,9 @@ class WireTest(unittest.TestCase):
                         refused += 1
                         continue
                     # Accepted: only where the field really may hold it.
-                    ok = {("index", "None"), ("entries", "[]"), ("id", "'x'")} | {(f, "True") for f in ("success", "voteGranted", "preVote", "transfer")}
+                    ok = {("index", "None"), ("entries", "[]"), ("id", "'x'"), ("data", "'x'")} | {
+                        (f, "True") for f in ("success", "voteGranted", "preVote", "transfer", "done")
+                    }
                     self.assertIn((k, repr(bad)), ok, (t, k, bad))
                 mm = copy.deepcopy(m)
                 del mm[k]

@@ -59,7 +59,7 @@ servers outside the configuration are drawn dashed.
 | 1. Election | Done: election safety checked after every event |
 | 2. Replication | Done: log matching, leader completeness, state machine safety, replica convergence, no lost writes |
 | 3. Persistence | Done: state synced before every send; disks lose unsynced writes on power failure; whole-cluster blackouts |
-| 4. Snapshots | Done: log compaction and InstallSnapshot; every snapshot checked against the committed log; lagging nodes catch up from snapshots |
+| 4. Snapshots | Done: log compaction and InstallSnapshot, sent in pieces (figure 13); every snapshot checked against the committed log; lagging nodes catch up from snapshots |
 
 | Extra | State |
 | --- | --- |

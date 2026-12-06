@@ -86,14 +86,22 @@ export interface AppendEntriesReply {
 }
 
 /**
- * Figure 13, sent whole: the simulator has no message size limit, so there is one chunk
- * (offset 0, done) and those two fields are left out.
+ * Figure 13: the snapshot in chunks. The snapshot's data is sent as text, snapshotText(data), cut
+ * into pieces of at most RaftConfig.snapshotChunkSize characters; `offset` is where this piece
+ * starts in that text, and `done` marks the last piece. The text is ASCII, so a character is a
+ * byte in every language, and a message's size is bounded whatever the snapshot's size.
  */
 export interface InstallSnapshot {
   type: 'InstallSnapshot';
   term: number;
   leaderId: NodeId;
-  snapshot: Snapshot;
+  lastIncludedIndex: number;
+  lastIncludedTerm: number;
+  /** The configuration in effect at lastIncludedIndex (Snapshot.config). */
+  config: NodeId[];
+  offset: number;
+  data: string;
+  done: boolean;
   /** As in AppendEntries. */
   round: number;
 }
@@ -102,12 +110,31 @@ export interface InstallSnapshotReply {
   type: 'InstallSnapshotReply';
   term: number;
   /**
-   * The snapshot's lastIncludedIndex, echoed so a leader can tell which snapshot a reply is
-   * for when replies arrive duplicated or out of order. Figure 13's reply has only the term.
+   * lastIncludedIndex once the follower holds the whole snapshot (installed now or already
+   * committed), else 0. Figure 13's reply has only the term; this lets a leader tell which
+   * snapshot a reply is for when replies arrive duplicated or out of order.
    */
   matchIndex: number;
+  /** The request's lastIncludedIndex, echoed: which snapshot `offset` counts. */
+  lastIncludedIndex: number;
+  /**
+   * How much of that snapshot's text the follower now holds, in order from 0: where the leader
+   * sends from next. 0 when it holds none of it (a restart, or a piece it could not place).
+   */
+  offset: number;
   /** The request's round, echoed; 0 when the request was rejected for its stale term. */
   round: number;
+}
+
+/**
+ * A snapshot's data as the text InstallSnapshot carries: JSON.stringify, with every character
+ * outside printable ASCII (and DEL) written as a \u escape of its UTF-16 code unit, which is
+ * what Python's json.dumps(ensure_ascii=True) writes too. Data must be JSON-ready.
+ */
+export function snapshotText(data: unknown): string {
+  const text = JSON.stringify(data);
+  if (text === undefined) throw new TypeError('snapshot data is not JSON');
+  return text.replace(/[\u007f-\uffff]/g, (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
 }
 
 /**

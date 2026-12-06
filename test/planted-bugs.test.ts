@@ -200,12 +200,13 @@ test('readStaleAcks with PreVote and CheckQuorum on: two slow replies line it up
   assert.equal(slowRepliesAcrossCut(25, [200, 300]), null, 'the same run is clean without the bug');
 });
 
-test('readStaleAcks is found by random faults once in-flight messages cross cuts: inflight seed 223', () => {
+test('readStaleAcks is found by random faults once in-flight messages cross cuts: inflight seed 11118', () => {
   // inflight is the default mix with that one change. Caught at seeds 877 and 6190 of 10,000,
   // against none in 26,000 default seeds; with pipelining, 5 of 10,000 (38, 1318, 2089, 5390, 8230);
-  // with shared read rounds too, 3 (223, 3634, 4529).
-  assert.match(soak(223, { ...profiles.inflight, plantedBugs: { readStaleAcks: true } }).violation ?? '', /read freshness/);
-  assert.equal(soak(223, profiles.inflight).violation, null, 'the same seed is clean without the bug');
+  // with shared read rounds too, 3 (223, 3634, 4529). With snapshots in pieces, none in 10,000 and 3
+  // in 20,000 (11118, 17145, 19440): fewer, but too few either way to call the rate changed.
+  assert.match(soak(11118, { ...profiles.inflight, plantedBugs: { readStaleAcks: true } }).violation ?? '', /read freshness/);
+  assert.equal(soak(11118, profiles.inflight).violation, null, 'the same seed is clean without the bug');
 });
 
 // --- Membership changes (dissertation chapter 4) ------------------------------------------

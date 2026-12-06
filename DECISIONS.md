@@ -92,7 +92,8 @@ Settled with the owner on 2026-11-28, before any code was written.
   record, landing or lost together.)
 - **InstallSnapshot is sent whole**: no `offset`/`done` chunking, as the simulator has no message
   size limit. The reply echoes `lastIncludedIndex` as `matchIndex`, so duplicated and reordered
-  replies are safe; figure 13's reply carries only the term.
+  replies are safe; figure 13's reply carries only the term. (Since 2026-12-05 it is sent in
+  pieces, as figure 13 has it: "Snapshots in pieces" at the end.)
 - **A snapshot no newer than the receiver's `commitIndex` is acknowledged and ignored.** Installing
   it would move the state machine and `commitIndex` backwards.
 - **Rule 6 resets the state machine too.** Figure 13 replies straight after keeping the log's tail,
@@ -1374,7 +1375,7 @@ put the Python node behind a real host. Standard library only, asyncio, tested o
   flight (five runs, one of them before the review's fixes); with plain `fsync`, about 2,000 and 10,000-11,700. Not a deployment figure.
 - **Not done:** the leader resends the whole snapshot to a lagging peer every heartbeat, bounded
   only by the queue's byte limit, and a snapshot over `max_frame` never reaches anyone (chunked
-  InstallSnapshot, figure 13, is not implemented). `OutcomeUnknown` from a snapshot covering a
+  InstallSnapshot, figure 13, is not implemented; done since 2026-12-05, "Snapshots in pieces"). `OutcomeUnknown` from a snapshot covering a
   proposal is untested. A read with `timeout=None` whose ReadIndex message is lost waits until the
   term changes. No client protocol, sessions or leader-finding client (phase 6), and no
   multi-process or partition tests (phase 7). (Phase 6 limited the snapshot resend and tested the
@@ -1427,6 +1428,7 @@ retries, and gets each command applied once.
   `snapshot_resend` (1 s) ago. Dropping is always allowed in Raft, and a lost copy is replaced
   after the interval or on a new connection. This is in the transport, not the node, so replay
   against the TypeScript recordings is unchanged; chunking (figure 13) would have changed the node.
+  (Since 2026-12-05 it did, and the key is the piece: term, index, term of index, and offset.)
 - **Found while testing on 3.15:** `Transport.stop()` hung when a peer's connection was accepted
   just before it: the handler task had not run yet, so it was not among the tasks cancelled, then
   started reading, and `Server.wait_closed()` waits for every accepted connection. A stopping
@@ -1610,3 +1612,86 @@ Phase 8 of `PYTHON_PORT.md`: `python/pyproject.toml`, `MANIFEST.in`, `LICENSE`, 
   wheel on Linux as well as macOS, 3.11 and 3.15 (`.github/workflows/ci.yml`), the real-process
   tests included ("Real-process tests", "macOS and Linux"); on Linux the sync is `fsync` where
   macOS uses `F_FULLFSYNC`.
+
+## Snapshots in pieces
+
+Figure 13's `offset`/`done` InstallSnapshot, in both nodes (2026-12-05). Before, a snapshot went
+whole: the simulator has no size limit, but the Python host's frames do (`max_frame`), so a
+snapshot over it never reached anyone.
+
+- **What is cut.** `snapshotText` (`snapshot_text`): the snapshot data as JSON, with every
+  character from DEL up escaped as `\uXXXX` per UTF-16 unit, so the text is printable ASCII and a
+  character is a byte in both languages. Pieces are slices of it, `snapshotChunkSize` characters
+  (default 1 MiB), at absolute offsets. Both functions are fixed to one test vector, and fuzzed
+  against each other (20,000 values from the review's generator: control characters, DEL, lone
+  surrogates, characters above U+FFFF, U+2028/2029, exponents, large integers, -0; no difference).
+- **Leader.** One piece in flight per follower; the reply's `offset` says where the next starts,
+  and the heartbeat sends the current piece again. A transfer keeps the snapshot it started with
+  until it finishes or the follower asks from offset 0, so compaction during a long transfer does
+  not restart it forever. A reply that moves nothing sends nothing: otherwise every heartbeat's
+  copy started another reply-send chain, one more each heartbeat.
+- **Follower.** Pieces are joined only under one key: leader term, last included index and its
+  term. Within a term a leader has one snapshot per index, and one text per snapshot, so the same
+  key means the same text. A gap or a repeat replies with what is held. A first piece starts
+  again, unless it is a late one of an older snapshot from the same leader. Text that does not
+  parse is dropped and the reply asks from 0. Pieces are held in memory only: a restart starts
+  over.
+- **Replies** carry `lastIncludedIndex` and `offset` as well as `matchIndex`, so a reply to an
+  old snapshot or an old piece cannot move a newer transfer.
+- **Python host.** `Server` refuses a piece size whose message could exceed `max_frame`:
+  2 × size + 64 KiB, since JSON escaping at most doubles printable ASCII. The transport's resend
+  suppression is keyed by the piece (term, index, term of index, offset).
+- **Simulator.** Each seed draws a piece size from 64 to 4,096 characters. The texts sent are 190
+  to 6,170 characters, median 2,242 (8 profiles, 10 seeds each), so a transfer is 1 to about 100
+  pieces, and at the larger sizes most go whole. At 9 and 10 characters, 2 of 200
+  seeds did not settle in 5 s (both did in 20 s).
+- **Found by the review, fixed** (each fix has a test that fails without it, in both languages):
+  - **Catch-up gave up during a transfer.** `checkCatchUp` measured progress by `matchIndex`,
+    which a snapshot moves only with its last piece, so adding a server aborted whenever a
+    transfer outlasted an election timeout. Pieces taken now count. `catchup` profile, 30 seeds,
+    aborts out of catch-ups started (the review's script; the "before" column is the review's run):
+
+    | piece size | before | after |
+    |---|---|---|
+    | 64 | 34 of 41 | 15 of 37 |
+    | 256 | 21 of 39 | 12 of 38 |
+    | 1,024 | 10 of 39 | 9 of 38 |
+    | 4,096 | 8 of 42 | 8 of 42 |
+    | 2^30 (one piece) | 8 of 42 | 8 of 42 |
+  - **Old transfers held their text.** A follower caught up by entries already in flight left
+    the leader's transfer, and its full text, for the rest of the term; a deposed leader kept
+    them too. Dropped now on such a reply and on losing leadership, along with the text cache and
+    a follower's partial.
+  - **A late first piece of an older snapshot** displaced a newer one arriving. Now ignored.
+  - **`snapshotChunkSize` was not checked.** NaN made every piece empty and never done. It must
+    be a positive integer; the constructor throws otherwise.
+- **Cost.** Making the text: about 19 ms per MB in Python and 2 ms in TypeScript (best of 5, a
+  1 MB snapshot of 12,000 pairs, this Mac), once per snapshot sent,
+  on the event loop.
+- **Limits.**
+  - One piece per round trip, so a transfer takes about size ÷ piece size round trips. Under
+    the simulator's message faults that is long enough for catch-up to give up more often at
+    small pieces (above). With message faults and crashes off, 30 seeds at 64 characters: no catch-up
+    given up by the timer, and 1 of 132 given up otherwise.
+  - A Python follower parses with the recursion limit: state nested deeper than about 990
+    levels is refused by storage on the leader first (`json.dumps` and `json.loads` fail at the
+    same depth, 989 in a bare interpreter), but within a few levels of that the two run at
+    different stack depths, and a follower that cannot parse would make the leader resend
+    forever. Not tested.
+- **Hunts.** Five planted-bug tests are pinned to seeds, and the seeds moved with the
+  trajectories. Each new seed is clean without its bug. Catches, before and after:
+  - `transferKeepsLease`, transfer: 68 of seeds 1-500 both times; the first catch moved from 3 to 10.
+  - `leaseAfterAbortedTransfer`, transfer: 5 of 2,000, now 6; the first catch moved from 137 to 470.
+  - `leaseIgnoresDrift`, lease: 3 of 2,500 both times; the first catch moved from 985 to 477.
+  - `readIdsRestart`, follower: 1 of 15,000 both times; the seed moved from 2394 to 6388.
+  - `readStaleAcks`, inflight: 3 in the first 6,000 before (223, 3634, 4529). Now none in the
+    first 10,000 and 3 in 20,000 (11118, 17145, 19440). That is fewer, but too few either way to
+    say the rate changed.
+- **Replay.** The fixtures were regenerated (`python/tests/fixtures/README.md`; 29,808
+  planted-bug recordings to pick from). The Python node replays all 41 exactly: 148 incarnations,
+  515,343 lines. The wire check now refuses an empty `config`, since a configuration is never
+  empty; the old whole-snapshot check accepted one.
+- **Checked.** In TypeScript, 200 seeds in each of the 8 profiles soaked with no violation and
+  none unsettled. In Python, a 128 KiB frame carries a snapshot more than four frames long to a
+  lagging server. A mutant that sends the snapshot whole fails that test in 3 runs out of 3, and
+  the real node passes it in 3 out of 3.

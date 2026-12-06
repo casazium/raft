@@ -1,4 +1,4 @@
-import { isConfigCommand } from './types.ts';
+import { isConfigCommand, snapshotText } from './types.ts';
 import type {
   AppendEntries,
   AppendEntriesReply,
@@ -157,10 +157,19 @@ export interface RaftConfig {
    * sends as it goes, and endBatch() does nothing.
    */
   batch?: boolean;
+  /**
+   * Figure 13: the most characters of snapshot text (snapshotText) one InstallSnapshot carries.
+   * A leader sends the next piece when a follower answers the last, and the current piece again at
+   * each heartbeat. Default 1 MiB.
+   */
+  snapshotChunkSize?: number;
   /** Uniform in [0, 1). Seeded in the simulator. */
   random: () => number;
   plantedBugs?: PlantedBugs;
 }
+
+/** RaftConfig.snapshotChunkSize when unset. */
+export const DEFAULT_SNAPSHOT_CHUNK = 1 << 20;
 
 export const defaultTimings = {
   electionTimeoutMinMs: 150,
@@ -217,6 +226,13 @@ export class RaftNode {
   private snapshot: Snapshot | null = null;
 
   // Volatile state on all servers.
+  /** snapshotText of `snapshot`, made when it is first sent. */
+  private snapshotTextCache: { snapshot: Snapshot; text: string } | null = null;
+  /**
+   * Figure 13, receiver: the snapshot arriving in pieces, from the leader of `term`, and its text so
+   * far. Kept in memory only: after a restart the leader starts it again from 0.
+   */
+  private incoming: { term: number; index: number; lastTerm: number; text: string } | null = null;
   private commitIndex = 0;
   private lastApplied = 0;
   private role: Role = 'follower';
@@ -236,6 +252,12 @@ export class RaftNode {
   private matchIndex = new Map<NodeId, number>();
   /** Pipelining: each server's matchIndex at the previous heartbeat, to tell when it has stalled. */
   private matchAtHeartbeat = new Map<NodeId, number>();
+  /**
+   * Figure 13: for each server being sent a snapshot, which one, its text, and where its next piece
+   * starts. A transfer under way keeps its snapshot when a newer one is taken, or a server slower to
+   * receive one than the leader is to compact would start over for ever.
+   */
+  private snapshotSent = new Map<NodeId, { snapshot: Snapshot; text: string; offset: number }>();
   /**
    * Pipelining: AppendEntries that arrived before the entries they follow, keyed by prevLogIndex,
    * held until the log reaches them (dissertation 10.2.2). Only from the leader of `earlyTerm`.
@@ -278,7 +300,8 @@ export class RaftNode {
    * the round ends at (the leader's last index when it began) and the local time it began; and the
    * server's matchIndex at the last progress check.
    */
-  private catchUp: { id: NodeId; round: number; end: number; startedAt: number; checked: number } | null = null;
+  /** checked: matchIndex at the last check; pieces: snapshot pieces the server has taken since. */
+  private catchUp: { id: NodeId; round: number; end: number; startedAt: number; checked: number; pieces: boolean } | null = null;
 
   /** Counts since this node object was made. Metrics only: nothing in the protocol reads them. */
   readonly stats: NodeStats = {
@@ -334,6 +357,10 @@ export class RaftNode {
     this.host = host;
     this.config = config;
     this.bugs = config.plantedBugs ?? {};
+    const chunk = config.snapshotChunkSize;
+    if (chunk !== undefined && !(Number.isSafeInteger(chunk) && chunk > 0)) {
+      throw new RangeError(`snapshotChunkSize must be a positive integer, not ${chunk}`);
+    }
     if (persisted) {
       this.currentTerm = persisted.currentTerm;
       this.votedFor = persisted.votedFor;
@@ -738,6 +765,7 @@ export class RaftNode {
     this.nextIndex.clear();
     this.matchIndex.clear();
     this.matchAtHeartbeat.clear();
+    this.snapshotSent.clear();
     this.ackedRound.clear();
     this.trackPeers();
     if (this.config.noopOnElection !== false) {
@@ -767,16 +795,7 @@ export class RaftNode {
       return;
     }
     const next = this.nextIndex.get(peer) ?? this.lastLogIndex() + 1;
-    if (next <= this.snapIndex) {
-      const msg: InstallSnapshot = {
-        type: 'InstallSnapshot',
-        term: this.currentTerm,
-        leaderId: this.id,
-        snapshot: this.snapshot as Snapshot,
-        round: this.round,
-      };
-      return this.send(peer, msg);
-    }
+    if (next <= this.snapIndex) return this.sendSnapshotPiece(peer);
     const prevLogIndex = next - 1;
     const from = prevLogIndex - this.snapIndex;
     const msg: AppendEntries = {
@@ -791,6 +810,37 @@ export class RaftNode {
     };
     // Pipelining: assume these arrive, and send whatever comes next after them.
     if (this.config.pipeline !== false) this.nextIndex.set(peer, next + msg.entries.length);
+    this.send(peer, msg);
+  }
+
+  /**
+   * Figure 13, leader: the piece of the snapshot this server should get next. One piece is in
+   * flight at a time; the reply says where the next starts.
+   */
+  private sendSnapshotPiece(peer: NodeId): void {
+    const current = this.snapshot as Snapshot;
+    let sent = this.snapshotSent.get(peer);
+    if (sent && sent.offset >= sent.text.length) sent.offset = 0;
+    // A transfer under way keeps its snapshot; one not yet started takes the newest.
+    if (!sent || (sent.snapshot !== current && sent.offset === 0)) {
+      if (this.snapshotTextCache?.snapshot !== current) this.snapshotTextCache = { snapshot: current, text: snapshotText(current.data) };
+      sent = { snapshot: current, text: this.snapshotTextCache.text, offset: 0 };
+      this.snapshotSent.set(peer, sent);
+    }
+    const { snapshot: snap, text, offset } = sent;
+    const size = this.config.snapshotChunkSize ?? DEFAULT_SNAPSHOT_CHUNK;
+    const msg: InstallSnapshot = {
+      type: 'InstallSnapshot',
+      term: this.currentTerm,
+      leaderId: this.id,
+      lastIncludedIndex: snap.lastIncludedIndex,
+      lastIncludedTerm: snap.lastIncludedTerm,
+      config: snap.config,
+      offset,
+      data: text.slice(offset, offset + size),
+      done: offset + size >= text.length,
+      round: this.round,
+    };
     this.send(peer, msg);
   }
 
@@ -936,21 +986,43 @@ export class RaftNode {
   /**
    * Figure 13, receiver. A snapshot no newer than our commitIndex tells us nothing: we already
    * hold that prefix, so reply without touching the log (installing it would move commitIndex
-   * and the state machine backwards). Otherwise: 6. if the log has an entry with the snapshot's
-   * last index and term, keep the entries after it; 7. else discard the whole log; 8. reset the
-   * state machine from the snapshot. Figure 13 leaves the state machine alone in case 6, but its
-   * commit point has moved past lastApplied and the entries in between are gone, so this resets
-   * it in both cases.
+   * and the state machine backwards). Otherwise pieces accumulate in order (2-5); one that does not
+   * continue what we hold changes nothing, and the reply says how much we hold, which is where the
+   * leader resumes. With the last piece: 6. if the log has an entry with the snapshot's last index
+   * and term, keep the entries after it; 7. else discard the whole log; 8. reset the state machine
+   * from the snapshot. Figure 13 leaves the state machine alone in case 6, but its commit point has
+   * moved past lastApplied and the entries in between are gone, so this resets it in both cases.
    */
   private handleInstallSnapshot(m: InstallSnapshot): void {
     // 1. Reply immediately if term < currentTerm.
-    if (m.term < this.currentTerm) return this.replySnapshot({ ...m, round: 0 }, 0);
+    if (m.term < this.currentTerm) return this.replySnapshot({ ...m, round: 0 }, 0, 0);
     if (this.role === 'leader') return;
     this.followLeader(m.leaderId);
 
-    const snap = m.snapshot;
-    const index = snap.lastIncludedIndex;
-    if (index <= this.commitIndex && !this.bugs.installStaleSnapshot) return this.replySnapshot(m, index);
+    const index = m.lastIncludedIndex;
+    if (index <= this.commitIndex && !this.bugs.installStaleSnapshot) {
+      this.incoming = null;
+      return this.replySnapshot(m, index, 0);
+    }
+    // 2-5. The same leader term, index and last term mean the same snapshot, so the same text.
+    const inc = this.incoming;
+    const same = inc !== null && inc.term === m.term && inc.index === index && inc.lastTerm === m.lastIncludedTerm;
+    if (same && m.offset < inc.text.length) return this.replySnapshot(m, 0, inc.text.length); // a repeat
+    // A first piece starts again, unless it is a late one of an older snapshot from the same leader.
+    const older = inc !== null && inc.term === m.term && index < inc.index;
+    if (m.offset === 0 && !older) this.incoming = { term: m.term, index, lastTerm: m.lastIncludedTerm, text: m.data };
+    else if (same && m.offset === inc.text.length) inc.text += m.data;
+    else return this.replySnapshot(m, 0, same ? inc.text.length : 0); // a gap: ask from what we hold
+    const got = this.incoming as NonNullable<typeof this.incoming>;
+    if (!m.done) return this.replySnapshot(m, 0, got.text.length);
+    this.incoming = null;
+    let data: unknown;
+    try {
+      data = JSON.parse(got.text);
+    } catch {
+      return this.replySnapshot(m, 0, 0); // not what the leader sent: start again
+    }
+    const snap: Snapshot = { lastIncludedIndex: index, lastIncludedTerm: m.lastIncludedTerm, config: m.config, data };
 
     const keep =
       !this.bugs.discardLogOnInstall &&
@@ -966,23 +1038,41 @@ export class RaftNode {
     this.refreshConfig();
     this.persist();
     this.host.restore(snap);
-    this.replySnapshot(m, index);
+    this.replySnapshot(m, index, got.text.length);
     this.serveReads();
   }
 
-  private replySnapshot(req: InstallSnapshot, matchIndex: number): void {
-    const reply: InstallSnapshotReply = { type: 'InstallSnapshotReply', term: this.currentTerm, matchIndex, round: req.round };
+  private replySnapshot(req: InstallSnapshot, matchIndex: number, offset: number): void {
+    const reply: InstallSnapshotReply = {
+      type: 'InstallSnapshotReply',
+      term: this.currentTerm,
+      matchIndex,
+      lastIncludedIndex: req.lastIncludedIndex,
+      offset,
+      round: req.round,
+    };
     this.send(req.leaderId, reply);
   }
 
   private handleInstallSnapshotReply(from: NodeId, m: InstallSnapshotReply): void {
     if (this.role !== 'leader' || m.term !== this.currentTerm) return;
     this.ackRound(from, m.round);
-    const match = Math.max(this.matchIndex.get(from) ?? 0, m.matchIndex);
+    // Send again only on news: a reply that moves nothing (a repeat, or an answer to a heartbeat's
+    // copy) would otherwise start another chain of sends, one more with every heartbeat.
+    const sent = this.snapshotSent.get(from);
+    const moved = sent !== undefined && sent.snapshot.lastIncludedIndex === m.lastIncludedIndex && m.offset !== sent.offset;
+    if (moved) {
+      if (m.offset > sent.offset && this.catchUp?.id === from) this.catchUp.pieces = true;
+      sent.offset = m.offset;
+    }
+    const before = this.matchIndex.get(from) ?? 0;
+    const match = Math.max(before, m.matchIndex);
     this.matchIndex.set(from, match);
     this.nextIndex.set(from, Math.max(this.nextIndex.get(from) ?? 1, match + 1));
+    if (sent && match >= sent.snapshot.lastIncludedIndex) this.snapshotSent.delete(from);
     this.advanceCommitIndex();
-    if ((this.nextIndex.get(from) ?? 1) <= this.lastLogIndex()) this.sendAppendEntries(from);
+    const next = this.nextIndex.get(from) ?? 1;
+    if (next <= this.lastLogIndex() && (next > this.snapIndex || moved || match > before)) this.sendAppendEntries(from);
     this.serveReads();
     this.maybeSendTimeoutNow();
     this.catchUpProgress(from);
@@ -999,6 +1089,9 @@ export class RaftNode {
       const newMatch = Math.max(match, m.matchIndex);
       this.matchIndex.set(from, newMatch);
       this.nextIndex.set(from, Math.max(next, newMatch + 1));
+      // Caught up past a transfer under way (by entries already in flight): drop it and its text.
+      const sent = this.snapshotSent.get(from);
+      if (sent && newMatch >= sent.snapshot.lastIncludedIndex) this.snapshotSent.delete(from);
       this.advanceCommitIndex();
       if ((this.nextIndex.get(from) ?? 1) <= this.lastLogIndex()) this.sendAppendEntries(from);
       this.serveReads();
@@ -1091,7 +1184,7 @@ export class RaftNode {
     if (this.termAt(this.commitIndex) !== this.currentTerm || this.configIndex > this.commitIndex) return false;
     if (this.bugs.promoteBeforeCaughtUp) return this.promote(id);
     const now = this.host.now();
-    this.catchUp = { id, round: 1, end: this.lastLogIndex(), startedAt: now, checked: -1 };
+    this.catchUp = { id, round: 1, end: this.lastLogIndex(), startedAt: now, checked: -1, pieces: false };
     if (!this.nextIndex.has(id)) {
       this.nextIndex.set(id, this.lastLogIndex() + 1);
       this.matchIndex.set(id, 0);
@@ -1117,13 +1210,15 @@ export class RaftNode {
     c.startedAt = now;
   }
 
-  /** Every election timeout: a server that has received nothing since the last check is given up on. */
+  /** Every election timeout: a server that has taken nothing since the last check is given up on. */
   private checkCatchUp(): void {
     const c = this.catchUp;
     if (this.role !== 'leader' || c === null) return;
     const match = this.matchIndex.get(c.id) ?? 0;
-    if (match <= c.checked) return this.abortCatchUp();
+    // A snapshot moves matchIndex only with its last piece, so pieces taken count as progress.
+    if (match <= c.checked && !c.pieces) return this.abortCatchUp();
     c.checked = match;
+    c.pieces = false;
     this.host.setTimer('catchUp', this.config.electionTimeoutMinMs);
   }
 
@@ -1320,6 +1415,10 @@ export class RaftNode {
     this.transferTarget = null;
     this.campaignByTransfer = false;
     this.catchUp = null;
+    // Transfers belong to a leader term: a later leader starts its own.
+    this.snapshotSent.clear();
+    this.snapshotTextCache = null;
+    this.incoming = null;
     // Reads waiting on a leadership this node no longer has are dropped; their clients retry. So
     // are follower reads: an answer from the old term's leader would be ignored.
     this.reads = [];
@@ -1496,6 +1595,8 @@ export class RaftNode {
     this.role = 'follower';
     this.transferTarget = null;
     this.catchUp = null;
+    this.snapshotSent.clear();
+    this.snapshotTextCache = null;
     this.recentActive.clear();
     this.leaderId = null;
     this.reads = [];

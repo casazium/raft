@@ -31,15 +31,9 @@ def _entries(v: Any) -> bool:
     )
 
 
-def _snapshot(v: Any) -> bool:
-    return (
-        type(v) is dict
-        and v.keys() == {"lastIncludedIndex", "lastIncludedTerm", "config", "data"}
-        and _nat(v["lastIncludedIndex"])
-        and _nat(v["lastIncludedTerm"])
-        and type(v["config"]) is list
-        and all(_nat(x) for x in v["config"])
-    )
+def _voters(v: Any) -> bool:
+    """A configuration: never empty."""
+    return type(v) is list and len(v) > 0 and all(_nat(x) for x in v)
 
 
 def _index_or_null(v: Any) -> bool:
@@ -59,8 +53,14 @@ SHAPES: dict[str, tuple[dict[str, _Check], dict[str, _Check]]] = {
         {},
     ),
     "AppendEntriesReply": ({"term": _nat, "success": _bool, "matchIndex": _nat, "round": _nat}, {"prevLogIndex": _nat}),
-    "InstallSnapshot": ({"term": _nat, "leaderId": _nat, "snapshot": _snapshot, "round": _nat}, {}),
-    "InstallSnapshotReply": ({"term": _nat, "matchIndex": _nat, "round": _nat}, {}),
+    "InstallSnapshot": (
+        {
+            "term": _nat, "leaderId": _nat, "lastIncludedIndex": _nat, "lastIncludedTerm": _nat, "config": _voters,
+            "offset": _nat, "data": _str, "done": _bool, "round": _nat,
+        },
+        {},
+    ),
+    "InstallSnapshotReply": ({"term": _nat, "matchIndex": _nat, "lastIncludedIndex": _nat, "offset": _nat, "round": _nat}, {}),
     "TimeoutNow": ({"term": _nat, "leaderId": _nat}, {}),
     "ReadIndex": ({"term": _nat, "id": _str}, {}),
     "ReadIndexReply": ({"term": _nat, "id": _str, "index": _index_or_null}, {}),
