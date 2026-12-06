@@ -1473,18 +1473,34 @@ client history.
   are discarded rather than refused, so the sender finds out only by timing out, as across a real
   partition. Cutting or healing a pair closes its open connections, so no stream is left
   half-forwarded. Clients are never cut.
-- **Power cuts.** SIGKILL leaves the operating system's page cache intact, so data that was
-  written but never synced survives it. The review showed it: with every sync turned into a
-  no-op, the whole-cluster kill test still passed. So the test server wraps `os.fsync` and
-  `F_FULLFSYNC`. After each real sync returns, it appends to a journal what that sync made
-  durable: the file's identity (inode and birth time) and size, or a directory's
-  name→identity listing. A power cut is a SIGKILL, then every file in the data directory is
-  cut back to what the journal shows: files absent from the last directory listing are
-  deleted, and the rest are truncated to their last synced size. This is the most a real cut
-  may lose. It models whole-write loss, not torn sectors or reordered writes inside a sync, and
-  unlinked files can't be brought back, so an unlink that a real cut would undo stays done. The
-  journal line is written before the sync returns to storage, so it covers everything that was
-  acknowledged.
+- **Power cuts.** SIGKILL leaves the operating system's page cache intact, so data that was written
+  but never synced survives it. The review showed it: with every sync turned into a no-op, the
+  whole-cluster kill test still passed. So the test server wraps `os.fsync` and `F_FULLFSYNC` (and,
+  since 2026-12-05, deletions: "macOS and Linux" below). After each real sync returns, it appends to
+  a journal what that sync made durable: the file's identity (inode and birth time) and size, or a
+  directory's name→identity listing. A power cut is a SIGKILL, then every file in the data directory
+  is cut back to what the journal shows: files absent from the last directory listing are deleted,
+  and the rest are truncated to their last synced size. This is the most a real cut may lose. It
+  models whole-write loss, not torn sectors or reordered writes inside a sync, and unlinked files
+  can't be brought back, so an unlink that a real cut would undo stays done. The journal line is
+  written before the sync returns to storage, so it covers everything that was acknowledged.
+- **macOS and Linux** (2026-12-05). The journal needs a directory's path from its descriptor and
+  each file's identity. `tests/fileid.py` has both: `F_GETPATH` and (inode, `st_birthtime`) on
+  macOS; on Linux `/proc/self/fd/N` and (inode, birth time) from `statx(2)` through ctypes (Python
+  3.11 does not wrap it; offsets from `<linux/stat.h>`). A file system that reports no birth time
+  raises. **Identities are not unique over time on Linux**, and the cut does not need them to be: in
+  a container (Debian 12, Python 3.11.2, kernel 7.0, overlayfs) 20,000 delete-and-`os.open` cycles
+  reused the inode every time and gave 19,814 identities equal to the deleted file's: across 3,000
+  creates the birth time only ever moved in steps of exactly 1 ms. (An earlier measurement here, "no
+  two equal, at least 9.4 µs apart", used Python's `open()`, which `fstat`s the new file; the review
+  found the difference. That an `fstat` makes the kernel take a fine-grained time next is the
+  review's inference, not checked against kernel source.) So the journal also wraps `os.unlink`,
+  `os.remove`, `os.replace` and `os.rename`, and writes `{"gone": identity}` for the file each
+  deletes, before deleting it; `cut_to_journal` (cluster.py) then drops that identity's listing and
+  synced size, and a new file with the same identity is treated as never synced. With every deletion
+  journaled the inode alone would do; the birth time is kept as a second check (`test_power_cut.py`,
+  `test_fileid.py`; mutants caught on Linux: the cut ignoring "gone", `unlink` not journaled, the
+  birth time read from atime's offset; an inode-only identity is not caught, and needs no catching).
 - **Faults.** One every 0.2-0.8 s, in rounds that hold every kind once:
   - kill a server, or the leader;
   - cut the power to a server, the leader, or all three;
@@ -1590,7 +1606,7 @@ Phase 8 of `PYTHON_PORT.md`: `python/pyproject.toml`, `MANIFEST.in`, `LICENSE`, 
   `python -m raft_kv.replay` from the wheel replays all 41 fixtures exactly. No temp directories
   were left.
 - **Not done:** uploading (`twine upload`, by the owner); `[project.urls]` was added once the
-  repository went public (casazium/raft). The real-process tests need macOS (`F_GETPATH`,
-  `st_birthtime`), so on Linux, where only the sync differs (`fsync` for `F_FULLFSYNC`), crash and
-  power-cut durability is untested. (Since 2026-12-05, CI runs mypy, the other 72 tests and the
-  built wheel on Linux as well as macOS, 3.11 and 3.15: `.github/workflows/ci.yml`.)
+  repository went public (casazium/raft). Since 2026-12-05, CI runs mypy, every test and the built
+  wheel on Linux as well as macOS, 3.11 and 3.15 (`.github/workflows/ci.yml`), the real-process
+  tests included ("Real-process tests", "macOS and Linux"); on Linux the sync is `fsync` where
+  macOS uses `F_FULLFSYNC`.

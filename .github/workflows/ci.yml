@@ -28,7 +28,7 @@ jobs:
       - run: npm test
 
   python:
-    # macOS runs everything, the real-process tests included (they need macOS); Linux runs the rest.
+    # Both run everything, the real-process tests included (tests/fileid.py).
     strategy:
       fail-fast: false
       matrix:

@@ -24,8 +24,9 @@ SEED = int(os.environ.get("RAFT_PROC_SEED", str(random.randrange(1 << 30))))
 BUGS = [b for b in os.environ.get("RAFT_PROC_BUGS", "").split(",") if b]
 
 
-# The sync journal in kv_server.py reads F_GETPATH and st_birthtime, which only macOS has.
-@unittest.skipUnless(sys.platform == "darwin", "needs macOS (kv_server.py's sync journal)")
+# The sync journal (kv_server.py) needs a directory's path from its fd and a file's birth time:
+# tests/fileid.py has them for macOS and Linux.
+@unittest.skipUnless(sys.platform in ("darwin", "linux"), "needs macOS or Linux (tests/fileid.py)")
 class ProcessTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.clusters: list[ProcCluster] = []

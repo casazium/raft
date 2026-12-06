@@ -15,7 +15,7 @@ import os
 import random
 import signal
 import sys
-from typing import Any
+from typing import Any, Callable
 
 from raft_kv import RaftConfig
 from raft_kv.server import Server
@@ -45,31 +45,45 @@ class Kv:
         return self.data.get(q["get"])
 
 
-def journal_syncs(path: str) -> None:
+def journal_syncs(path: str) -> Callable[[], None]:
     """Record what each real sync made durable, so the harness can cut the power (cluster.py,
-    power_cut): after a file sync, {"file": [inode, birth time], "size": n}; after a directory sync,
-    {"dir": path, "names": {name: [inode, birth time]}}. The line is written before the sync returns
-    to storage, so anything acknowledged after a sync is in the journal; SIGKILL keeps the page
-    cache, so the journal itself needs no sync."""
+    cut_to_journal): after a file sync, {"file": [inode, birth time], "size": n}; after a directory
+    sync, {"dir": path, "names": {name: [inode, birth time]}}; before an unlink, or a rename that
+    replaces a file, {"gone": [inode, birth time]} for the file it deletes. A deleted file's identity
+    can come back on a new file (Linux reuses the inode at once, and its birth time is only as fine
+    as a 1 ms clock tick, DECISIONS.md), so "gone" makes the cut forget it rather than relying on
+    identities never repeating. Sync lines are written before the sync returns to storage, so
+    anything acknowledged after a sync is in the journal; SIGKILL keeps the page cache, so the
+    journal itself needs no sync. Returns a function that undoes the wrapping."""
     import fcntl
     import os
     import stat
 
-    out = open(path, "a")
-    real_fsync, real_fcntl = os.fsync, fcntl.fcntl
+    from .fileid import dir_path, ident_fd, ident_path  # macOS and Linux
 
-    def ident(st: os.stat_result) -> list[float]:
-        return [st.st_ino, st.st_birthtime]  # type: ignore[attr-defined, unused-ignore]  # macOS only
+    out = open(path, "a")
+    real = (os.fsync, fcntl.fcntl, os.unlink, os.remove, os.replace, os.rename)
+    real_fsync, real_fcntl, real_unlink, real_remove, real_replace, real_rename = real
+
+    def write(line: dict[str, Any]) -> None:
+        out.write(json.dumps(line) + "\n")
+        out.flush()
 
     def record(fd: int) -> None:
         st = os.fstat(fd)
         if stat.S_ISDIR(st.st_mode):
-            d = real_fcntl(fd, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0").decode()  # type: ignore[attr-defined, unused-ignore]
-            names = {n: ident(os.stat(os.path.join(d, n))) for n in os.listdir(d)}
-            out.write(json.dumps({"dir": d, "names": names}) + "\n")
+            d = dir_path(fd)
+            write({"dir": d, "names": {n: ident_path(os.path.join(d, n)) for n in os.listdir(d)}})
         else:
-            out.write(json.dumps({"file": ident(st), "size": st.st_size}) + "\n")
-        out.flush()
+            write({"file": ident_fd(fd), "size": st.st_size})
+
+    def gone(p: Any, **kw: Any) -> None:
+        if kw.get("dir_fd") is not None or kw.get("src_dir_fd") is not None or kw.get("dst_dir_fd") is not None:
+            raise NotImplementedError("journal_syncs: dir_fd is not journaled")
+        try:
+            write({"gone": ident_path(os.fsdecode(p))})
+        except FileNotFoundError:
+            pass  # nothing to delete: the real call raises or replaces nothing
 
     def fsync(fd: Any) -> None:
         real_fsync(fd)
@@ -81,8 +95,32 @@ def journal_syncs(path: str) -> None:
             record(fd if isinstance(fd, int) else fd.fileno())
         return r
 
-    os.fsync = fsync
-    fcntl.fcntl = fcntl_
+    def unlink(p: Any, **kw: Any) -> None:
+        gone(p, **kw)
+        real_unlink(p, **kw)
+
+    def remove(p: Any, **kw: Any) -> None:
+        gone(p, **kw)
+        real_remove(p, **kw)
+
+    def replace(src: Any, dst: Any, **kw: Any) -> None:
+        gone(dst, **kw)
+        real_replace(src, dst, **kw)
+
+    def rename(src: Any, dst: Any, **kw: Any) -> None:
+        gone(dst, **kw)
+        real_rename(src, dst, **kw)
+
+    targets = [(os, "fsync"), (fcntl, "fcntl"), (os, "unlink"), (os, "remove"), (os, "replace"), (os, "rename")]
+    for (mod, name), fn in zip(targets, (fsync, fcntl_, unlink, remove, replace, rename)):
+        setattr(mod, name, fn)
+
+    def restore() -> None:
+        for (mod, name), fn in zip(targets, real):
+            setattr(mod, name, fn)
+        out.close()
+
+    return restore
 
 
 async def main(spec: dict[str, Any]) -> None:

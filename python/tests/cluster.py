@@ -25,6 +25,7 @@ from raft_kv.client import Client
 from raft_kv.errors import OutcomeUnknown, QueryFailed, RaftError, ReadAborted
 from raft_kv.transport import encode, read_frame
 
+from .fileid import ident_path
 from .test_transport import free_ports
 
 PYTHON_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -138,6 +139,36 @@ class Proxy:
             w.close()
 
 
+def cut_to_journal(data: str, journal: str) -> None:
+    """What a power cut leaves of directory `data`, from its server's sync journal (kv_server.py,
+    journal_syncs): delete each file that the last directory sync did not list, and cut each listed
+    file back to the size it had at its last sync. The disk may keep more than that after a real
+    cut; this is the most it may lose. A "gone" line removes a deleted file's identity from both,
+    so a new file that gets the same inode and birth time does not inherit the old one's entry."""
+    data = os.path.realpath(data)
+    sizes: dict[tuple[float, ...], int] = {}
+    names: Optional[dict[str, tuple[float, ...]]] = None
+    with open(journal) as f:
+        for line in f:
+            r = json.loads(line)
+            if "file" in r:
+                sizes[tuple(r["file"])] = r["size"]
+            elif "gone" in r:
+                g = tuple(r["gone"])
+                sizes.pop(g, None)
+                if names is not None:
+                    names = {n: v for n, v in names.items() if v != g}
+            elif os.path.realpath(r["dir"]) == data:
+                names = {n: tuple(v) for n, v in r["names"].items()}
+    for name in os.listdir(data):
+        path = os.path.join(data, name)
+        ident = tuple(ident_path(path))
+        if names is None or names.get(name) != ident:
+            os.unlink(path)  # its directory entry was never synced
+        else:
+            os.truncate(path, min(os.stat(path).st_size, sizes.get(ident, 0)))
+
+
 class ProcCluster:
     def __init__(self, n: int = 3, *, sync_mode: str = "fsync", planted_bugs: Optional[list[str]] = None,
                  skip_sync: bool = False) -> None:
@@ -224,30 +255,10 @@ class ProcCluster:
         return os.path.join(self.root, f"synced-{i}.jsonl")
 
     async def power_cut(self, i: int) -> None:
-        """Kill server i and then lose everything its syncs did not make durable, as a power cut
-        would: delete each file in its data directory that the last directory sync did not list,
-        and cut each listed file back to the size it had at its last sync. The disk may keep more
-        than that after a real cut; this is the most it may lose."""
+        """Kill server i and then lose everything its syncs did not make durable (cut_to_journal)."""
         await self.kill(i)
         self.faults[-1] = f"power cut {i}"
-        data = os.path.realpath(os.path.join(self.root, str(i)))
-        sizes: dict[tuple[float, ...], int] = {}
-        names: Optional[dict[str, list[float]]] = None
-        with open(self.journal(i)) as f:
-            for line in f:
-                r = json.loads(line)
-                if "file" in r:
-                    sizes[tuple(r["file"])] = r["size"]
-                elif os.path.realpath(r["dir"]) == data:
-                    names = r["names"]
-        for name in os.listdir(data):
-            path = os.path.join(data, name)
-            st = os.stat(path)
-            ident = (st.st_ino, st.st_birthtime)  # type: ignore[attr-defined, unused-ignore]
-            if names is None or tuple(names.get(name, ())) != ident:
-                os.unlink(path)  # its directory entry was never synced
-            else:
-                os.truncate(path, min(st.st_size, sizes.get(ident, 0)))
+        cut_to_journal(os.path.join(self.root, str(i)), self.journal(i))
         self.cuts += 1
 
     def reap(self) -> None:

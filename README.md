@@ -7,9 +7,9 @@ duplicates and reorders messages, partitions the network (including one-way cuts
 replays any run exactly from its seed. Choices are recorded in `DECISIONS.md`.
 
 Requires Node 24+ (runs `.ts` directly; no build step). `npm run check` also checks the Python
-port, so it needs Python 3.11+ and, for the real-process tests, macOS. CI
-(`.github/workflows/ci.yml`) runs the TypeScript checks on Linux and the Python checks on macOS
-and Linux, Python 3.11 and 3.15, then tests the built wheel; Linux skips the real-process tests.
+port, so it needs Python 3.11+ and macOS or Linux. CI (`.github/workflows/ci.yml`) runs the
+TypeScript checks on Linux and the Python checks on macOS and Linux, Python 3.11 and 3.15, real
+processes included, then tests the built wheel.
 
 ```bash
 npm install

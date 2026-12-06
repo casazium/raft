@@ -9,9 +9,9 @@ no I/O, clock or randomness of its own; and a server that runs it over TCP with 
 
 - **Python 3.11 or newer.** The server relies on `asyncio.timeout()`, new in 3.11. Tested on 3.11
   and 3.15.
-- **macOS and Linux.** CI runs mypy and the tests on both, on 3.11 and 3.15. Linux skips the three
-  real-process tests (below), so crash and power-cut durability is tested on macOS only. On
-  Linux `sync()` uses `fsync` where macOS uses `F_FULLFSYNC`. It needs `fcntl`, so not Windows.
+- **macOS and Linux.** CI runs mypy and every test on both, on 3.11 and 3.15, the real-process
+  crash and power-cut tests included (below). On Linux `sync()` uses `fsync` where macOS uses
+  `F_FULLFSYNC`. It needs `fcntl`, so not Windows.
 - **Typed** (`py.typed`), and checked with `mypy --strict`.
 
 Files named below (`DECISIONS.md`, `src/`, `tests/`, `npm` scripts) are in the source repository,
@@ -133,8 +133,9 @@ The server, client and storage are tested with real processes as well (`tests/te
 between chosen servers, with servers killed, paused, restarted and power-cut (unsynced data
 dropped) while clients run, and every client history checked by `raft_kv/linearizability.py`, a port
 of the simulator's checker. `RAFT_PROC_SECONDS`, `RAFT_PROC_SEED` and `RAFT_PROC_BUGS` lengthen,
-repeat or sabotage the fault run. These tests need macOS: the sync journal reads `F_GETPATH` and
-`st_birthtime`. Results are in `DECISIONS.md`, "Real-process tests".
+repeat or sabotage the fault run. They run on macOS and Linux (`tests/fileid.py`: the sync journal
+needs each file's birth time, through `statx(2)` on Linux). Results are in `DECISIONS.md`,
+"Real-process tests".
 
 `raft_kv/jsjson.py` writes JSON as JavaScript does (`150`, not `150.0`; JavaScript's exponent
 thresholds), so the comparison is on bytes rather than on parsed values.
