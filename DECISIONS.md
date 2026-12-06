@@ -1508,12 +1508,32 @@ client history.
   - cut the power to a server, the leader, or all three;
   - pause (SIGSTOP) a server, or the leader;
   - a random partition, or the leader isolated;
-  - restart a dead server without healing anything first.
+  - restart a dead server without healing anything first; with none dead, kill one (counted as
+    a kill) and restart it at the next step.
 
   Faults pile up: each step adds one, or, with probability 0.3 (and always after three), ends
   them all. A kind with nothing to act on is retried later, and kinds are counted only when they
-  act. The run goes on until every kind has acted. The first version healed everything after
-  each fault, so nothing ever overlapped.
+  act. The run goes on until every kind has acted, for at most three times its length. The first
+  version healed everything after each fault, so nothing ever overlapped.
+
+  Until 2026-12-06 a restart with nothing dead was only retried. Ending every fault is common,
+  so the run sometimes reached its cap without a restart, and the test failed on
+  `set(kinds) == set(FAULTS)` without printing the seed. This was measured by running `nemesis`
+  against a fake cluster on a fake clock, 2,000 seeds at 12 s. The fake's draws match real runs
+  exactly for 4 of 7 recorded seeds and over-count by 1-2 faults on the other 3, since it starts
+  a server in no time.
+  - Before the fix, 11-32 of 2,000 seeds missed `restart`: 18 with a leader always present, 11
+    with none 30% of the time, and 32 when starting a server costs 0.2 s.
+  - After the fix, 0 of 2,000 seeds missed, in each of those settings.
+  - Much shorter runs can still miss a leader kind: 196 of 2,000 at 4 s with the leader missing
+    30% of the time. Before the fix that figure was 749.
+
+  The review rejected a first version, which killed and restarted a server in the same step and
+  counted both. That version passed the assertion, but in about half of runs every restart was
+  one of those instant bounces, so no server came back after being down under other faults.
+  Trying the missing kinds first in overtime was also left out. It barely helped, and without
+  the restart change it made misses worse: 611 of 2,000 at 12 s, because a pending restart that
+  cannot act holds up every other fault. A failure in the fault run now names its seed.
 - **Clients.** Six, each doing appends and puts of unique `n,` tokens and reads on three keys.
   Most reads are ReadIndex queries; some go through the log. 30% of calls give up after 0.3 s,
   so faults leave operations whose outcome is unknown. Three clients find the leader; three are

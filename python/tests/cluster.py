@@ -401,9 +401,11 @@ async def nemesis(c: ProcCluster, rnd: random.Random, seconds: float, every_kind
     on top of those in force or, with probability 0.3 (and always after three in a row), ends them
     all. So a server can be killed during a partition, restarted onto the minority side, or paused
     while another is down. Every fault kind comes once per round, in a shuffled order; a kind that
-    has nothing to act on (no leader, no dead server to restart) goes to the back of the round and is
-    not counted until it does something. With every_kind, it runs past `seconds` until each kind has
-    been applied once (at most 3 x seconds). Returns the faults applied, in order."""
+    has nothing to act on (no leader; no running server to kill, cut or pause; none live for
+    power_cut_all) goes to the back of the round, and holds up the next round if it is the last,
+    until it acts. A restart with no server down kills one instead, counted as a kill, and comes
+    next. With every_kind, it runs past `seconds` until each kind has been applied once (at most
+    3 x seconds). Returns the faults applied, in order."""
     loop = asyncio.get_running_loop()
     end = loop.time() + seconds
     applied: list[str] = []
@@ -452,13 +454,22 @@ async def nemesis(c: ProcCluster, rnd: random.Random, seconds: float, every_kind
             c.partition([target], [i for i in c.ids if i != target])
         elif kind == "restart" and len(live) < len(c.ids):
             await c.start_server(rnd.choice([i for i in c.ids if i not in c.procs]))  # cut or not
+        elif kind == "restart" and running:
+            # Nothing is down, which recover() makes common, and waiting for a kill let restart miss
+            # the whole run (about 1 seed in 100 at 12 s). So kill one now, as a kill, and restart
+            # next: the restart still finds a server that has been down, maybe under other faults.
+            victim = rnd.choice(running)
+            await c.kill(victim)
+            applied.append("kill")
+            piled += 1
+            order.append("restart")
+            continue
         elif kind == "power_cut_all" and live:
             for i in live:
                 c.resume(i)
                 await c.power_cut(i)
         else:
-            if order:
-                order.insert(0, kind)  # nothing to act on now: try it again later in this round
+            order.insert(0, kind)  # nothing to act on now: try it again later in this round
             continue
         applied.append(kind)
         piled += 1

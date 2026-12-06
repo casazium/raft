@@ -59,6 +59,13 @@ class ProcessTest(unittest.IsolatedAsyncioTestCase):
         return r
 
     async def test_overlapping_kills_power_cuts_pauses_and_partitions_leave_the_history_linearizable(self) -> None:
+        try:
+            await self.fault_run()
+        except BaseException as e:
+            e.add_note(f"seed {SEED}: rerun with RAFT_PROC_SEED={SEED} RAFT_PROC_SECONDS={SECONDS:g}")
+            raise
+
+    async def fault_run(self) -> None:
         rnd = random.Random(SEED)
         c = await self.cluster(planted_bugs=BUGS)
         await c.wait_leader()
@@ -81,7 +88,7 @@ class ProcessTest(unittest.IsolatedAsyncioTestCase):
         r = self.assert_linearizable(h, c)
         writes = [o for o in h.ops if o["kind"] != "get" and o["ret"] is not None]
         self.assertGreater(len(writes), 100)
-        self.assertEqual(set(kinds), set(FAULTS))
+        self.assertEqual(set(kinds), set(FAULTS), f"faults applied: {kinds}")
         print(f"\n  seed {SEED}: {len(kinds)} faults ({', '.join(f'{k} {kinds.count(k)}' for k in sorted(set(kinds)))}), "
               f"{r['ops']} ops, {len(writes)} acknowledged writes, {r['open']} open", end=" ")
 
