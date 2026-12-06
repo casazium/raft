@@ -139,12 +139,42 @@ class Proxy:
             w.close()
 
 
-def cut_to_journal(data: str, journal: str) -> None:
+#: What a power cut can leave of a file's unsynced tail (cut_to_journal with a Random).
+#: clean: none of it. torn: a prefix of it, cut anywhere, mid-frame included. hole: all of it, with
+#: a stretch zeroed (later writes landed, an earlier one did not: writes reach the disk out of
+#: order). torn_hole: both. garbage: all of it, with a stretch of random bytes.
+TAIL_KINDS = ("clean", "torn", "hole", "torn_hole", "garbage")
+
+
+def damage_tail(path: str, synced: int, rnd: random.Random) -> str:
+    """Leave what a power cut might of the bytes of `path` past `synced`; returns which TAIL_KINDS,
+    or "synced" when there are none. Bytes before `synced` are never touched, and the file never grows."""
+    size = os.path.getsize(path)
+    if size <= synced:
+        return "synced"  # nothing unsynced to lose
+    kind = rnd.choice(TAIL_KINDS)
+    end = size
+    if kind in ("clean", "torn", "torn_hole"):
+        end = synced if kind == "clean" else rnd.randint(synced + 1, size)
+        os.truncate(path, end)
+    if kind in ("hole", "torn_hole", "garbage") and end > synced:
+        a = rnd.randrange(synced, end)
+        b = rnd.randint(a + 1, min(end, a + rnd.choice((1, 12, 64, 512, 4096))))
+        fill = b"\0" * (b - a) if kind != "garbage" else bytes(rnd.getrandbits(8) for _ in range(b - a))
+        with open(path, "r+b") as f:
+            f.seek(a)
+            f.write(fill)
+    return kind
+
+
+def cut_to_journal(data: str, journal: str, rnd: Optional[random.Random] = None) -> list[str]:
     """What a power cut leaves of directory `data`, from its server's sync journal (kv_server.py,
     journal_syncs): delete each file that the last directory sync did not list, and cut each listed
-    file back to the size it had at its last sync. The disk may keep more than that after a real
-    cut; this is the most it may lose. A "gone" line removes a deleted file's identity from both,
-    so a new file that gets the same inode and birth time does not inherit the old one's entry."""
+    file back to the size it had at its last sync. That is the most it may lose. With `rnd`, each
+    listed file's unsynced tail is instead left as a real disk might (damage_tail): cut anywhere,
+    holed, or garbled. A "gone" line removes a deleted file's identity from both, so a new file
+    that gets the same inode and birth time does not inherit the old one's entry. Returns the
+    TAIL_KINDS applied (or "synced"), one per file kept, in name order."""
     data = os.path.realpath(data)
     sizes: dict[tuple[float, ...], int] = {}
     names: Optional[dict[str, tuple[float, ...]]] = None
@@ -160,18 +190,24 @@ def cut_to_journal(data: str, journal: str) -> None:
                     names = {n: v for n, v in names.items() if v != g}
             elif os.path.realpath(r["dir"]) == data:
                 names = {n: tuple(v) for n, v in r["names"].items()}
-    for name in os.listdir(data):
+    kinds = []
+    for name in sorted(os.listdir(data)):
         path = os.path.join(data, name)
         ident = tuple(ident_path(path))
         if names is None or names.get(name) != ident:
             os.unlink(path)  # its directory entry was never synced
+        elif rnd is None:
+            size, synced = os.stat(path).st_size, sizes.get(ident, 0)
+            os.truncate(path, min(size, synced))
+            kinds.append("clean" if size > synced else "synced")
         else:
-            os.truncate(path, min(os.stat(path).st_size, sizes.get(ident, 0)))
+            kinds.append(damage_tail(path, sizes.get(ident, 0), rnd))
+    return kinds
 
 
 class ProcCluster:
     def __init__(self, n: int = 3, *, sync_mode: str = "fsync", planted_bugs: Optional[list[str]] = None,
-                 skip_sync: bool = False) -> None:
+                 skip_sync: bool = False, torn: bool = True, cut_seed: Optional[int] = None) -> None:
         self.ids = list(range(1, n + 1))
         self.root = tempfile.mkdtemp(prefix="raft-proc-")
         ports = free_ports(2 * n)
@@ -190,6 +226,10 @@ class ProcCluster:
         self._watchers: dict[int, asyncio.Task[None]] = {}
         self._killing: set[int] = set()
         self.cuts = 0
+        #: Power cuts leave torn, holed or garbled unsynced tails (damage_tail), unless torn is off.
+        self.cut_rnd = random.Random(cut_seed) if torn else None
+        #: What each power cut left of each kept file's tail (TAIL_KINDS), in order.
+        self.tails: list[str] = []
 
     async def start(self) -> None:
         for p in self.proxies.values():
@@ -251,6 +291,16 @@ class ProcCluster:
         self.roles.pop(i, None)
         self.faults.append(f"kill {i}")
 
+    def truncations(self) -> list[str]:
+        """Every log tail a server cut on opening, from its warning (raft_kv.server), by server id."""
+        out: list[str] = []
+        for i in self.ids:
+            p = os.path.join(self.root, f"stderr-{i}.log")
+            if os.path.exists(p):
+                with open(p, errors="replace") as f:
+                    out += [line.split("log's tail ", 1)[1].strip() for line in f if "bytes off the log's tail" in line]
+        return out
+
     def journal(self, i: int) -> str:
         return os.path.join(self.root, f"synced-{i}.jsonl")
 
@@ -258,7 +308,7 @@ class ProcCluster:
         """Kill server i and then lose everything its syncs did not make durable (cut_to_journal)."""
         await self.kill(i)
         self.faults[-1] = f"power cut {i}"
-        cut_to_journal(os.path.join(self.root, str(i)), self.journal(i))
+        self.tails += cut_to_journal(os.path.join(self.root, str(i)), self.journal(i), self.cut_rnd)
         self.cuts += 1
 
     def reap(self) -> None:

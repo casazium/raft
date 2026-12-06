@@ -67,7 +67,7 @@ class ProcessTest(unittest.IsolatedAsyncioTestCase):
 
     async def fault_run(self) -> None:
         rnd = random.Random(SEED)
-        c = await self.cluster(planted_bugs=BUGS)
+        c = await self.cluster(planted_bugs=BUGS, cut_seed=SEED ^ 0x5EED)
         await c.wait_leader()
         h = History()
         keys = ["a", "b", "c"]
@@ -89,8 +89,14 @@ class ProcessTest(unittest.IsolatedAsyncioTestCase):
         writes = [o for o in h.ops if o["kind"] != "get" and o["ret"] is not None]
         self.assertGreater(len(writes), 100)
         self.assertEqual(set(kinds), set(FAULTS), f"faults applied: {kinds}")
+        # Every power cut damaged what it kept (cluster.damage_tail), one tail per kept file. How
+        # many of them storage then had to cut varies, so it is printed rather than asserted.
+        self.assertIsNotNone(c.cut_rnd)
+        self.assertGreaterEqual(len(c.tails), c.cuts)
+        tails = {k: c.tails.count(k) for k in sorted(set(c.tails)) if k != "synced"}
         print(f"\n  seed {SEED}: {len(kinds)} faults ({', '.join(f'{k} {kinds.count(k)}' for k in sorted(set(kinds)))}), "
-              f"{r['ops']} ops, {len(writes)} acknowledged writes, {r['open']} open", end=" ")
+              f"{r['ops']} ops, {len(writes)} acknowledged writes, {r['open']} open; "
+              f"unsynced tails left by power cuts {tails}, cut on restart {len(c.truncations())}", end=" ")
 
     async def test_acknowledged_writes_survive_cutting_the_power_to_every_server(self) -> None:
         # A power cut loses what no sync covered (cluster.py, power_cut); SIGKILL alone does not,
@@ -98,7 +104,7 @@ class ProcessTest(unittest.IsolatedAsyncioTestCase):
         # returns without syncing, and the cut must then lose acknowledged writes.
         for skip_sync in (False, True):
             with self.subTest(skip_sync=skip_sync):
-                c = await self.cluster(skip_sync=skip_sync)
+                c = await self.cluster(skip_sync=skip_sync, cut_seed=SEED)
                 await c.wait_leader()
                 h = History()
                 cl = self.client(c.addresses())

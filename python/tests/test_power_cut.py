@@ -2,13 +2,22 @@
 
 import json
 import os
+import random
 import shutil
 import tempfile
 import unittest
+from collections import Counter
+from typing import Any, Callable, Optional
 
-from .cluster import cut_to_journal
+from raft_kv.storage import Storage, StorageError
+
+from .cluster import TAIL_KINDS, cut_to_journal, damage_tail
 from .fileid import ident_path
 from .kv_server import journal_syncs
+from .test_storage import fold, record_runs, seed_record
+
+#: Trials of the torn-tail test (RAFT_TORN_TRIALS to change).
+TORN_TRIALS = int(os.environ.get("RAFT_TORN_TRIALS", "400"))
 
 
 class PowerCutTest(unittest.TestCase):
@@ -94,3 +103,102 @@ class PowerCutTest(unittest.TestCase):
         cut_to_journal(self.data, self.journal)
         with open(os.path.join(self.data, "f"), "rb") as f:
             self.assertEqual(f.read(), b"new")
+
+
+class TornTailTest(unittest.TestCase):
+    """Storage against what a real power cut leaves: unsynced tails cut mid-frame, holed or garbled
+    (cluster.damage_tail), over the record sequences of the profile fixtures, snapshots included.
+    Whatever is left, opening must give back a prefix of the records that holds every synced one."""
+
+    def setUp(self) -> None:
+        self.root = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.runs = [r for r in record_runs() if len(r[1]) >= 5]
+
+    def test_damage_tail_never_touches_synced_bytes_and_never_grows(self) -> None:
+        path = os.path.join(self.root, "f")
+        body = bytes(range(256)) * 40
+        seen: Counter[str] = Counter()
+        for i in range(2000):
+            with open(path, "wb") as f:
+                f.write(body)
+            synced = i % len(body)
+            kind = damage_tail(path, synced, random.Random(i))
+            seen[kind] += 1
+            with open(path, "rb") as f:
+                got = f.read()
+            self.assertEqual(got[:synced], body[:synced])
+            self.assertLessEqual(len(got), len(body))
+            self.assertGreaterEqual(len(got), synced)
+            if kind == "clean":
+                self.assertEqual(len(got), synced)
+            elif kind == "torn":
+                self.assertEqual(got, body[: len(got)])
+                self.assertGreater(len(got), synced)
+            elif kind in ("hole", "garbage"):
+                self.assertEqual(len(got), len(body))
+            if kind in ("hole", "torn_hole"):
+                diff = [k for k in range(len(got)) if got[k] != body[k]]
+                self.assertTrue(all(got[k] == 0 for k in diff), kind)
+        self.assertEqual(set(seen) - {"synced"}, set(TAIL_KINDS))
+
+    def trial(self, n: int, open_: Callable[[str], tuple[Optional[dict[str, Any]], str]]) -> list[str]:
+        """One run: persist records with random syncs, cut the power, open with open_ (the state and
+        why a tail was cut). Returns the tails left and the reason; fails unless the state is a
+        prefix of the records holding every synced one."""
+        rnd = random.Random(n)
+        state0, recs = rnd.choice(self.runs)
+        records = ([seed_record(state0)] if state0 is not None else []) + recs[: rnd.randint(1, len(recs))]
+        data, journal = os.path.join(self.root, f"d{n}"), os.path.join(self.root, f"j{n}.jsonl")
+        restore = journal_syncs(journal)
+        try:
+            st = Storage(data, 1, "fsync")
+            st.open()
+            durable = 0
+            for k, r in enumerate(records):
+                st.persist(r)
+                if "snapshot" in r:
+                    durable = k + 1  # a snapshot starts a new checkpoint, synced before persist returns
+                elif rnd.random() < 0.25:
+                    st.sync()
+                    durable = k + 1
+            st.close()
+        finally:
+            restore()
+        kinds = cut_to_journal(data, journal, rnd)
+        state, why = open_(data)
+        prefixes = [k for k in range(durable, len(records) + 1) if fold(records[:k]) == state]
+        self.assertTrue(prefixes, f"trial {n}: not a prefix holding the {durable} synced records; tails {kinds}")
+        # The log is usable after the cut: a record written and synced now comes back after it.
+        extra = {"termVote": {"currentTerm": 10_000 + n, "votedFor": None}}
+        st = Storage(data, 1, "fsync")
+        st.open()
+        st.persist(extra)
+        st.sync()
+        st.close()
+        again, _ = open_storage(data)
+        self.assertEqual(again, fold(records[: prefixes[0]] + [extra]), f"trial {n}: a record written after the cut")
+        shutil.rmtree(data, True)
+        return kinds + [f"why:{why}"]
+
+    def test_whatever_the_cut_leaves_opens_to_a_prefix_holding_every_synced_record(self) -> None:
+        tails: Counter[str] = Counter()
+        reasons: Counter[str] = Counter()
+        for n in range(TORN_TRIALS):
+            for k in self.trial(n, open_storage):
+                if k.startswith("why:"):
+                    reasons[k[4:]] += 1
+                else:
+                    tails[k] += 1
+        # Every kind of tail came up, and storage recovered from damaged ones of each sort.
+        self.assertLessEqual(set(TAIL_KINDS), set(tails), tails)
+        self.assertGreaterEqual(len({r for r in reasons if r}), 4, reasons)
+        print(f"\n  {TORN_TRIALS} cuts: files {dict(tails)}; tails cut on opening {dict(reasons)}", end=" ")
+
+
+def open_storage(d: str) -> tuple[Optional[dict[str, Any]], str]:
+    st = Storage(d, 1, "fsync")
+    try:
+        return st.open(), st.truncated[1] if st.truncated[0] else ""
+    finally:
+        st.close()

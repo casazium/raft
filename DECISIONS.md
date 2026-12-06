@@ -1487,8 +1487,10 @@ client history.
   directory's name→identity listing. A power cut is a SIGKILL, then every file in the data directory
   is cut back to what the journal shows: files absent from the last directory listing are deleted,
   and the rest are truncated to their last synced size. This is the most a real cut may lose. It
-  models whole-write loss, not torn sectors or reordered writes inside a sync, and unlinked files
-  can't be brought back, so an unlink that a real cut would undo stays done. The journal line is
+  models whole-write loss, not torn or reordered writes of unsynced data, and unlinked files
+  can't be brought back, so an unlink that a real cut would undo stays done. (Since 2026-12-06
+  the kept files' unsynced tails are by default left torn, holed or garbled instead of cut
+  cleanly: "Torn tails after a power cut".) The journal line is
   written before the sync returns to storage, so it covers everything that was acknowledged.
 - **macOS and Linux** (2026-12-05). The journal needs a directory's path from its descriptor and
   each file's identity. `tests/fileid.py` has both: `F_GETPATH` and (inode, `st_birthtime`) on
@@ -1579,8 +1581,9 @@ client history.
   - a power cut that drops nothing;
   - the client staying on a server that answers `OutcomeUnknown`;
   - the checker checking only its first key.
-- **Not tested:** torn or reordered writes inside a sync; a drive that ignores `F_FULLFSYNC`;
-  more than one machine; clock skew; clients cut off from servers.
+- **Not tested:** torn or reordered writes inside a sync (tested since 2026-12-06: "Torn tails
+  after a power cut"); a drive that ignores `F_FULLFSYNC`; more than one machine; clock skew;
+  clients cut off from servers.
 
 ## Packaging
 
@@ -1795,3 +1798,77 @@ unknown outcome. `python/raft_kv/session.py` has the full rules.
   raw-`at` stamping, evicting one, and seconds. It also found the missing step limit, the
   mixed-version divergence, and gaps in validation (`10**400` raised OverflowError; under
   0.5 ms rounded to 0).
+
+## Torn tails after a power cut
+
+Dated 2026-12-06. Storage (`raft_kv/storage.py`) says it survives a power cut that leaves
+unsynced log bytes torn, out of order or garbled: it cuts the log at the first bad frame, unless
+an intact sync mark says those bytes were synced. Until now only hand-made cases in
+`test_storage.py` tested that. The process harness's power cut cut every file cleanly at its
+last synced size.
+
+- **The model** (`tests/cluster.py`, `damage_tail`). Past each kept file's last synced size,
+  a cut now leaves one of:
+  - nothing (clean);
+  - a prefix cut anywhere, mid-frame included (torn);
+  - everything, with a zeroed stretch of 1 to 4,096 bytes (hole: a later write landed and an
+    earlier one did not);
+  - both (torn_hole);
+  - everything, with a stretch of random bytes (garbage).
+
+  Damage is byte-granular, finer than sectors. It never touches a synced byte, and a file never
+  grows. `ProcCluster` does this by default (`torn=False` restores the clean cut), seeded by
+  `cut_seed`. The fault run asserts every power cut went through it and prints what was left and
+  how many tails servers cut on restart.
+- **The test** (`tests/test_power_cut.py`, `TornTailTest`). 400 trials over the record
+  sequences of the profile fixtures:
+  - persist records with random syncs, snapshots included (they start a new checkpoint, so
+    checkpoint renames and unlinks go through the sync journal);
+  - cut with random damage and reopen;
+  - require the state to be a prefix of the records that holds every synced one;
+  - write and sync one more record, reopen, and require it after that prefix.
+
+  Measured over the 400 trials:
+  - 239 trials had at least one checkpoint, and 495 checkpoints were written in all (the
+    reviewer's count, and mine);
+  - 391 files had unsynced tails;
+  - storage cut 310 tails, for all five reasons it can give.
+- **Real processes.** Eight fault runs at 12 s passed, with linearizable histories. Their power
+  cuts left every kind of tail, and servers cut 4 to 7 tails each run on restart. With storage
+  planted to refuse any damaged tail, the fault run fails: a server does not restart.
+- **What it does not reach.** Sync-mark refusal. By construction, no sync mark ever claims a
+  damaged byte: the last sync's mark sits at its synced size and claims exactly that, and damage
+  starts there. Instrumented, the 400 trials scanned for marks 310 times, and the largest claim
+  found was 0. So the mutants "no mark scan" and "trust a mark found after a bad frame for more"
+  pass the new tests. `test_storage.py`'s `test_damage_to_synced_records_refuses_to_open`
+  catches them.
+
+  Also not modelled:
+  - stale contents: old, intact frames of a deleted file showing through. By `_open_locked`'s
+    code, an old sync mark claiming more than the cut left would make a correct server refuse
+    to open, a loss of availability rather than data. Marks carry no generation. Whether a
+    file system here can expose stale blocks was not checked;
+  - cuts in the middle of a checkpoint;
+  - directory entries other than all-or-nothing at the last directory sync.
+
+  A tail labelled damaged may change nothing (zeros over zeros, a torn cut on a frame
+  boundary): 4 of the 400 trials, by the reviewer's count. The labels say what was done, not
+  what it changed.
+- **Mutants.** Each is caught by the new tests:
+  - storage refusing any damaged tail;
+  - storage not truncating;
+  - storage skipping a bad frame and reading on;
+  - the harness always cutting clean;
+  - the harness hitting the byte before the synced size;
+  - the process cut not seeded with a Random (fault-run assertion).
+
+  The reviewer's additional mutants:
+  - dropping the last good frame from the state, caught;
+  - keeping it in the state but cutting it from the file, caught only by the write-after-cut
+    check;
+  - torn cuts only at frame boundaries, caught only by the requirement of at least four
+    distinct truncation reasons.
+
+  "No mark scan" is caught only by `test_storage.py`, as above. The `skip_sync` negative test
+  is unchanged in meaning: with no sync journalled, the cut deletes every file before any tail
+  is damaged.

@@ -147,7 +147,7 @@ replayed from `npm run record` and `RECORD_DIR=... npm run test:replay` output. 
 The server, client and storage are tested with real processes as well (`tests/test_processes.py`,
 `tests/cluster.py`): three `tests/kv_server.py` processes behind a proxy that cuts connections
 between chosen servers, with servers killed, paused, restarted and power-cut (unsynced data
-dropped) while clients run, and every client history checked by `raft_kv/linearizability.py`, a port
+dropped, or left torn, holed or garbled) while clients run, and every client history checked by `raft_kv/linearizability.py`, a port
 of the simulator's checker. `RAFT_PROC_SECONDS`, `RAFT_PROC_SEED` and `RAFT_PROC_BUGS` lengthen,
 repeat or sabotage the fault run. They run on macOS and Linux (`tests/fileid.py`: the sync journal
 needs each file's birth time, through `statx(2)` on Linux). Results are in `DECISIONS.md`,
