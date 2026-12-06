@@ -107,14 +107,22 @@ class ProcessTest(unittest.IsolatedAsyncioTestCase):
         kinds = await nemesis(c, rnd, SECONDS)
         stop.set()
         await asyncio.gather(*tasks)
-        # The floods did fill the table: some registrations were refused, and more got through
-        # than the table holds, so it evicted. (At the default 12 s, 16 runs measured 11-65 refused and
-        # 23-59 through; a run of a few seconds may see too few floods for this.)
-        self.assertGreater(floods.get("refused", 0), 0, floods)
-        self.assertGreater(floods.get("registered", 0), MAX_SESSIONS, floods)
         # Final reads through the log, after every fault is over.
         await recover(c)
         await c.wait_leader()
+        # The floods must have filled the table: some registrations refused, and more through than
+        # the table holds, so it evicted. Faults can starve them (a flood sent while no leader can
+        # commit comes back all unknown; once in CI only 9 got through in 12 s), so top up now,
+        # with the faults over: wait until the last flood is idle on every clock, and flood again.
+        # Expiries during the top-up are checked like any other.
+        topups = 0
+        flooder = self.client(c.addresses(), attempt_timeout=0.5)
+        async with asyncio.timeout(30):
+            while floods.get("registered", 0) <= MAX_SESSIONS or floods.get("refused", 0) == 0:
+                if floods.get("registered", 0) <= MAX_SESSIONS:
+                    await asyncio.sleep(IDLE + c.clock_spread() + 0.1)
+                await asyncio.gather(*(register(flooder, floods) for _ in range(MAX_SESSIONS)))
+                topups += 1
         for k in keys:
             # A read through the log needs a session. If the client has none left, registering
             # can be refused (SessionLimit) until the last flood's sessions go idle, so retry
@@ -141,7 +149,7 @@ class ProcessTest(unittest.IsolatedAsyncioTestCase):
         print(f"\n  seed {SEED}: {len(kinds)} faults ({', '.join(f'{k} {kinds.count(k)}' for k in sorted(set(kinds)))}), "
               f"{r['ops']} ops, {len(writes)} acknowledged writes, {r['open']} open; "
               f"unsynced tails left by power cuts {tails}, cut on restart {len(c.truncations())}; "
-              f"clocks {spread * 1000:.0f} ms apart, floods {floods}, {h.refused} calls refused, "
+              f"clocks {spread * 1000:.0f} ms apart, floods {floods} ({topups} after the faults), {h.refused} calls refused, "
               f"{len(gaps)} sessions expired" + (f", the soonest {gaps[0]:.2f} s after use began "
               f"(the bound: {(IDLE - spread - 0.001) / (1 + c.max_drift()):.2f})" if gaps else ""), end=" ")
 

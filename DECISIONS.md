@@ -1889,6 +1889,13 @@ a table of 10,000 sessions, which it never filled.
     but idle long enough for a wrong clock to matter;
   - a flood that every 1-2.5 s registers 16 sessions at once and never uses them.
 
+  The run asserts that floods were refused and that more got through than the table holds, so
+  it evicted. The first push asserted that straight after the faults, and CI failed it once
+  (macOS, 3.15): a flood sent while no leader could commit came back all unknown, and only 9
+  got through. Now, once the faults are over, the run tops up: it waits until the last flood
+  is idle on every clock and floods again, until both have happened. That seed needed one
+  top-up locally. With the in-run floods disabled, 3 top-ups did all of it.
+
   A call refused with `SessionLimit` is dropped from the history, since that comes only from
   registering, before the command is sent. The review checked this in `client.py` and
   `server.py`.
