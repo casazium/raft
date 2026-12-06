@@ -9,7 +9,8 @@ its commands, and retries one with the same number, at whichever server it now b
 until some server answers it. Retrying is therefore safe however the earlier attempts went, and
 `call` either returns the result, raises the command's own failure (CommandFailed), or raises
 OutcomeUnknown when it gives up: when its timeout runs out, or when the session was evicted
-(SessionExpired). Each session holds one command at a time, so the client opens up to `sessions`
+(SessionExpired). If the cluster's session table is full of sessions in use it raises SessionLimit,
+and nothing was applied. Each session holds one command at a time, so the client opens up to `sessions`
 of them and that many calls can be outstanding at once.
 
 Queries need no session: a read changes nothing, so it is simply retried.
@@ -27,6 +28,7 @@ from typing import Any, Optional, Sequence
 
 from .errors import (
     BY_KIND, BadRequest, BadResult, CommandFailed, OutcomeUnknown, QueryFailed, RaftError, ReadAborted, SessionExpired,
+    SessionLimit,
     StaleCommand,
 )
 from .transport import HELLO_VERSION, MAX_FRAME, encode, read_frame
@@ -154,8 +156,8 @@ class Client:
         """Apply a command once; return the state machine's result.
 
         Raises CommandFailed (the state machine raised), BadResult (applied, but the result was
-        not JSON), OutcomeUnknown (gave up, or SessionExpired),
-        StaleCommand or BadRequest (a client or server bug).
+        not JSON), OutcomeUnknown (gave up, or SessionExpired), SessionLimit (no session could be
+        opened; nothing applied), StaleCommand or BadRequest (a client or server bug).
         """
         async with self._slots:
             s = self._free.popleft() if self._free else _Session()
@@ -177,7 +179,8 @@ class Client:
                 # A session is reused only after a final answer. One whose command was left unknown
                 # is dropped: reusing it would be safe (a late copy would only be answered as stale),
                 # but a fresh session keeps each session to commands whose outcome its client knows.
-                # The servers evict dropped sessions in time (Server max_sessions).
+                # The servers evict dropped sessions when the table is full and they have been idle
+                # long enough (Server max_sessions, session_idle).
                 if ok:
                     self._free.append(s)
 
@@ -259,6 +262,6 @@ class Client:
 
 
 __all__ = [
-    "Client", "BadResult", "CommandFailed", "OutcomeUnknown", "SessionExpired", "StaleCommand", "ReadAborted", "QueryFailed",
+    "Client", "BadResult", "CommandFailed", "OutcomeUnknown", "SessionExpired", "SessionLimit", "StaleCommand", "ReadAborted", "QueryFailed",
     "BadRequest",
 ]

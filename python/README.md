@@ -90,8 +90,17 @@ gets the first answer. What `call` can raise:
   same error.
 - `BadResult`: the command took effect but its result was not JSON-ready, so it is lost.
 - `OutcomeUnknown`: the timeout ran out; the command may or may not take effect. Its subclass
-  `SessionExpired`: the session was evicted (least recently used, past `max_sessions`, 10,000 by
-  default) before this command arrived, so whether an earlier copy applied cannot be known.
+  `SessionExpired`: the session was evicted before this command arrived, so whether an earlier
+  copy applied cannot be known. Sessions are evicted only when the table is full (`max_sessions`,
+  10,000 by default), least recently used first, and only once idle for `session_idle` (60 s by
+  default), as measured by the leaders' wall clocks: keep them in step (NTP). A leader whose clock
+  is ahead by `session_idle` or more can let sessions in use be evicted, and after a jump either
+  way sessions stop ageing until the clocks agree again (at most an hour per log entry is taken
+  from a jump; `raft_kv.session` has the detail).
+- `SessionLimit`: no session could be opened, because the table is full and every session in it
+  was used within `session_idle`. Nothing was applied; calling again later is safe. A session
+  whose registration was answered too late to be used holds a place until it has been idle that
+  long, and can be the reason.
 - `BadRequest`: refused as malformed: nested deeper than 64, or a command over
   `server.max_command_bytes` (`max_frame` / (2 x `max_entries_per_message`), 512 KiB by
   default, so a full AppendEntries always fits a frame).
@@ -105,14 +114,18 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   persisted state survives: such a server can vote twice in a term, and the leader will not catch
   it up. A replaced machine joins under a new id (`add_server`), and the old id is removed.
 - Snapshots, commands and results go through JSON: dict keys become strings, tuples become lists.
+- Upgrade every server together across the change that added session clocks (2026-12-06):
+  register and session entries now carry `at` and `idle`, which an older server rejects as a bad
+  entry while a newer one applies them, so a mixed cluster's replicas diverge. Older logs and
+  snapshots open, and replay as they did.
 - The log format changed in phase 6: entries are envelopes (`{"command": c}` and the session
   forms) and snapshots carry the session table. Data directories from phase 5 do not open as
   intended; there is no migration.
 - `sync_mode="full"` (default) uses `F_FULLFSYNC` where the OS has it (macOS); `"fsync"` is much
   faster there and does not survive the drive losing power with data in its cache.
 - No authentication or encryption, between servers or from clients: run them on a network only
-  they and trusted clients can reach. Any client can register sessions until it has evicted
-  everyone else's.
+  they and trusted clients can reach. A client cannot evict a session that is in use, but it can
+  fill the session table and keep it full, and then nobody else can open one (`SessionLimit`).
 - Snapshots go in pieces of `RaftConfig.snapshot_chunk_size` characters (1 MiB by default; figure
   13), one in flight per follower, so a snapshot of any size reaches a lagging follower; `Server`
   refuses a piece size whose message could exceed `max_frame`. The state machine's snapshot must be

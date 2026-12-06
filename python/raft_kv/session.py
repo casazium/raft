@@ -9,8 +9,12 @@ state machine.)
 What goes in the log is an envelope, so sessions and the application never confuse each other:
 
     {"command": c}                                  in-process propose(): no session
-    {"register": {"max": m}}                        open a session; its result is the new id
-    {"session": {"client": id, "seq": n}, "command": c}
+    {"register": {"max": m, "idle": i, "at": t}}    open a session; its result is the new id
+    {"session": {"client": id, "seq": n}, "command": c, "at": t}
+
+`at` is the proposing server's wall clock in milliseconds and `idle` a time in milliseconds; both
+are optional, for entries written before they existed (an entry without `at` leaves the clock
+where it was, and a register without `idle` evicts as it used to).
 
 Ids are handed out by the table itself, from a counter that is part of the replicated state ("1",
 "2", ...), so an id is never handed out twice. (A client that picked its own id could register it
@@ -20,11 +24,35 @@ is evicted in time.
 
 A command from a session the table does not hold fails with SessionExpired and is not applied:
 either the client never registered, or its session was evicted, and in either case the table can
-no longer tell whether an earlier copy of this command was applied. Sessions are evicted least
-recently used first once there are more than `max`, the limit carried in the register entry that
-opened the newest one. The limit is in the log, not in each server's configuration, so every
-replica evicts the same ones even if their settings differ. (The dissertation expires sessions by time, using leader timestamps
-in the log; counting needs no clock.)
+no longer tell whether an earlier copy of this command was applied.
+
+The table holds at most `max` sessions, the limit carried in the register entry. A register entry
+that finds it full evicts least recently used sessions until there is room, but only sessions idle
+for at least `idle`; if the next in line was used more recently, the registration is refused with
+SessionLimit and no id is handed out (sessions it already evicted stay evicted: a register whose
+`max` is below the table's size can do both). So a client cannot evict a session that is in use, however
+many it registers: the most a flood of registrations can do is fill the table and have further
+registrations refused. (Before, eviction was by count alone, and any client could register
+sessions until it had evicted everyone else's.)
+
+Time here is the table's own clock, moved only by the log, so every replica evicts the same
+sessions even if their own clocks and settings differ; `max` and `idle` are in the entry for the
+same reason. The clock takes each entry's `at` but never goes back, and after the first `at` it
+moves at most MAX_STEP_MS (an hour) per entry. A session's last use is the clock when its
+register or latest command, repeats included, was applied.
+
+So the guarantee assumes the leaders' clocks agree to well within `idle`:
+- a leader whose clock is ahead by `idle` or more makes every session look idle, including ones in
+  use, and a flood of registrations can then evict them;
+- the clock then stays ahead of the next leaders' until they catch up, and meanwhile sessions do
+  not age, so a full table refuses registrations for that long. Without the step limit one entry
+  stamped years ahead would make that permanent; with it, each such entry adds at most an hour;
+- a leader whose clock is behind does the same: sessions do not age until it catches up.
+A cluster quiet for more than an hour lags real time afterwards, by the quiet time less an hour
+per entry, which only delays evictions.
+
+Sessions last used before the clock existed (an old log or snapshot) have last use 0, so the first
+stamped entry finds them idle; one command from a session sets it.
 
 Each session holds one command at a time: its latest seq and the outcome. A seq at or below it is
 a repeat: the latest gets the recorded outcome, an older one fails with StaleCommand, since the
@@ -38,6 +66,11 @@ from __future__ import annotations
 import json
 from collections import OrderedDict
 from typing import Any, Optional, Protocol
+
+#: Largest timestamp or idle time accepted, in ms (about 285,000 years): bounds the arithmetic.
+MAX_MS = 1 << 53
+#: Most the table's clock moves for one entry, after its first: one wrong clock costs at most this.
+MAX_STEP_MS = 3_600_000
 
 #: Longest client id accepted.
 MAX_CLIENT_ID = 64
@@ -75,15 +108,23 @@ def valid_client_id(c: Any) -> bool:
     return type(c) is str and 0 < len(c) <= MAX_CLIENT_ID
 
 
+def _ms(v: Any) -> bool:
+    return type(v) is int and 0 <= v <= MAX_MS
+
+
 def is_envelope(e: Any) -> bool:
     if type(e) is not dict:
         return False
+    if "at" in e and not _ms(e["at"]):
+        return False
+    keys = e.keys() - {"at"}
     if e.keys() == {"command"}:
         return True
-    if e.keys() == {"register"}:
+    if keys == {"register"}:
         r = e["register"]
-        return type(r) is dict and r.keys() == {"max"} and type(r["max"]) is int and r["max"] >= 1
-    if e.keys() == {"session", "command"}:
+        return (type(r) is dict and r.keys() <= {"max", "idle"} and "max" in r and type(r["max"]) is int
+                and r["max"] >= 1 and ("idle" not in r or _ms(r["idle"])))
+    if keys == {"session", "command"}:
         s = e["session"]
         return type(s) is dict and s.keys() == {"client", "seq"} and valid_client_id(s["client"]) and type(s["seq"]) is int and s["seq"] > 0
     return False
@@ -94,30 +135,42 @@ class Sessions:
 
     def __init__(self, app: StateMachine) -> None:
         self.app = app
-        # client id -> [seq, outcome as JSON]; order is least recently used first.
+        # client id -> [seq, outcome as JSON, last used (ms)]; order is least recently used first.
         self._table: OrderedDict[str, list[Any]] = OrderedDict()
         self._issued = 0  # ids handed out so far
+        self._now = 0  # the largest `at` applied (ms)
         self.duplicates = 0
         self.evicted = 0
+        self.refused = 0
 
     def apply(self, entry: Any) -> Outcome:
         if not is_envelope(entry):
             return Outcome(error=("BadEntry", f"not a command envelope: {_clip(entry)}"))
+        if "session" not in entry and "register" not in entry:
+            return self._run(entry["command"])
+        if "at" in entry:
+            at = entry["at"]
+            self._now = at if self._now == 0 else max(self._now, min(at, self._now + MAX_STEP_MS))
         if "register" in entry:
-            self._issued += 1
-            cid = str(self._issued)
-            self._table[cid] = [0, None]
-            while len(self._table) > entry["register"]["max"]:
+            r = entry["register"]
+            idle = r.get("idle", 0)
+            while len(self._table) >= r["max"]:
+                oldest = next(iter(self._table.values()))
+                if self._now - oldest[2] < idle:
+                    self.refused += 1
+                    return Outcome(error=("SessionLimit", f"{len(self._table)} sessions, all used in the last {idle} ms"))
                 self._table.popitem(last=False)
                 self.evicted += 1
+            self._issued += 1
+            cid = str(self._issued)
+            self._table[cid] = [0, None, self._now]
             return Outcome(result=cid)
-        if "session" not in entry:
-            return self._run(entry["command"])
         cid, seq = entry["session"]["client"], entry["session"]["seq"]
         s = self._table.get(cid)
         if s is None:
             return Outcome(error=("SessionExpired", f"no session {cid}: never registered, or evicted"))
         self._table.move_to_end(cid)
+        s[2] = self._now
         if seq <= s[0]:
             self.duplicates += 1
             if seq < s[0]:
@@ -141,12 +194,15 @@ class Sessions:
             return Outcome(error=("BadResult", f"applied, but the result is not JSON: {e}"))
 
     def snapshot(self) -> Any:
-        return {"app": self.app.snapshot(), "issued": self._issued, "sessions": [[c, s[0], s[1]] for c, s in self._table.items()]}
+        return {"app": self.app.snapshot(), "issued": self._issued, "now": self._now,
+                "sessions": [[c, s[0], s[1], s[2]] for c, s in self._table.items()]}
 
     def restore(self, data: Any) -> None:
+        # A snapshot from before the clock has no "now" and three fields a session: time 0.
         self.app.restore(data["app"])
         self._issued = data["issued"]
-        self._table = OrderedDict((c, [seq, rec]) for c, seq, rec in data["sessions"])
+        self._now = data.get("now", 0)
+        self._table = OrderedDict((row[0], [row[1], row[2], row[3] if len(row) > 3 else 0]) for row in data["sessions"])
 
     def __len__(self) -> int:
         return len(self._table)

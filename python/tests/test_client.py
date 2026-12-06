@@ -6,12 +6,13 @@ import os
 import random
 import shutil
 import tempfile
+import time
 import unittest
 from typing import Any, Optional, cast
 
 from raft_kv import RaftConfig
 from raft_kv.client import Client
-from raft_kv.errors import BadRequest, BadResult, CommandFailed, OutcomeUnknown, QueryFailed, SessionExpired
+from raft_kv.errors import BadRequest, BadResult, CommandFailed, OutcomeUnknown, QueryFailed, SessionExpired, SessionLimit
 from raft_kv.server import Server
 from raft_kv.transport import encode, read_frame
 
@@ -176,7 +177,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.tokens(i), applied)
 
     async def test_an_evicted_session_is_reported_not_reapplied(self) -> None:
-        await self.cluster(max_sessions=1)
+        await self.cluster(max_sessions=1, session_idle=0)
         a, b = self.client(sessions=1), self.client(sessions=1)
         await a.call({"add": "a1"})
         await b.call({"add": "b1"})  # registering b evicts a
@@ -186,6 +187,55 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await a.call({"add": "a3"}), 3)  # a fresh session
         leader = await self.leader()
         self.assertEqual(leader.state_machine.tokens, ["a1", "b1", "a3"])  # type: ignore[attr-defined]
+
+    async def test_a_session_in_use_is_not_evicted_a_new_one_is_refused(self) -> None:
+        await self.cluster(max_sessions=1, session_idle=30)
+        a, b = self.client(sessions=1), self.client(sessions=1)
+        await a.call({"add": "a1"})
+        with self.assertRaises(SessionLimit):
+            await b.call({"add": "b1"})
+        self.assertEqual(await a.call({"add": "a2"}), 2)  # a's session survived b's attempt
+
+        def skew(seconds: float) -> None:
+            for s in self.servers.values():
+                s.wall_clock = lambda: time.time() + seconds
+
+        # Thirty-one seconds on, a calls again, which keeps its session: b is still refused.
+        skew(31)
+        self.assertEqual(await a.call({"add": "a3"}), 3)
+        with self.assertRaises(SessionLimit):
+            await b.call({"add": "b1"})
+        # Another thirty-one seconds without a call, and a has been idle long enough to go.
+        skew(62)
+        self.assertEqual(await b.call({"add": "b2"}), 4)
+        with self.assertRaises(SessionExpired):
+            await a.call({"add": "a4"})
+        done = ["a1", "a2", "a3", "b2"]
+        leader = await self.leader()
+        self.assertEqual(leader.state_machine.tokens, done)  # type: ignore[attr-defined]
+        await until(lambda: all(self.tokens(i) == done for i in self.servers), 10)
+        await until(lambda: all(s.sessions.refused == 2 and s.sessions.evicted == 1 for s in self.servers.values()), 10)
+
+    async def test_session_idle_is_checked_and_sent_in_milliseconds(self) -> None:
+        for bad in (-1, -0.001, 0.0004, float("nan"), float("inf"), True, "60", 10**400, (1 << 53) // 1000 + 1):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                await self.start(1, session_idle=bad)
+        sent: list[Any] = []
+
+        async def capture(entry: dict[str, Any], timeout: Optional[float], local: bool = False) -> Any:
+            sent.append(entry)
+            return "1"
+
+        for idle, ms in ((0, 0), (0.001, 1), (0.03, 30), (30, 30_000), (2.5, 2500)):
+            srv = Server(1, self.addrs, os.path.join(self.root, f"v{ms}"), Tokens(), session_idle=idle)
+            srv._propose_entry = capture  # type: ignore[method-assign]
+            srv.wall_clock = lambda: 1234.5678
+            await srv.register()
+            self.assertEqual(sent[-1], {"register": {"max": 10_000, "idle": ms}, "at": 1234567})
+        for clock, at in ((-5.0, 0), (1e300, 1 << 53)):
+            srv.wall_clock = lambda: clock
+            await srv.propose_in_session("1", 1, "x")
+            self.assertEqual(sent[-1]["at"], at)
 
     async def test_malformed_requests_get_bad_request_and_the_connection_survives(self) -> None:
         await self.cluster()

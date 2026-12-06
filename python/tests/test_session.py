@@ -132,5 +132,220 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(s.apply(cmd(y, 1, "y")).error[0], "SessionExpired")  # type: ignore[index]
 
 
+def treg(s: Sessions, at: int, max_sessions: int = 2, idle: int = 1000) -> Any:
+    o = s.apply({"register": {"max": max_sessions, "idle": idle}, "at": at})
+    return o.result if o.error is None else o.error[0]
+
+
+def tcmd(client: str, seq: int, c: Any, at: int) -> dict[str, Any]:
+    return {**cmd(client, seq, c), "at": at}
+
+
+class IdleEvictionTest(unittest.TestCase):
+    """A session used within `idle` is never evicted: a full table refuses the registration."""
+
+    def test_a_full_table_of_sessions_in_use_refuses_rather_than_evicts(self) -> None:
+        s = Sessions(Log())
+        a, b = treg(s, 0), treg(s, 0)
+        self.assertEqual(treg(s, 999), "SessionLimit")
+        self.assertEqual((s.refused, s.evicted, len(s)), (1, 0, 2))
+        self.assertIsNone(s.apply(tcmd(a, 1, "a", 999)).error)
+        self.assertIsNone(s.apply(tcmd(b, 1, "b", 999)).error)
+        # At 1999 both have been idle 1000 ms; a was used first, so a goes. The refused
+        # registration handed out no id: this one gets "3".
+        self.assertEqual(treg(s, 1999), "3")
+        self.assertEqual(s.evicted, 1)
+        self.assertEqual(s.apply(tcmd(a, 2, "a2", 1999)).error[0], "SessionExpired")  # type: ignore[index]
+        self.assertIsNone(s.apply(tcmd(b, 2, "b2", 1999)).error)
+
+    def test_the_least_recently_used_idle_session_goes_and_a_used_one_stays(self) -> None:
+        s = Sessions(Log())
+        a, b = treg(s, 0), treg(s, 0)
+        s.apply(tcmd(a, 1, "a", 500))  # a used at 500, b last at 0
+        self.assertEqual(treg(s, 1000), "3")  # b idle 1000 ms: evicted
+        self.assertEqual(s.apply(tcmd(b, 1, "b", 1000)).error[0], "SessionExpired")  # type: ignore[index]
+        self.assertIsNone(s.apply(tcmd(a, 2, "a2", 1000)).error)
+        self.assertEqual(treg(s, 1499), "SessionLimit")  # 3 registered at 1000, a used at 1000
+        # A command refreshes its session's time, not only its place in line: x used at 900 is
+        # first in line at 1500 but has been idle only 600 ms.
+        s = Sessions(Log())
+        x, y = treg(s, 0), treg(s, 0)
+        s.apply(tcmd(x, 1, "x", 900))
+        self.assertEqual(treg(s, 1000), "3")  # y goes
+        self.assertEqual(treg(s, 1500), "SessionLimit")
+        self.assertIsNone(s.apply(tcmd(x, 2, "x2", 1500)).error)
+
+    def test_a_flood_of_registrations_never_evicts_a_session_in_use(self) -> None:
+        # The attack this guards against: one client registering until everyone else is evicted.
+        s = Sessions(Log())
+        victim = treg(s, 0, max_sessions=10, idle=60_000)
+        seq = 0
+        outcomes: dict[Any, int] = {}
+        for t in range(0, 600_000, 100):  # ten minutes, a registration every 100 ms
+            r = treg(s, t, max_sessions=10, idle=60_000)
+            key = "SessionLimit" if r == "SessionLimit" else "ok"
+            outcomes[key] = outcomes.get(key, 0) + 1
+            if t % 30_000 == 0:  # the victim calls every 30 s
+                seq += 1
+                self.assertIsNone(s.apply(tcmd(victim, seq, seq, t)).error, t)
+        self.assertGreater(outcomes["SessionLimit"], 5000)
+        self.assertGreater(s.evicted, 0)  # the flood's own idle sessions are recycled
+        self.assertEqual(s.app.applied, list(range(1, seq + 1)))  # type: ignore[attr-defined]
+
+    def test_the_clock_is_the_log_s_and_never_goes_back(self) -> None:
+        s = Sessions(Log())
+        a, b = treg(s, 10_000), treg(s, 10_000)
+        # A leader whose clock is behind: time stays at 10,000, so nothing has been idle.
+        self.assertEqual(treg(s, 0), "SessionLimit")
+        s.apply(tcmd(a, 1, "a", 5))  # touches a at the table's 10,000, not at 5
+        self.assertEqual(treg(s, 11_000), "3")  # b (10,000) is the one idle 1000 ms
+        self.assertIsNone(s.apply(tcmd(a, 2, "a2", 11_000)).error)
+        # A command stamped behind the table's clock touches its session at the table's time:
+        # c used "at 0" was used at 10,000, so at 10,500 it has been idle only 500 ms.
+        s2 = Sessions(Log())
+        c, d = treg(s2, 10_000), treg(s2, 10_000)
+        s2.apply(tcmd(c, 1, "c", 0))
+        s2.apply(tcmd(d, 1, "d", 10_200))  # c is first in line
+        self.assertEqual(treg(s2, 10_500), "SessionLimit")
+        # Entries without "at" (written before it existed) leave the clock alone.
+        self.assertEqual(s.apply({"register": {"max": 2, "idle": 1000}}).error, ("SessionLimit", "2 sessions, all used in the last 1000 ms"))
+
+    def test_replicas_and_a_restored_snapshot_agree(self) -> None:
+        rng = random.Random(5)
+        ops: list[Any] = []
+        ids: list[str] = []
+        t = 0
+        a, b, c = Sessions(Log()), Sessions(Log()), Sessions(Log())
+        seqs: dict[str, int] = {}
+        outs: list[list[Any]] = [[], [], []]
+        for i in range(3000):
+            t += rng.choice([0, 0, 10, 100, 2000]) - (50 if rng.random() < 0.1 else 0)  # some clocks behind
+            t = max(t, 0)
+            if not seqs or rng.random() < 0.2:
+                op: Any = {"register": {"max": 6, "idle": 3000}, "at": t}
+            else:
+                cid = rng.choice(sorted(seqs))
+                seqs[cid] += 1
+                op = tcmd(cid, seqs[cid], cid, t)
+            o = a.apply(op)
+            if "register" in op and o.error is None:
+                seqs[o.result] = 0
+            outs[0].append((o.result, o.error))
+            o = b.apply(json.loads(json.dumps(op)))
+            outs[1].append((o.result, o.error))
+            if i == 1500:
+                c.restore(json.loads(json.dumps(a.snapshot())))
+            if i > 1500:
+                o = c.apply(op)
+                outs[2].append((o.result, o.error))
+        self.assertEqual(outs[0], outs[1])
+        self.assertEqual(outs[0][1501:], outs[2])
+        self.assertEqual(a.snapshot(), c.snapshot())
+        self.assertGreater(a.refused, 0)
+        self.assertGreater(a.evicted, 0)
+
+    def test_a_restored_replica_keeps_the_clock(self) -> None:
+        # Restored at 10,000, then a leader whose clock is far behind: the copy must decide as the
+        # original does, so the clock has to travel in the snapshot.
+        s = Sessions(Log())
+        a, b = treg(s, 10_000), treg(s, 10_000)
+        r = Sessions(Log())
+        r.restore(json.loads(json.dumps(s.snapshot())))
+        for t in (s, r):
+            t.apply(tcmd(a, 1, "a", 5))
+            t.apply(tcmd(b, 1, "b", 5))
+        self.assertEqual([treg(t, 1010) for t in (s, r)], ["SessionLimit", "SessionLimit"])
+        self.assertEqual(s.snapshot(), r.snapshot())
+
+    def test_a_restored_replica_keeps_each_session_s_last_use(self) -> None:
+        # Restored, then asked to register with nothing touched in between: a (used at 600) must
+        # still count as in use at 1500, on the copy as on the original.
+        s = Sessions(Log())
+        a, b = treg(s, 0), treg(s, 500)
+        s.apply(tcmd(a, 1, "a", 600))
+        r = Sessions(Log())
+        r.restore(json.loads(json.dumps(s.snapshot())))
+        self.assertEqual([treg(t, 1500) for t in (s, r)], ["3", "3"])  # b, idle 1000, goes
+        self.assertEqual([treg(t, 1550) for t in (s, r)], ["SessionLimit", "SessionLimit"])
+        self.assertEqual(s.snapshot(), r.snapshot())
+
+    def test_a_retry_of_the_latest_command_keeps_the_session_in_use(self) -> None:
+        # A client whose reply keeps getting lost sends the same seq again and again: that is use.
+        s = Sessions(Log())
+        a, b = treg(s, 0), treg(s, 0)
+        self.assertEqual(s.apply(tcmd(a, 1, "a", 2)).result, 1)
+        for t in (1400, 1800):
+            self.assertEqual(s.apply(tcmd(a, 1, "a", t)).result, 1)  # repeats of a's latest
+        s.apply(tcmd(b, 1, "b", 1900))  # a is first in line
+        self.assertEqual(treg(s, 2002), "SessionLimit")  # a last used at 1800, not 2
+        self.assertEqual(treg(s, 2800), "3")  # now a, idle 1000, goes
+        self.assertEqual(s.apply(tcmd(a, 2, "a2", 2800)).error[0], "SessionExpired")  # type: ignore[index]
+
+    def test_a_new_session_is_stamped_with_the_table_s_clock(self) -> None:
+        s = Sessions(Log())
+        a = treg(s, 10_000)
+        b = treg(s, 0)  # from a leader behind: registered at the table's 10,000, not at 0
+        self.assertEqual(s.apply(tcmd(a, 1, "a", 10_500)).result, 1)
+        self.assertEqual(treg(s, 10_999), "SessionLimit")  # b, first in line, idle 999
+        self.assertEqual(treg(s, 11_000), "3")
+        self.assertEqual(s.apply(tcmd(b, 1, "b", 11_000)).error[0], "SessionExpired")  # type: ignore[index]
+        # A register without "at" is stamped with the clock as it stands, too.
+        u = Sessions(Log())
+        x, y = treg(u, 5000), cast(str, u.apply({"register": {"max": 2, "idle": 1000}}).result)
+        u.apply(tcmd(x, 1, "x", 5100))
+        self.assertEqual(treg(u, 5999), "SessionLimit")  # y, registered at 5000, idle 999
+        self.assertEqual(treg(u, 6000), "3")
+
+    def test_a_smaller_max_evicts_every_idle_session_it_must_then_may_refuse(self) -> None:
+        s = Sessions(Log())
+        ids = [treg(s, t, max_sessions=5) for t in (0, 0, 0, 2000, 2000)]
+        self.assertEqual(treg(s, 2500, max_sessions=2), "SessionLimit")  # evicts 3 idle, then 2 in use
+        self.assertEqual((s.evicted, s.refused, len(s)), (3, 1, 2))
+        for i in ids[:3]:
+            self.assertEqual(s.apply(tcmd(i, 1, "x", 2500)).error[0], "SessionExpired")  # type: ignore[index]
+        self.assertEqual(treg(s, 3000, max_sessions=3), "6")  # room for one more
+        self.assertEqual(len(s), 3)
+
+    def test_one_wrong_clock_costs_at_most_an_hour(self) -> None:
+        hour = 3_600_000
+        s = Sessions(Log())
+        t0 = 1_800_000_000_000  # 2027
+        a, b = treg(s, t0), treg(s, t0)  # the first stamp sets the clock, however far from 0
+        self.assertEqual(s.snapshot()["now"], t0)
+        s.apply(tcmd(a, 1, "a", t0 + 100 * 365 * 24 * hour))  # one leader thinks it is 2127
+        self.assertEqual(s.snapshot()["now"], t0 + hour)
+        # Correct clocks again: a was used "at t0 + 1 h", so it ages from there.
+        self.assertEqual(treg(s, t0 + hour), "3")  # b, idle an hour, goes
+        self.assertEqual(treg(s, t0 + hour + 999), "SessionLimit")
+        self.assertEqual(treg(s, t0 + hour + 1000), "4")  # a, and the refusal lasted under a second
+        # A quiet cluster catches up an hour per entry.
+        r = Sessions(Log())
+        treg(r, t0)
+        treg(r, t0 + 5 * hour)
+        self.assertEqual(r.snapshot()["now"], t0 + hour)
+        for _ in range(4):
+            treg(r, t0 + 5 * hour, max_sessions=100)
+        self.assertEqual(r.snapshot()["now"], t0 + 5 * hour)
+
+    def test_a_snapshot_from_before_the_clock_restores_at_time_zero(self) -> None:
+        s = Sessions(Log())
+        s.restore({"app": [], "issued": 2, "sessions": [["1", 0, None], ["2", 3, {"ok": 1}]]})
+        self.assertEqual(s.apply(tcmd("2", 3, "x", 50)).result, 1)  # a repeat, as recorded
+        self.assertEqual(treg(s, 999), "SessionLimit")  # 1 last used at 0, 999 ms ago
+        self.assertEqual(treg(s, 1000), "3")
+        self.assertEqual(s.snapshot()["now"], 1000)
+
+    def test_bad_times_are_refused(self) -> None:
+        for bad in ({"register": {"max": 2, "idle": -1}}, {"register": {"max": 2, "idle": 1.5}},
+                    {"register": {"max": 2, "idle": True}}, {"register": {"max": 2, "idle": 1 << 54}},
+                    {"register": {"max": 2, "x": 1}}, {"register": {"max": 2}, "at": -1},
+                    {"register": {"max": 2}, "at": "1"}, {"register": {"max": 2}, "at": False},
+                    {**cmd("1", 1, "x"), "at": 1.0}, {"command": 1, "at": 5}):
+            self.assertFalse(is_envelope(bad), bad)
+        for good in ({"register": {"max": 2}}, {"register": {"max": 2, "idle": 0}, "at": 0},
+                     {"register": {"max": 2, "idle": 1 << 53}, "at": 1 << 53}, {**cmd("1", 1, "x"), "at": 7}):
+            self.assertTrue(is_envelope(good), good)
+
+
 if __name__ == "__main__":
     unittest.main()

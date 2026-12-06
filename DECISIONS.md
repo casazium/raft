@@ -1404,7 +1404,9 @@ retries, and gets each command applied once.
   `max_sessions` while applying; the review showed two servers configured differently evicting
   different sessions, so replicas diverged. Now the entry carries the limit, and every replica
   evicts by the one in the newest register entry. Least recently used, by count; the dissertation
-  expires by time using leader timestamps in the log, which counting does not need.
+  expires by time using leader timestamps in the log, which counting does not need. (Since
+  2026-12-06 the entry also carries an idle time and the leader's clock, and a session used within
+  it is not evicted: "Sessions in use are not evicted".)
 - **Protocol.** Clients connect to the servers' port with a hello `{"raft": 1, "client": true}`,
   then send `register`, `command` and `query` requests with ids and get one response each, in any
   order; a `NotLeader` error carries the leader's id and address when known. At most 128 requests per connection are worked
@@ -1450,7 +1452,9 @@ retries, and gets each command applied once.
   `wire.py` and `server.py` underneath it; that test then passed 20 of 20 alone and the suite 10 of
   10 with the files untouched.
 - **Not done:** no migration from phase 5's log and snapshot format. Clients are unauthenticated,
-  and any of them can register sessions until it has evicted everyone else's.
+  and any of them can register sessions until it has evicted everyone else's. (Since 2026-12-06 a
+  session in use is not evicted while the leaders' clocks agree: see "Sessions in use are not
+  evicted".)
 
 ## Real-process tests
 
@@ -1715,3 +1719,79 @@ snapshot over it never reached anyone.
   none unsettled. In Python, a 128 KiB frame carries a snapshot more than four frames long to a
   lagging server. A mutant that sends the snapshot whole fails that test in 3 runs out of 3, and
   the real node passes it in 3 out of 3.
+
+## Sessions in use are not evicted
+
+Dated 2026-12-06. Before this, the session table evicted least recently used sessions by count
+alone, and clients are unauthenticated, so any client could register sessions until it had
+evicted everyone else's. Each of those clients' next command then got `SessionExpired`, an
+unknown outcome. `python/raft_kv/session.py` has the full rules.
+
+- **Rule.** A full table evicts least recently used sessions, but only ones idle for at least
+  `idle`. If the next in line was used more recently, the registration is refused with the new
+  error `SessionLimit` and no id is handed out. A flood of registrations can now fill the table
+  and keep new registrations out. It cannot take away a session in use. Without
+  authentication, that is the remaining limit.
+- **Time comes from the log.** Register entries carry `idle` (ms) and `max`. Register and
+  session entries carry `at`, the proposing server's wall clock in ms. The table keeps its own
+  clock:
+  - the first `at` sets it;
+  - after that it takes each entry's `at`, never goes back, and moves at most an hour per entry.
+
+  A session's last use is that clock when its register, command or repeat was applied. Every
+  replica decides from the log alone. `Server(session_idle=60.0)` is the default, and must be 0
+  or from 1 ms up.
+- **What a clock can do.** The guarantee assumes the leaders' clocks agree to well within
+  `idle`:
+  - A leader ahead by `idle` or more makes sessions in use look idle.
+  - After any jump, ahead or behind, sessions stop ageing until the clocks agree, and a full
+    table refuses for that long.
+  - The hour-per-entry step came from the review. It found that one register stamped in 2100
+    would have stopped sessions ageing, and so refused registrations, until 2100. Now one such
+    entry costs at most an hour.
+  - A cluster quiet for more than an hour lags real time afterwards, which only delays
+    evictions.
+- **Compatibility.** Entries and snapshots without `at` or `idle` apply exactly as before. The
+  review compared the old and new code over 300 random runs of 400 old-format entries, with an
+  old snapshot restored midway, and found no difference; a separate script of the same shape,
+  with retries and stale seqs, found none either. An older server rejects the new entries
+  as `BadEntry`, so a cluster must upgrade every server together. Sessions from before the
+  upgrade have last use 0 until their next command.
+- **Client.** `call` raises `SessionLimit` only from registering, before any command is sent, so
+  nothing was applied. A registration whose answer was lost holds its place until idle, and can
+  cause a retry's `SessionLimit`.
+- **Tests.** 15 new tests, 110 in the Python suite, which passed 3 of 3 runs. The new session
+  tests cover:
+  - refusal instead of eviction;
+  - least recently used among idle sessions;
+  - a flood of 6,000 registrations over ten minutes, against a session used every 30 s;
+  - the clock never going back, and its hour-per-entry step;
+  - repeats keeping a session in use;
+  - new sessions stamped with the table's clock;
+  - a smaller `max` evicting several sessions, then refusing;
+  - replicas, and restored snapshots, agreeing;
+  - old snapshots;
+  - bad entries.
+
+  Through the client, against three servers: a session in use survives another client's
+  registration, which gets `SessionLimit`; it is evicted only after `session_idle` on the
+  leader's clock (moved by test); and `session_idle` is validated and sent in ms.
+- **Mutants.** 17, each failing at least one test:
+  - no idle check;
+  - commands, or only repeats, not refreshing last use;
+  - the clock going back;
+  - no step limit;
+  - no first jump;
+  - a refusal consuming an id;
+  - the snapshot dropping the clock, or a session's last use;
+  - a new session stamped with the entry's own `at`;
+  - evicting at most one;
+  - the server not stamping registers, or commands;
+  - `idle` sent in seconds;
+  - no validation;
+  - no clamp on `at`.
+
+  The review found five of these surviving my first tests: dropped last use, repeats,
+  raw-`at` stamping, evicting one, and seconds. It also found the missing step limit, the
+  mixed-version divergence, and gaps in validation (`10**400` raised OverflowError; under
+  0.5 ms rounded to 0).

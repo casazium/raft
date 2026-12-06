@@ -45,6 +45,13 @@ class SessionExpired(OutcomeUnknown):
     kind = "SessionExpired"
 
 
+class SessionLimit(RaftError):
+    """No session was opened: the table is full and every session in it was used within the
+    servers' idle time, so none could be evicted. Nothing was applied; retrying later is safe."""
+
+    kind = "SessionLimit"
+
+
 class StaleCommand(RaftError):
     """A command older than its session's latest: its client already heard back about it."""
 
@@ -92,7 +99,7 @@ class QueryFailed(RaftError):
 BY_KIND: dict[str, type[RaftError]] = {
     c.kind: c
     for c in (
-        NotLeader, ProposalLost, OutcomeUnknown, SessionExpired, StaleCommand, CommandFailed, BadResult,
+        NotLeader, ProposalLost, OutcomeUnknown, SessionExpired, SessionLimit, StaleCommand, CommandFailed, BadResult,
         ReadAborted, ServerStopped, BadRequest, QueryFailed,
     )
 }

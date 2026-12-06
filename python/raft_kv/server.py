@@ -19,7 +19,8 @@ Client calls: propose, read and the membership calls, for code in the same proce
 clients (raft_kv.client) on the same port as the servers, which say so in their hello and then send
 requests with ids and get one response each, in any order:
 
-    {"id": n, "op": "register"}                            -> ok: the new session's id, handed out by the log
+    {"id": n, "op": "register"}                            -> ok: the new session's id, handed out by the log,
+                                                              or SessionLimit if the table is full of sessions in use
     {"id": n, "op": "command", "client": c, "seq": s, "command": ...}
     {"id": n, "op": "query", "query": ...}                 answered by state_machine.query(q)
     -> {"id": n, "ok": result}  or  {"id": n, "error": kind, "message": ...}, NotLeader adding "leader" and "address"
@@ -36,16 +37,18 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import random as _random
+import time
 from collections import deque
 from typing import Any, Callable, Optional, Protocol, Sequence, cast
 
 from .errors import (
     BY_KIND, BadRequest, BadResult, CommandFailed, NotLeader, OutcomeUnknown, ProposalLost, QueryFailed, RaftError,
-    ReadAborted, ServerStopped, SessionExpired, StaleCommand,
+    ReadAborted, ServerStopped, SessionExpired, SessionLimit, StaleCommand,
 )
 from .node import NodeView, RaftConfig, RaftNode
-from .session import Outcome, Sessions, StateMachine, valid_client_id
+from .session import MAX_MS, Outcome, Sessions, StateMachine, valid_client_id
 from .wire import MAX_DEPTH, within_depth
 from .storage import Storage
 from .transport import MAX_FRAME, Address, Transport, encode, read_frame
@@ -56,7 +59,7 @@ SNAPSHOT_PIECE_SLACK = 64 << 10
 
 __all__ = [
     "Server", "StateMachine", "RaftError", "NotLeader", "ProposalLost", "OutcomeUnknown", "SessionExpired",
-    "StaleCommand", "CommandFailed", "BadResult", "ReadAborted", "ServerStopped", "BadRequest", "QueryFailed",
+    "SessionLimit", "StaleCommand", "CommandFailed", "BadResult", "ReadAborted", "ServerStopped", "BadRequest", "QueryFailed",
 ]
 
 log = logging.getLogger("raft_kv.server")
@@ -85,6 +88,18 @@ class _PendingRead:
         self.term = term
 
 
+def _valid_idle(v: Any) -> bool:
+    """0 (protection off), or a whole number of ms from 1 to MAX_MS once rounded."""
+    if type(v) not in (int, float):
+        return False
+    try:
+        if not math.isfinite(v):
+            return False
+    except OverflowError:  # an int too large for a float
+        return False
+    return bool(v == 0 or 0.001 <= v <= MAX_MS // 1000)
+
+
 class Server:
     """One server of a cluster. `addresses` maps every server id that may ever be in the cluster to
     its (host, port); the initial voters are all of them unless config.initial_voters says otherwise.
@@ -100,6 +115,7 @@ class Server:
         *,
         sync_mode: str = "full",
         max_sessions: int = 10_000,
+        session_idle: float = 60.0,
         transport_options: Optional[dict[str, Any]] = None,
     ) -> None:
         self.id = id
@@ -109,6 +125,12 @@ class Server:
         if max_sessions < 1:
             raise ValueError("max_sessions must be at least 1")
         self.max_sessions = max_sessions
+        if not _valid_idle(session_idle):
+            raise ValueError(f"session_idle must be 0, or from 0.001 to {MAX_MS // 1000} seconds")
+        #: A session used within this many seconds is never evicted (raft_kv.session).
+        self.session_idle = session_idle
+        #: The wall clock stamped into register and session entries, in seconds (tests replace it).
+        self.wall_clock: Callable[[], float] = time.time
         cfg = config if config is not None else RaftConfig(random=_random.random, batch=True)
         if cfg.planted_bugs:
             raise ValueError("planted bugs are for the simulator's checkers, not a server")
@@ -213,8 +235,10 @@ class Server:
 
     async def register(self, timeout: Optional[float] = 5.0) -> str:
         """Open a session (raft_kv.session); returns its id. The entry carries this server's
-        max_sessions, which is what eviction then uses on every replica."""
-        return cast(str, await self._propose_entry({"register": {"max": self.max_sessions}}, timeout))
+        max_sessions and session_idle, and its wall clock, which is what eviction then uses on every
+        replica. Raises SessionLimit if the table is full of sessions used within session_idle."""
+        reg = {"max": self.max_sessions, "idle": round(self.session_idle * 1000)}
+        return cast(str, await self._propose_entry({"register": reg, "at": self._at()}, timeout))
 
     async def propose_in_session(self, client: str, seq: int, command: Any, timeout: Optional[float] = 5.0) -> Any:
         """Apply command number `seq` of `client`'s session, once however often it is sent.
@@ -223,7 +247,12 @@ class Server:
         """
         if not valid_client_id(client) or type(seq) is not int or seq < 1:
             raise ValueError("a session command needs a valid client id and a seq from 1")
-        return await self._propose_entry({"session": {"client": client, "seq": seq}, "command": self._command_copy(command)}, timeout)
+        entry = {"session": {"client": client, "seq": seq}, "command": self._command_copy(command), "at": self._at()}
+        return await self._propose_entry(entry, timeout)
+
+    def _at(self) -> int:
+        """This server's wall clock in ms, for the session table's clock (raft_kv.session)."""
+        return min(MAX_MS, max(0, int(self.wall_clock() * 1000)))
 
     def _command_copy(self, command: Any) -> Any:
         """A copy through JSON, refusing what the log, the wire or the node's stack could not carry."""
