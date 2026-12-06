@@ -247,17 +247,38 @@ class ProcessTest(unittest.IsolatedAsyncioTestCase):
         # round (readWithoutQuorum), and never step down for lack of one (checkQuorumNeverResets).
         # An isolated leader then answers reads from its old state while the majority moves on.
         # The same steps on a correct node are the control.
+        #
+        # The setup can fail to take, and then both halves fail ('1,' not in five '2,', CI run
+        # 47672702440). The cut-off server must still lead at old_term once the cut is in force.
+        # If it took a newer term before the cut, from a leader elected meanwhile (it then names
+        # that leader until its election timer runs pre-vote, and the reader, given only its
+        # address, follows "not the leader, try X": Client.redirects) or from a vote request (it
+        # then names no one, and the bugged half reads None), the reads say nothing about
+        # stale reads. Each of these was reproduced by the review by pausing the old leader. So:
+        # start again on a new cluster if the reader was redirected before the cut, or if the
+        # cut-off server reports a newer term once the cut has settled (0.3 s: role lines are
+        # polled every 20 ms, and messages sent before the cut may still arrive). After that its
+        # term cannot move and the reader cannot be redirected unless a message crosses the cut:
+        # pre-vote keeps an isolated correct server's term, and the bugged one never steps down.
         for bugs in ([], ["readWithoutQuorum", "checkQuorumNeverResets"]):
             with self.subTest(bugs=bugs):
-                c = await self.cluster(planted_bugs=bugs)
-                old = await c.wait_leader()
-                old_term = c.roles[old][1]
-                h = History()
-                await h.write(self.client(c.addresses(old)), "put", "k")
-                reader = self.client([c.front[old]], attempt_timeout=0.3)
-                self.assertIsNotNone(await h.read(reader, "k"))
-                rest = [i for i in c.ids if i != old]
-                c.partition([old], rest)
+                for _ in range(3):
+                    c = await self.cluster(planted_bugs=bugs)
+                    old = await c.wait_leader()
+                    old_term = c.roles[old][1]
+                    h = History()
+                    await h.write(self.client(c.addresses(old)), "put", "k")
+                    reader = self.client([c.front[old]], attempt_timeout=0.3)
+                    self.assertIsNotNone(await h.read(reader, "k"))
+                    rest = [i for i in c.ids if i != old]
+                    c.partition([old], rest)
+                    await asyncio.sleep(0.3)
+                    if reader.redirects == 0 and c.roles.get(old, ("", 0))[1] == old_term:
+                        break
+                    print(f"\n  leadership moved from {old} (term {old_term}) around the cut: new cluster", end=" ")
+                    await c.stop()
+                else:
+                    self.fail("leadership moved around the cut on 3 clusters in a row")
 
                 async def new_leader() -> int:
                     while True:
@@ -279,6 +300,8 @@ class ProcessTest(unittest.IsolatedAsyncioTestCase):
                     stale.append(await h.read(reader, "k", timeout=1))
                 r = check_history(h.ops)
                 self.assertEqual(h.errors, [])
+                self.assertEqual((reader.redirects, c.roles.get(old, ("", 0))[1]), (0, old_term),
+                                 "the cut-off server named a leader or took a newer term: a message crossed the cut")
                 if bugs:
                     self.assertIn(h.ops[0]["value"], stale)  # the old value, after the new one was acknowledged
                     self.assertEqual((r["ok"], r["inconclusive"]), (False, False))

@@ -1941,3 +1941,49 @@ a table of 10,000 sessions, which it never filled.
     nothing asserts against over-refusal.
 - **Not tested:** a clock stepped during a run (the check assumes `time.time()` is not);
   offsets beyond `idle`, other than the one negative case; clients cut off from servers.
+
+## Two CI flakes
+
+Dated 2026-12-06. Two tests failed in CI on work that did not touch them. Neither failure has
+been reproduced here. Each fix guards against every cause found that fits the failure.
+
+- **`test_server.py`, `test_a_failing_command_reaches_its_proposer_and_the_server_goes_on`**
+  (run 47671712177, Ubuntu 3.11). It raised `NotLeader`: leadership moved between finding the
+  leader and proposing. It now proposes through `Cluster.propose`, which finds the leader again
+  and retries. `NotLeader` means nothing was appended (`Server._propose_entry`), so a retry
+  cannot apply a command twice. `Cluster.propose` also retries `ServerStopped`, which can
+  follow an append, but no server stops in this test. Each attempt keeps the 5 s a direct
+  `propose()` had. `Cluster.propose` takes a `timeout` for this.
+- **`test_processes.py`, `test_a_stale_read_from_an_isolated_leader_is_caught`** (run
+  47672702440, Ubuntu 3.15, the installed-wheel step). In the half with planted bugs, all five
+  reads from the cut-off leader returned the new value. Not reproduced in 80 local runs, 8 at
+  a time. Three ways the setup can fail to take, all needing the old leader to take a newer
+  term:
+  - **Leadership moves before the first read.** The reader, given only the old leader's
+    address, follows "not the leader, try X" (`Client.redirects`) and stays on the new leader.
+    Forcing that one redirect reproduces the CI message exactly.
+  - **Leadership moves between the first read and the cut** (the review). The old server names
+    the new leader until its election timer runs pre-vote, 150-300 ms later, and the reads come
+    sooner. Pausing the old leader reproduced the CI message, 6 of 6.
+  - **The old server takes a newer term from a vote request and names no one** (the review).
+    The bugged half then reads `None` five times. Seen 2 of 20 times in its pause model.
+
+  The CI log cannot say which one it was. The test now lets the cut settle for 0.3 s and starts
+  again on a new cluster (up to 3) if the reader was redirected or the old server's term moved.
+  After that, its term and the reader's redirects must not change, or the test fails saying a
+  message crossed the cut. Pre-vote keeps an isolated correct server's term, and the bugged one
+  never steps down.
+
+  My first fix guarded on redirects alone, and claimed that a redirect after the cut meant a
+  leak. The review showed both cases above without any leak. Checked against the new guard:
+  - pausing the old leader before the cut starts again and passes;
+  - a redirect forced before the cut starts again and passes;
+  - opening the cut after it settled fails both halves.
+- **Not fixed: the same pattern elsewhere.** The review listed other places that take a
+  leader and then use it:
+  - `test_server.py`: the 300-proposal test, the restart read, the no-majority test, the
+    membership test, the stop-the-others tests, the inbox-backlog test and the index/term test;
+  - the clock-ahead test, whose `wait_leader` relies on role lines polled every 20 ms.
+
+  None of these failed in the CI runs seen during this work.
+

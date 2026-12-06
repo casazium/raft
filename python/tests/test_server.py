@@ -75,11 +75,11 @@ class Cluster:
         await until(one, timeout)
         return found[0]
 
-    async def propose(self, cmd: Any, attempts: int = 50) -> Any:
+    async def propose(self, cmd: Any, attempts: int = 50, timeout: float = 1.0) -> Any:
         """Through whichever server leads, retrying while there is none."""
         for _ in range(attempts):
             try:
-                return await (await self.leader()).propose(cmd, timeout=1.0)
+                return await (await self.leader()).propose(cmd, timeout=timeout)
             except (NotLeader, ServerStopped):
                 await asyncio.sleep(0.05)
         raise AssertionError("no leader took the command")
@@ -197,14 +197,18 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         await until(lambda: leader.view().role != "leader")
 
     async def test_a_failing_command_reaches_its_proposer_and_the_server_goes_on(self) -> None:
+        # Through c.propose, which finds whichever server leads now: leadership can move between
+        # finding the leader and proposing (CI, run 47671712177: NotLeader). NotLeader means
+        # nothing was appended (Server._propose_entry), and no server stops here, so c.propose's
+        # other retry (ServerStopped, which can follow an append) never comes up. Each attempt
+        # gets the 5 s a direct propose() had, not c.propose's default 1 s.
         c = await self.make()
-        leader = await c.leader()
         with self.assertRaises(KeyError):
-            await leader.propose({"op": "fail"})
-        self.assertEqual(await leader.propose({"k": "a", "v": 1}), None)
+            await c.propose({"op": "fail"}, timeout=5.0)
+        self.assertEqual(await c.propose({"k": "a", "v": 1}, timeout=5.0), None)
         self.assertTrue(all(s.running for s in c.servers.values()))
         with self.assertRaises(ValueError):
-            await leader.propose({"k": "a", "v": float("nan")})
+            await c.propose({"k": "a", "v": float("nan")}, timeout=5.0)
 
     async def test_membership_add_a_new_server_then_remove_an_old_one(self) -> None:
         # Server 4 has an address from the start but is not an initial voter. A server that lost its
