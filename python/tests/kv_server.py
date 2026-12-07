@@ -2,7 +2,8 @@
 
 SPEC is JSON: {"id", "addresses": {id: [host, port]}, "dir", "sync_mode", "planted_bugs": [...],
 "journal": path of the sync journal (see journal_syncs), "skip_sync": bool (a planted storage bug),
-"max_sessions", "session_idle", "snapshot_expansion" (Server's; null for a fixed threshold), "clock": {"offset": s, "drift": r, "epoch": t} (skewed_clock),
+"sync_delay_ms": added to every log sync (a slower disk),
+"max_sessions", "session_idle", "snapshot_expansion" (Server's; null for a fixed threshold), "disk_thread" (Server's), "clock": {"offset": s, "drift": r, "epoch": t} (skewed_clock),
 "trace": path of a timing trace (trace_to), and RaftConfig's "election_timeout_min_ms",
 "election_timeout_max_ms" and "snapshot_threshold" (the defaults if absent)}.
 Prints "ready" once listening, then "role ROLE TERM" whenever either changes, and runs until
@@ -129,28 +130,40 @@ def journal_syncs(path: str) -> Callable[[], None]:
 
 def trace_to(path: str) -> Callable[[str, dict[str, Any]], None]:
     """Timing for the benchmarks (bench_cluster --trace): appends one JSON line per event to path,
-    each with "t" (wall clock, s) and "k" (its kind). Wraps Storage.sync ("sync", a log sync) and
-    Storage._checkpoint ("ckpt": the new log, the checkpoint file and its sync, one directory sync) with
-    their duration in "ms", and returns the writer, for "lag" and "role" lines. The wrapping is
-    process-wide; each kv_server process runs one server."""
+    each with "t" (wall clock, s) and "k" (its kind). Wraps Storage.sync_fd ("sync": a log sync's
+    wait for the disk) and Storage._checkpoint ("ckpt": the new log, the checkpoint file and its
+    sync, one directory sync) with their duration in "ms", wherever they run, and returns the
+    writer, for "lag" and "role" lines. A thread of its own writes the file: a write(2) can wait
+    out another process's F_FULLFSYNC on the same disk, and on the event loop that would be a stall
+    the trace itself caused. The wrapping is process-wide; each kv_server process runs one server."""
+    import queue
+    import threading
+
     from raft_kv.storage import Storage
 
-    out = open(path, "a")
+    lines: "queue.SimpleQueue[str]" = queue.SimpleQueue()
+
+    def writer() -> None:
+        with open(path, "a") as out:
+            while True:
+                out.write(lines.get())
+                out.flush()
+
+    threading.Thread(target=writer, daemon=True, name="trace").start()
 
     def write(kind: str, fields: dict[str, Any]) -> None:
-        out.write(json.dumps({"t": round(time.time(), 4), "k": kind, **fields}) + "\n")
-        out.flush()
+        lines.put(json.dumps({"t": round(time.time(), 4), "k": kind, **fields}) + "\n")
 
     def timed(kind: str, fn: Callable[..., Any]) -> Callable[..., Any]:
-        def wrapper(self: Any, *a: Any, **kw: Any) -> Any:
+        def wrapper(*a: Any, **kw: Any) -> Any:
             t = time.perf_counter()
             try:
-                return fn(self, *a, **kw)
+                return fn(*a, **kw)
             finally:
                 write(kind, {"ms": round(1000 * (time.perf_counter() - t), 2)})
         return wrapper
 
-    Storage.sync = timed("sync", Storage.sync)  # type: ignore[method-assign]
+    Storage.sync_fd = staticmethod(timed("sync", Storage.sync_fd))  # type: ignore[method-assign]
     Storage._checkpoint = timed("ckpt", Storage._checkpoint)  # type: ignore[method-assign]
     return write
 
@@ -185,6 +198,8 @@ async def main(spec: dict[str, Any]) -> None:
     limits = {k: spec[k] for k in ("max_sessions", "session_idle") if spec.get(k) is not None}
     if "snapshot_expansion" in spec:
         limits["snapshot_expansion"] = spec["snapshot_expansion"]
+    if "disk_thread" in spec:
+        limits["disk_thread"] = spec["disk_thread"]
     server = Server(spec["id"], addresses, spec["dir"], Kv(), config, sync_mode=spec.get("sync_mode", "full"), **limits)
     if spec.get("clock"):
         k = spec["clock"]
@@ -197,6 +212,18 @@ async def main(spec: dict[str, Any]) -> None:
     if spec.get("journal"):
         journal_syncs(spec["journal"])
     trace = trace_to(spec["trace"]) if spec.get("trace") else None
+    if spec.get("sync_delay_ms"):
+        # A slower disk: each log sync waits this much longer, so effects released before their
+        # sync is done (a host bug) have a window the power cuts can catch.
+        from raft_kv.storage import Storage
+
+        real_sync_fd, delay = Storage.sync_fd, spec["sync_delay_ms"] / 1000
+
+        def slow(fd: int, mode: str) -> None:
+            time.sleep(delay)
+            real_sync_fd(fd, mode)
+
+        Storage.sync_fd = staticmethod(slow)  # type: ignore[method-assign]
     if spec.get("skip_sync"):
         # A planted storage bug: sync() returns without reaching the disk.
         import raft_kv.storage

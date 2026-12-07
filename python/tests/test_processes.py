@@ -264,10 +264,14 @@ class ProcessTest(unittest.IsolatedAsyncioTestCase):
     async def test_acknowledged_writes_survive_cutting_the_power_to_every_server(self) -> None:
         # A power cut loses what no sync covered (cluster.py, power_cut); SIGKILL alone does not,
         # since the page cache survives it. The negative case is a planted storage bug: sync()
-        # returns without syncing, and the cut must then lose acknowledged writes.
+        # returns without syncing, and the cut must then lose acknowledged writes. The servers do
+        # their disk I/O on a thread and hold what rests on a sync until it is done; with fsync at
+        # about 0.02 ms (macOS) a host that answered early would almost never be caught, so the
+        # syncs here take 30 ms more. With effects never held (a mutant), the cut then lost 6, 22 and
+        # 38 acknowledged writes in three runs, and this version kept them all in three.
         for skip_sync in (False, True):
             with self.subTest(skip_sync=skip_sync):
-                c = await self.cluster(skip_sync=skip_sync, cut_seed=SEED)
+                c = await self.cluster(skip_sync=skip_sync, cut_seed=SEED, sync_delay_ms=0 if skip_sync else 30)
                 await c.wait_leader()
                 h = History()
                 cl = self.client(c.addresses())

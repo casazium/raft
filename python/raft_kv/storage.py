@@ -10,7 +10,9 @@ A frame is a 4-byte big-endian payload length, a 4-byte CRC-32 of the payload, a
 those eight bytes, then the payload, which is compact UTF-8 JSON. The state at start is checkpoint-N
 folded with every record in log-N (raft_kv.types.apply_record).
 
-persist() appends a record with write(2) and does not wait for the disk. sync() is one F_FULLFSYNC
+persist() appends a record with write(2) and does not wait for the disk. A server hands these writes,
+and syncs, checkpoints and deletions, to a thread of its own, in order (run_on()); the files then end up
+as if each call had done its own I/O in turn. sync() is one F_FULLFSYNC
 on macOS, whose fsync(2) page says plain fsync may leave data in the drive's cache, or one fsync
 elsewhere. Once it returns, sync() appends a sync mark, {"synced": n}: the log's first n bytes are on
 the disk. The mark itself is not waited for; it reaches the disk with the next sync, or whenever the
@@ -25,8 +27,9 @@ crash before that directory sync, so it is empty (records go into it only after 
 and opening deletes it; one that is not empty did not come from a crash, and opening refuses. A crash
 between the rename and the directory sync can also leave both new names in place but not durable,
 so opening syncs the directory once before anything is written. A checkpoint costs two syncs, and
-a snapshot is durable when persist() returns, earlier than the Host contract requires, which is allowed: it lands
-every record before it too, so what survives a crash is still a prefix of the records, in order.
+a snapshot is durable when its checkpoint is done (when persist() returns, inline), which can be earlier
+than the Host contract requires, which is allowed: it lands every record before it too, so what
+survives a crash is still a prefix of the records, in order.
 
 Reading back stops at the first frame that is cut short or fails a checksum. The rest of the file
 is then searched, byte by byte, for any intact sync mark (frames are self-checking, so one can be
@@ -46,7 +49,7 @@ import os
 import re
 import struct
 import zlib
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from .types import NodeId, PersistentState, PersistRecord
 
@@ -149,7 +152,8 @@ def _why(data: bytes, pos: int, why: str) -> str:
 
 
 class Storage:
-    """One node's data directory. Not thread-safe; a server calls it from its event loop."""
+    """One node's data directory. Not thread-safe; a server calls it from its event loop, and after
+    run_on() its disk operations run, in order, on one other thread."""
 
     def __init__(self, path: str, node_id: NodeId, sync_mode: str = "full") -> None:
         if sync_mode not in SYNC_MODES:
@@ -160,7 +164,11 @@ class Storage:
         self._gen = -1
         self._log_fd = -1
         self._lock_fd = -1
-        self._size = 0  # of the current log, as written
+        self._open = False
+        # After run_on(): the disk operations go to another thread, which alone touches _log_fd.
+        self._submit: Optional[Callable[[Callable[[], None]], Any]] = None
+        self._broken: Optional[BaseException] = None
+        self._size = 0  # of the current log, as it will be once every operation handed over is done
         # Everything written so far, synced or not, folded: the base of the next checkpoint.
         self._state: Optional[PersistentState] = None
         #: Set by open(): bytes cut from the log's tail, and why ("" when none).
@@ -213,10 +221,13 @@ class Storage:
                     raise StorageError(f"{self.path} has log-{g}, not empty, but no {what}")
                 os.unlink(self._file("log", g))
         if newest < 0:
+            frame = encode_frame(_dumps({"node": self.node_id, "state": None}))
             self._gen = 0
-            self._log_fd = self._new_generation(0, None)
+            self._log_fd = self._new_generation(0, frame)
+            self.checkpoint_bytes = len(frame)
             self._size = 0
             self._state = None
+            self._open = True
             return None
         gen = newest
         with open(self._file("checkpoint", gen), "rb") as f:
@@ -263,34 +274,87 @@ class Storage:
         # place but not durable; a record synced to this log from now on would go with them. One
         # directory sync per open makes them, and the deletions above, durable first.
         _sync_dir(self.path, self.sync_mode)
+        self._open = True
         return _copy_state(state)
 
     # --- The Host's persist() and sync() ---------------------------------------
+    #
+    # Each call does its bookkeeping at once (the record encoded, the state folded, the sizes, the
+    # generation) and its disk I/O through _io: inline, or after run_on(), as one operation in a
+    # queue that one thread works through in order. The file then ends up as if every call had
+    # written in turn, while the caller does not wait for the disk.
+
+    def run_on(self, submit: Callable[[Callable[[], None]], Any]) -> None:
+        """From now on, hand every disk operation to submit, which must run them one at a time in
+        the order given (a one-thread executor's submit). sync() and close() then return what
+        submit returned for their operation; it finishes once the disk has done it. After an
+        operation fails, every later one fails too, rather than write past a gap."""
+        self._submit = submit
+
+    def _io(self, op: Callable[[], None]) -> Any:
+        if self._submit is None:
+            op()
+            return None
+
+        def guarded() -> None:
+            if self._broken is not None:
+                raise StorageError(f"an earlier disk operation failed: {self._broken!r}")
+            try:
+                op()
+            except BaseException as e:
+                self._broken = e
+                raise
+
+        return self._submit(guarded)
 
     def persist(self, record: PersistRecord) -> None:
-        if self._log_fd < 0:
+        if not self._open:
             raise StorageError("storage is not open")
         payload = _dumps(record)  # before anything changes: a record that cannot be written changes nothing
         self.writes += 1
         self._state = _fold(self._state, record)
         if "snapshot" in record:
-            self._checkpoint()
+            gen = self._gen + 1
+            frame = encode_frame(_dumps({"node": self.node_id, "state": self._state}))
+            self._gen = gen
+            self._size = 0
+            self.checkpoint_bytes = len(frame)
+            self.checkpoints += 1
+            self._io(lambda: self._checkpoint(gen, frame))
         else:
-            self._append(encode_frame(payload))
+            frame = encode_frame(payload)
+            self._size += len(frame)
+            self._io(lambda: _write_all(self._log_fd, frame))
 
-    def sync(self) -> None:
-        if self._log_fd < 0:
+    def sync(self) -> Any:
+        """Make every earlier persist() durable, then append a sync mark saying so."""
+        if not self._open:
             raise StorageError("storage is not open")
-        _full_sync(self._log_fd, self.sync_mode)
+        mark = encode_frame(_dumps({"synced": self._size}))
+        self._size += len(mark)
         self.syncs += 1
-        self._append(encode_frame(_dumps({"synced": self._size})))
 
-    def _append(self, frame: bytes) -> None:
-        _write_all(self._log_fd, frame)
-        self._size += len(frame)
+        def op() -> None:
+            Storage.sync_fd(self._log_fd, self.sync_mode)
+            _write_all(self._log_fd, mark)
 
-    def close(self) -> None:
-        """Close without syncing, as a crashed process would leave it: the OS still writes what it holds."""
+        return self._io(op)
+
+    @staticmethod
+    def sync_fd(fd: int, mode: str) -> None:
+        """The wait for the disk (a hook for tests)."""
+        _full_sync(fd, mode)
+
+    def close(self) -> Any:
+        """Close without syncing, as a crashed process would leave it: the OS still writes what it
+        holds. After run_on(), the operations already handed over are done first."""
+        self._open = False
+        if self._submit is None:
+            self._close_now()
+            return None
+        return self._submit(self._close_now)
+
+    def _close_now(self) -> None:
         if self._log_fd >= 0:
             os.close(self._log_fd)
             self._log_fd = -1
@@ -300,25 +364,20 @@ class Storage:
 
     # --- Generations -----------------------------------------------------------
 
-    def _checkpoint(self) -> None:
-        gen = self._gen + 1
-        new_fd = self._new_generation(gen, self._state)
+    def _checkpoint(self, gen: int, frame: bytes) -> None:
+        new_fd = self._new_generation(gen, frame)
         os.close(self._log_fd)
         self._log_fd = new_fd
-        self._size = 0
-        self._gen = gen
-        self.checkpoints += 1
         self._remove_older(gen)
 
-    def _new_generation(self, gen: int, state: Optional[PersistentState]) -> int:
-        """Create log-gen, write checkpoint-gen by atomic replace, and make both durable with one
-        directory sync: two syncs in all. Returns the new log's descriptor."""
+    def _new_generation(self, gen: int, frame: bytes) -> int:
+        """Create log-gen, write checkpoint-gen (frame) by atomic replace, and make both durable with
+        one directory sync: two syncs in all. Returns the new log's descriptor."""
         log_fd = self._open_log(gen, create=True)
         try:
             final = self._file("checkpoint", gen)
             tmp = final + ".tmp"
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-            frame = encode_frame(_dumps({"node": self.node_id, "state": state}))
             try:
                 _write_all(fd, frame)
                 _full_sync(fd, self.sync_mode)
@@ -329,7 +388,6 @@ class Storage:
         except BaseException:
             os.close(log_fd)
             raise
-        self.checkpoint_bytes = len(frame)
         return log_fd
 
     def _open_log(self, gen: int, create: bool) -> int:

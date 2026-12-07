@@ -17,7 +17,7 @@ sync entirely, kv_server's skip_sync: not a safe setting, a floor for what the d
 Usage, from python/: python -m tests.bench_cluster [--sync full,fsync,none] [--clients 1,8,64,256]
     [--op put|get] [--workers 4] [--seconds 5] [--warmup 1] [--profile DIR] [--trace DIR]
     [--election MIN,MAX] [--snapshot-threshold N]
-    [--snapshot-expansion X|none]
+    [--snapshot-expansion X|none] [--inline-io]
 """
 
 from __future__ import annotations
@@ -226,6 +226,7 @@ def main() -> None:
     p.add_argument("--election", help="election timeout range in ms, MIN,MAX (default: RaftConfig's)")
     p.add_argument("--snapshot-threshold", type=int, help="entries between snapshots (default: RaftConfig's)")
     p.add_argument("--snapshot-expansion", help="Server's snapshot_expansion, or none for a fixed threshold (default: Server's)")
+    p.add_argument("--inline-io", action="store_true", help="Server's disk_thread off: write and sync on the event loop")
     a = p.parse_args()
     print(f"python {platform.python_version()} on {platform.system()} {platform.machine()}, "
           f"{os.cpu_count()} cores; op {a.op}; {a.seconds:g} s per point after {a.warmup:g} s warm-up", flush=True)
@@ -237,6 +238,8 @@ def main() -> None:
         tuning["snapshot_threshold"] = a.snapshot_threshold
     if a.snapshot_expansion is not None:
         tuning["snapshot_expansion"] = None if a.snapshot_expansion == "none" else float(a.snapshot_expansion)
+    if a.inline_io:
+        tuning["disk_thread"] = False
     if tuning:
         print(f"tuning {tuning}", flush=True)
     for d in (a.profile, a.trace):

@@ -208,7 +208,7 @@ def cut_to_journal(data: str, journal: str, rnd: Optional[random.Random] = None)
 
 class ProcCluster:
     def __init__(self, n: int = 3, *, sync_mode: str = "fsync", planted_bugs: Optional[list[str]] = None,
-                 skip_sync: bool = False, torn: bool = True, cut_seed: Optional[int] = None,
+                 skip_sync: bool = False, torn: bool = True, cut_seed: Optional[int] = None, sync_delay_ms: int = 0,
                  clocks: Optional[dict[int, tuple[float, float]]] = None, max_sessions: Optional[int] = None,
                  session_idle: Optional[float] = None) -> None:
         self.ids = list(range(1, n + 1))
@@ -221,6 +221,7 @@ class ProcCluster:
         self.sync_mode = sync_mode
         self.planted_bugs = planted_bugs or []
         self.skip_sync = skip_sync
+        self.sync_delay_ms = sync_delay_ms  # kv_server's: a slower disk
         self.procs: dict[int, asyncio.subprocess.Process] = {}
         self.paused: set[int] = set()
         self.roles: dict[int, tuple[str, int]] = {}
@@ -263,7 +264,7 @@ class ProcCluster:
         addresses = {k: self.real[k] if k == i else self.front[k] for k in self.ids}
         spec = {"id": i, "addresses": addresses, "dir": os.path.join(self.root, str(i)),
                 "sync_mode": self.sync_mode, "planted_bugs": self.planted_bugs,
-                "journal": self.journal(i), "skip_sync": self.skip_sync,
+                "journal": self.journal(i), "skip_sync": self.skip_sync, "sync_delay_ms": self.sync_delay_ms,
                 "max_sessions": self.max_sessions, "session_idle": self.session_idle}
         if i in self.clocks:
             spec["clock"] = {"offset": self.clocks[i][0], "drift": self.clocks[i][1], "epoch": self.epoch}

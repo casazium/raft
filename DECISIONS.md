@@ -2686,3 +2686,123 @@ write UTF-8, which raised `UnicodeEncodeError` on the append and fail-stopped th
     server stays up, and responses were never bounded: a large query result had the same
     exposure before.
 
+## Disk I/O off the event loop
+
+Dated 2026-12-07. "Cheaper checkpoints" left leadership changes under `F_FULLFSYNC` unexplained in
+part: some long event-loop stalls were only partly covered by a sync or a checkpoint. This finds
+why, and moves every disk operation off the event loop.
+
+- **A sync on a thread alone was not enough** (built first, measured, not kept as it was).
+  - `F_FULLFSYNC` on a thread releases the GIL: during 200 of them, the main thread's longest
+    gap was 0.46 ms (a probe, not committed).
+  - With syncs on a thread and everything else as before, new terms still began: 2 of 6 points
+    against 1 of 6 inline, 3 interleaved runs each. Traced: single syncs took up to 613 ms on the
+    leader and 100-300 ms on followers, finishing in steps of about 119 ms.
+  - **Why the loop still stalled:** a probe (not committed) wrote 200 bytes every millisecond
+    while another thread ran `F_FULLFSYNC` in a loop. Each write took 3.3 ms at the median and up
+    to 18 ms, to the same file or another one. So a plain `write(2)` waits while the drive
+    flushes, and the event loop did the writes. That it waits for the flush in progress is an
+    inference from those figures and the 119 ms steps.
+- **The change.**
+  - **`Storage.run_on(submit)`:** `persist()` and `sync()` do their bookkeeping at once (the
+    record encoded, the state folded, the log's size and generation, the sync mark's size). Their
+    disk I/O goes to one thread in order: appends, syncs with their marks, checkpoints and
+    deletions. The files end up as if each call had written in turn. After an operation fails,
+    every later one fails rather than write past a gap.
+  - **`Server(disk_thread=True)`, the default, holds effects.** The node calls `sync()` and then
+    acts as if the disk had the data. So what anyone outside the process could see is held until
+    every sync it may rest on is done:
+    - the messages it sends, and the answers to clients and in-process callers;
+    - an effect after a `persist()` in the same batch, which waits for the sync the batch has not
+      asked for yet.
+
+    From outside, that is the same as the node having waited. Applying to the state machine is
+    not held, since `snapshot()` must see every applied entry. Only one sync is in flight; the
+    next covers every request made meanwhile.
+  - **A leader's AppendEntries, InstallSnapshot and TimeoutNow go at once,** once their term is
+    on the disk: a leader may send entries before its own disk has them (dissertation section
+    10.2.1). An AppendEntries' `leaderCommit` is cut to the commit index that every finished
+    sync covers. Without this, heartbeats waited behind the leader's own slow syncs.
+  - **`stop()`** fails callers at once, then waits for the disk thread to finish what it was
+    handed (as the OS would write what it holds after a crash) and to close the files.
+    `disk_thread=False` does all of it inline, as before.
+- **The review** derived the safety argument from `node.py` and found two violations in the first
+  version, both reproduced (3 of 3) and both fixed:
+  - **A single-voter leader sent AppendEntries before its term was synced.** It wins at once in
+    `_start_election`, before any sync. A learner sent entries of that term would keep them
+    after a power cut, while the restarted leader wrote others at the same indexes in the same
+    term: two logs, one term. Fixed: a message goes at once only if its term is durable.
+  - **An answer settled in the middle of a batch went out before the sync it rested on was
+    asked for.** A follower installing a snapshot answers waiting follower reads before the batch
+    ends; the snapshot's checkpoint was still queued. Fixed with the "persisted since the last
+    sync request" rule above.
+  - It found the test harness's power cuts did not catch effects released early: with `fsync`
+    at about 0.02 ms the window is nearly zero. `test_processes`' power-cut test now runs with
+    30 ms added to each sync (kv_server's `sync_delay_ms`). Against a host that never holds
+    effects, the cut then lost 6, 22 and 38 acknowledged writes in three runs; the change kept
+    every write in three.
+  - It found that recording a file's size before its sync in the sync journal, which the first
+    version did "because the loop goes on appending during a sync", changed nothing. Every write
+    and sync of a data directory runs on one thread, so nothing appends during a sync: 16,053
+    journaled syncs, 0 differences. That change was reverted.
+  - Smaller findings, fixed:
+    - a failed `start()` now shuts the disk thread down, which closes the files;
+    - three comments still described the old design.
+
+    Not changed: `stop()` waits on the disk with no timeout, so a hung disk hangs it, and the
+    disk queue has no bound of its own.
+- **Tests:**
+  - `tests/test_storage.py`: with a queue run by hand, nothing is written until it runs, the files
+    then hold the calls in order with marks that claim only what came before them, a checkpoint
+    takes effect when it runs, and nothing is written after a failure;
+  - `tests/test_server.py`, `BackgroundSyncTest`, with syncs held at a gate per server:
+    - answers wait for their sync, and 20 sync requests made while one is held share the next;
+    - a follower replies only after its own sync;
+    - a leader announces no commit that counted its unsynced log, even when a second sync is
+      asked for while the first is out;
+    - a leader with its sync held for 2.5 s keeps sending heartbeats, and keeps its term;
+    - a single voter sends a learner nothing until its term is synced, and after a power cut
+      the two agree (the review's reproduction);
+    - a follower read answered by a snapshot install waits for its checkpoint (the review's
+      reproduction);
+    - stopping fails callers at once, then waits for the disk;
+    - a failing sync stops the server;
+    - `disk_thread=False` still works.
+  - Ten mutations each fail a test, among them:
+    - effects never held;
+    - effects in mid-batch not held;
+    - leader messages sent whatever their term;
+    - every message held;
+    - no `leaderCommit` cap;
+    - the safe commit taken with a sync outstanding;
+    - no next sync;
+    - no stop after a failed operation;
+    - a mark counting itself;
+    - `stop()` not waiting.
+  - 145 tests pass (1 skipped); mypy is clean for macOS and Linux.
+- **Measured** (three runs, interleaved with `--inline-io`, load average 2.6-6.3, writes a
+  second; 150-300 ms election timeouts):
+
+  | Sync | Clients | Inline | Disk thread |
+  | --- | --- | --- | --- |
+  | `fsync` | 64 | 18,207 (15,715-18,341) | 16,605 (16,438-16,780) |
+  | `fsync` | 256 | 22,712 (21,103-22,996) | 20,397 (19,600-20,812) |
+  | `full` | 64 | 673 (607-843) | 1,688 (1,597-1,791) |
+  | `full` | 256 | 2,869 (2,777-3,085) | 5,939 (5,504-6,093) |
+
+  Medians, with ranges. Under `F_FULLFSYNC` the disk thread gives 2-2.5 times the writes at
+  half the median latency (34-44 ms against 67-84 ms). It also lets one sync cover more, since
+  the leader goes on batching while the disk flushes. Under `fsync` it costs about 9-10%: a
+  thread handoff per operation, against syncs of about 0.02 ms here.
+  - **Event-loop stalls over 100 ms** (`full`): none in any of the three disk-thread runs, against
+    3-9 a run inline, the longest 1,034 ms. Earlier traces of the disk thread showed stalls of
+    about 230 ms while the trace writer wrote from the event loop; they went away when it got a
+    thread of its own, so the trace most likely caused them.
+  - **New terms**: none at any disk-thread point; inline, 2 of 6. In an earlier set, on this
+    change before the review's fixes, a leader still stepped down (the quorum check, after 150 ms without a reply).
+    Its followers' replies were waiting on their own syncs of 125-255 ms, and a follower cannot
+    truthfully reply sooner than its disk. With 500-1000 ms election timeouts, three runs of that
+    version had no new terms and no stalls (inline: new terms in one, stalls up to 767 ms).
+    Elections can still begin whenever one disk sync outlasts the election timeout. Three servers
+    sharing one SSD make that likelier than separate machines would.
+

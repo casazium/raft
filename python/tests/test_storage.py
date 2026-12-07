@@ -1,5 +1,6 @@
 """raft_kv.storage: what is synced comes back, a torn tail is cut, corruption refuses to open."""
 
+import concurrent.futures
 import json
 import os
 import random
@@ -207,6 +208,73 @@ class StorageTest(unittest.TestCase):
         s.close()
         with self.assertRaises(StorageError):
             Storage(self.path(), 2).open()
+
+    def test_on_another_thread_the_disk_sees_the_calls_in_order(self) -> None:
+        # run_on with a queue run by hand: the calls do their bookkeeping at once and their I/O
+        # later, and the files end up as if each call had written in turn.
+        queued: list[tuple[Any, concurrent.futures.Future[None]]] = []
+
+        def submit(op: Any) -> concurrent.futures.Future[None]:
+            f: concurrent.futures.Future[None] = concurrent.futures.Future()
+            queued.append((op, f))
+            return f
+
+        def run() -> None:
+            for op, f in queued:
+                try:
+                    op()
+                    f.set_result(None)
+                except BaseException as e:
+                    f.set_exception(e)
+            queued.clear()
+
+        s, _ = self.open()
+        s.run_on(submit)
+        log0 = s._file("log", 0)
+        a = {"termVote": {"currentTerm": 1, "votedFor": None}}
+        b = {"log": {"from": 1, "entries": [{"term": 1, "command": "b"}]}}
+        s.persist(a)
+        a_bytes = s.log_bytes
+        synced = s.sync()
+        s.persist(b)
+        self.assertEqual(os.path.getsize(log0), 0)  # nothing written yet
+        self.assertFalse(synced.done())
+        run()
+        self.assertIsNone(synced.result())
+        with open(log0, "rb") as f:
+            data = f.read()
+        self.assertEqual(len(data), s.log_bytes)
+        payloads, _, why = read_frames(data)
+        self.assertIsNone(why)
+        self.assertEqual([json.loads(p) for p in payloads], [a, {"synced": a_bytes}, b])
+        # A checkpoint: the new generation is the current one at once, its files once it runs.
+        s.persist({"snapshot": {"lastIncludedIndex": 1, "lastIncludedTerm": 1, "config": [1], "data": None}})
+        self.assertEqual((s.log_bytes, s.checkpoints), (0, 1))
+        self.assertTrue(os.path.exists(log0))
+        s.sync()
+        run()
+        self.assertFalse(os.path.exists(log0))
+        self.assertEqual(os.path.getsize(s._file("checkpoint", 1)), s.checkpoint_bytes)
+        # After an operation fails, later ones fail without writing; closing still happens.
+        before = os.path.getsize(s._file("log", 1))
+        real = Storage.sync_fd
+        Storage.sync_fd = staticmethod(lambda fd, mode: (_ for _ in ()).throw(OSError(5, "planted EIO")))  # type: ignore[method-assign]
+        try:
+            failed = s.sync()
+            s.persist({"log": {"from": 2, "entries": [{"term": 1, "command": "c"}]}})
+            later = s.sync()
+            closed = s.close()
+            run()
+        finally:
+            Storage.sync_fd = real  # type: ignore[method-assign]
+        self.assertIsInstance(failed.exception(), OSError)
+        self.assertIsInstance(later.exception(), StorageError)
+        self.assertIsNone(closed.result())
+        self.assertEqual(os.path.getsize(s._file("log", 1)), before)  # nothing after the failure
+        with self.assertRaises(StorageError):
+            s.persist(b)  # closed
+        again, state = self.open()
+        self.assertEqual(state["snapshot"]["lastIncludedIndex"], 1)  # type: ignore[index]
 
     def test_a_crash_inside_a_checkpoint_leaves_a_readable_directory(self) -> None:
         snap = {"lastIncludedIndex": 3, "lastIncludedTerm": 1, "config": [1, 2, 3], "data": {"x": 1}}

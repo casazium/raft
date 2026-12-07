@@ -10,8 +10,10 @@ The host behind the node:
 Every input reaches the node through one inbox, drained in order. With RaftConfig.batch on (the
 default here), the server ends a batch with node.end_batch() once the inbox is empty, or after
 BATCH_MAX inputs so a busy server still sends: the node then syncs the disk once for the whole batch
-and releases what it held (dissertation 10.2.2). The sync blocks the event loop, so what arrives
-meanwhile waits in the sockets and becomes the next batch. Once INBOX_MAX inputs are waiting, the
+and releases what it held (dissertation 10.2.2). The disk's writes and syncs run in order on a
+thread of their own, and what the node did after asking for a sync that others could see (messages,
+answers) is held until the sync is done ("Syncs off the event loop" below); the event loop goes on
+meanwhile, and what arrives becomes the next batch. Once INBOX_MAX inputs are waiting, the
 connections stop reading until the inbox drains below it, so a server that is behind leaves
 messages in the sockets rather than in memory, and its timers are not stuck behind a long queue.
 
@@ -35,6 +37,7 @@ error: a node whose state is half-updated must not keep talking.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import dataclasses
 import json
 import logging
@@ -123,6 +126,7 @@ class Server:
         session_idle: float = 60.0,
         transport_options: Optional[dict[str, Any]] = None,
         snapshot_expansion: Optional[float] = 4.0,
+        disk_thread: bool = True,
     ) -> None:
         self.id = id
         self.addresses = dict(addresses)
@@ -190,6 +194,27 @@ class Server:
         self._stopped: Optional[asyncio.Future[None]] = None
         self._room: Optional[asyncio.Event] = None
         self.batches = 0
+        #: Do the disk's writes and syncs on a thread of their own, in order, not on the event loop
+        #: ("Syncs off the event loop" below). False does them inline.
+        self.disk_thread = disk_thread
+        self._disk: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        self._sync_asked = 0  # syncs the node asked for
+        self._sync_done = 0  # of those, how many are known to be on the disk
+        self._sync_running = False
+        # What the node did after asking for a sync, held until that sync is done: (sync, effect).
+        self._held: deque[tuple[int, Callable[[], None]]] = deque()
+        self.held_max = 0
+        # The commit index once each sync asked for is done: (sync, commit index), and the latest
+        # one every finished sync covers, which is all a leader's AppendEntries may announce.
+        self._commits: deque[tuple[int, int]] = deque()
+        self._safe_commit = 0
+        # Persisted since the last sync was asked for: an effect now rests on the next sync, which
+        # the node asks for when it ends the batch, not only on those asked for already.
+        self._dirty = False
+        # The term of each term/vote record, with the sync that covers it, and the latest term known
+        # to be on the disk: a leader's message goes at once only if its term is.
+        self._terms: deque[tuple[int, int]] = deque()
+        self._durable_term = 0
 
     # --- Life cycle ------------------------------------------------------------
 
@@ -201,11 +226,17 @@ class Server:
         self._room = asyncio.Event()
         self._room.set()
         persisted = self.storage.open()
+        self._durable_term = persisted["currentTerm"] if persisted else 0
+        if self.disk_thread:
+            self._disk = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix=f"raft-disk-{self.id}")
+            self.storage.run_on(self._disk.submit)
         try:
             self.node = RaftNode(self.id, sorted(self.addresses), _Host(self), self.config, persisted)
             await self.transport.start()
         except BaseException:
             self.storage.close()
+            if self._disk is not None:
+                self._disk.shutdown(wait=True)  # runs the close, so the directory can be opened again
             raise
         self._running = True
         if self.storage.truncated[0]:
@@ -227,11 +258,21 @@ class Server:
             h.cancel()
         self._timers.clear()
         self._inbox.clear()
+        self._held.clear()  # a crash would lose them too; their callers fail below
         try:
             await self.transport.stop()
         finally:
-            self.storage.close()
             self._fail_all(ServerStopped(f"server {self.id} stopped"))
+            # The disk thread finishes what it was handed, as the OS would write what it holds
+            # after a crash, and then closes the files, so the directory can be opened again.
+            closed = self.storage.close()
+            if closed is not None:
+                try:
+                    await asyncio.wrap_future(closed)
+                except Exception:
+                    pass  # it failed and stopped the server already, or the disk did
+            if self._disk is not None:
+                self._disk.shutdown(wait=False)
             self._stopped.set_result(None)
 
     @property
@@ -411,6 +452,8 @@ class Server:
     def _after_batch(self) -> None:
         """Reads that can no longer complete here fail now rather than at their timeout."""
         v = self._node().view()
+        if self._sync_asked > self._sync_done and (not self._commits or self._commits[-1][1] != v.commit_index):
+            self._commits.append((self._sync_asked, v.commit_index))
         seen = (v.term, v.role)
         if seen == self._seen:
             return
@@ -474,13 +517,13 @@ class Server:
             if p.fut.done():
                 continue
             if entry is None or entry["term"] != p.term:
-                p.fut.set_exception(ProposalLost(f"index {index} went to {'no entry' if entry is None else 'an entry of term ' + str(entry['term'])}"))
+                self._after_sync(p.fut, exc=ProposalLost(f"index {index} went to {'no entry' if entry is None else 'an entry of term ' + str(entry['term'])}"))
             elif out.error is None:
-                p.fut.set_result(_json_copy(out.result) if p.copy else out.result)
+                self._after_sync(p.fut, _json_copy(out.result) if p.copy else out.result)
             elif p.local and out.exc is not None:
-                p.fut.set_exception(out.exc)
+                self._after_sync(p.fut, exc=out.exc)
             else:
-                p.fut.set_exception(BY_KIND.get(out.error[0], CommandFailed)(out.error[1]))
+                self._after_sync(p.fut, exc=BY_KIND.get(out.error[0], CommandFailed)(out.error[1]))
 
     def _snapshot(self) -> Any:
         self._since_snapshot = 0
@@ -509,9 +552,108 @@ class Server:
         if r is None or r.fut.done():
             return
         try:
-            r.fut.set_result(r.query(self.state_machine))
+            # Run now, on the state as it is, and answered once every sync it may rest on is done.
+            self._after_sync(r.fut, r.query(self.state_machine))
         except Exception as e:
-            r.fut.set_exception(e)
+            self._after_sync(r.fut, exc=e)
+
+    # --- Syncs off the event loop ---------------------------------------------------
+    #
+    # The node calls sync() and then acts as if the disk had it: it sends messages that promise
+    # it (a vote, an AppendEntries reply, a leader's commit index) and applies entries it counted
+    # itself in committing. A sync waits for the disk, 5 ms or so with F_FULLFSYNC and much longer
+    # under load, and on the event loop nothing else moves meanwhile, not even heartbeats. So the
+    # wait runs on a thread, and the node's effects that anyone outside this process could see
+    # (messages sent, answers to clients) are held until every sync asked for before them is done.
+    # From outside, that is the same as the node having waited. Applying to the state machine is
+    # not held: no one sees it except through an answer, which is held, and snapshot() must see
+    # every entry applied. One sync runs at a time; the next covers every request made meanwhile.
+    #
+    # Except a leader's AppendEntries, InstallSnapshot and TimeoutNow, which go at once once their
+    # term is on the disk: a leader may send entries before its own disk has them (dissertation
+    # section 10.2.1). Its term usually is: with other voters it cannot win before its vote
+    # requests, which are held, went out. A single voter wins at once, before the sync of its
+    # term: a learner sent entries of a term the leader could forget would keep them when a
+    # restarted leader writes others in the same term. A single F_FULLFSYNC took up to 613 ms here with
+    # three servers flushing one SSD, and heartbeats held behind it started elections. What an
+    # AppendEntries must not do early is announce a commit that counted the leader's unsynced log:
+    # its leaderCommit is cut to the latest commit index every finished sync covers.
+
+    def _persisted(self, record: PersistRecord) -> None:
+        self._dirty = True
+        if "termVote" in record:
+            self._terms.append((self._sync_asked + 1, record["termVote"]["currentTerm"]))
+
+    def _request_sync(self) -> None:
+        if self._sync_asked == self._sync_done:
+            # Every sync asked for is done, so the commit index as it stands rests on none pending.
+            # (The node asks before it counts anything this sync covers.)
+            self._safe_commit = self._node().view().commit_index
+        self._sync_asked += 1
+        self._dirty = False
+        if self._disk is None:
+            self.storage.sync()
+            self._release(self._sync_asked)
+            return
+        if not self._sync_running:
+            self._start_sync()
+
+    def _start_sync(self) -> None:
+        assert self._loop is not None
+        loop = self._loop
+        upto = self._sync_asked
+        f = self.storage.sync()  # queued behind every write handed over before it
+
+        def done(f: "concurrent.futures.Future[None]") -> None:
+            try:
+                loop.call_soon_threadsafe(self._synced, f, upto)
+            except RuntimeError:
+                pass  # the loop has closed: the server is long stopped
+
+        self._sync_running = True
+        f.add_done_callback(done)
+
+    def _synced(self, f: "concurrent.futures.Future[None]", upto: int) -> None:
+        self._sync_running = False
+        if not self._running:
+            return
+        try:
+            f.result()
+            self._release(upto)
+            if self._sync_asked > self._sync_done:
+                self._start_sync()
+        except Exception as e:
+            self._fail(e)
+
+    def _release(self, upto: int) -> None:
+        """Syncs up to number upto are done: what rested on them may happen now, in order."""
+        self._sync_done = upto
+        while self._commits and self._commits[0][0] <= upto:
+            self._safe_commit = self._commits.popleft()[1]
+        while self._terms and self._terms[0][0] <= upto:
+            self._durable_term = self._terms.popleft()[1]
+        while self._held and self._held[0][0] <= upto:
+            self._held.popleft()[1]()
+
+    def _hold(self, effect: Callable[[], None]) -> None:
+        """Do effect now if nothing it may rest on is still to reach the disk, else once it has, in order."""
+        upto = self._sync_asked + 1 if self._dirty else self._sync_asked
+        if not self._held and upto <= self._sync_done:
+            effect()
+            return
+        self._held.append((upto, effect))
+        self.held_max = max(self.held_max, len(self._held))
+
+    def _after_sync(self, fut: "asyncio.Future[Any]", result: Any = None, exc: Optional[BaseException] = None) -> None:
+        def settle() -> None:
+            if fut.done():
+                return
+            if exc is not None:
+                fut.set_exception(exc)
+            else:
+                fut.set_result(result)
+
+        self._hold(settle)
 
     def _transport_error(self, what: str) -> None:
         log.debug("server %s: %s", self.id, what)
@@ -638,6 +780,10 @@ class Server:
                 fut.set_exception(e)
 
 
+#: A leader's messages, which need not wait for its syncs (Server, "Syncs off the event loop").
+_SENT_AT_ONCE = frozenset(("AppendEntries", "InstallSnapshot", "TimeoutNow"))
+
+
 class _Host:
     """raft.Host for a Server."""
 
@@ -645,7 +791,14 @@ class _Host:
         self._s = s
 
     def send(self, to: NodeId, msg: Message) -> None:
-        self._s.transport.send(to, msg)
+        s = self._s
+        kind = msg.get("type")
+        if kind in _SENT_AT_ONCE and msg["term"] <= s._durable_term:
+            if kind == "AppendEntries" and s._sync_asked > s._sync_done and msg["leaderCommit"] > s._safe_commit:
+                msg = {**msg, "leaderCommit": s._safe_commit}
+            s.transport.send(to, msg)
+            return
+        s._hold(lambda: s.transport.send(to, msg))
 
     def now(self) -> float:
         assert self._s._loop is not None
@@ -656,9 +809,10 @@ class _Host:
 
     def persist(self, record: PersistRecord) -> None:
         self._s.storage.persist(record)
+        self._s._persisted(record)
 
     def sync(self) -> None:
-        self._s.storage.sync()
+        self._s._request_sync()
 
     def apply(self, index: int, entry: Optional[LogEntry]) -> None:
         self._s._apply(index, entry)
