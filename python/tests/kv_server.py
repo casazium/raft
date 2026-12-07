@@ -2,7 +2,7 @@
 
 SPEC is JSON: {"id", "addresses": {id: [host, port]}, "dir", "sync_mode", "planted_bugs": [...],
 "journal": path of the sync journal (see journal_syncs), "skip_sync": bool (a planted storage bug),
-"max_sessions", "session_idle" (Server's), "clock": {"offset": s, "drift": r, "epoch": t} (skewed_clock),
+"max_sessions", "session_idle", "snapshot_expansion" (Server's; null for a fixed threshold), "clock": {"offset": s, "drift": r, "epoch": t} (skewed_clock),
 "trace": path of a timing trace (trace_to), and RaftConfig's "election_timeout_min_ms",
 "election_timeout_max_ms" and "snapshot_threshold" (the defaults if absent)}.
 Prints "ready" once listening, then "role ROLE TERM" whenever either changes, and runs until
@@ -183,6 +183,8 @@ async def main(spec: dict[str, Any]) -> None:
               if spec.get(k) is not None}
     config = RaftConfig(random=random.random, batch=True, **tuning)
     limits = {k: spec[k] for k in ("max_sessions", "session_idle") if spec.get(k) is not None}
+    if "snapshot_expansion" in spec:
+        limits["snapshot_expansion"] = spec["snapshot_expansion"]
     server = Server(spec["id"], addresses, spec["dir"], Kv(), config, sync_mode=spec.get("sync_mode", "full"), **limits)
     if spec.get("clock"):
         k = spec["clock"]

@@ -2,10 +2,13 @@
 
 import asyncio
 from collections import deque
+import json
 import logging
+import math
 import os
 import random
 import shutil
+import sys
 import tempfile
 import time
 import unittest
@@ -54,8 +57,10 @@ class Moved(Exception):
 
 
 class Cluster:
-    def __init__(self, ids: list[int], root: str, transport: Optional[dict[str, Any]] = None, **config: Any) -> None:
+    def __init__(self, ids: list[int], root: str, transport: Optional[dict[str, Any]] = None,
+                 server: Optional[dict[str, Any]] = None, **config: Any) -> None:
         self.ids = ids
+        self.server_options = server or {}  # Server's keyword arguments, beyond these tests' own
         #: called with each leader a test finds itself (not propose's or read's, which retry), before
         #: it is returned: RAFT_TEST_MOVE_LEADER's hook.
         self.on_leader: Optional[Callable[["Cluster", Server], Awaitable[None]]] = None
@@ -73,7 +78,8 @@ class Cluster:
 
     async def start(self, i: int) -> Server:
         cfg = RaftConfig(random=random.random, batch=True, **self.config)
-        s = Server(i, self.addrs, os.path.join(self.root, str(i)), KV(), cfg, sync_mode="fsync", transport_options=self.transport)
+        s = Server(i, self.addrs, os.path.join(self.root, str(i)), KV(), cfg, sync_mode="fsync", transport_options=self.transport,
+                   **self.server_options)
         await s.start()
         self.servers[i] = s
         return s
@@ -229,8 +235,9 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 await self.cluster.stop(i)
         shutil.rmtree(self.root, True)
 
-    async def make(self, n: int = 3, transport: Optional[dict[str, Any]] = None, **config: Any) -> Cluster:
-        self.cluster = Cluster(list(range(1, n + 1)), os.path.join(self.root, str(self.clusters)), transport, **config)
+    async def make(self, n: int = 3, transport: Optional[dict[str, Any]] = None, server: Optional[dict[str, Any]] = None,
+                   **config: Any) -> Cluster:
+        self.cluster = Cluster(list(range(1, n + 1)), os.path.join(self.root, str(self.clusters)), transport, server, **config)
         self.clusters += 1
         if MOVE_LEADER:
             self.cluster.on_leader = self.on_leader
@@ -263,7 +270,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
             await self.converged(c, want)
             self.assertLess(leader.batches, 300)  # proposals shared batches
             self.assertLess(leader.storage.syncs, 300)
-            self.assertGreater(leader.storage.checkpoints, 0)  # snapshot_threshold 32: compaction ran
+            self.assertGreater(leader.storage.checkpoints, 0)  # compaction ran (from 32 entries: snapshot_expansion)
             if stale(leader):
                 raise Moved("it no longer leads, before the redirects")
             follower = next(s for s in c.servers.values() if s is not leader)
@@ -567,5 +574,165 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(t._peers[2].queued_bytes, sum(len(f) for f in t._peers[2].queue))
 
 
+class SnapshotExpansionTest(unittest.IsolatedAsyncioTestCase):
+    """Server's snapshot_expansion: a snapshot once the log since the last one reaches the expansion
+    times the newest checkpoint, both in bytes on disk, and never sooner than the configured
+    snapshot_threshold entries."""
+
+    def setUp(self) -> None:
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, True)
+
+    def server(self, threshold: int = 32, **kw: Any) -> Server:
+        cfg = RaftConfig(random=random.random, snapshot_threshold=threshold)
+        s = Server(1, {1: ("127.0.0.1", 1)}, os.path.join(self.root, f"s{len(os.listdir(self.root))}"), KV(), cfg, **kw)
+        s.storage.open()
+        self.addCleanup(s.storage.close)
+        return s
+
+    def on_disk(self, s: Server, kind: str) -> int:
+        """The newest checkpoint's or log's size, from the directory rather than from Storage."""
+        names = sorted(n for n in os.listdir(s.storage.path) if n.startswith(kind + "-"))
+        return os.path.getsize(os.path.join(s.storage.path, names[-1]))
+
+    def apply(self, s: Server, n: int) -> None:
+        for _ in range(n):
+            s._apply(1, {"term": 1, "command": None})
+
+    def test_the_threshold_opens_once_the_log_reaches_the_expansion_times_the_checkpoint(self) -> None:
+        s = self.server()
+        big = {"d": {str(i): "x" * 100 for i in range(40)}}
+        s.storage.persist({"snapshot": {"lastIncludedIndex": 0, "lastIncludedTerm": 0, "config": [1], "data": big}})
+        s._restore({"lastIncludedIndex": 0, "lastIncludedTerm": 0, "config": [1], "data": s._snapshot()})
+        checkpoint = self.on_disk(s, "checkpoint")
+        self.assertGreater(checkpoint, 4000)
+        entry = {"log": {"from": 1, "entries": [{"term": 1, "command": {"command": {"k": "a", "v": "y" * 50}}}]}}
+        applied = 0
+        while True:
+            s.storage.persist(entry)
+            self.apply(s, 1)
+            applied += 1
+            log = self.on_disk(s, "log")
+            if log >= 4 * checkpoint:
+                break
+            self.assertEqual(s.config.snapshot_threshold, sys.maxsize, f"log {log} of {4 * checkpoint}")
+        self.assertGreater(applied, 32)
+        self.assertEqual(s.config.snapshot_threshold, applied)  # the node snapshots at its next check
+        data = s._snapshot()  # as the node does: take it, then persist it, starting a new log
+        s.storage.persist({"snapshot": {"lastIncludedIndex": applied, "lastIncludedTerm": 1, "config": [1], "data": data}})
+        self.assertEqual(self.crossing(s, applied + 1), max(32, self.crossing_count))  # counted from this snapshot
+        # And from a snapshot restored (InstallSnapshot): the node's count starts there too, however
+        # many entries were applied before it.
+        self.apply(s, 40)
+        s._restore({"lastIncludedIndex": 10_000, "lastIncludedTerm": 1, "config": [1], "data": data})
+        s.storage.persist({"snapshot": {"lastIncludedIndex": 10_000, "lastIncludedTerm": 1, "config": [1], "data": data}})
+        self.assertEqual(self.crossing(s, 10_001), max(32, self.crossing_count))
+
+    crossing_count = 0
+
+    def crossing(self, s: Server, index: int) -> int:
+        """Persist (at index, over and over) and apply entries until the threshold opens; returns it
+        (and keeps the count)."""
+        entry = {"log": {"from": index, "entries": [{"term": 1, "command": {"command": {"k": "a", "v": "y" * 50}}}]}}
+        n = 0
+        while True:
+            s.storage.persist(entry)
+            self.apply(s, 1)
+            n += 1
+            if s.config.snapshot_threshold != sys.maxsize:
+                self.crossing_count = n
+                return s.config.snapshot_threshold
+            self.assertLess(n, 10_000)
+
+    def test_the_expansion_is_the_callers(self) -> None:
+        s = self.server(snapshot_expansion=0.5)
+        s.storage.persist({"snapshot": {"lastIncludedIndex": 0, "lastIncludedTerm": 0, "config": [1], "data": {"d": "z" * 2000}}})
+        checkpoint = self.on_disk(s, "checkpoint")
+        entry = {"termVote": {"currentTerm": 1, "votedFor": None}}
+        while self.on_disk(s, "log") < 0.5 * checkpoint:
+            self.apply(s, 1)
+            self.assertEqual(s.config.snapshot_threshold, sys.maxsize)
+            s.storage.persist(entry)
+        self.apply(s, 1)
+        self.assertNotEqual(s.config.snapshot_threshold, sys.maxsize)
+
+    def test_never_fewer_entries_than_the_configured_threshold(self) -> None:
+        s = self.server(threshold=50)
+        while self.on_disk(s, "log") < 4 * self.on_disk(s, "checkpoint"):  # the first, empty one: soon past
+            s.storage.persist({"termVote": {"currentTerm": 1, "votedFor": None}})
+        self.apply(s, 3)
+        self.assertEqual(s.config.snapshot_threshold, 50)
+        self.apply(s, 60)
+        self.assertEqual(s.config.snapshot_threshold, 63)
+
+    def test_a_restart_starts_from_the_checkpoint_it_reads(self) -> None:
+        s = self.server()
+        s.storage.persist({"snapshot": {"lastIncludedIndex": 0, "lastIncludedTerm": 0, "config": [1], "data": {"d": "q" * 3000}}})
+        written = s.storage.checkpoint_bytes
+        s.storage.close()
+        t = Server(1, {1: ("127.0.0.1", 1)}, s.storage.path, KV(), RaftConfig(random=random.random))
+        t.storage.open()
+        self.addCleanup(t.storage.close)
+        self.assertEqual(t.storage.checkpoint_bytes, written)
+        self.assertEqual(written, self.on_disk(t, "checkpoint"))
+        self.apply(t, 1)
+        self.assertEqual(t.config.snapshot_threshold, sys.maxsize)  # not back to every 32 entries
+
+    def test_none_keeps_the_threshold_fixed_and_the_callers_config_is_never_changed(self) -> None:
+        s = self.server(snapshot_expansion=None)
+        self.apply(s, 100)
+        self.assertEqual(s.config.snapshot_threshold, 32)
+        cfg = RaftConfig(random=random.random)
+        t = Server(1, {1: ("127.0.0.1", 1)}, os.path.join(self.root, "t"), KV(), cfg)
+        t.storage.open()
+        self.addCleanup(t.storage.close)
+        t.storage.persist({"snapshot": {"lastIncludedIndex": 0, "lastIncludedTerm": 0, "config": [1], "data": {"d": "q" * 3000}}})
+        self.apply(t, 1)
+        self.assertEqual(t.config.snapshot_threshold, sys.maxsize)
+        self.assertEqual(cfg.snapshot_threshold, 32)
+        self.assertIsNot(t.config, cfg)
+
+    def test_a_threshold_of_zero_still_turns_snapshots_off(self) -> None:
+        s = self.server(threshold=0)
+        self.apply(s, 10)
+        self.assertEqual(s.config.snapshot_threshold, 0)
+
+    def test_the_expansion_must_be_a_positive_finite_number(self) -> None:
+        for bad in (0, -1, float("nan"), float("inf"), "4", True):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "snapshot_expansion"):
+                self.server(snapshot_expansion=bad)
+        s = self.server(snapshot_expansion=1e308)  # in effect, no more snapshots; not a crash
+        s.storage.persist({"snapshot": {"lastIncludedIndex": 0, "lastIncludedTerm": 0, "config": [1], "data": {"d": 1}}})
+        self.apply(s, 5)
+        self.assertEqual(s.config.snapshot_threshold, sys.maxsize)
+
+    async def test_in_a_cluster_fewer_snapshots_and_they_go_on_after_a_restart(self) -> None:
+        counts = {}
+        for expansion in (None, 4.0):
+            c = Cluster([1, 2, 3], os.path.join(self.root, f"c{expansion}"), server={"snapshot_expansion": expansion})
+            try:
+                for i in c.ids:
+                    await c.start(i)
+                c.servers[1]._set_timer("election", 0)
+                for i in range(240):
+                    await c.propose({"k": str(i % 30), "v": "v" * 200})
+                counts[expansion] = sum(s.storage.checkpoints for s in c.servers.values())
+                if expansion is not None:
+                    for i in list(c.servers):
+                        await c.stop(i)
+                    for i in c.ids:
+                        await c.start(i)
+                    c.servers[1]._set_timer("election", 0)
+                    for i in range(240):
+                        await c.propose({"k": str(i % 30), "v": "w" * 200})
+                    self.assertGreater(sum(s.storage.checkpoints for s in c.servers.values()), 0)
+            finally:
+                for i in list(c.servers):
+                    await c.stop(i)
+        self.assertGreater(counts[None], 0)
+        self.assertLess(counts[4.0], counts[None])
+
+
 if __name__ == "__main__":
     unittest.main()
+

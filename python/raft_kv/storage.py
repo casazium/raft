@@ -168,6 +168,13 @@ class Storage:
         self.writes = 0
         self.syncs = 0
         self.checkpoints = 0
+        #: The newest checkpoint's size in bytes, as written or read back (0 before open).
+        self.checkpoint_bytes = 0
+
+    @property
+    def log_bytes(self) -> int:
+        """The current log's size in bytes, as written: every record and sync mark since the newest checkpoint."""
+        return self._size
 
     # --- Opening ---------------------------------------------------------------
 
@@ -213,7 +220,9 @@ class Storage:
             return None
         gen = newest
         with open(self._file("checkpoint", gen), "rb") as f:
-            payloads, _, why = read_frames(f.read())
+            raw = f.read()
+        self.checkpoint_bytes = len(raw)
+        payloads, _, why = read_frames(raw)
         if len(payloads) != 1 or why is not None:
             raise StorageError(f"checkpoint-{gen} is not one valid frame")
         doc = json.loads(payloads[0])
@@ -309,8 +318,9 @@ class Storage:
             final = self._file("checkpoint", gen)
             tmp = final + ".tmp"
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+            frame = encode_frame(_dumps({"node": self.node_id, "state": state}))
             try:
-                _write_all(fd, encode_frame(_dumps({"node": self.node_id, "state": state})))
+                _write_all(fd, frame)
                 _full_sync(fd, self.sync_mode)
             finally:
                 os.close(fd)
@@ -319,6 +329,7 @@ class Storage:
         except BaseException:
             os.close(log_fd)
             raise
+        self.checkpoint_bytes = len(frame)
         return log_fd
 
     def _open_log(self, gen: int, create: bool) -> int:

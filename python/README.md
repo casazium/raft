@@ -132,6 +132,14 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   JSON-ready. A follower holds the pieces in memory until the last, and starts over after a
   restart. The same piece goes to a follower at most once a second per connection, not on every
   heartbeat.
+- When to snapshot: by default (`snapshot_expansion=4.0`) a server snapshots once its log file
+  since the last snapshot is 4 times the size of that snapshot's checkpoint file (dissertation
+  section 5.1.2). `RaftConfig.snapshot_threshold` (32 by default) is the fewest entries between
+  snapshots, and 0 still turns them off; `snapshot_expansion=None` snapshots every
+  `snapshot_threshold` entries instead. The log on disk, its entries in memory, and the replay
+  after a restart grow to at most about 4 times the snapshot. To do this the server changes
+  `snapshot_threshold` in `server.config`, its own copy of the `RaftConfig` it was given, which
+  reads `sys.maxsize` while the log is short of the limit.
 
 Design, tests and measurements: `DECISIONS.md`, "Python host".
 

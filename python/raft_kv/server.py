@@ -35,10 +35,12 @@ error: a node whose state is half-updated must not keep talking.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 import math
 import random as _random
+import sys
 import time
 from collections import deque
 from typing import Any, Callable, Optional, Protocol, Sequence, cast
@@ -117,6 +119,7 @@ class Server:
         max_sessions: int = 10_000,
         session_idle: float = 60.0,
         transport_options: Optional[dict[str, Any]] = None,
+        snapshot_expansion: Optional[float] = 4.0,
     ) -> None:
         self.id = id
         self.addresses = dict(addresses)
@@ -131,10 +134,24 @@ class Server:
         self.session_idle = session_idle
         #: The wall clock stamped into register and session entries, in seconds (tests replace it).
         self.wall_clock: Callable[[], float] = time.time
-        cfg = config if config is not None else RaftConfig(random=_random.random, batch=True)
+        # A copy: with snapshot_expansion the server changes its snapshot_threshold as it runs.
+        cfg = dataclasses.replace(config) if config is not None else RaftConfig(random=_random.random, batch=True)
         if cfg.planted_bugs:
             raise ValueError("planted bugs are for the simulator's checkers, not a server")
         self.config = cfg
+        if snapshot_expansion is not None and not (type(snapshot_expansion) in (int, float)
+                                                   and math.isfinite(snapshot_expansion) and snapshot_expansion > 0):
+            raise ValueError("snapshot_expansion must be a positive number, or None")
+        #: When to snapshot (dissertation section 5.1.2): once the log since the last snapshot is
+        #: this many times the size of that snapshot, both in bytes on disk (Storage.log_bytes and
+        #: checkpoint_bytes). The node counts entries, not bytes, so the server sets
+        #: config.snapshot_threshold after every entry applied: past the bytes, to the entries
+        #: applied since the snapshot, so the node takes one now, but never below the
+        #: snapshot_threshold it started with; short of them, to no limit. None keeps that fixed
+        #: threshold, and so does a threshold of 0 or less (no snapshots).
+        self.snapshot_expansion = snapshot_expansion
+        self.min_snapshot_threshold = cfg.snapshot_threshold
+        self._since_snapshot = 0  # entries applied since the last snapshot taken or restored
         max_frame = (transport_options or {}).get("max_frame", MAX_FRAME)
         # A snapshot piece is ASCII JSON text, which JSON-encodes to at most 2 bytes a character
         # (a quote or backslash gains a backslash), plus the message's other fields.
@@ -429,6 +446,8 @@ class Server:
         out = Outcome()
         if cmd is not None and not is_config_command(cmd):
             out = self.sessions.apply(_json_copy(cmd))  # a copy: the log's entry must not change
+        self._since_snapshot += 1
+        self._set_snapshot_threshold()
         for p in self._proposals.pop(index, []):
             if p.fut.done():
                 continue
@@ -442,14 +461,26 @@ class Server:
                 p.fut.set_exception(BY_KIND.get(out.error[0], CommandFailed)(out.error[1]))
 
     def _snapshot(self) -> Any:
+        self._since_snapshot = 0
         return _json_copy(self.sessions.snapshot())
 
     def _restore(self, snap: Snapshot) -> None:
         self.sessions.restore(_json_copy(snap["data"]))
+        self._since_snapshot = 0
         for index in [i for i in self._proposals if i <= snap["lastIncludedIndex"]]:
             for p in self._proposals.pop(index):
                 if not p.fut.done():
                     p.fut.set_exception(OutcomeUnknown(f"index {index} arrived inside a snapshot"))
+
+    def _set_snapshot_threshold(self) -> None:
+        """After an entry is applied: snapshot (at the node's next check) once the log's bytes reach
+        snapshot_expansion times the checkpoint's, and not before."""
+        if self.snapshot_expansion is None or self.min_snapshot_threshold <= 0:
+            return
+        if self.storage.log_bytes >= self.snapshot_expansion * self.storage.checkpoint_bytes:
+            self.config.snapshot_threshold = max(self.min_snapshot_threshold, self._since_snapshot)
+        else:
+            self.config.snapshot_threshold = sys.maxsize
 
     def _read_ready(self, token: int) -> None:
         r = self._reads.pop(token, None)

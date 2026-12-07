@@ -2157,7 +2157,8 @@ with the scripts as committed, except the profile and the sync probe, which say 
 - **`python/tests/bench_cluster.py`: three `tests.kv_server` processes on localhost**, talking to
   each other directly (no proxy). Each has its own directory under the system temporary
   directory, on the internal SSD, and kv_server's configuration: the default timings
-  (elections after 150-300 ms) and `snapshot_threshold` 32. Clients run in 4 worker processes,
+  (elections after 150-300 ms) and `snapshot_threshold` 32 (since then, snapshots by size by
+  default: "When to snapshot"). Clients run in 4 worker processes,
   each one `Client` with its share of the calls outstanding, 5 s measured after 1 s of warm-up
   per point.
   - A call counts if it finishes inside the window, with its whole latency, wherever it started.
@@ -2207,7 +2208,8 @@ with the scripts as committed, except the profile and the sync probe, which say 
   - **With `F_FULLFSYNC`, the disk.** Every sync blocks the server's event loop: `_Host.sync`
     calls `storage.sync()` directly (`server.py`), and the module says so. There are two kinds:
     - one log sync per batch;
-    - a checkpoint about every 32 applied entries (`snapshot_threshold`), which makes four more,
+    - a checkpoint about every 32 applied entries (`snapshot_threshold`; by size since: "When to
+      snapshot"), which makes four more,
       one after another, inside `persist()`: the checkpoint file, then the directory after the
       rename, after the new log is created, and after the old files are removed (`storage.py`,
       `_checkpoint`). (Two since: "Cheaper checkpoints".)
@@ -2319,7 +2321,8 @@ flight. Both nodes now compute the same answer without the walk.
     | `F_FULLFSYNC` | 256 | 601-898 | 1,023 | 234 |
 
     The leader is still at 94-98% CPU from 64 clients on, and 256 clients still get 13-18% less
-    than 64, so something else in the leader grows with the load. Not profiled yet. No new terms
+    than 64, so something else in the leader grows with the load. Not profiled yet. (Profiled
+    since: "When to snapshot".) No new terms
     began at any point in these runs. Under `F_FULLFSYNC` the disk still limits it, as before;
     one run is not enough to say the leadership changes have gone. (They have not: "Cheaper
     checkpoints".)
@@ -2419,3 +2422,108 @@ halves what a checkpoint costs. It does not remove the leadership changes.
   - What would remove them is a sync that does not block the event loop, for instance on a
     thread. Not done: it changes when `persist()` and `sync()` return relative to the node's
     other work, which the Host contract and the power-cut tests would have to cover.
+
+## When to snapshot (dissertation section 5.1.2)
+
+Dated 2026-12-07. "The commit index without the walk" left the leader at 94-98% CPU from 64
+clients on, with 256 clients getting 13-18% fewer writes than 64. This finds why, and changes when
+the Python server snapshots.
+
+- **Why.** Both cores snapshot every `snapshot_threshold` applied entries, 32 by default.
+  A snapshot holds the session table, one entry per client, so it grows with the clients. The
+  Python host serializes it three times each time: a copy in `Server._snapshot`, `persist()`'s
+  encode, and the checkpoint. So the work per write grew with the client count.
+  - cProfile of the leader (`bench_cluster --profile`, `fsync`), per write, from 64 to 256
+    clients: the snapshot copy rose from 5.0 to 12.6 us, the checkpoint's encode from 2.9 to 6.5,
+    and all JSON encoding from 17 to 30 us with the same number of calls.
+  - Unprofiled, `fsync`, two runs each: with `snapshot_threshold` 32, 13,365-14,296 writes a
+    second at 64 clients and 11,469-11,520 at 256; with 1,024, 15,933-16,543 and 18,977-19,927.
+    With fewer snapshots, 256 clients got more than 64.
+- **The rule.** The dissertation's section 5.1.2, "When to snapshot", calls a fixed size the
+  simple strategy, one that "can result in needlessly large logs for small state machines", and
+  gives the better one: snapshot "once the size of the log exceeds the size of the previous
+  snapshot times a configurable expansion factor". Its example is a factor of 4: about 20% of the
+  disk's bandwidth goes to snapshots, and the disk holds about 6 times the state. The same
+  chapter recommends snapshotting after every entry during development and adding such a policy
+  afterwards. A fixed 32 is the development setting.
+- **The change (`raft_kv/server.py`, `raft_kv/storage.py`).**
+  - `Server(snapshot_expansion=4.0)`. After every entry applied, the server compares the log
+    file's bytes since the newest checkpoint (`Storage.log_bytes`) with that checkpoint's bytes
+    (`Storage.checkpoint_bytes`, as written, or as read back on open).
+  - The node counts entries, not bytes, and reads `config.snapshot_threshold` at each check.
+    Short of the limit, the server sets the threshold to `sys.maxsize`. Past it, the server sets
+    the threshold to the entries applied since the last snapshot, so the node takes one at the
+    end of that apply round, but never below the configured threshold. The node is built with
+    the server's config, which is a copy of the caller's.
+  - `snapshot_expansion=None` keeps the fixed threshold, and a threshold of 0 still turns
+    snapshots off. Before the first snapshot, the checkpoint is the empty first one, so the
+    first snapshot comes at the configured threshold, as before.
+  - The cores, the simulator and every recording are unchanged: only the Python host decides.
+- **The review** found the first version's flaws:
+  - That version estimated the log's bytes as entries times a lifetime average entry size.
+    After a shift from small entries to large ones, the reviewer's reproduction let the log
+    reach about 6,000 times the snapshot.
+  - `snapshot_expansion=1e308` crashed inside `host.snapshot()`, after the node had already cut
+    its log.
+  - The estimate also left out the log's framing, terms and sync marks, about 3.7 times the
+    counted bytes for small entries.
+  - No test pinned the threshold after a restart.
+  - The new test class sat below `unittest.main()`.
+
+  Measuring the files instead removes the first three; the rest are fixed. The second
+  version's own mutants found one more gap: no test crossed the limit twice, so not restarting
+  the count at a snapshot survived. Without that restart, the node would never snapshot again
+  after its first.
+- **Tests (`tests/test_server.py`, `SnapshotExpansionTest`).** The test reads the files' sizes
+  from the directory, not from `Storage`:
+  - The threshold stays at `sys.maxsize` until the log reaches 4 times the checkpoint, then
+    opens at the entries applied. The same holds again after a snapshot, and after a snapshot
+    restored with 40 entries applied before it.
+  - The caller's expansion is used.
+  - The configured threshold is a floor.
+  - A restart reads the checkpoint's size back.
+  - `None` keeps the threshold fixed, and the caller's config is not changed.
+  - A threshold of 0 stays 0.
+  - The expansion must be positive and finite: 0, -1, NaN, infinity, "4" and `True` are
+    refused, and 1e308 means no more snapshots, not a crash.
+  - In a three-server cluster, there are fewer snapshots than with a fixed 32, and snapshots
+    go on after a whole-cluster restart.
+  - Ten mutations each fail a test:
+    - no floor;
+    - the expansion ignored;
+    - the count not restarted at a snapshot;
+    - the count not restarted at a restore;
+    - the config not copied;
+    - a threshold of 0 not kept;
+    - no wait for the bytes;
+    - an expansion of 0 accepted;
+    - the checkpoint's size not read on open;
+    - the checkpoint's size not kept on write.
+  - 128 tests pass, and mypy is clean for macOS and Linux.
+- **Measured** (three runs each, back to back, load average 4-6, writes a second, median and
+  range):
+
+  | Sync | Clients | Fixed 32 | Expansion 4 |
+  | --- | --- | --- | --- |
+  | `fsync` | 64 | 14,373 (14,137-14,435) | 16,864 (14,043-16,908) |
+  | `fsync` | 256 | 12,172 (12,075-12,391) | 20,527 (20,448-20,768) |
+  | `F_FULLFSYNC` | 64 | 621 (617-633) | 873 (529-880) |
+  | `F_FULLFSYNC` | 256 | 1,342 (1,275-1,406) | 2,974 (2,816-2,987) |
+
+  - Each leader took 227-313 checkpoints a run instead of 1,644-2,589 under `fsync`. A snapshot
+    is the same size either way, because it depends on the state, not on how often it is taken.
+    Checkpoints took a median of 0.6-0.7 ms under `fsync` and 17-26 ms under `F_FULLFSYNC`, and
+    the fixed runs' medians were 0.5-0.6 and 15-23 ms.
+  - New terms began at one point in 2 of the 3 expansion runs, and in none of the 3 fixed ones.
+    - Under `fsync`, the leader alone stalled 309 ms, longer than the shortest election
+      timeout (150 ms), inside one checkpoint that took 299 ms against its usual 0.6 ms. The trace
+      does not say why that checkpoint was slow. 1.75 s later, a stall of about 540 ms hit all
+      three servers at once.
+    - Under `F_FULLFSYNC`, the leader's log syncs took 120-374 ms in the second before, with a
+      737 ms stall, as in "Cheaper checkpoints".
+    - Three runs cannot tell this from the fixed runs; "Cheaper checkpoints" saw new terms in 4
+      of 6 fixed runs.
+  - Under `fsync` with expansion 4, the leader was at 94-98% CPU at every point where
+    leadership did not move, so the CPU still limits it there.
+- **Not done:** `persist()` still encodes a snapshot record only to check it can be encoded, then
+  the checkpoint encodes the state again. That is now once per snapshot, not every 32 entries.

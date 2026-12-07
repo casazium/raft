@@ -17,6 +17,7 @@ sync entirely, kv_server's skip_sync: not a safe setting, a floor for what the d
 Usage, from python/: python -m tests.bench_cluster [--sync full,fsync,none] [--clients 1,8,64,256]
     [--op put|get] [--workers 4] [--seconds 5] [--warmup 1] [--profile DIR] [--trace DIR]
     [--election MIN,MAX] [--snapshot-threshold N]
+    [--snapshot-expansion X|none]
 """
 
 from __future__ import annotations
@@ -60,7 +61,7 @@ def cpu_seconds(pid: int) -> float:
 
 class Servers:
     def __init__(self, sync: str, profile: Optional[str] = None, trace: Optional[str] = None,
-                 tuning: Optional[dict[str, int]] = None) -> None:
+                 tuning: Optional[dict[str, Any]] = None) -> None:
         self.ids = [1, 2, 3]
         self.root = tempfile.mkdtemp(prefix="raft-bench-")
         ports = free_ports(3)
@@ -68,7 +69,7 @@ class Servers:
         self.sync = sync
         self.profile = profile  # a directory: run each server under cProfile, writing server-ID.prof there
         self.trace = trace  # a directory: each server writes a timing trace, trace-SYNC-ID.jsonl, there
-        self.tuning = tuning or {}  # RaftConfig fields kv_server takes from its spec
+        self.tuning = tuning or {}  # RaftConfig fields, and Server's snapshot_expansion, for kv_server's spec
         self.procs: dict[int, subprocess.Popen[str]] = {}
         self._last: dict[int, str] = {}
         self.term = 0  # the highest term any server has printed
@@ -224,15 +225,18 @@ def main() -> None:
     p.add_argument("--trace", help="directory for each server's timing trace (kv_server trace_to)")
     p.add_argument("--election", help="election timeout range in ms, MIN,MAX (default: RaftConfig's)")
     p.add_argument("--snapshot-threshold", type=int, help="entries between snapshots (default: RaftConfig's)")
+    p.add_argument("--snapshot-expansion", help="Server's snapshot_expansion, or none for a fixed threshold (default: Server's)")
     a = p.parse_args()
     print(f"python {platform.python_version()} on {platform.system()} {platform.machine()}, "
           f"{os.cpu_count()} cores; op {a.op}; {a.seconds:g} s per point after {a.warmup:g} s warm-up", flush=True)
-    tuning: dict[str, int] = {}
+    tuning: dict[str, Any] = {}
     if a.election:
         lo, hi = (int(x) for x in a.election.split(","))
         tuning.update(election_timeout_min_ms=lo, election_timeout_max_ms=hi)
     if a.snapshot_threshold is not None:
         tuning["snapshot_threshold"] = a.snapshot_threshold
+    if a.snapshot_expansion is not None:
+        tuning["snapshot_expansion"] = None if a.snapshot_expansion == "none" else float(a.snapshot_expansion)
     if tuning:
         print(f"tuning {tuning}", flush=True)
     for d in (a.profile, a.trace):
