@@ -1311,7 +1311,7 @@ put the Python node behind a real host. Standard library only, asyncio, tested o
 
 - **Storage.** A data directory holds `checkpoint-N` (the whole stored state, one frame, written to
   a temporary file, synced, renamed, directory synced) and `log-N` (one frame per `PersistRecord`
-  after it). Frames carry a length, a CRC-32 of the payload and a CRC-32 of the header. `persist()`
+  after it). (The order and the sync count changed since: "Cheaper checkpoints".) Frames carry a length, a CRC-32 of the payload and a CRC-32 of the header. `persist()`
   is a `write(2)`; `sync()` is one `F_FULLFSYNC` on macOS, whose `fsync(2)` man page says plain
   `fsync` can leave data in the drive's cache, else `fsync`. Measured here on the internal SSD,
   100-byte appends: 4.7 ms per `F_FULLFSYNC`, 0.02 ms per `fsync`; `sync_mode="fsync"` is offered
@@ -1369,7 +1369,8 @@ put the Python node behind a real host. Standard library only, asyncio, tested o
   cluster restart, a leader without a majority, membership, malformed peers, given-up calls,
   stale timers, aborted reads, back-pressure. Ten mutations of the host (each fix above removed,
   the stale-timer check, the term check, the read aborts) each fail a named test. Not testable
-  here: removing the directory syncs, since nothing simulates power loss.
+  here: removing the directory syncs, since nothing simulates power loss. (Testable since: the
+  power cut of "Torn tails after a power cut", and "Cheaper checkpoints".)
 - **Measured**, three servers in one process and one event loop on this Mac, so their syncs
   serialize: with `F_FULLFSYNC`, 44-53 commits/s one at a time and 434-987 per second with 100 in
   flight (five runs, one of them before the review's fixes); with plain `fsync`, about 2,000 and 10,000-11,700. Not a deployment figure.
@@ -2209,7 +2210,7 @@ with the scripts as committed, except the profile and the sync probe, which say 
     - a checkpoint about every 32 applied entries (`snapshot_threshold`), which makes four more,
       one after another, inside `persist()`: the checkpoint file, then the directory after the
       rename, after the new log is created, and after the old files are removed (`storage.py`,
-      `_checkpoint`).
+      `_checkpoint`). (Two since: "Cheaper checkpoints".)
     - Run with kv_server's sync journal at 256 clients (3 s measured, plus warm-up and setup),
       the leader made 143 file syncs and 149 directory syncs: about 50 checkpoints, so about
       200 of its 292 syncs, two thirds, were for checkpoints. At 8 clients the leader made 252
@@ -2223,8 +2224,8 @@ with the scripts as committed, except the profile and the sync probe, which say 
   of about 2 s (1,832 and 2,793 ms), which matches the client's `attempt_timeout` of 2 s: a call
   sent to a deposed leader waits that long before trying another server.
   - That a blocked loop let an election timeout pass is an inference. It fits: a leader cannot
-    send heartbeats while it syncs, one checkpoint is four syncs, and single syncs reached
-    431 ms in the probe. The servers' logs were not kept.
+    send heartbeats while it syncs, one checkpoint was four syncs (two now), and single syncs reached
+    431 ms in the probe. The servers' logs were not kept. (Traced since: "Cheaper checkpoints".)
   - Before the review's fixes, a run at 8 clients finished about 40 writes in 5 s while
     leadership moved. That script counted only calls that started and finished inside the
     window, so it dropped calls stalled across it, and what the clients saw then is not known.
@@ -2236,7 +2237,7 @@ with the scripts as committed, except the profile and the sync probe, which say 
   - Linux;
   - a large state machine (the node benchmark writes 100 keys, the cluster one at most about
     2,600, all short);
-  - a `snapshot_threshold` other than 32;
+  - a `snapshot_threshold` other than 32 (since: 1,024, in "Cheaper checkpoints");
   - the TypeScript node on a real host, which does not exist: the simulator is its only host.
 
 ## The commit index without the walk
@@ -2320,4 +2321,101 @@ flight. Both nodes now compute the same answer without the walk.
     The leader is still at 94-98% CPU from 64 clients on, and 256 clients still get 13-18% less
     than 64, so something else in the leader grows with the load. Not profiled yet. No new terms
     began at any point in these runs. Under `F_FULLFSYNC` the disk still limits it, as before;
-    one run is not enough to say the leadership changes have gone.
+    one run is not enough to say the leadership changes have gone. (They have not: "Cheaper
+    checkpoints".)
+
+## Cheaper checkpoints
+
+Dated 2026-12-07. "Benchmarks" left the leadership changes under `F_FULLFSYNC` as an inference:
+that a sync blocking the event loop let an election timeout pass. This section tests that, then
+halves what a checkpoint costs. It does not remove the leadership changes.
+
+- **Tracing (`kv_server` and `bench_cluster --trace DIR`).** Each server appends JSON lines to
+  `DIR/trace-SYNC-ID.jsonl`:
+  - every `Storage.sync` ("sync") and `Storage._checkpoint` ("ckpt"), with its duration;
+  - every time the event loop wakes 50 ms or more late ("lag", checked every 10 ms);
+  - every change of role or term ("role").
+  `--election MIN,MAX` and `--snapshot-threshold N` set the matching `RaftConfig` fields, so a
+  run can test one cause at a time. `--trace` and `--profile` now create their directory.
+- **What the traces showed** (six runs, 64 then 256 clients, `F_FULLFSYNC`, before this change):
+  - The event loop stalled for up to 2.0 s. Checkpoints took up to 1.6 s, against a median of
+    29-47 ms per server, and were inside most of the long stalls. Some long stalls were only
+    partly covered by a sync or a checkpoint.
+  - New terms began in 4 of the 6 runs. With election timeouts of 1-2 s (instead of 150-300 ms),
+    in 2 of 6, and those elections followed the leader stalling 1.1-1.8 s in a checkpoint: Raft
+    working as designed, on a leader that could not send heartbeats.
+  - With `snapshot_threshold` 1,024 (instead of 32), new terms began in 3 of 6 runs. At 256
+    clients the runs got 1,473-3,371 writes a second against 385-952, and 2,573-3,371 in the five
+    in which no new term began at that point.
+  - A probe of `F_FULLFSYNC` alone (not committed) found single syncs of up to about 163 ms
+    with one writer and about 761 ms with three. The three servers share one SSD, which
+    makes the stalls longer than three machines would see.
+  - A second hypothesis, that the host handled a late election timer before an AppendEntries
+    already queued on its socket, was tested by freezing all three servers at once (`SIGSTOP`)
+    for 1 s, ten times: no new term began. It was not pursued.
+- **The change (`raft_kv/storage.py`).** A checkpoint made four syncs, one after another, on the
+  event loop: the checkpoint file, then the directory after the rename, after creating the new
+  log, and after deleting the old generation. It now makes two:
+  1. it creates `log-N`;
+  2. it writes, syncs and renames `checkpoint-N`;
+  3. one directory sync makes both names durable.
+  Deleting the old generation is not synced: a file that comes back after a crash belongs to an
+  older generation, and the next open deletes it.
+  - Creating the log first leaves one new state after a crash: a `log-N` with no `checkpoint-N`.
+    Nothing is written to the new log until `persist()` returns, which is after the directory
+    sync, so such a log is empty. Opening deletes an empty one and refuses one that holds
+    anything, as before for a log with no checkpoint at all.
+  - Opening now ends with one directory sync. A crash between the rename and the directory sync
+    can leave both new names in place, readable, and not durable. A restarted server would then
+    sync records into that log, and a power cut could take the names, and those records, with
+    it. The old order synced the directory after creating the log, so it did not have this hole.
+    The review found it; the first version synced the directory only when opening had to create a
+    missing log. The same sync makes opening's deletions durable.
+- **Tests (`tests/test_power_cut.py`, `CheckpointCrashTest`).**
+  - A checkpoint is made to fail at each of its file-system calls in turn, then the power cut
+    (`cut_to_journal`) runs: once losing everything unsynced, and twice with the unsynced tails
+    damaged at random (seeds 0 and 1). Each time, opening must
+    give an in-order prefix of the records holding every synced one, and the storage must take a
+    further checkpoint and a synced record that survives reopening.
+  - A checkpoint makes exactly two syncs.
+  - The same at every call, but the server restarts before the power cut and syncs one more
+    record, which must survive; and a crash inside the very first open, then the same. Both failed
+    before the directory sync at the end of open (6 of the crash points, and the first open).
+  - An empty orphan log is deleted and a written one refused.
+  - A log recreated by open keeps what was synced to it through a power cut.
+  - An old generation brought back after a crash (the deletions are not synced) is ignored and
+    deleted again. The power cut (`cut_to_journal`) cannot produce this, because it treats every
+    unsynced deletion as having landed, so the test builds it by hand.
+  - Eight mutations each fail a test:
+    - no directory sync after the rename;
+    - the directory sync replaced by a second sync of the new log (still two syncs, so the count
+      alone does not catch it);
+    - the log created after the directory sync;
+    - no sync of the checkpoint file;
+    - a non-empty orphan deleted;
+    - an empty orphan kept;
+    - the orphan test with `>=`;
+    - no directory sync at the end of open.
+  - The count test counts every `fsync` and `F_FULLFSYNC` call inside `persist()`, not which
+    file each one synced.
+  - 120 tests pass; mypy is clean for macOS and Linux.
+- **Measured** (six runs each, back to back, load average 3-6, `F_FULLFSYNC`):
+
+  | | Before | Now |
+  | --- | --- | --- |
+  | Checkpoint, median per server | 29-47 ms | 17-24 ms |
+  | Writes/s at 64 clients, median of 6 (range) | 447 (257-499) | 618 (213-687) |
+  | Writes/s at 256 clients, median of 6 (range) | 881 (385-952) | 1,305 (910-1,512) |
+  | Runs in which a new term began | 4 of 6 | 4 of 6 |
+
+  - Each median is the mean of the middle two runs (618.5 and 1,305.5), rounded down. The load
+    average was about 3.5 for the runs before and about 5.5 for these.
+  - The elections remain: six in the four runs. Before five of them, the leader's event loop had
+    stalled for 0.36-2.2 s, in a stall that ended within the second before a server first became
+    a candidate in the new term. Inside each stall was a checkpoint of 0.6-1.0 s or a sync of
+    0.12-0.44 s. Before the sixth, the leader's trace shows no stall of 50 ms or more in that
+    second. In the run with the most new terms, all three servers' log syncs had a p99 of
+    434-451 ms: the shared disk, not the checkpoint.
+  - What would remove them is a sync that does not block the event loop, for instance on a
+    thread. Not done: it changes when `persist()` and `sync()` return relative to the node's
+    other work, which the Host contract and the power-cut tests would have to cover.

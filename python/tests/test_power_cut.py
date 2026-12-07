@@ -202,3 +202,268 @@ def open_storage(d: str) -> tuple[Optional[dict[str, Any]], str]:
         return st.open(), st.truncated[1] if st.truncated[0] else ""
     finally:
         st.close()
+
+
+class _Crash(Exception):
+    pass
+
+
+class CheckpointCrashTest(unittest.TestCase):
+    """A checkpoint (raft_kv.storage, _new_generation) interrupted at each of its file-system calls in
+    turn, then the power cut (cut_to_journal): opening must give back a prefix of the records that
+    holds every synced one, and records synced after a checkpoint that completed must survive."""
+
+    CALLS = [("os", "open"), ("os", "write"), ("os", "close"), ("os", "replace"), ("os", "unlink"),
+             ("os", "fsync"), ("fcntl", "fcntl")]
+
+    def setUp(self) -> None:
+        self.root = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+
+    def run_once(self, crash_at: Optional[int], rnd: Optional[random.Random], restart: bool = False) -> tuple[bool, int]:
+        """Persist, sync, take a snapshot with the crash_at-th call inside it failing, then (if it
+        completed) persist and sync more; with restart, open again before the cut, as a restarted
+        server would, and persist and sync one more record; cut the power and check. Returns
+        (whether the crash happened, the calls the checkpoint made)."""
+        import fcntl
+        mods = {"os": os, "fcntl": fcntl}
+        snap: dict[str, Any] = {"lastIncludedIndex": 3, "lastIncludedTerm": 1, "config": [1, 2, 3], "data": {"x": 1}}
+        before: list[dict[str, Any]] = [
+            {"termVote": {"currentTerm": 1, "votedFor": 2}, "log": {"from": 1, "entries": [{"term": 1, "command": None}] * 5}},
+            {"log": {"from": 6, "entries": [{"term": 1, "command": 6}]}},
+        ]
+        after: list[dict[str, Any]] = [{"log": {"from": 7, "entries": [{"term": 1, "command": 7}]}}, {"termVote": {"currentTerm": 2, "votedFor": None}}]
+        n = len(os.listdir(self.root))
+        data, journal = os.path.join(self.root, f"d{n}"), os.path.join(self.root, f"j{n}.jsonl")
+        restore = journal_syncs(journal)
+        crashed, calls = False, 0
+        try:
+            st = Storage(data, 1, "fsync")
+            st.open()
+            for r in before:
+                st.persist(r)
+            st.sync()
+            durable = len(before)
+            real = {(m, f): getattr(mods[m], f) for m, f in self.CALLS}
+
+            def counted(key: tuple[str, str]) -> Callable[..., Any]:
+                def call(*a: Any, **kw: Any) -> Any:
+                    nonlocal calls
+                    calls += 1
+                    if crash_at is not None and calls == crash_at:
+                        raise _Crash()
+                    return real[key](*a, **kw)
+                return call
+
+            for (m, f) in self.CALLS:
+                setattr(mods[m], f, counted((m, f)))
+            try:
+                st.persist({"snapshot": snap})
+            except _Crash:
+                crashed = True
+            finally:
+                for (m, f), fn in real.items():
+                    setattr(mods[m], f, fn)
+            records = before + [{"snapshot": snap}]
+            if not crashed:
+                durable = len(records)  # a snapshot is durable when persist() returns
+                for r in after:
+                    st.persist(r)
+                st.sync()
+                records += after
+                durable = len(records)
+            st.close()
+            extra: list[dict[str, Any]] = []
+            if restart:
+                extra = [{"termVote": {"currentTerm": 7, "votedFor": None}}]
+                st = Storage(data, 1, "fsync")
+                try:
+                    st.open()
+                    st.persist(extra[0])
+                    st.sync()
+                finally:
+                    st.close()
+        finally:
+            restore()
+        cut_to_journal(data, journal, rnd)
+        st = Storage(data, 1, "fsync")
+        try:
+            state = st.open()
+            # Usable afterwards: a further checkpoint works, and a record synced after it comes back.
+            st.persist({"snapshot": snap})
+            st.persist({"termVote": {"currentTerm": 9, "votedFor": None}})
+            st.sync()
+        finally:
+            st.close()
+        prefixes = [k for k in range(durable, len(records) + 1) if fold(records[:k] + extra) == state]
+        self.assertTrue(prefixes, f"crash at call {crash_at}: not a prefix holding the {durable} synced records")
+        st = Storage(data, 1, "fsync")
+        try:
+            self.assertEqual((st.open() or {}).get("currentTerm"), 9)
+        finally:
+            st.close()
+        return crashed, calls
+
+    def test_a_crash_at_any_call_of_a_checkpoint_then_a_power_cut_keeps_every_synced_record(self) -> None:
+        crashed, total = self.run_once(None, None)
+        self.assertFalse(crashed)
+        self.assertGreater(total, 5)
+        for k in range(1, total + 1):
+            for seed in (None, 0, 1):
+                with self.subTest(crash_at=k, seed=seed):
+                    crashed, _ = self.run_once(k, None if seed is None else random.Random(seed))
+                    self.assertTrue(crashed)
+
+    def test_a_crash_inside_a_checkpoint_then_a_restart_keeps_what_the_restarted_server_syncs(self) -> None:
+        crashed, total = self.run_once(None, None, restart=True)
+        self.assertFalse(crashed)
+        for k in range(1, total + 1):
+            for seed in (None, 0):
+                with self.subTest(crash_at=k, seed=seed):
+                    crashed, _ = self.run_once(k, None if seed is None else random.Random(seed), restart=True)
+                    self.assertTrue(crashed)
+
+    def test_a_crash_inside_the_first_open_then_a_restart_keeps_what_the_restarted_server_syncs(self) -> None:
+        import raft_kv.storage as storage
+        d, journal = os.path.join(self.root, "d"), os.path.join(self.root, "j.jsonl")
+        restore = journal_syncs(journal)
+        try:
+            real = storage._sync_dir
+
+            def crash(path: str, mode: str) -> None:
+                raise _Crash()
+
+            storage._sync_dir = crash
+            st = Storage(d, 1, "fsync")
+            try:
+                with self.assertRaises(_Crash):
+                    st.open()  # after checkpoint-0's rename, before the directory sync
+            finally:
+                storage._sync_dir = real
+                st.close()
+            st = Storage(d, 1, "fsync")
+            try:
+                st.open()
+                st.persist({"termVote": {"currentTerm": 7, "votedFor": None}})
+                st.sync()
+            finally:
+                st.close()
+        finally:
+            restore()
+        cut_to_journal(d, journal, None)
+        st = Storage(d, 1, "fsync")
+        try:
+            self.assertEqual((st.open() or {}).get("currentTerm"), 7)
+        finally:
+            st.close()
+
+    def test_a_checkpoint_makes_two_syncs(self) -> None:
+        import fcntl
+        st = Storage(os.path.join(self.root, "d"), 1, "full")
+        self.addCleanup(st.close)
+        st.open()
+        st.persist({"termVote": {"currentTerm": 1, "votedFor": None}, "log": {"from": 1, "entries": [{"term": 1, "command": None}] * 3}})
+        syncs = []
+        real_fcntl, real_fsync = fcntl.fcntl, os.fsync
+
+        def f(fd: Any, cmd: int, arg: Any = 0) -> Any:
+            if cmd == getattr(fcntl, "F_FULLFSYNC", None):
+                syncs.append(fd)
+            return real_fcntl(fd, cmd, arg)
+
+        def fs(fd: Any) -> None:
+            syncs.append(fd)
+            real_fsync(fd)
+
+        fcntl.fcntl, os.fsync = f, fs
+        try:
+            st.persist({"snapshot": {"lastIncludedIndex": 2, "lastIncludedTerm": 1, "config": [1], "data": {}}})
+        finally:
+            fcntl.fcntl, os.fsync = real_fcntl, real_fsync
+        self.assertEqual(len(syncs), 2)
+
+    def test_an_empty_log_past_the_newest_checkpoint_is_deleted_and_a_written_one_refused(self) -> None:
+        d = os.path.join(self.root, "d")
+        st = Storage(d, 1, "fsync")
+        st.open()
+        st.persist({"termVote": {"currentTerm": 3, "votedFor": 1}})
+        st.sync()
+        st.close()
+        orphan = os.path.join(d, "log-00000000000000000001")
+        open(orphan, "wb").close()  # a checkpoint's new log, its directory sync never landed
+        st = Storage(d, 1, "fsync")
+        state = st.open()
+        self.assertEqual(state, fold([{"termVote": {"currentTerm": 3, "votedFor": 1}}]))
+        self.assertFalse(os.path.exists(orphan))
+        st.persist({"snapshot": {"lastIncludedIndex": 0, "lastIncludedTerm": 0, "config": [1], "data": {}}})
+        st.close()
+        self.assertTrue(os.path.exists(orphan))  # created again, by the checkpoint
+        orphan2 = os.path.join(d, "log-00000000000000000002")
+        with open(orphan2, "wb") as f:
+            f.write(b"x")
+        st = Storage(d, 1, "fsync")
+        with self.assertRaisesRegex(StorageError, "log-2, not empty"):
+            st.open()
+        st.close()
+        # The same with no checkpoint at all: a written log alone is refused, as before.
+        e = os.path.join(self.root, "e")
+        os.mkdir(e)
+        with open(os.path.join(e, "log-00000000000000000000"), "wb") as f:
+            f.write(b"x")
+        st = Storage(e, 1, "fsync")
+        with self.assertRaises(StorageError):
+            st.open()
+        st.close()
+
+    def test_a_log_recreated_by_open_survives_a_power_cut_with_what_was_synced_to_it(self) -> None:
+        d, journal = os.path.join(self.root, "d"), os.path.join(self.root, "j.jsonl")
+        restore = journal_syncs(journal)  # from the start: the cut keeps only what the journal saw synced
+        try:
+            st = Storage(d, 1, "fsync")
+            st.open()
+            st.persist({"snapshot": {"lastIncludedIndex": 0, "lastIncludedTerm": 0, "config": [1], "data": {}}})
+            st.close()
+            os.unlink(os.path.join(d, "log-00000000000000000001"))  # the rename landed, the log's creation did not
+            fd = os.open(d, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            st = Storage(d, 1, "fsync")
+            st.open()
+            st.persist({"termVote": {"currentTerm": 4, "votedFor": None}})
+            st.sync()
+            st.close()
+        finally:
+            restore()
+        cut_to_journal(d, journal, None)
+        st = Storage(d, 1, "fsync")
+        try:
+            self.assertEqual((st.open() or {}).get("currentTerm"), 4)
+        finally:
+            st.close()
+
+    def test_an_old_generation_that_comes_back_is_ignored_and_deleted(self) -> None:
+        d = os.path.join(self.root, "d")
+        st = Storage(d, 1, "fsync")
+        st.open()
+        first: dict[str, Any] = {"termVote": {"currentTerm": 3, "votedFor": 1}}
+        st.persist(first)
+        st.sync()
+        old = {n: open(os.path.join(d, n), "rb").read() for n in os.listdir(d) if n.endswith("-00000000000000000000")}
+        self.assertEqual(sorted(old), ["checkpoint-00000000000000000000", "log-00000000000000000000"])
+        snap: dict[str, Any] = {"snapshot": {"lastIncludedIndex": 0, "lastIncludedTerm": 0, "config": [1], "data": {}}}
+        later: dict[str, Any] = {"termVote": {"currentTerm": 5, "votedFor": None}}
+        st.persist(snap)
+        st.persist(later)
+        st.sync()
+        st.close()
+        for n, data in old.items():  # the deletions were not synced, and a crash undid them
+            with open(os.path.join(d, n), "wb") as f:
+                f.write(data)
+        st = Storage(d, 1, "fsync")
+        try:
+            self.assertEqual(st.open(), fold([first, snap, later]))
+        finally:
+            st.close()
+        self.assertFalse(any(n in os.listdir(d) for n in old))

@@ -15,7 +15,8 @@ Sync modes: "full" (F_FULLFSYNC on macOS, which reaches the platter or flash; fs
 sync entirely, kv_server's skip_sync: not a safe setting, a floor for what the disk costs).
 
 Usage, from python/: python -m tests.bench_cluster [--sync full,fsync,none] [--clients 1,8,64,256]
-    [--op put|get] [--workers 4] [--seconds 5] [--warmup 1] [--profile DIR]
+    [--op put|get] [--workers 4] [--seconds 5] [--warmup 1] [--profile DIR] [--trace DIR]
+    [--election MIN,MAX] [--snapshot-threshold N]
 """
 
 from __future__ import annotations
@@ -58,13 +59,16 @@ def cpu_seconds(pid: int) -> float:
 
 
 class Servers:
-    def __init__(self, sync: str, profile: Optional[str] = None) -> None:
+    def __init__(self, sync: str, profile: Optional[str] = None, trace: Optional[str] = None,
+                 tuning: Optional[dict[str, int]] = None) -> None:
         self.ids = [1, 2, 3]
         self.root = tempfile.mkdtemp(prefix="raft-bench-")
         ports = free_ports(3)
         self.addresses = {i: ("127.0.0.1", ports[i - 1]) for i in self.ids}
         self.sync = sync
         self.profile = profile  # a directory: run each server under cProfile, writing server-ID.prof there
+        self.trace = trace  # a directory: each server writes a timing trace, trace-SYNC-ID.jsonl, there
+        self.tuning = tuning or {}  # RaftConfig fields kv_server takes from its spec
         self.procs: dict[int, subprocess.Popen[str]] = {}
         self._last: dict[int, str] = {}
         self.term = 0  # the highest term any server has printed
@@ -72,7 +76,9 @@ class Servers:
     def start(self) -> None:
         for i in self.ids:
             spec = {"id": i, "addresses": self.addresses, "dir": os.path.join(self.root, str(i)),
-                    "sync_mode": "fsync" if self.sync == "fsync" else "full", "skip_sync": self.sync == "none"}
+                    "sync_mode": "fsync" if self.sync == "fsync" else "full", "skip_sync": self.sync == "none",
+                    "trace": os.path.join(self.trace, f"trace-{self.sync}-{i}.jsonl") if self.trace else None,
+                    **self.tuning}
             err = open(os.path.join(self.root, f"stderr-{i}.log"), "ab")
             prof = ["-m", "cProfile", "-o", os.path.join(self.profile, f"server-{i}.prof")] if self.profile else []
             p = subprocess.Popen([sys.executable, *prof, "-m", "tests.kv_server", json.dumps(spec)], cwd=PYTHON_DIR,
@@ -215,11 +221,25 @@ def main() -> None:
     p.add_argument("--seconds", type=float, default=5.0)
     p.add_argument("--warmup", type=float, default=1.0)
     p.add_argument("--profile", help="directory for each server's cProfile output (slows the servers)")
+    p.add_argument("--trace", help="directory for each server's timing trace (kv_server trace_to)")
+    p.add_argument("--election", help="election timeout range in ms, MIN,MAX (default: RaftConfig's)")
+    p.add_argument("--snapshot-threshold", type=int, help="entries between snapshots (default: RaftConfig's)")
     a = p.parse_args()
     print(f"python {platform.python_version()} on {platform.system()} {platform.machine()}, "
           f"{os.cpu_count()} cores; op {a.op}; {a.seconds:g} s per point after {a.warmup:g} s warm-up", flush=True)
+    tuning: dict[str, int] = {}
+    if a.election:
+        lo, hi = (int(x) for x in a.election.split(","))
+        tuning.update(election_timeout_min_ms=lo, election_timeout_max_ms=hi)
+    if a.snapshot_threshold is not None:
+        tuning["snapshot_threshold"] = a.snapshot_threshold
+    if tuning:
+        print(f"tuning {tuning}", flush=True)
+    for d in (a.profile, a.trace):
+        if d:
+            os.makedirs(d, exist_ok=True)
     for sync in a.sync.split(","):
-        servers = Servers(sync, a.profile)
+        servers = Servers(sync, a.profile, a.trace, tuning)
         try:
             servers.start()
             for clients in [int(x) for x in a.clients.split(",")]:

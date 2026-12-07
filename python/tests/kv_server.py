@@ -2,7 +2,9 @@
 
 SPEC is JSON: {"id", "addresses": {id: [host, port]}, "dir", "sync_mode", "planted_bugs": [...],
 "journal": path of the sync journal (see journal_syncs), "skip_sync": bool (a planted storage bug),
-"max_sessions", "session_idle" (Server's), "clock": {"offset": s, "drift": r, "epoch": t} (skewed_clock)}.
+"max_sessions", "session_idle" (Server's), "clock": {"offset": s, "drift": r, "epoch": t} (skewed_clock),
+"trace": path of a timing trace (trace_to), and RaftConfig's "election_timeout_min_ms",
+"election_timeout_max_ms" and "snapshot_threshold" (the defaults if absent)}.
 Prints "ready" once listening, then "role ROLE TERM" whenever either changes, and runs until
 killed. The state machine is a key-value store
 of strings: commands {"op": "put" | "append", "key", "value"} and {"op": "get", "key"} (a read
@@ -125,6 +127,46 @@ def journal_syncs(path: str) -> Callable[[], None]:
     return restore
 
 
+def trace_to(path: str) -> Callable[[str, dict[str, Any]], None]:
+    """Timing for the benchmarks (bench_cluster --trace): appends one JSON line per event to path,
+    each with "t" (wall clock, s) and "k" (its kind). Wraps Storage.sync ("sync", a log sync) and
+    Storage._checkpoint ("ckpt": the new log, the checkpoint file and its sync, one directory sync) with
+    their duration in "ms", and returns the writer, for "lag" and "role" lines. The wrapping is
+    process-wide; each kv_server process runs one server."""
+    from raft_kv.storage import Storage
+
+    out = open(path, "a")
+
+    def write(kind: str, fields: dict[str, Any]) -> None:
+        out.write(json.dumps({"t": round(time.time(), 4), "k": kind, **fields}) + "\n")
+        out.flush()
+
+    def timed(kind: str, fn: Callable[..., Any]) -> Callable[..., Any]:
+        def wrapper(self: Any, *a: Any, **kw: Any) -> Any:
+            t = time.perf_counter()
+            try:
+                return fn(self, *a, **kw)
+            finally:
+                write(kind, {"ms": round(1000 * (time.perf_counter() - t), 2)})
+        return wrapper
+
+    Storage.sync = timed("sync", Storage.sync)  # type: ignore[method-assign]
+    Storage._checkpoint = timed("ckpt", Storage._checkpoint)  # type: ignore[method-assign]
+    return write
+
+
+async def watch_lag(write: Callable[[str, dict[str, Any]], None], every: float = 0.01, over: float = 0.05) -> None:
+    """Writes a "lag" line whenever the event loop wakes this task more than `over` seconds late:
+    the loop was blocked (a sync, a checkpoint, a long batch) for about that long, ending at "t"."""
+    loop = asyncio.get_running_loop()
+    while True:
+        t = loop.time()
+        await asyncio.sleep(every)
+        late = loop.time() - t - every
+        if late > over:
+            write("lag", {"ms": round(1000 * late, 1)})
+
+
 def skewed_clock(offset: float, drift: float, epoch: float, now: Callable[[], float] = time.time) -> Callable[[], float]:
     """A wall clock `offset` seconds off the real one at `epoch`, gaining `drift` seconds per second
     since (negative: behind, losing). The harness gives a restarted server the same epoch, so its
@@ -137,7 +179,9 @@ def skewed_clock(offset: float, drift: float, epoch: float, now: Callable[[], fl
 
 async def main(spec: dict[str, Any]) -> None:
     addresses = {int(i): (a[0], a[1]) for i, a in spec["addresses"].items()}
-    config = RaftConfig(random=random.random, batch=True)
+    tuning = {k: spec[k] for k in ("election_timeout_min_ms", "election_timeout_max_ms", "snapshot_threshold")
+              if spec.get(k) is not None}
+    config = RaftConfig(random=random.random, batch=True, **tuning)
     limits = {k: spec[k] for k in ("max_sessions", "session_idle") if spec.get(k) is not None}
     server = Server(spec["id"], addresses, spec["dir"], Kv(), config, sync_mode=spec.get("sync_mode", "full"), **limits)
     if spec.get("clock"):
@@ -147,15 +191,17 @@ async def main(spec: dict[str, Any]) -> None:
     if bugs:
         # Server refuses planted bugs; this test-only process sets them after the check, to show
         # the harness catches a broken node.
-        server.config = RaftConfig(random=random.random, batch=True, planted_bugs={b: True for b in bugs})
+        server.config = RaftConfig(random=random.random, batch=True, planted_bugs={b: True for b in bugs}, **tuning)
     if spec.get("journal"):
         journal_syncs(spec["journal"])
+    trace = trace_to(spec["trace"]) if spec.get("trace") else None
     if spec.get("skip_sync"):
         # A planted storage bug: sync() returns without reaching the disk.
         import raft_kv.storage
 
         raft_kv.storage._full_sync = lambda fd, mode="full": None
     await server.start()
+    lag = asyncio.create_task(watch_lag(trace)) if trace is not None else None
     print("ready", flush=True)
     stop = asyncio.Event()
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
@@ -169,11 +215,15 @@ async def main(spec: dict[str, Any]) -> None:
             if (v.role, v.term) != seen:
                 seen = (v.role, v.term)
                 print(f"role {v.role} {v.term}", flush=True)  # the harness finds the leader from this
+                if trace is not None:
+                    trace("role", {"role": v.role, "term": v.term})
         try:
             async with asyncio.timeout(0.02):
                 await stop.wait()
         except TimeoutError:
             pass
+    if lag is not None:
+        lag.cancel()
     if server.failure is not None:
         print(f"failed: {server.failure!r}", file=sys.stderr, flush=True)
     await server.stop()

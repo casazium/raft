@@ -16,11 +16,17 @@ elsewhere. Once it returns, sync() appends a sync mark, {"synced": n}: the log's
 the disk. The mark itself is not waited for; it reaches the disk with the next sync, or whenever the
 OS writes it, and it only ever states something already true.
 
-A record carrying a snapshot is not appended: it starts generation N+1, a checkpoint of the whole
-state with that record folded in, written to a temporary file, synced, renamed into place, and the
-directory synced. Only then are generation N's files deleted. So a snapshot is durable when
-persist() returns, earlier than the Host contract requires, which is allowed: it lands every record
-before it too, so what survives a crash is still a prefix of the records, in order.
+A record carrying a snapshot is not appended: it starts generation N+1. Its empty log-N+1 is
+created, then a checkpoint of the whole state with that record folded in is written to a temporary
+file, synced, and renamed into place, and one directory sync makes both names durable. Generation
+N's files are then deleted without a sync of their own: if a crash brings them back, opening reads
+the newest checkpoint and deletes them again. A log-N+1 found without checkpoint-N+1 is from a
+crash before that directory sync, so it is empty (records go into it only after persist() returns),
+and opening deletes it; one that is not empty did not come from a crash, and opening refuses. A crash
+between the rename and the directory sync can also leave both new names in place but not durable,
+so opening syncs the directory once before anything is written. A checkpoint costs two syncs, and
+a snapshot is durable when persist() returns, earlier than the Host contract requires, which is allowed: it lands
+every record before it too, so what survives a crash is still a prefix of the records, in order.
 
 Reading back stops at the first frame that is cut short or fails a checksum. The rest of the file
 is then searched, byte by byte, for any intact sync mark (frames are self-checking, so one can be
@@ -190,16 +196,22 @@ class Storage:
             m = _NAME.match(name)
             if m:
                 gens[m.group(1)].append(int(m.group(2)))
-        if not gens["checkpoint"]:
-            if gens["log"]:
-                raise StorageError(f"{self.path} has a log but no checkpoint")
+        newest = max(gens["checkpoint"], default=-1)
+        for g in gens["log"]:
+            if g > newest:
+                # Created by a checkpoint whose directory sync never landed, before anything could be
+                # written to it (module docstring). One holding anything did not come from that.
+                if os.path.getsize(self._file("log", g)) > 0:
+                    what = f"checkpoint-{g}" if newest < 0 else f"checkpoint-{g} (the newest is checkpoint-{newest})"
+                    raise StorageError(f"{self.path} has log-{g}, not empty, but no {what}")
+                os.unlink(self._file("log", g))
+        if newest < 0:
             self._gen = 0
-            self._write_checkpoint(0, None)
-            self._log_fd = self._open_log(0, create=True)
+            self._log_fd = self._new_generation(0, None)
             self._size = 0
             self._state = None
             return None
-        gen = max(gens["checkpoint"])
+        gen = newest
         with open(self._file("checkpoint", gen), "rb") as f:
             payloads, _, why = read_frames(f.read())
         if len(payloads) != 1 or why is not None:
@@ -232,12 +244,16 @@ class Storage:
             self._log_fd = self._open_log(gen, create=False)
             self._size = valid
         else:
-            # The crash came between the checkpoint's rename and its log's creation.
+            # The rename reached the disk and the log's creation did not, or the log was lost.
             self._log_fd = self._open_log(gen, create=True)
             self._size = 0
         self._gen = gen
         self._state = state
         self._remove_older(gen)
+        # A checkpoint interrupted between its rename and its directory sync leaves both names in
+        # place but not durable; a record synced to this log from now on would go with them. One
+        # directory sync per open makes them, and the deletions above, durable first.
+        _sync_dir(self.path, self.sync_mode)
         return _copy_state(state)
 
     # --- The Host's persist() and sync() ---------------------------------------
@@ -277,8 +293,7 @@ class Storage:
 
     def _checkpoint(self) -> None:
         gen = self._gen + 1
-        self._write_checkpoint(gen, self._state)
-        new_fd = self._open_log(gen, create=True)
+        new_fd = self._new_generation(gen, self._state)
         os.close(self._log_fd)
         self._log_fd = new_fd
         self._size = 0
@@ -286,34 +301,38 @@ class Storage:
         self.checkpoints += 1
         self._remove_older(gen)
 
-    def _write_checkpoint(self, gen: int, state: Optional[PersistentState]) -> None:
-        final = self._file("checkpoint", gen)
-        tmp = final + ".tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    def _new_generation(self, gen: int, state: Optional[PersistentState]) -> int:
+        """Create log-gen, write checkpoint-gen by atomic replace, and make both durable with one
+        directory sync: two syncs in all. Returns the new log's descriptor."""
+        log_fd = self._open_log(gen, create=True)
         try:
-            _write_all(fd, encode_frame(_dumps({"node": self.node_id, "state": state})))
-            _full_sync(fd, self.sync_mode)
-        finally:
-            os.close(fd)
-        os.replace(tmp, final)
-        _sync_dir(self.path, self.sync_mode)
+            final = self._file("checkpoint", gen)
+            tmp = final + ".tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+            try:
+                _write_all(fd, encode_frame(_dumps({"node": self.node_id, "state": state})))
+                _full_sync(fd, self.sync_mode)
+            finally:
+                os.close(fd)
+            os.replace(tmp, final)
+            _sync_dir(self.path, self.sync_mode)
+        except BaseException:
+            os.close(log_fd)
+            raise
+        return log_fd
 
     def _open_log(self, gen: int, create: bool) -> int:
+        """Open log-gen for appending; with create, a new file, made durable by the caller's directory sync."""
         flags = os.O_WRONLY | os.O_APPEND | (os.O_CREAT | os.O_EXCL if create else 0)
-        fd = os.open(self._file("log", gen), flags, 0o644)
-        if create:
-            _sync_dir(self.path, self.sync_mode)
-        return fd
+        return os.open(self._file("log", gen), flags, 0o644)
 
     def _remove_older(self, gen: int) -> None:
-        removed = False
+        """Delete every file of an older generation. Not synced: one that comes back after a crash is
+        deleted again by the next open, which reads the newest checkpoint."""
         for name in os.listdir(self.path):
             m = _NAME.match(name)
             if m and int(m.group(2)) < gen:
                 os.unlink(os.path.join(self.path, name))
-                removed = True
-        if removed:
-            _sync_dir(self.path, self.sync_mode)
 
     def _file(self, kind: str, gen: int) -> str:
         return os.path.join(self.path, f"{kind}-{gen:020d}")
