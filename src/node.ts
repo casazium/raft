@@ -343,6 +343,8 @@ export class RaftNode {
   private readonly appendOwed = new Set<NodeId>();
   private unsyncedFrom = Infinity;
   private endingBatch = false;
+  /** termRunStart's answer, and the term it was for; null when the log has changed under it. */
+  private termRun: { term: number; start: number } | null = null;
 
   constructor(
     id: NodeId,
@@ -920,6 +922,7 @@ export class RaftNode {
       }
       this.markDirty(index);
       for (let j = k; j < entries.length; j++) this.log.push(entries[j] as LogEntry);
+      this.termRun = null;
       changed = true;
       break;
     }
@@ -1032,6 +1035,7 @@ export class RaftNode {
     // Mark from just past what we had committed: entries after it may be discarded or relabelled.
     this.markDirty(Math.min(this.commitIndex, index) + 1);
     this.log = keep ? this.log.slice(index - this.snapIndex) : [];
+    this.termRun = null;
     this.snapshot = snap;
     this.commitIndex = index;
     this.lastApplied = index;
@@ -1359,22 +1363,58 @@ export class RaftNode {
    */
   private advanceCommitIndex(): void {
     if (this.role !== 'leader') return;
-    for (let n = this.lastLogIndex(); n > this.commitIndex; n--) {
-      if (this.termAt(n) !== this.currentTerm && !this.bugs.commitOldTermEntries) break;
-      // The leader counts itself only while it is a voter: a leader removing itself still
-      // replicates the change, but no longer counts toward a majority (dissertation 4.2.2).
-      // Batching: and only for an entry already on its disk.
-      const durable = !this.config.batch || n < this.unsyncedFrom || this.bugs.batchCountsUnsynced === true;
-      let count = this.isVoter(this.id) && durable ? 1 : 0;
-      for (const p of this.peers()) if ((this.matchIndex.get(p) ?? 0) >= n) count++;
-      if (this.bugs.countLearnerAcks && this.catchUp && (this.matchIndex.get(this.catchUp.id) ?? 0) >= n) count++;
-      if (count >= this.majority()) {
-        this.commitIndex = n;
-        this.applyCommitted();
-        if (this.role === 'leader' && !this.isVoter(this.id) && this.commitIndex >= this.configIndex) this.stepDown();
-        return;
+    const last = this.lastLogIndex();
+    if (last <= this.commitIndex) return;
+    // How many servers hold index n falls as n rises, so the highest n a majority holds is the
+    // majority-th highest of what each counts toward: O(servers), where walking down from the
+    // last index cost O(entries not yet committed) on every proposal (DECISIONS.md, "Benchmarks").
+    // The leader counts itself only while it is a voter: a leader removing itself still
+    // replicates the change, but no longer counts toward a majority (dissertation 4.2.2).
+    // Batching: and only for entries already on its disk.
+    // Kept in descending order as it is built: a handful of voters, so inserting beats sort(),
+    // which cost the old walk's single step at one entry in flight.
+    const held: number[] = [];
+    const add = (v: number) => {
+      let i = held.length;
+      held.push(v);
+      while (i > 0 && (held[i - 1] as number) < v) {
+        held[i] = held[i - 1] as number;
+        i--;
       }
+      held[i] = v;
+    };
+    if (this.isVoter(this.id)) {
+      const synced = !this.config.batch || this.bugs.batchCountsUnsynced === true;
+      add(synced ? last : Math.min(last, this.unsyncedFrom - 1));
     }
+    for (const p of this.peers()) add(this.matchIndex.get(p) ?? 0);
+    if (this.bugs.countLearnerAcks && this.catchUp) add(this.matchIndex.get(this.catchUp.id) ?? 0);
+    const k = this.majority();
+    if (held.length < k) return;
+    const n = Math.min(held[k - 1] as number, last);
+    if (n <= this.commitIndex) return;
+    // Only an entry of this term commits by counting, and only if every entry above it is of
+    // this term too: the walk this replaces stopped at the first entry of another term from the top.
+    if (!this.bugs.commitOldTermEntries && n < this.termRunStart()) return;
+    this.commitIndex = n;
+    this.applyCommitted();
+    if (this.role === 'leader' && !this.isVoter(this.id) && this.commitIndex >= this.configIndex) this.stepDown();
+  }
+
+  /**
+   * The lowest index from which every entry to the end of the log is of the current term (the
+   * last index + 1 when the last is not). Kept between calls: a leader's log changes only by its
+   * own appends, of its current term, and by compaction, which leaves the indexes above it alone.
+   * AppendEntries and InstallSnapshot also clear it, though a leader ignores both and no node leads
+   * twice in one term, so that cannot matter today: a safeguard against either changing.
+   */
+  private termRunStart(): number {
+    if (this.termRun === null || this.termRun.term !== this.currentTerm) {
+      let i = this.lastLogIndex();
+      while (i > this.snapIndex && this.termAt(i) === this.currentTerm) i--;
+      this.termRun = { term: this.currentTerm, start: i + 1 };
+    }
+    return this.termRun.start;
   }
 
   /** All servers: while commitIndex > lastApplied, apply log[++lastApplied] to the state machine. */

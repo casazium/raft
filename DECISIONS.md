@@ -2151,8 +2151,8 @@ with the scripts as committed, except the profile and the sync probe, which say 
   goes down through every uncommitted entry to the commit index: O(W) per proposal. An
   acknowledgement covering the newest entries stops at once. It is called on every proposal,
   every successful AppendEntries reply, every end of a batch, a new leader's no-op, a
-  configuration change and an InstallSnapshot reply. Not fixed here: it is protocol code shared
-  by both nodes and checked by the replays, and changing it is its own piece of work.
+  configuration change and an InstallSnapshot reply. (Fixed since, in both nodes: "The commit
+  index without the walk" below.)
 - **`python/tests/bench_cluster.py`: three `tests.kv_server` processes on localhost**, talking to
   each other directly (no proxy). Each has its own directory under the system temporary
   directory, on the internal SSD, and kv_server's configuration: the default timings
@@ -2202,6 +2202,7 @@ with the scripts as committed, except the profile and the sync probe, which say 
       and the walk makes about 1.7 million small calls, so its share unprofiled is smaller.
     - That the walk is why 256 clients get less than 64 is an inference from this profile and
       the window table above. It was not tested by removing the walk.
+      (Tested since, by removing it: "The commit index without the walk".)
   - **With `F_FULLFSYNC`, the disk.** Every sync blocks the server's event loop: `_Host.sync`
     calls `storage.sync()` directly (`server.py`), and the module says so. There are two kinds:
     - one log sync per batch;
@@ -2237,3 +2238,86 @@ with the scripts as committed, except the profile and the sync probe, which say 
     2,600, all short);
   - a `snapshot_threshold` other than 32;
   - the TypeScript node on a real host, which does not exist: the simulator is its only host.
+
+## The commit index without the walk
+
+Dated 2026-12-07. The benchmarks above found that a leader's `advanceCommitIndex` walked down
+through every uncommitted entry on each proposal, so its cost per entry grew with the number in
+flight. Both nodes now compute the same answer without the walk.
+
+- **The highest index a majority holds is the majority-th highest of what each server counts
+  toward.** The number of servers holding index n can only fall as n rises, so that value, clamped
+  to the last index, is the n the walk found. Each server counts toward:
+  - the leader itself, only while it is a voter: its last index, or with batching the last index
+    below what is not yet synced (all of it under `batchCountsUnsynced`);
+  - each peer: its match index;
+  - under `countLearnerAcks`, the server being caught up: its match index.
+  So the cost is a sort of one value per voter, not one count per entry.
+- **The term rule is kept exactly.** The walk committed only entries of the current term, and
+  stopped at the first entry from the top that was not, so it committed n only if every entry from
+  n to the end was of this term. The node keeps the lowest such index (`termRunStart`), keyed by
+  term and computed only while leading, when it walks down through the current term's entries
+  once.
+  - A leader's log changes only by its own appends, all of its term, and by compaction, which
+    leaves the indexes above it alone. A leader ignores AppendEntries in its own term (`node.ts`,
+    `handleAppendEntries`), and a node can only lead again in a later term, which recomputes the
+    value.
+  - AppendEntries and InstallSnapshot also clear it, as a safeguard, though that cannot matter
+    today. A leader returns from both handlers before touching its log, and no node leads twice
+    in one term: `becomeLeader` is reached only from a candidate, which `startElection` makes in
+    a new term, or under `preVoteElects` from a won pre-vote, in the term it asked about. So
+    removing either reset changes nothing (the two mutants that survive, below).
+- **The leader's list is kept sorted as it is built** in the TypeScript, by insertion: a handful
+  of voters. With `sort()`, the node at one entry in flight made about 18% fewer entries a second than
+  the walk, which stopped after one index there. The Python sorts; behaviour is the same.
+- **Checked:**
+  - **The TypeScript node behaves exactly as before.** Every simulator in the test suite was
+    recorded with `RECORD_DIR` (29,808 planted-bug recordings), and 50 seeds of each of the 8
+    profiles with `record.ts` (400 runs), with the committed code and with the change. The
+    recordings, decompressed, are identical. The suite passes, 223 tests.
+  - **The Python node replays all 30,208 recordings exactly** (36,005 incarnations), and passes
+    its suite (113 tests).
+  - **Mutants**, each run against the replays. Five fail replay: dropping the term rule (41
+    recordings fail), counting the leader's unsynced entries (932), taking one past the
+    majority, starting the run one index low, and counting the caught-up server without its
+    planted bug. Two survive: removing either reset, as above.
+  - **Few recordings exercise the bugs this touches**: `batchCountsUnsynced` 2,
+    `commitOldTermEntries` 51, `countLearnerAcks` 48, `preVoteElects` 20, none with two bugs at
+    once. So the review also fuzzed the committed walk against the new code on 200,000 random
+    leader states (voter lists with duplicates or without the leader, match indexes past the
+    end, every combination of the three bugs): no difference, rerun here with the same result.
+    A second fuzz kept the cache across 230,539 steps of appends, acknowledgements, compaction
+    and new terms, with no difference (the review's run).
+- **Measured**, with the scripts from "Benchmarks", the load average about 5-21 from other work.
+  - Per entry, the node alone (five runs; before, from "Benchmarks"):
+
+    | Window | TypeScript before | TypeScript now | Python 3.11 before | Python 3.11 now |
+    | --- | --- | --- | --- | --- |
+    | 1 | 1.3-1.6 us | 1.5-1.7 us | 26.2-27.4 us | 26.1-27.3 us |
+    | 10 | 0.6 us | 0.5 us | 9.8-9.9 us | 6.5-6.6 us |
+    | 30 | 0.7-0.8 us | 0.3-0.4 us | 14.0-17.2 us | 5.0-5.1 us |
+    | 100 | 1.3 us | 0.3-0.4 us | 33.9-35.2 us | 4.6-4.7 us |
+    | 300 | 3.2-3.4 us | 0.3-0.4 us | 92.0-92.4 us | 4.6 us |
+
+    "Before" at windows 30 and 300 is from three runs (Python: 10,000 entries). The cost per
+    entry no longer grows with the window. The message, record and sync counts are
+    the same as before at every window. The Python node now costs about 13-18 times the
+    TypeScript one (from the median runs). The TypeScript column is the final code, with the
+    load average at 21; at one entry in flight, measured back to back with the committed code,
+    it makes 2-6% fewer entries a second (medians 669,439-693,823 against 709,007-712,001).
+  - The three-process cluster, puts, Python 3.11 (`fsync` and none in two runs, `F_FULLFSYNC`
+    in one):
+
+    | Sync | Clients | Writes/s before | Writes/s now | p50 ms now |
+    | --- | --- | --- | --- | --- |
+    | `fsync` | 64 | 9,218-10,520 | 14,581-15,774 | 4.0-4.2 |
+    | `fsync` | 256 | 5,756-6,586 | 12,749-13,063 | 19.3-19.8 |
+    | none | 64 | 10,695-10,804 | 15,345-16,109 | 3.8-4.0 |
+    | none | 256 | 6,420-6,559 | 12,557-13,222 | 19.0-19.6 |
+    | `F_FULLFSYNC` | 64 | 326-526 | 569 | 110 |
+    | `F_FULLFSYNC` | 256 | 601-898 | 1,023 | 234 |
+
+    The leader is still at 94-98% CPU from 64 clients on, and 256 clients still get 13-18% less
+    than 64, so something else in the leader grows with the load. Not profiled yet. No new terms
+    began at any point in these runs. Under `F_FULLFSYNC` the disk still limits it, as before;
+    one run is not enough to say the leadership changes have gone.

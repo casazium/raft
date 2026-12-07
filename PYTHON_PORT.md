@@ -131,7 +131,8 @@ that the operator has to state.
 
 How long phases 6-7 take: not measured. How fast the Python node runs relative to the TypeScript
 one, and what three real server processes sustain, were measured on 2026-12-07 (DECISIONS.md,
-"Benchmarks"). The Python node costs 18-26 times as much per entry. On one Mac, three processes on
-localhost committed at most 9,200-10,800 writes a second with `fsync` (at 64 clients), and at most
-about 900 with `F_FULLFSYNC`. Phase 5's commit rates (DECISIONS.md) are for three servers sharing one process
+"Benchmarks", and "The commit index without the walk" for the figures since). The Python node
+costs about 13-18 times as much per entry. On one Mac, three processes on localhost committed at
+most 14,600-15,800 writes a second with `fsync` (at 64 clients), and at most about 1,000 with
+`F_FULLFSYNC`. Phase 5's commit rates (DECISIONS.md) are for three servers sharing one process
 and one disk, so they say little about a deployment.

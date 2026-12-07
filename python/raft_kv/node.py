@@ -268,6 +268,8 @@ class RaftNode:
         self._append_owed: dict[NodeId, None] = {}
         self._unsynced_from: float = INF
         self._ending_batch = False
+        # _term_run_start's answer, and the term it was for; None when the log has changed under it.
+        self._term_run: Optional[tuple[int, int]] = None
 
         if persisted is not None:
             self._current_term = persisted["currentTerm"]
@@ -720,6 +722,7 @@ class RaftNode:
                 del self._log[index - self._snap_index - 1 :]
             self._mark_dirty(index)
             self._log.extend(entries[k:])
+            self._term_run = None
             changed = True
             break
         if changed:
@@ -854,6 +857,7 @@ class RaftNode:
         )
         self._mark_dirty(min(self._commit_index, index) + 1)
         self._log = self._log[index - self._snap_index :] if keep else []
+        self._term_run = None
         self._snapshot = snap
         self._commit_index = index
         self._last_applied = index
@@ -1142,28 +1146,48 @@ class RaftNode:
     def _advance_commit_index(self) -> None:
         if self._role != "leader":
             return
-        n = self._last_log_index()
-        while n > self._commit_index:
-            if self._term_at(n) != self._current_term and not self._bugs.get("commitOldTermEntries"):
-                break
-            durable = not self._config.batch or n < self._unsynced_from or self._bugs.get("batchCountsUnsynced") is True
-            count = 1 if self._is_voter(self.id) and durable else 0
-            for p in self._peers():
-                if self._match_index.get(p, 0) >= n:
-                    count += 1
-            if (
-                self._bugs.get("countLearnerAcks")
-                and self._catch_up is not None
-                and self._match_index.get(self._catch_up.id, 0) >= n
-            ):
-                count += 1
-            if count >= self._majority():
-                self._commit_index = n
-                self._apply_committed()
-                if self._role == "leader" and not self._is_voter(self.id) and self._commit_index >= self._config_index:
-                    self._step_down()
-                return
-            n -= 1
+        last = self._last_log_index()
+        if last <= self._commit_index:
+            return
+        # How many servers hold index n falls as n rises, so the highest n a majority holds is the
+        # majority-th highest of what each counts toward: O(servers), where walking down from the
+        # last index cost O(entries not yet committed) on every proposal (DECISIONS.md, "Benchmarks").
+        held: list[int] = []
+        if self._is_voter(self.id):
+            synced = not self._config.batch or self._bugs.get("batchCountsUnsynced") is True
+            held.append(last if synced else int(min(last, self._unsynced_from - 1)))
+        for p in self._peers():
+            held.append(self._match_index.get(p, 0))
+        if self._bugs.get("countLearnerAcks") and self._catch_up is not None:
+            held.append(self._match_index.get(self._catch_up.id, 0))
+        k = self._majority()
+        if len(held) < k:
+            return
+        held.sort(reverse=True)
+        n = min(held[k - 1], last)
+        if n <= self._commit_index:
+            return
+        # Only an entry of this term commits by counting, and only if every entry above it is of
+        # this term too: the walk this replaces stopped at the first entry of another term from the top.
+        if not self._bugs.get("commitOldTermEntries") and n < self._term_run_start():
+            return
+        self._commit_index = n
+        self._apply_committed()
+        if self._role == "leader" and not self._is_voter(self.id) and self._commit_index >= self._config_index:
+            self._step_down()
+
+    def _term_run_start(self) -> int:
+        """The lowest index from which every entry to the end of the log is of the current term (the
+        last index + 1 when the last is not). Kept between calls: a leader's log changes only by its
+        own appends, of its current term, and by compaction, which leaves the indexes above it alone.
+        AppendEntries and InstallSnapshot also clear it, though a leader ignores both and no node leads
+        twice in one term, so that cannot matter today: a safeguard against either changing."""
+        if self._term_run is None or self._term_run[0] != self._current_term:
+            i = self._last_log_index()
+            while i > self._snap_index and self._term_at(i) == self._current_term:
+                i -= 1
+            self._term_run = (self._current_term, i + 1)
+        return self._term_run[1]
 
     def _apply_committed(self) -> None:
         while self._last_applied < self._commit_index:
