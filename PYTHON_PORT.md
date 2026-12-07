@@ -129,7 +129,9 @@ that the operator has to state.
 
 ## Not estimated
 
-How fast the Python node runs relative to the TypeScript one, and how long phases 6-7 take. I have
-no measurement for either: replay time includes parsing and comparing JSON, so it does not
-measure the node. Phase 5's commit rates (DECISIONS.md) are for three servers sharing one process
+How long phases 6-7 take: not measured. How fast the Python node runs relative to the TypeScript
+one, and what three real server processes sustain, were measured on 2026-12-07 (DECISIONS.md,
+"Benchmarks"). The Python node costs 18-26 times as much per entry. On one Mac, three processes on
+localhost committed at most 9,200-10,800 writes a second with `fsync` (at 64 clients), and at most
+about 900 with `F_FULLFSYNC`. Phase 5's commit rates (DECISIONS.md) are for three servers sharing one process
 and one disk, so they say little about a deployment.

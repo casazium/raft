@@ -2113,3 +2113,127 @@ in `test_server.py` and `test_client.py`, with a way to make the race certain.
 - **Not covered:** a leadership move at points other than right after a lookup, other than the
   "n,ms" delays tried. `test_processes.py` runs separate processes, and its leader lookups
   either only wait or are guarded already.
+
+## Benchmarks
+
+Dated 2026-12-07. `PYTHON_PORT.md` left two things unmeasured: how fast the Python node runs
+against the TypeScript one, and what a cluster of real processes sustains. Two benchmarks now
+measure both on this machine, an Apple Silicon Mac with 14 cores, with the load average at 3-5 from
+other work. Neither runs in CI. Every figure below is from a rerun after the review's fixes, made
+with the scripts as committed, except the profile and the sync probe, which say so.
+
+- **`scripts/bench-node.ts` and `python/tests/bench_node.py`: the node alone.** Three nodes in
+  one process with batching on and the default timings; messages are handed over in memory,
+  storage and syncs are counted but not done. Node 1 wins an election, then proposes a window of
+  W puts at a time and delivers rounds until all W are applied, for 20,000 entries. Each window
+  gets one untimed run, then five timed ones. The two scripts are the same program: both print
+  the messages delivered and the records persisted and synced, fail if any run's counts differ
+  from the first's, and the two languages' counts were equal at every window (at window 10:
+  8,012 messages, 25,506 records, 6,506 syncs). Per entry, for all three nodes together:
+
+  | Window | TypeScript (Node 26.14) | Python 3.11.14 | Python 3.15.2 |
+  | --- | --- | --- | --- |
+  | 1 | 1.3-1.6 us | 26.2-27.4 us | 26.3-26.7 us |
+  | 10 | 0.6 us | 9.8-9.9 us | 9.9-10.0 us |
+  | 100 | 1.3 us | 33.9-35.2 us | 33.5-33.9 us |
+
+  From the median entries a second, the Python node costs 19 times the TypeScript one at window 1,
+  18 at window 10 and 26 at window 100. Python 3.15 is no faster than 3.11.
+- **Per entry, the cost grows with the window, in both nodes.** Three timed runs each:
+
+  | Window | TypeScript | Python 3.11 (10,000 entries) |
+  | --- | --- | --- |
+  | 30 | 0.7-0.8 us | 14.0-17.2 us |
+  | 300 | 3.2-3.4 us | 92.0-92.4 us |
+
+  `advanceCommitIndex` (`_advance_commit_index`) walks down from the last log index and stops at
+  the first index a majority holds. A proposal appends an entry no follower has yet, so the walk
+  goes down through every uncommitted entry to the commit index: O(W) per proposal. An
+  acknowledgement covering the newest entries stops at once. It is called on every proposal,
+  every successful AppendEntries reply, every end of a batch, a new leader's no-op, a
+  configuration change and an InstallSnapshot reply. Not fixed here: it is protocol code shared
+  by both nodes and checked by the replays, and changing it is its own piece of work.
+- **`python/tests/bench_cluster.py`: three `tests.kv_server` processes on localhost**, talking to
+  each other directly (no proxy). Each has its own directory under the system temporary
+  directory, on the internal SSD, and kv_server's configuration: the default timings
+  (elections after 150-300 ms) and `snapshot_threshold` 32. Clients run in 4 worker processes,
+  each one `Client` with its share of the calls outstanding, 5 s measured after 1 s of warm-up
+  per point.
+  - A call counts if it finishes inside the window, with its whole latency, wherever it started.
+    The script also reports the calls still open when the window closes and the oldest of them,
+    and how many new terms began.
+  - CPU is per server, from `ps`, as a percentage of one core.
+
+  Puts, two runs (Python 3.11.14):
+
+  | Sync | Clients | Writes/s | p50 ms | p99 ms | Leader CPU | New terms |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | `F_FULLFSYNC` | 1 | 63, 63 | 13.7, 13.6 | 50.8, 48.9 | 6-7% | 0, 0 |
+  | `F_FULLFSYNC` | 8 | 116, 106 | 70.7, 74.8 | 121, 119 | 7-8% | 0, 0 |
+  | `F_FULLFSYNC` | 64 | 326, 526 | 138, 117 | 1,832, 208 | 10-15% | 3, 0 |
+  | `F_FULLFSYNC` | 256 | 898, 601 | 270, 229 | 470, 2,793 | 7-24% | 0, 2 |
+  | `fsync` | 1 | 1,958, 1,783 | 0.47, 0.52 | 0.9, 1.1 | 40% | 0, 0 |
+  | `fsync` | 8 | 6,531, 6,014 | 1.2, 1.2 | 1.9, 3.4 | 82-84% | 0, 0 |
+  | `fsync` | 64 | 10,520, 9,218 | 6.0, 6.3 | 7.9, 14.2 | 93-97% | 0, 0 |
+  | `fsync` | 256 | 6,586, 5,756 | 38.9, 41.8 | 52, 87 | 95-99% | 0, 0 |
+  | none | 1 | 1,998, 2,049 | 0.45, 0.45 | 1.1, 1.0 | 41% | 0, 0 |
+  | none | 8 | 7,074, 7,126 | 0.93, 0.96 | 2.3, 2.2 | 83-86% | 0, 0 |
+  | none | 64 | 10,695, 10,804 | 5.8, 5.8 | 10.7, 7.9 | 97-98% | 0, 0 |
+  | none | 256 | 6,559, 6,420 | 38.3, 39.1 | 62, 68 | 98-99% | 0, 0 |
+
+  - "None" is kv_server's `skip_sync`, which makes no sync at all. It is not a safe setting; it
+    is the floor for what the disk costs.
+  - Python 3.15.2 with no sync: 2,106, 7,910, 12,610 and 7,440 writes a second at 1, 8, 64 and
+    256 clients, 11-18% more than 3.11 from 8 clients on, in one run.
+  - Reads (`query`, ReadIndex), one run: 2,480, 10,396, 29,588 and 34,207 a second at 1, 8, 64
+    and 256 clients with `F_FULLFSYNC`, and within about 4% of those with the other two modes. A read
+    writes nothing, so the sync mode should not matter. The leader is at 96-99% CPU from 64
+    clients on.
+  - Client workers used 0-24% of a core each (1% or less under `F_FULLFSYNC`), so the clients
+    were not the limit.
+- **What limits it:**
+  - **With `fsync` or none, the leader's CPU.** It is at 93-99% from 64 clients on. Throughput
+    falls from 64 clients to 256: 9,218-10,804 against 5,756-6,586.
+    - A profile of the leader at 256 clients with `fsync` (`--profile`, run before the review's
+      fixes; it slows the servers to about 2,000 writes a second) shows where the time goes. Of
+      7.8 s, 1.6 s were idle in `kqueue`. 4.8 s were in `_advance_commit_index` and what it
+      calls, including 0.8 s applying entries. So the walk itself was about 4.0 s. 13,048 of its
+      14,129 calls, and 3.8 s of the 4.8 s, came from `propose`. cProfile charges every call,
+      and the walk makes about 1.7 million small calls, so its share unprofiled is smaller.
+    - That the walk is why 256 clients get less than 64 is an inference from this profile and
+      the window table above. It was not tested by removing the walk.
+  - **With `F_FULLFSYNC`, the disk.** Every sync blocks the server's event loop: `_Host.sync`
+    calls `storage.sync()` directly (`server.py`), and the module says so. There are two kinds:
+    - one log sync per batch;
+    - a checkpoint about every 32 applied entries (`snapshot_threshold`), which makes four more,
+      one after another, inside `persist()`: the checkpoint file, then the directory after the
+      rename, after the new log is created, and after the old files are removed (`storage.py`,
+      `_checkpoint`).
+    - Run with kv_server's sync journal at 256 clients (3 s measured, plus warm-up and setup),
+      the leader made 143 file syncs and 149 directory syncs: about 50 checkpoints, so about
+      200 of its 292 syncs, two thirds, were for checkpoints. At 8 clients the leader made 252
+      file and 38 directory syncs, so about a sixth. The review found this; the figures are from a rerun of its
+      harness.
+    - A probe (`fullsync_probe.py`, not committed) of 3 processes, each writing 100 bytes and
+      calling `F_FULLFSYNC`, ran three 10 s runs before the review. The median sync took 14.0-14.4 ms. In one run, 17 syncs took over 150 ms and the
+      longest took 431 ms. That is longer than the 300 ms longest election timeout.
+- **New terms began under `F_FULLFSYNC` at one point in each write run** (3 terms at 64 clients,
+  then 2 at 256), and at none of the 16 points with the other two modes. Both points have a p99
+  of about 2 s (1,832 and 2,793 ms), which matches the client's `attempt_timeout` of 2 s: a call
+  sent to a deposed leader waits that long before trying another server.
+  - That a blocked loop let an election timeout pass is an inference. It fits: a leader cannot
+    send heartbeats while it syncs, one checkpoint is four syncs, and single syncs reached
+    431 ms in the probe. The servers' logs were not kept.
+  - Before the review's fixes, a run at 8 clients finished about 40 writes in 5 s while
+    leadership moved. That script counted only calls that started and finished inside the
+    window, so it dropped calls stalled across it, and what the clients saw then is not known.
+    The script now counts calls by when they finish, and reports the calls still open at the
+    end.
+- **Not measured:**
+  - more than one machine, so no network latency;
+  - a disk other than this Mac's SSD;
+  - Linux;
+  - a large state machine (the node benchmark writes 100 keys, the cluster one at most about
+    2,600, all short);
+  - a `snapshot_threshold` other than 32;
+  - the TypeScript node on a real host, which does not exist: the simulator is its only host.
