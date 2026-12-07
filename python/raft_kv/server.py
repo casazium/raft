@@ -76,10 +76,13 @@ MAX_REQUEST_TIMEOUT = 60.0
 
 
 class _Proposal:
-    def __init__(self, term: int, fut: "asyncio.Future[Any]", local: bool) -> None:
+    def __init__(self, term: int, fut: "asyncio.Future[Any]", local: bool, copy: bool = True) -> None:
         self.term = term
         self.fut = fut
         self.local = local  # an in-process propose(): gets the application's own exception
+        # Its caller gets a copy of the result, not the object the session table keeps. A remote
+        # client's request (_client_request) only encodes it into the response, so needs none.
+        self.copy = copy
 
 
 class _PendingRead:
@@ -267,20 +270,32 @@ class Server:
         entry = {"session": {"client": client, "seq": seq}, "command": self._command_copy(command), "at": self._at()}
         return await self._propose_entry(entry, timeout)
 
+    async def _propose_remote(self, client: str, seq: int, command: Any, timeout: float) -> Any:
+        """propose_in_session for a remote client's request. The command was just decoded from the
+        wire and nothing else holds it, so it is checked but not copied, and so is the result."""
+        self._command_text(command)
+        entry = {"session": {"client": client, "seq": seq}, "command": command, "at": self._at()}
+        return await self._propose_entry(entry, timeout, copy=False)
+
     def _at(self) -> int:
         """This server's wall clock in ms, for the session table's clock (raft_kv.session)."""
         return min(MAX_MS, max(0, int(self.wall_clock() * 1000)))
 
     def _command_copy(self, command: Any) -> Any:
         """A copy through JSON, refusing what the log, the wire or the node's stack could not carry."""
+        return json.loads(self._command_text(command))
+
+    def _command_text(self, command: Any) -> str:
+        """The command as JSON, refusing what the log, the wire or the node's stack could not carry."""
         if not within_depth(command):
             raise ValueError(f"a command nested deeper than {MAX_DEPTH}")
         text = json.dumps(command, allow_nan=False)
         if len(text.encode("utf-8")) > self.max_command_bytes:
             raise ValueError(f"a command over {self.max_command_bytes} bytes")
-        return json.loads(text)
+        return text
 
-    async def _propose_entry(self, entry: dict[str, Any], timeout: Optional[float], local: bool = False) -> Any:
+    async def _propose_entry(self, entry: dict[str, Any], timeout: Optional[float], local: bool = False,
+                             copy: bool = True) -> Any:
         fut = self._future()
 
         def go() -> None:
@@ -291,7 +306,7 @@ class Server:
             if placed is None:
                 fut.set_exception(self._not_leader())
                 return
-            self._track(placed, fut, local)
+            self._track(placed, fut, local, copy)
 
         self._enqueue(go)
         return await self._wait(fut, timeout, OutcomeUnknown, lambda: self._drop_proposal(fut))
@@ -399,10 +414,10 @@ class Server:
                 if not r.fut.done():
                     r.fut.set_exception(ReadAborted(f"term or role changed (now term {v.term}, {v.role})"))
 
-    def _track(self, placed: dict[str, int], fut: "asyncio.Future[Any]", local: bool = False) -> None:
+    def _track(self, placed: dict[str, int], fut: "asyncio.Future[Any]", local: bool = False, copy: bool = True) -> None:
         # Decided only when the index applies: an entry this server no longer holds may still be
         # on another server that wins an election and commits it.
-        self._proposals.setdefault(placed["index"], []).append(_Proposal(placed["term"], fut, local))
+        self._proposals.setdefault(placed["index"], []).append(_Proposal(placed["term"], fut, local, copy))
 
     async def _flow(self) -> None:
         assert self._room is not None
@@ -454,7 +469,7 @@ class Server:
             if entry is None or entry["term"] != p.term:
                 p.fut.set_exception(ProposalLost(f"index {index} went to {'no entry' if entry is None else 'an entry of term ' + str(entry['term'])}"))
             elif out.error is None:
-                p.fut.set_result(_json_copy(out.result))  # not the object the session table keeps
+                p.fut.set_result(_json_copy(out.result) if p.copy else out.result)
             elif p.local and out.exc is not None:
                 p.fut.set_exception(out.exc)
             else:
@@ -543,7 +558,7 @@ class Server:
                 c, seq = req.get("client"), req.get("seq")
                 if not valid_client_id(c) or type(seq) is not int or seq < 1:
                     raise BadRequest("a command needs a client id and a seq from 1")
-                return {"id": rid, "ok": await self.propose_in_session(c, seq, req["command"], timeout)}
+                return {"id": rid, "ok": await self._propose_remote(c, seq, req["command"], timeout)}
             if op == "query" and req.keys() <= {"id", "op", "query", "timeout"} and "query" in req:
                 if not within_depth(req["query"]):
                     raise BadRequest(f"a query nested deeper than {MAX_DEPTH}")
@@ -579,8 +594,11 @@ class Server:
 
     async def _wait(self, fut: "asyncio.Future[Any]", timeout: Optional[float], on_timeout: type, drop: Callable[[], None]) -> Any:
         try:
-            async with asyncio.timeout(timeout):  # not wait_for, which can drop a cancellation on 3.11
-                return await asyncio.shield(fut)
+            # Not wait_for, which can drop a cancellation on 3.11. Not shielded either: a timeout or
+            # a cancellation cancels fut too, which drop() would do anyway, and everything that
+            # completes one (_apply, _read_ready, _fail_all) skips it once it is done.
+            async with asyncio.timeout(timeout):
+                return await fut
         except asyncio.TimeoutError:
             drop()
             raise on_timeout(f"no answer within {timeout} s") from None

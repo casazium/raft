@@ -2527,3 +2527,99 @@ the Python server snapshots.
     leadership did not move, so the CPU still limits it there.
 - **Not done:** `persist()` still encodes a snapshot record only to check it can be encoded, then
   the checkpoint encodes the state again. That is now once per snapshot, not every 32 entries.
+
+## Fewer copies per write
+
+Dated 2026-12-07. After "When to snapshot", the leader under `fsync` was still at 94-98% CPU.
+The profile showed no single large cost left, so this removes the ones that bought nothing.
+
+- **The profile** (cProfile, leader, `fsync`, 256 clients; busy time per write, excluding the
+  wait in `kqueue`, 126 us under the profiler):
+  - asyncio 26%;
+  - JSON 23%;
+  - the server's own code 14%;
+  - other built-ins 11%;
+  - the node 9%;
+  - system calls 6%;
+  - session, storage and transport 3-4% each.
+
+  JSON was 6 encodes and 5 decodes per write. Three pairs were I/O: the client's request, the
+  log record and the answer. Four were copies:
+  - `_command_copy` when a write is proposed;
+  - in `_apply`, the command before the state machine sees it, so the log's entry cannot change;
+  - in `_apply`, the result before the caller gets it, so it is not the session table's record;
+  - in `session._run`, the result again, so a first answer and a repeat's agree after a
+    snapshot.
+
+  Each `_wait` also went through `asyncio.shield`.
+- **The ceiling first.** A scratch copy with all four copies and the shield removed, three runs
+  interleaved with the committed code (writes a second, `fsync`):
+
+  | Clients | Committed | Ceiling copy |
+  | --- | --- | --- |
+  | 64 | 16,827-17,402 | 19,503-20,031 |
+  | 256 | 19,630-20,651 | 25,177-25,901 |
+
+  The shield alone gave 17,829-18,136 and 21,686-21,979, and the copies alone gave
+  17,878-18,774 and 21,721-23,547, against 16,904-17,236 and 20,592-20,775 interleaved with
+  them. Both parts count.
+- **What is safe to remove.**
+  - **The shield.** Git history gives no reason for it; it came with the first version of the
+    server. Without it, a timeout or a cancellation cancels the call's future itself.
+    `drop()` cancelled it anyway right after, and every place that completes one skips it once
+    it is done: `_apply`, `_read_ready`, `_fail_all`, `_restore` and `_after_batch`.
+    One thing changes: `Task.cancel()` cancels the future at once, and `drop()` runs only when
+    the task resumes. In between, an entry can apply or a read can come ready, so the `done()`
+    checks in `_apply` and `_read_ready` are now needed, not just defensive.
+  - **A remote client's command** is not copied: it was just decoded from the wire and nothing
+    else holds it. It is still checked for depth and size (`_command_text`). The request goes
+    through a new `_propose_remote` instead of the public `propose_in_session`.
+  - **A remote client's result** is not copied: the response only encodes it. The session
+    table's record is already detached from the application (`session._run`) and is replaced,
+    never changed in place.
+  - **In-process callers** of `propose` and `propose_in_session` still get their own copies,
+    both of their command and of the result.
+  - The copy before the state machine and the one in `session._run` stay: the state machine is
+    the application's code.
+- **Tests** (`tests/test_server.py`):
+  - an in-process caller changing a result it got does not change what a repeat of the same
+    command returns, or the state;
+  - a call that times out, or whose caller is cancelled, leaves nothing in `_proposals`,
+    `_reads` or `_waiting`;
+  - an entry applied after its caller was cancelled is skipped, and others at its index are
+    answered;
+  - so is a read that comes ready after its caller was cancelled, and `_fail_all` skips a
+    cancelled future.
+  - `tests/test_client.py`'s retry test delayed answers by patching `propose_in_session`; it now
+    patches `_propose_remote`, which remote commands go through.
+  - Eight mutations each fail a test:
+    - the result never copied;
+    - copying off by default;
+    - a remote command not checked;
+    - no `drop()` on a timeout;
+    - no `drop()` on a cancellation;
+    - `_apply` answering done futures;
+    - `_read_ready` answering them;
+    - `_fail_all` failing them.
+  - 132 tests pass; mypy is clean for macOS and Linux.
+- **The review** found no fault, and found the last two checks untested. It compared the old
+  and the new `_wait` on 3.11 and 3.15 in five orderings of result, timeout and cancellation: a
+  caller sees the same outcome in each.
+  - It also found a bug from before this change: a command holding a lone surrogate (`"\ud800"`)
+    stops the leader. `_command_text` checks with `json.dumps`'s default ASCII escaping, which
+    accepts it, while storage and the transport encode UTF-8, which cannot hold one. Reproduced
+    in-process; fixed separately.
+- **Measured** (three runs, interleaved with `c42af70`, load average 3-9, writes a second):
+
+  | Sync | Clients | Before | Now |
+  | --- | --- | --- | --- |
+  | `fsync` | 64 | 16,947 (16,642-18,039) | 18,649 (18,344-19,117) |
+  | `fsync` | 256 | 20,621 (19,870-21,424) | 22,875 (22,683-22,989) |
+  | none | 64 | 18,556 (17,900-19,119) | 20,289 (19,903-20,647) |
+  | none | 256 | 21,215 (21,136-21,230) | 24,229 (23,256-24,457) |
+
+  Medians, with ranges. 9-14% more at every point. The ceiling copy also dropped the two copies
+  that stay; it was measured at another time, so the gap to it is not a measure of them.
+- **Not done:** asyncio's own cost per write. That is a task per client request, a future, a
+  timeout handle, and the inbox's scheduling. It is the largest share left, and lowering it
+  means restructuring how client requests are served.

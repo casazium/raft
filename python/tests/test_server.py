@@ -504,6 +504,79 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 older.result()
         await self.attempt(body)
 
+    async def test_an_in_process_caller_gets_its_own_copy_of_a_result(self) -> None:
+        async def body(c: Cluster) -> None:
+            leader = await c.leader()
+            try:
+                cid = await leader.register()
+                await leader.propose_in_session(cid, 1, {"k": "x", "v": {"a": 1}})
+                first = await leader.propose_in_session(cid, 2, {"k": "x", "v": 2})
+                self.assertEqual(first, {"a": 1})
+                first["a"] = 99  # the caller's to change: not the session table's record
+                again = await leader.propose_in_session(cid, 2, {"k": "x", "v": 2})  # a repeat: the record
+                self.assertEqual(again, {"a": 1})
+                await leader.propose({"k": "y", "v": [1]})
+                got = await leader.propose({"k": "y", "v": 0})
+                got.append(2)
+                self.assertEqual(await leader.read(lambda sm: sm.d["y"]), 0)
+            except (NotLeader, ProposalLost) as e:
+                raise self.moved(leader, e)
+        await self.attempt(body)
+
+    async def test_a_call_that_times_out_or_is_cancelled_leaves_nothing_behind(self) -> None:
+        c = await self.make()
+        leader = await c.leader()
+        for i in [i for i in c.ids if c.servers[i] is not leader]:
+            await c.stop(i)  # no majority: nothing commits
+        with self.assertRaises(OutcomeUnknown):
+            await leader.propose({"k": "t", "v": 1}, timeout=0.05)
+        task = asyncio.ensure_future(leader.propose({"k": "t", "v": 2}, timeout=5.0))
+        await until(lambda: len(leader._proposals) == 1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(leader._proposals, {})
+        self.assertEqual(leader._waiting, set())
+        with self.assertRaises(ReadAborted):
+            await leader.read(lambda sm: 0, timeout=0.05)
+        self.assertEqual(leader._reads, {})
+        self.assertEqual(leader._waiting, set())
+
+    async def test_an_entry_applied_after_its_caller_was_cancelled_is_skipped(self) -> None:
+        # A cancelled caller's future is cancelled at once, but drop() runs only when its task
+        # resumes: in between, the entry can apply. It must not try to answer it.
+        c = await self.make()
+        s = c.servers[3]
+        loop = asyncio.get_running_loop()
+        gone, waiting = loop.create_future(), loop.create_future()
+        s._track({"index": 1, "term": 1}, gone)
+        s._track({"index": 1, "term": 1}, waiting)
+        gone.cancel()
+        s._apply(1, {"term": 1, "command": {"command": {"k": "a", "v": 1}}})
+        self.assertTrue(gone.cancelled())
+        self.assertIsNone(waiting.result())
+        self.assertIsNone(s.failure)
+
+    async def test_a_read_ready_after_its_caller_was_cancelled_is_skipped_and_so_is_a_failure(self) -> None:
+        # As for entries: a cancelled reader's future is cancelled before drop() removes it.
+        from raft_kv.server import _PendingRead
+        c = await self.make()
+        s = c.servers[3]
+        loop = asyncio.get_running_loop()
+        gone, waiting = loop.create_future(), loop.create_future()
+        s._reads[7] = _PendingRead(lambda sm: "read", gone, True, 1)
+        s._reads[8] = _PendingRead(lambda sm: "read", waiting, True, 1)
+        gone.cancel()
+        s._read_ready(7)
+        s._read_ready(8)
+        self.assertTrue(gone.cancelled())
+        self.assertEqual(waiting.result(), "read")
+        later = loop.create_future()
+        s._waiting.update((gone, later))
+        s._fail_all(ServerStopped("stopping"))  # skips the cancelled one too
+        self.assertTrue(gone.cancelled())
+        self.assertIsInstance(later.exception(), ServerStopped)
+
     async def test_proposals_inside_a_restored_snapshot_are_unknown(self) -> None:
         c = await self.make()
         s = c.servers[3]  # not server 1, which starts the first election (make): a follower, as a rule

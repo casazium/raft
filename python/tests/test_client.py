@@ -134,9 +134,9 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         await self.cluster()
         delayed: set[tuple[str, int]] = set()
         for s in self.servers.values():
-            real = s.propose_in_session
+            real = s._propose_remote  # what a remote client's command goes through
 
-            async def slow(client: str, seq: int, command: Any, timeout: Optional[float] = 5.0, real: Any = real) -> Any:
+            async def slow(client: str, seq: int, command: Any, timeout: float, real: Any = real) -> Any:
                 r = await real(client, seq, command, timeout)
                 if seq % 2 and (client, seq) not in delayed:
                     # Odd commands: the first answer arrives after the client gave up on it.
@@ -144,7 +144,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(1.0)
                 return r
 
-            s.propose_in_session = slow  # type: ignore[method-assign]
+            s._propose_remote = slow  # type: ignore[method-assign]
         c = self.client(attempt_timeout=0.2)  # waits 0.7 s per attempt in all (the server's 0.2 + 0.5)
         results = await asyncio.gather(*[c.call({"add": f"t{n}"}) for n in range(40)])
         await until(lambda: all(len(self.tokens(i)) == 40 for i in self.servers))
@@ -237,7 +237,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
                 await self.start(1, session_idle=bad)
         sent: list[Any] = []
 
-        async def capture(entry: dict[str, Any], timeout: Optional[float], local: bool = False) -> Any:
+        async def capture(entry: dict[str, Any], timeout: Optional[float], local: bool = False, copy: bool = True) -> Any:
             sent.append(entry)
             return "1"
 
