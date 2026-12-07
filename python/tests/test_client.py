@@ -16,6 +16,7 @@ from raft_kv.errors import BadRequest, BadResult, CommandFailed, OutcomeUnknown,
 from raft_kv.server import Server
 from raft_kv.transport import encode, read_frame
 
+from .test_server import MOVE_LEADER, move_leader
 from .test_transport import free_ports, until
 
 logging.getLogger("raft_kv.server").setLevel(logging.CRITICAL)
@@ -56,8 +57,12 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         self.addrs = {i: ("127.0.0.1", p) for i, p in zip((1, 2, 3), free_ports(3))}
         self.servers: dict[int, Server] = {}
         self.clients: list[Client] = []
+        self.leaders_found = 0
+        self.background: list["asyncio.Future[Any]"] = []
 
     async def asyncTearDown(self) -> None:
+        for t in self.background:
+            t.cancel()
         for c in self.clients:
             await c.close()
         for s in list(self.servers.values()):
@@ -88,7 +93,11 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             return bool(found)
 
         await until(one)
-        return max(found, key=lambda s: s.view().term)
+        leader = max(found, key=lambda s: s.view().term)
+        self.leaders_found += 1
+        if self.leaders_found == MOVE_LEADER:  # RAFT_TEST_MOVE_LEADER, as in test_server
+            await move_leader(self.servers, leader, self.background)
+        return leader
 
     def tokens(self, i: int) -> list[str]:
         return cast(list[str], self.servers[i].state_machine.tokens)  # type: ignore[attr-defined]
@@ -101,7 +110,6 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         self.clients.append(c)
         results = await asyncio.gather(*[c.call({"add": f"t{n}"}) for n in range(100)])
         self.assertEqual(sorted(results), list(range(1, 101)))
-        self.assertGreaterEqual(c.redirects, 1)  # the follower named the leader
         self.assertEqual(await c.query("count"), 100)
         self.assertEqual(sorted(await c.query("tokens")), sorted(f"t{n}" for n in range(100)))
         with self.assertRaises(QueryFailed):
@@ -109,6 +117,16 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(CommandFailed):
             await c.call("fail")
         self.assertEqual(await c.call({"add": "after"}), 101)  # a failed command leaves the session usable
+        if c.redirects == 0:
+            # Leadership moved to the server the client started at before its first call: start
+            # another client at a server that does not lead now.
+            leader = await self.leader()
+            follower = next(a for i, a in self.addrs.items() if i != leader.id)
+            again = Client([follower] + [a for a in self.addrs.values() if a != follower])
+            self.clients.append(again)
+            self.assertEqual(await again.call({"add": "again"}), 102)
+            c = again
+        self.assertGreaterEqual(c.redirects, 1)  # the follower named the leader
 
     async def test_a_retry_after_a_lost_answer_is_not_applied_again(self) -> None:
         # Servers answer each odd-numbered command late the first time, after the client's attempt
@@ -129,11 +147,11 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             s.propose_in_session = slow  # type: ignore[method-assign]
         c = self.client(attempt_timeout=0.2)  # waits 0.7 s per attempt in all (the server's 0.2 + 0.5)
         results = await asyncio.gather(*[c.call({"add": f"t{n}"}) for n in range(40)])
-        leader = await self.leader()
         await until(lambda: all(len(self.tokens(i)) == 40 for i in self.servers))
         for i in self.servers:
             self.assertEqual(sorted(self.tokens(i)), sorted(f"t{n}" for n in range(40)))  # each once
-        self.assertGreater(leader.sessions.duplicates, 0)  # repeats reached the log, and were skipped
+            # Repeats reached the log, and were skipped: every replica applies them.
+            self.assertGreater(self.servers[i].sessions.duplicates, 0)
         self.assertEqual(sorted(results), list(range(1, 41)))
         self.assertGreaterEqual(len(delayed), 16)
         self.assertGreater(c.attempts, 40 + 16)
@@ -185,8 +203,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             await a.call({"add": "a2"})
         self.assertIsInstance(SessionExpired("x"), OutcomeUnknown)
         self.assertEqual(await a.call({"add": "a3"}), 3)  # a fresh session
-        leader = await self.leader()
-        self.assertEqual(leader.state_machine.tokens, ["a1", "b1", "a3"])  # type: ignore[attr-defined]
+        await until(lambda: all(self.tokens(i) == ["a1", "b1", "a3"] for i in self.servers))
 
     async def test_a_session_in_use_is_not_evicted_a_new_one_is_refused(self) -> None:
         await self.cluster(max_sessions=1, session_idle=30)
@@ -211,8 +228,6 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(SessionExpired):
             await a.call({"add": "a4"})
         done = ["a1", "a2", "a3", "b2"]
-        leader = await self.leader()
-        self.assertEqual(leader.state_machine.tokens, done)  # type: ignore[attr-defined]
         await until(lambda: all(self.tokens(i) == done for i in self.servers), 10)
         await until(lambda: all(s.sessions.refused == 2 and s.sessions.evicted == 1 for s in self.servers.values()), 10)
 
@@ -265,11 +280,27 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             w.write(encode({"id": 6, "op": "register"}))
             reg = await read_frame(r, 1 << 20)
             assert reg is not None
-            # Failed once on a GitHub Linux runner (3.15) with an error reply, cause unknown: say what it was.
-            self.assertIn("ok", reg, f"register answered {reg!r}; servers (id, role, term): "
-                          f"{[(s.id, s.view().role, s.view().term) for s in self.servers.values()]}")
-            w.write(encode({"id": 7, "op": "command", "client": reg["ok"], "seq": 1, "command": {"add": "ok"}}))
-            self.assertEqual(await read_frame(r, 1 << 20), {"id": 7, "ok": 1})
+            # Any well-formed answer to 6 shows the connection survived. It is NotLeader if
+            # leadership has moved since this test found the leader (a failure on a GitHub Linux
+            # runner, 3.15, was an error reply of unrecorded kind; RAFT_TEST_MOVE_LEADER=1 gives
+            # this one): then the register and command go to whichever server leads.
+            self.assertEqual(reg["id"], 6, reg)
+            self.assertTrue("ok" in reg or reg.get("error") == "NotLeader", reg)
+            for _ in range(5):
+                if "ok" in reg:
+                    w.write(encode({"id": 7, "op": "command", "client": reg["ok"], "seq": 1, "command": {"add": "ok"}}))
+                    ans = await read_frame(r, 1 << 20)
+                    if ans is not None and ans.get("error") != "NotLeader":
+                        self.assertEqual(ans, {"id": 7, "ok": 1})  # NotLeader: nothing was applied
+                        break
+                w.close()
+                now = await self.leader()
+                r, w = await asyncio.open_connection(*self.addrs[now.id])
+                w.write(encode({"raft": 1, "client": True}) + encode({"id": 6, "op": "register"}))
+                reg = await read_frame(r, 1 << 20)
+                assert reg is not None
+            else:
+                self.fail(f"no leader took the register and command; last answer {reg!r}")
         w.close()
         self.assertTrue(leader.running)
         with self.assertRaises(ValueError):  # refused by the client before it is sent
@@ -309,9 +340,8 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(CommandFailed):
             await c.call("fail")
         self.assertEqual(await c.call({"add": "a"}), 2)
-        leader = await self.leader()
-        self.assertEqual(len(leader.sessions), 1)  # one session throughout: final answers keep it
-        self.assertEqual(leader.state_machine.tokens, ["set", "a"])  # type: ignore[attr-defined]
+        # One session throughout: final answers keep it. On every replica, once each has applied.
+        await until(lambda: all(len(s.sessions) == 1 and self.tokens(i) == ["set", "a"] for i, s in self.servers.items()))
 
     async def test_a_lagging_follower_gets_one_snapshot_per_interval_not_one_per_heartbeat(self) -> None:
         await self.cluster()
@@ -321,12 +351,14 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         await self.servers.pop(lagging).stop()
         for n in range(100):  # compaction (threshold 32) moves the leader's log past the follower
             await c.call({"add": f"t{n}"})
-        leader.transport.snapshot_resend = 60.0
+        # On every server, so it holds for whichever leads by now.
+        for s in self.servers.values():
+            s.transport.snapshot_resend = 60.0
         # Its address is unreachable while it is down, so nothing is "sent on this connection"
         # yet; bring it back and let it catch up.
         await self.start(lagging)
         await until(lambda: len(self.tokens(lagging)) == 100, 10)
-        self.assertGreater(leader.transport.snapshots_suppressed, 0)
+        self.assertGreater(sum(s.transport.snapshots_suppressed for s in self.servers.values()), 0)
 
 
 if __name__ == "__main__":

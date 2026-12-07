@@ -2044,4 +2044,72 @@ in a test that had passed every earlier run.
   server 3, which is why it now waits 0.3 s first; that race was not seen in 80 runs. A mutant that held the
   clients inside a call instead lost the control's expiries in 1 of 2 runs.
 - **Still not fixed:** the other places listed in "Two CI flakes" that take a leader and then
-  use it.
+  use it. (Fixed since: see "Tests that take a leader and use it".)
+
+## Tests that take a leader and use it
+
+Dated 2026-12-06. Two CI flakes in a row came from tests that find the leader and go on using it
+after leadership has moved ("Two CI flakes", "Two more CI flakes"). This covers the rest of them,
+in `test_server.py` and `test_client.py`, with a way to make the race certain.
+
+- **`RAFT_TEST_MOVE_LEADER`**, in both files. With "n", the nth time a test finds the leader
+  itself, leadership is handed to another server, and the old leader is returned once the new
+  one leads. With "n,ms", the leader is returned at once and the hand-over starts ms later, in
+  the background. `Cluster.propose` and `Cluster.read` find the leader too, but they retry, so
+  their lookups are not counted. Off by default; for finding these tests, not run in CI.
+- **Before:** with n=1, 6 tests in `test_server.py` failed, and 2 in `test_client.py`.
+  - In `test_client.py`, one was the malformed-request test, with an error reply on its
+    register. That fits its one CI failure (GitHub Linux, 3.15), which recorded only that it got
+    an error reply.
+  - The second review's variant of the hook, which moves leadership ms after the leader is
+    returned, broke 4 tests that the fixes up to then had not covered. The first review had
+    shown that the longer election timeouts alone left every one of these spots open.
+- **The fixes:**
+  - **One leader throughout** (the 300-proposal test, the no-majority test, stop-fails-pending,
+    the index/term test, read-aborted): the test runs in `ServerTest.attempt` and starts again on
+    a new cluster when leadership moves. It starts again only if the server it took for the
+    leader no longer leads (`stale`). A `NotLeader` or `ProposalLost` from a server that still
+    leads fails the test as a server bug.
+  - **Any leader** (the restart read, the inbox-backlog test, membership): the test finds the
+    leader again (`Cluster.read`, retries in the membership steps), or checks every replica
+    rather than the server it found.
+  - **Leader loss and the snapshot test:** leader loss now stops a server that leads when it is
+    stopped, not one found earlier. The snapshot test sums its counters over every server.
+  - **`test_client.py`:**
+    - the redirect test starts a second client if leadership moved to the server the first one
+      started at;
+    - the malformed-request test goes on at whichever server leads, and still requires a
+      well-formed answer on the original connection;
+    - three tests read every replica's state, not the leader's;
+    - the snapshot-resend test sets and sums its counters on every server.
+- **`Cluster.propose` now retries `ProposalLost` too.** Another entry took the index, so the
+  command was not applied. The review's mutant showed that a blind retry hides a server that
+  reports applied commands as lost: 5 tests caught it before, 2 after. So the retry first reads
+  the key, and fails if it already holds the command's value. Every command sent this way sets a
+  value the key has not had before, and none are concurrent. The mutant is caught by 5 tests
+  again.
+- **Election timeouts in `test_server.py` are 1-2 s, not 150-300 ms.** The servers share one
+  event loop. The CI failure in the 300-proposal test was an election mid-test.
+  - `RAFT_TEST_STALL="seconds,every"` blocks the loop. With the old timeouts, a loop blocked
+    about 75% of the time failed 11 of 17 tests (all "condition not met in time"); with the new
+    ones, none.
+  - The review found that one stall, of 0.5-3 s, never moved leadership with either timeout,
+    because it freezes every server at once. So how the CI election happened is not known; the
+    longer timeouts are a margin, and the hook above is the fix.
+  - Server 1 starts the first election at once, so the longer timeouts cost about 2-4 s on the
+    module (8-10.5 s, against 6 s before) rather than 16 s. Three tests that act on one server,
+    and used server 1, now use server 3, which is a follower as a rule; before, server 1 was
+    leader about a third of the time.
+- **Checked:**
+  - n = 0-3, and "1,ms" and "2,ms" at 0, 30 and 150 ms (and "1,500"), pass in both files;
+  - stalls of 0.3 s every 0.1 s, 0.6 s every 1 s and 1.5 s every 2.5 s pass.
+    - One run in 7 at 0.6/1.0 failed the leader-loss test with "condition not met in time", a
+      liveness timeout with the loop blocked 60% of the time. Not seen in 10 runs since.
+  - Mutants caught:
+    - ProposalLost for applied commands, by 5 tests;
+    - NotLeader naming no leader, by 2;
+    - check-quorum never stepping down, by 2;
+    - never suppressing snapshot resends, by the resend test.
+- **Not covered:** a leadership move at points other than right after a lookup, other than the
+  "n,ms" delays tried. `test_processes.py` runs separate processes, and its leader lookups
+  either only wait or are guarded already.

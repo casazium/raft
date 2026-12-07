@@ -7,8 +7,9 @@ import os
 import random
 import shutil
 import tempfile
+import time
 import unittest
-from typing import Any, Optional
+from typing import Any, Awaitable, Callable, Optional, cast
 
 from raft_kv import RaftConfig
 from raft_kv.server import INBOX_MAX, NotLeader, OutcomeUnknown, ProposalLost, ReadAborted, Server, ServerStopped
@@ -43,12 +44,30 @@ class KV:
         self.applied = data["applied"]
 
 
+_MISSING = object()
+
+
+class Moved(Exception):
+    """Leadership moved where a test needs it to stay put: start again (ServerTest.attempt). Raised
+    only when the server the test took for the leader no longer leads (stale), so a server bug that
+    answers NotLeader or ProposalLost while leading still fails the test."""
+
+
 class Cluster:
     def __init__(self, ids: list[int], root: str, transport: Optional[dict[str, Any]] = None, **config: Any) -> None:
         self.ids = ids
+        #: called with each leader a test finds itself (not propose's or read's, which retry), before
+        #: it is returned: RAFT_TEST_MOVE_LEADER's hook.
+        self.on_leader: Optional[Callable[["Cluster", Server], Awaitable[None]]] = None
         self.root = root
         self.transport = {"backoff_max": 0.05, **(transport or {})}
-        self.config = config
+        # Elections are not what these tests check, and in most of them a leader change part way
+        # through breaks the test: they take a leader and go on using it. The servers run
+        # in-process on one event loop, so a slow machine can hold up heartbeats past the default
+        # 150-300 ms and start one (CI, macOS: ProposalLost in the 300-proposal test). So
+        # elections here wait 1-2 s, unless a test says otherwise. Tests that stop a leader still
+        # get their election, a second or two later.
+        self.config = {"election_timeout_min_ms": 1000, "election_timeout_max_ms": 2000, **config}
         self.addrs = {i: ("127.0.0.1", p) for i, p in zip(ids, free_ports(len(ids)))}
         self.servers: dict[int, Server] = {}
 
@@ -62,7 +81,7 @@ class Cluster:
     async def stop(self, i: int) -> None:
         await self.servers.pop(i).stop()
 
-    async def leader(self, timeout: float = 5.0) -> Server:
+    async def leader(self, timeout: float = 5.0, hook: bool = True) -> Server:
         found: list[Server] = []
 
         def one() -> bool:
@@ -73,14 +92,42 @@ class Cluster:
             return bool(ls)
 
         await until(one, timeout)
+        if hook and self.on_leader is not None:
+            await self.on_leader(self, found[0])
         return found[0]
+
+    def leads(self, s: Server) -> bool:
+        """Leads now: running, leader, and in the highest term any running server has."""
+        return s.running and s.view().role == "leader" and s.view().term == max(
+            x.view().term for x in self.servers.values() if x.running)
+
+    async def read(self, query: Callable[[Any], Any], attempts: int = 50) -> Any:
+        """Through whichever server leads, retrying while there is none. A read applies nothing."""
+        for _ in range(attempts):
+            try:
+                return await (await self.leader(hook=False)).read(query)
+            except (NotLeader, ReadAborted, ServerStopped):
+                await asyncio.sleep(0.05)
+        raise AssertionError("no leader answered the read")
 
     async def propose(self, cmd: Any, attempts: int = 50, timeout: float = 1.0) -> Any:
         """Through whichever server leads, retrying while there is none."""
         for _ in range(attempts):
             try:
-                return await (await self.leader()).propose(cmd, timeout=timeout)
+                return await (await self.leader(hook=False)).propose(cmd, timeout=timeout)
+            except ProposalLost:
+                # Another entry took its index, so it was not applied, and a retry is safe. Checked
+                # rather than trusted, so a server that reports applied commands as lost still
+                # fails: every command sent this way sets a key to a value it has not had before,
+                # and the proposals are not concurrent.
+                if isinstance(cmd, dict) and "k" in cmd:
+                    now = await self.read(lambda sm: sm.d.get(cmd["k"], _MISSING))
+                    if now == cmd.get("v"):
+                        raise AssertionError(f"ProposalLost for {cmd!r}, which was applied")
+                await asyncio.sleep(0.05)
             except (NotLeader, ServerStopped):
+                # NotLeader means nothing was appended. ServerStopped can follow an append, so a
+                # test that stops servers relies on its commands being safe to repeat.
                 await asyncio.sleep(0.05)
         raise AssertionError("no leader took the command")
 
@@ -88,56 +135,153 @@ class Cluster:
         return {i: s.state_machine.d for i, s in self.servers.items()}  # type: ignore[attr-defined]
 
 
+#: "n" or "n,ms": the nth time each test finds the leader itself, leadership moves to another
+#: server (move_leader). With ms, the leader is returned at once and the move starts ms later, in
+#: the background; without, it has finished before the leader is returned. Off by default.
+_move = os.environ.get("RAFT_TEST_MOVE_LEADER", "").split(",")
+MOVE_LEADER = int(_move[0] or 0)
+MOVE_LATER: Optional[float] = float(_move[1]) / 1000 if len(_move) > 1 else None
+#: "seconds,every": when set, each test here runs with the event loop blocked for `seconds` about
+#: once every `every` seconds (the first at a random point in the first interval), as a slow
+#: machine can block it: all of a test's servers share the loop. Off by default.
+STALL = tuple(float(x) for x in os.environ["RAFT_TEST_STALL"].split(",")) if os.environ.get("RAFT_TEST_STALL") else None
+
+
+async def stall(seconds: float, every: float) -> None:
+    await asyncio.sleep(random.uniform(0, every))
+    while True:
+        time.sleep(seconds)
+        await asyncio.sleep(every)
+
+
+async def transfer_away(servers: dict[int, Server], leader: Server) -> bool:
+    """Hand leadership from `leader` to another running voter and wait until it leads. False if
+    `leader` refused (it no longer leads, say)."""
+    to = next((i for i, s in servers.items() if i != leader.id and s.running and i in leader.view().voters), None)
+    if to is None or not await leader.transfer_leadership(to):
+        return False
+    await until(lambda: servers[to].view().role == "leader")
+    return True
+
+
+async def move_leader(servers: dict[int, Server], leader: Server, background: list["asyncio.Future[Any]"]) -> None:
+    """RAFT_TEST_MOVE_LEADER's move, once the count has come round: the race in which leadership
+    moves after a test has found the leader, made certain (or, with ms, at a chosen moment)."""
+    if MOVE_LATER is None:
+        if not await transfer_away(servers, leader):
+            raise AssertionError("RAFT_TEST_MOVE_LEADER: the transfer was refused")
+        return
+
+    async def later() -> None:
+        await asyncio.sleep(MOVE_LATER or 0)
+        await transfer_away(servers, leader)  # refused if leadership has moved already: fine
+
+    background.append(asyncio.ensure_future(later()))
+
+
+def stale(s: Server) -> bool:
+    """True if `s` no longer leads, or is handing leadership on: what a leader's NotLeader or
+    ProposalLost means when no fault is planted. Anything else from a leader is a bug."""
+    v = s.view()
+    return v.role != "leader" or not s.running or (s.node is not None and s.node._transfer_target is not None)
+
+
 class ServerTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.root = tempfile.mkdtemp()
         self.cluster: Optional[Cluster] = None
+        self.staller = asyncio.ensure_future(stall(*STALL)) if STALL else None
+        self.leaders_found = 0
+        self.clusters = 0
+        self.background: list["asyncio.Future[Any]"] = []
+
+    async def on_leader(self, c: Cluster, leader: Server) -> None:
+        self.leaders_found += 1
+        if self.leaders_found == MOVE_LEADER:
+            await move_leader(c.servers, leader, self.background)
+
+    def moved(self, leader: Server, e: BaseException) -> Moved:
+        """Moved, if `leader` no longer leads; otherwise `e` was a server bug, and is raised."""
+        if stale(leader):
+            return Moved(f"{type(e).__name__}: {e}")
+        raise AssertionError(f"{type(e).__name__} from a server that still leads: {e}") from e
+
+    async def attempt(self, body: Callable[[Cluster], Awaitable[None]], attempts: int = 3, **make: Any) -> None:
+        """Run body on a new cluster, again on another if it raises Moved."""
+        why = ""
+        for _ in range(attempts):
+            c = await self.make(**make)
+            try:
+                return await body(c)
+            except Moved as e:
+                why = str(e)
+                for i in list(c.servers):
+                    await c.stop(i)
+        self.fail(f"leadership moved {attempts} times where the test needs it to stay put; last: {why}")
 
     async def asyncTearDown(self) -> None:
+        if self.staller is not None:
+            self.staller.cancel()
+        for t in self.background:
+            t.cancel()
         if self.cluster is not None:
             for i in list(self.cluster.servers):
                 await self.cluster.stop(i)
         shutil.rmtree(self.root, True)
 
     async def make(self, n: int = 3, transport: Optional[dict[str, Any]] = None, **config: Any) -> Cluster:
-        self.cluster = Cluster(list(range(1, n + 1)), self.root, transport, **config)
+        self.cluster = Cluster(list(range(1, n + 1)), os.path.join(self.root, str(self.clusters)), transport, **config)
+        self.clusters += 1
+        if MOVE_LEADER:
+            self.cluster.on_leader = self.on_leader
         for i in self.cluster.ids:
             await self.cluster.start(i)
+        # The first election would wait 1-2 s (Cluster); server 1 starts it now instead.
+        self.cluster.servers[1]._set_timer("election", 0)
         return self.cluster
 
     async def converged(self, c: Cluster, want: dict[str, Any]) -> None:
         await until(lambda: all(d == want for d in c.states().values()))
 
     async def test_elects_replicates_reads_and_redirects(self) -> None:
-        # Elections are not what this test checks, and a leader change part way through breaks
-        # it: the proposals' results and the redirects all assume one leader. Its 300 proposals
-        # are in-process, on one event loop, so a slow machine can hold up heartbeats past the
-        # default 150-300 ms and start an election (CI, macOS: ProposalLost at index 258).
-        # Planted 0.3 s and 0.6 s stalls, 20 of each, failed it 10 of 10 times with the defaults
-        # and 0 of 10 with these; 1.5 s stalls still fail it.
-        c = await self.make(election_timeout_min_ms=1000, election_timeout_max_ms=2000)
-        leader = await c.leader()
-        results = await asyncio.gather(*[leader.propose({"k": str(i % 7), "v": i}) for i in range(300)])
-        # Each set returns the value before it: the previous i with the same key, in proposal order.
-        self.assertEqual(results, [None if i < 7 else i - 7 for i in range(300)])
-        want = {str(k): max(i for i in range(300) if i % 7 == k) for k in range(7)}
-        self.assertEqual(await leader.read(lambda sm: dict(sm.d)), want)
-        await self.converged(c, want)
-        self.assertLess(leader.batches, 300)  # proposals shared batches
-        self.assertLess(leader.storage.syncs, 300)
-        self.assertGreater(leader.storage.checkpoints, 0)  # snapshot_threshold 32: compaction ran
-        follower = next(s for s in c.servers.values() if s is not leader)
-        for call in (follower.propose({"k": "x", "v": 1}), follower.read(lambda sm: 0)):
-            with self.assertRaises(NotLeader) as e:
-                await call
-            self.assertEqual(e.exception.leader_id, leader.id)
-            self.assertEqual(e.exception.leader_address, c.addrs[leader.id])
+        # Everything here assumes one leader throughout: the results' order, the batches counted
+        # on it, and the followers' redirects to it. If leadership moves, it starts again.
+        async def body(c: Cluster) -> None:
+            leader = await c.leader()
+            results = await asyncio.gather(*[leader.propose({"k": str(i % 7), "v": i}) for i in range(300)],
+                                           return_exceptions=True)
+            for r in results:
+                if isinstance(r, (NotLeader, ProposalLost)):
+                    raise self.moved(leader, r)
+            # Each set returns the value before it: the previous i with the same key, in proposal order.
+            self.assertEqual(results, [None if i < 7 else i - 7 for i in range(300)])
+            want = {str(k): max(i for i in range(300) if i % 7 == k) for k in range(7)}
+            try:
+                self.assertEqual(await leader.read(lambda sm: dict(sm.d)), want)
+            except (NotLeader, ReadAborted) as err:
+                raise self.moved(leader, err)
+            await self.converged(c, want)
+            self.assertLess(leader.batches, 300)  # proposals shared batches
+            self.assertLess(leader.storage.syncs, 300)
+            self.assertGreater(leader.storage.checkpoints, 0)  # snapshot_threshold 32: compaction ran
+            if stale(leader):
+                raise Moved("it no longer leads, before the redirects")
+            follower = next(s for s in c.servers.values() if s is not leader)
+            for call in (follower.propose({"k": "x", "v": 1}), follower.read(lambda sm: 0)):
+                with self.assertRaises(NotLeader) as e:
+                    await call
+                self.assertEqual(e.exception.leader_id, leader.id)
+                self.assertEqual(e.exception.leader_address, c.addrs[leader.id])
+        await self.attempt(body)
 
     async def test_survives_leader_loss_and_a_restarted_server_catches_up(self) -> None:
         c = await self.make()
         for i in range(100):
             await c.propose({"k": "a", "v": i})
         old = await c.leader()
+        while not c.leads(old):  # leadership moved since it was found: stop whoever leads now
+            await asyncio.sleep(0.02)
+            old = await c.leader(hook=False)
         await c.stop(old.id)
         for i in range(100, 200):
             await c.propose({"k": "a", "v": i})
@@ -168,7 +312,8 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         back = await c.start(lagging)
         await self.converged(c, want)
         self.assertGreater(back.view().snapshot_index, 0)  # it came in a snapshot, not as entries
-        self.assertEqual(leader.transport.too_large, 0)
+        # On every server: leadership may have moved since `leader` was found.
+        self.assertEqual(sum(s.transport.too_large for s in c.servers.values()), 0)
 
     def test_a_piece_that_cannot_fit_a_frame_is_refused_at_construction(self) -> None:
         with self.assertRaisesRegex(ValueError, "does not fit max_frame"):
@@ -185,29 +330,39 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
             await c.stop(i)
         for i in c.ids:
             await c.start(i)
-        leader = await c.leader()
-        self.assertEqual(await leader.read(lambda sm: dict(sm.d)), acked)
+        self.assertEqual(await c.read(lambda sm: dict(sm.d)), acked)
         await self.converged(c, acked)
 
     async def test_a_leader_without_a_majority_answers_nothing(self) -> None:
-        c = await self.make()
-        leader = await c.leader()
-        await leader.propose({"k": "a", "v": 1})
-        for i in [i for i in c.ids if i != leader.id]:
-            await c.stop(i)
-        with self.assertRaises(OutcomeUnknown):
-            await leader.propose({"k": "a", "v": 2}, timeout=0.5)
-        with self.assertRaises((ReadAborted, NotLeader)):
-            await leader.read(lambda sm: sm.d["a"], timeout=0.5)
-        # check_quorum: it steps down once it has heard from no majority for an election timeout.
-        await until(lambda: leader.view().role != "leader")
+        async def body(c: Cluster) -> None:
+            leader = await c.leader()
+            try:
+                await leader.propose({"k": "a", "v": 1})
+            except NotLeader as e:
+                raise self.moved(leader, e)
+            for i in [i for i in c.ids if i != leader.id]:
+                await c.stop(i)
+            if stale(leader):
+                raise Moved("it no longer led when the others stopped")
+            try:
+                await leader.propose({"k": "a", "v": 2}, timeout=0.5)
+                self.fail("a leader without a majority applied a command")
+            except OutcomeUnknown:
+                pass
+            except NotLeader as e:
+                raise self.moved(leader, e)
+            with self.assertRaises((ReadAborted, NotLeader)):
+                await leader.read(lambda sm: sm.d["a"], timeout=0.5)
+            # check_quorum: it steps down once it has heard from no majority for an election timeout.
+            await until(lambda: leader.view().role != "leader")
+        await self.attempt(body)
 
     async def test_a_failing_command_reaches_its_proposer_and_the_server_goes_on(self) -> None:
         # Through c.propose, which finds whichever server leads now: leadership can move between
-        # finding the leader and proposing (CI, run 47671712177: NotLeader). NotLeader means
-        # nothing was appended (Server._propose_entry), and no server stops here, so c.propose's
-        # other retry (ServerStopped, which can follow an append) never comes up. Each attempt
-        # gets the 5 s a direct propose() had, not c.propose's default 1 s.
+        # finding the leader and proposing (CI, run 47671712177: NotLeader). NotLeader and
+        # ProposalLost mean the command was not applied, and no server stops here, so c.propose's
+        # retry of ServerStopped (which can follow an append) never comes up. Each attempt gets
+        # the 5 s a direct propose() had, not c.propose's default 1 s.
         c = await self.make()
         with self.assertRaises(KeyError):
             await c.propose({"op": "fail"}, timeout=5.0)
@@ -223,30 +378,65 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         c = await self.make(4, initial_voters=[1, 2, 3])
         for i in range(80):
             await c.propose({"k": "a", "v": i})
-        leader = await c.leader()
-        self.assertEqual(leader.view().voters, (1, 2, 3))
-        self.assertTrue(await leader.add_server(4))
-        await until(lambda: 4 in leader.view().voters and leader.view().commit_index >= leader.view().config_index)
+        # Each step goes to whichever server leads, and starts again there if leadership moves:
+        # add_server answers False, and a leader that loses leadership drops the catch-up, and
+        # change_config raises NotLeader, ProposalLost or OutcomeUnknown.
+        def added() -> bool:
+            return any(c.leads(s) and 4 in s.view().voters and s.view().commit_index >= s.view().config_index
+                       for s in c.servers.values())
+
+        for _ in range(10):
+            leader = await c.leader()
+            if added():
+                break
+            self.assertEqual(leader.view().voters, (1, 2, 3))
+            if await leader.add_server(4):
+                try:
+                    await until(lambda: added() or not c.leads(leader))
+                except AssertionError:
+                    continue
+                if added():
+                    break
+        else:
+            self.fail("server 4 was not added")
         self.assertGreater(c.servers[4].view().snapshot_index, 0)  # caught up from a snapshot
+        leader = await c.leader()
         gone = next(i for i in (1, 2, 3) if i != leader.id)
-        await leader.change_config([i for i in c.ids if i != gone])
+        for _ in range(10):
+            leader = await c.leader()
+            if gone not in leader.view().voters and c.leads(leader) and leader.view().commit_index >= leader.view().config_index:
+                break
+            try:
+                await leader.change_config([i for i in c.ids if i != gone])
+                break
+            except (NotLeader, ProposalLost, OutcomeUnknown) as e:
+                if not stale(leader) and not isinstance(e, OutcomeUnknown):
+                    raise
+                await asyncio.sleep(0.05)
+        else:
+            self.fail(f"server {gone} was not removed")
         await c.stop(gone)
         await c.propose({"k": "a", "v": 80})
         await self.converged(c, {"a": 80})
         self.assertEqual(len(c.servers), 3)
 
     async def test_stop_fails_pending_calls(self) -> None:
-        c = await self.make()
-        leader = await c.leader()
-        for i in [i for i in c.ids if i != leader.id]:
-            await c.stop(i)
-        pending = asyncio.ensure_future(leader.propose({"k": "a", "v": 1}, timeout=None))
-        await asyncio.sleep(0.05)
-        await c.stop(leader.id)
-        with self.assertRaises(ServerStopped):
-            await pending
-        with self.assertRaises(ServerStopped):
-            await leader.propose({"k": "a", "v": 2})
+        async def body(c: Cluster) -> None:
+            leader = await c.leader()
+            for i in [i for i in c.ids if i != leader.id]:
+                await c.stop(i)
+            if stale(leader):
+                raise Moved("it no longer led when the others stopped")
+            pending = asyncio.ensure_future(leader.propose({"k": "a", "v": 1}, timeout=None))
+            await asyncio.sleep(0.05)
+            if pending.done() and isinstance(pending.exception(), NotLeader):
+                raise self.moved(leader, cast(BaseException, pending.exception()))
+            await c.stop(leader.id)
+            with self.assertRaises(ServerStopped):
+                await pending
+            with self.assertRaises(ServerStopped):
+                await leader.propose({"k": "a", "v": 2})
+        await self.attempt(body)
 
     async def test_a_malformed_peer_message_closes_its_connection_not_the_server(self) -> None:
         c = await self.make()
@@ -281,29 +471,35 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                     await co
         await until(lambda: not leader._inbox and not follower._inbox)
         self.assertTrue(leader.running and follower.running, (leader.failure, follower.failure))
-        self.assertEqual(await leader.propose({"k": "a", "v": 1}), None)
-        self.assertNotIn("x", leader.state_machine.d)  # type: ignore[attr-defined]
+        # Through c.propose: leadership may have moved since. Then nothing anywhere holds x.
+        self.assertEqual(await c.propose({"k": "a", "v": 1}), None)
+        await self.converged(c, {"a": 1})
 
     async def test_a_proposal_is_decided_when_its_index_applies(self) -> None:
         # Two proposals placed at one index in different terms (a leader that lost its entry and
         # led again): whichever term's entry applies decides both, and nothing earlier does.
-        c = await self.make()
-        leader = await c.leader()
-        v = leader.view()
-        index, term = v.last_log_index + 1, v.term
-        loop = asyncio.get_running_loop()
-        older, newer = loop.create_future(), loop.create_future()
-        leader._track({"index": index, "term": term - 1}, older)
-        leader._track({"index": index, "term": term}, newer)
-        self.assertFalse(older.done())
-        self.assertEqual(await leader.propose({"k": "a", "v": 1}), None)  # takes that index, this term
-        self.assertEqual(newer.result(), None)
-        with self.assertRaises(ProposalLost):
-            older.result()
+        async def body(c: Cluster) -> None:
+            leader = await c.leader()
+            v = leader.view()
+            index, term = v.last_log_index + 1, v.term
+            loop = asyncio.get_running_loop()
+            older, newer = loop.create_future(), loop.create_future()
+            leader._track({"index": index, "term": term - 1}, older)
+            leader._track({"index": index, "term": term}, newer)
+            self.assertFalse(older.done())
+            try:
+                result = await leader.propose({"k": "a", "v": 1})  # takes that index, this term
+            except NotLeader as e:
+                raise self.moved(leader, e)
+            self.assertEqual(result, None)
+            self.assertEqual(newer.result(), None)
+            with self.assertRaises(ProposalLost):
+                older.result()
+        await self.attempt(body)
 
     async def test_proposals_inside_a_restored_snapshot_are_unknown(self) -> None:
         c = await self.make()
-        s = next(iter(c.servers.values()))
+        s = c.servers[3]  # not server 1, which starts the first election (make): a follower, as a rule
         loop = asyncio.get_running_loop()
         inside, after = loop.create_future(), loop.create_future()
         s._track({"index": 5, "term": 1}, inside)
@@ -316,7 +512,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_timer_re_armed_before_its_firing_is_handled_is_dropped(self) -> None:
         c = await self.make()
-        s = next(iter(c.servers.values()))
+        s = c.servers[3]  # not server 1, which starts the first election (make): a follower, as a rule
         fired: list[str] = []
         assert s.node is not None
         s.node.on_timer = fired.append  # type: ignore[assignment, method-assign]
@@ -332,20 +528,24 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         await until(lambda: "transfer" in fired)
 
     async def test_a_read_is_aborted_when_its_leader_steps_down(self) -> None:
-        c = await self.make()
-        leader = await c.leader()
-        for i in [i for i in c.ids if i != leader.id]:
-            await c.stop(i)
-        t0 = asyncio.get_running_loop().time()
-        with self.assertRaises(ReadAborted):
-            await leader.read(lambda sm: 0, timeout=10)
-        # Aborted when check_quorum stepped it down, well before the timeout.
-        self.assertLess(asyncio.get_running_loop().time() - t0, 3)
-        self.assertNotEqual(leader.view().role, "leader")
+        async def body(c: Cluster) -> None:
+            leader = await c.leader()
+            for i in [i for i in c.ids if i != leader.id]:
+                await c.stop(i)
+            if stale(leader):
+                raise Moved("it no longer led when the others stopped")
+            t0 = asyncio.get_running_loop().time()
+            with self.assertRaises(ReadAborted):
+                await leader.read(lambda sm: 0, timeout=10)
+            # Aborted when check_quorum stepped it down, well before the timeout: it checks every
+            # election_timeout_min_ms (1 s here), so within about 2 s, 3 s under planted stalls.
+            self.assertLess(asyncio.get_running_loop().time() - t0, 5)
+            self.assertNotEqual(leader.view().role, "leader")
+        await self.attempt(body)
 
     async def test_a_backlog_stops_reading_from_peers(self) -> None:
         c = await self.make()
-        s = next(iter(c.servers.values()))
+        s = c.servers[3]  # not server 1, which starts the first election (make): a follower, as a rule
         for _ in range(INBOX_MAX + 10):
             s._enqueue(lambda: None)
         self.assertFalse(s._room.is_set())  # type: ignore[union-attr]
