@@ -58,7 +58,8 @@ Each session holds one command at a time: its latest seq and the outcome. A seq 
 a repeat: the latest gets the recorded outcome, an older one fails with StaleCommand, since the
 client already heard back about it and nobody is waiting. Outcomes include failures: if the
 application raised, every repeat gets the same error rather than a second attempt. A result that
-is not JSON-ready is recorded as BadResult: the command did take effect, but its result is lost.
+is not JSON-ready (including a string with a lone surrogate, which UTF-8 cannot hold) is recorded
+as BadResult: the command did take effect, but its result is lost.
 """
 
 from __future__ import annotations
@@ -82,7 +83,9 @@ class StateMachine(Protocol):
     apply() must be deterministic and must not mutate its argument; if it raises, it must leave the
     state as it was, and the error is the command's outcome. Its result must be JSON-ready.
     snapshot() returns JSON-ready data for everything applied so far; restore() replaces the state
-    with such data. query(q), optional, answers a read sent by a remote client (q is JSON data).
+    with such data. JSON-ready includes UTF-8: no string with a lone surrogate (chr(0xD800), say),
+    which commands cannot carry in but an application can make. A result with one is BadResult;
+    snapshot data with one stops the server, at every replica's next snapshot. query(q), optional, answers a read sent by a remote client (q is JSON data).
     """
 
     def apply(self, command: Any) -> Any: ...
@@ -105,7 +108,21 @@ class Outcome:
 
 
 def valid_client_id(c: Any) -> bool:
-    return type(c) is str and 0 < len(c) <= MAX_CLIENT_ID
+    return type(c) is str and 0 < len(c) <= MAX_CLIENT_ID and utf8_ready(c)
+
+
+def utf8_ready(s: str) -> bool:
+    """Whether s can be written as UTF-8, which the log and the wire use: no lone surrogates."""
+    try:
+        s.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def message(s: str) -> str:
+    """An error message as text the log and the wire can carry: a lone surrogate becomes an escape."""
+    return s if utf8_ready(s) else s.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def _ms(v: Any) -> bool:
@@ -186,10 +203,13 @@ class Sessions:
         try:
             result = self.app.apply(command)
         except Exception as e:
-            return Outcome(error=("CommandFailed", f"{type(e).__name__}: {e}"), exc=e)
+            return Outcome(error=("CommandFailed", message(f"{type(e).__name__}: {e}")), exc=e)
         try:
-            # Recorded results must survive a snapshot, so the first answer and a repeat's agree.
-            return Outcome(result=json.loads(json.dumps(result, allow_nan=False)))
+            # Recorded results must survive a snapshot, so the first answer and a repeat's agree, and
+            # a snapshot is UTF-8: a lone surrogate (UnicodeEncodeError, a ValueError) is refused too.
+            text = json.dumps(result, ensure_ascii=False, allow_nan=False)
+            text.encode("utf-8")
+            return Outcome(result=json.loads(text))
         except (TypeError, ValueError, RecursionError) as e:
             return Outcome(error=("BadResult", f"applied, but the result is not JSON: {e}"))
 

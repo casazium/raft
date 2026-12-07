@@ -48,8 +48,10 @@ MAX_FRAME = 64 << 20
 Address = tuple[str, int]
 
 
-def encode(v: Any) -> bytes:
-    payload = json.dumps(v, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+def encode(v: Any, ascii: bool = False) -> bytes:
+    """A frame: UTF-8 JSON, or with ascii, JSON whose non-ASCII characters are \\u escapes (which can
+    carry a lone surrogate, as UTF-8 cannot)."""
+    payload = json.dumps(v, separators=(",", ":"), ensure_ascii=ascii, allow_nan=False).encode("utf-8")
     return _LEN.pack(len(payload)) + payload
 
 

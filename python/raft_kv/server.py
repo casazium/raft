@@ -50,7 +50,7 @@ from .errors import (
     ReadAborted, ServerStopped, SessionExpired, SessionLimit, StaleCommand,
 )
 from .node import NodeView, RaftConfig, RaftNode
-from .session import MAX_MS, Outcome, Sessions, StateMachine, valid_client_id
+from .session import MAX_MS, Outcome, Sessions, StateMachine, message, valid_client_id
 from .wire import MAX_DEPTH, within_depth
 from .storage import Storage
 from .transport import MAX_FRAME, Address, Transport, encode, read_frame
@@ -289,8 +289,15 @@ class Server:
         """The command as JSON, refusing what the log, the wire or the node's stack could not carry."""
         if not within_depth(command):
             raise ValueError(f"a command nested deeper than {MAX_DEPTH}")
-        text = json.dumps(command, allow_nan=False)
-        if len(text.encode("utf-8")) > self.max_command_bytes:
+        # In UTF-8 as the log and the wire write it, not ASCII escapes, so the size is the size
+        # stored (a little over, with these separators), and a lone surrogate, which UTF-8 cannot
+        # hold, is refused here rather than by storage, where it stopped the server.
+        text = json.dumps(command, ensure_ascii=False, allow_nan=False)
+        try:
+            size = len(text.encode("utf-8"))
+        except UnicodeEncodeError:
+            raise ValueError("a command with a lone surrogate in a string, which UTF-8 cannot hold") from None
+        if size > self.max_command_bytes:
             raise ValueError(f"a command over {self.max_command_bytes} bytes")
         return text
 
@@ -522,7 +529,7 @@ class Server:
             try:
                 resp = await self._client_request(req)
                 async with lock:
-                    writer.write(encode(resp))
+                    writer.write(_encode_response(resp))
                     await writer.drain()
             except (OSError, ConnectionError):
                 pass  # the client went away; its request's fate is what it would have been
@@ -672,7 +679,17 @@ def _query(sm: Any, q: Any) -> Any:
     try:
         return _json_copy(sm.query(q))
     except Exception as e:
-        raise QueryFailed(f"{type(e).__name__}: {e}") from None
+        raise QueryFailed(message(f"{type(e).__name__}: {e}")) from None
+
+
+def _encode_response(resp: dict[str, Any]) -> bytes:
+    """A response frame. A query's result can hold a lone surrogate (one that echoes the query, say),
+    which UTF-8 cannot: that response goes as ASCII with \\u escapes, which decode to the same string,
+    rather than not at all."""
+    try:
+        return encode(resp)
+    except UnicodeEncodeError:
+        return encode(resp, ascii=True)
 
 
 def _json_copy(v: Any) -> Any:

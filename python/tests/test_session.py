@@ -20,6 +20,10 @@ class Log:
         self.applied.append(c)
         if c == "set":
             return {1, 2}  # applied, but the result is not JSON
+        if c == "lone":
+            return ["\ud800"]  # applied, but UTF-8 cannot hold the result
+        if c == "lone boom":
+            raise RuntimeError("\udfff")
         return len(self.applied)
 
     def snapshot(self) -> Any:
@@ -88,12 +92,25 @@ class SessionTest(unittest.TestCase):
         no_session = s.apply({"command": "boom"})
         self.assertIsInstance(no_session.exc, RuntimeError)
 
+    def test_what_is_recorded_can_be_written_as_utf8(self) -> None:
+        # The session table goes into the snapshot, which storage writes as UTF-8: a result or a
+        # message holding a lone surrogate would stop the server at its next checkpoint.
+        s = Sessions(Log())
+        a = reg(s)
+        lone = s.apply(cmd(a, 1, "lone"))
+        self.assertEqual(lone.error[0], "BadResult")  # type: ignore[index]
+        self.assertEqual(s.app.applied, ["lone"])  # type: ignore[attr-defined]  # it did take effect
+        boom = s.apply(cmd(a, 2, "lone boom"))
+        self.assertEqual(boom.error, ("CommandFailed", "RuntimeError: \\udfff"))
+        self.assertEqual(s.apply(cmd(a, 2, "lone boom")).error, boom.error)
+        json.dumps(s.snapshot(), ensure_ascii=False).encode("utf-8")  # raises if it cannot be stored
+
     def test_unknown_sessions_and_bad_entries_are_refused(self) -> None:
         s = Sessions(Log())
         self.assertEqual(s.apply(cmd("nobody", 1, "x")).error[0], "SessionExpired")  # type: ignore[index]
         bad: Any
         for bad in ({"session": {"client": "a", "seq": 0}, "command": 1}, {"session": {"client": "", "seq": 1}, "command": 1},
-                    {"register": "a"}, {"register": {"max": 0}}, {"register": {}}, {"command": 1, "x": 2}, [1], None):
+                    {"session": {"client": "\ud800", "seq": 1}, "command": 1}, {"register": "a"}, {"register": {"max": 0}}, {"register": {}}, {"command": 1, "x": 2}, [1], None):
             self.assertFalse(is_envelope(bad), bad)
             self.assertEqual(s.apply(bad).error[0], "BadEntry")  # type: ignore[index]
         self.assertEqual(s.app.applied, [])  # type: ignore[attr-defined]

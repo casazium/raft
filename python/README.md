@@ -101,9 +101,10 @@ gets the first answer. What `call` can raise:
   was used within `session_idle`. Nothing was applied; calling again later is safe. A session
   whose registration was answered too late to be used holds a place until it has been idle that
   long, and can be the reason.
-- `BadRequest`: refused as malformed: nested deeper than 64, or a command over
-  `server.max_command_bytes` (`max_frame` / (2 x `max_entries_per_message`), 512 KiB by
-  default, so a full AppendEntries always fits a frame).
+- `BadRequest`: refused as malformed: nested deeper than 64, a command over
+  `server.max_command_bytes` in UTF-8 (`max_frame` / (2 x `max_entries_per_message`), 512 KiB
+  by default, so a full AppendEntries always fits a frame), or a string with a lone surrogate
+  (`"\ud800"`) in the command or the client id, which the log's UTF-8 cannot hold.
 
 `query` raises `QueryFailed` (no `query()`, or it raised) or `ReadAborted` (timeout). In process,
 `propose`, `register`, `propose_in_session` and `read` raise `NotLeader` (with the leader's id and

@@ -2623,3 +2623,66 @@ The profile showed no single large cost left, so this removes the ones that boug
 - **Not done:** asyncio's own cost per write. That is a task per client request, a future, a
   timeout handle, and the inbox's scheduling. It is the largest share left, and lowering it
   means restructuring how client requests are served.
+
+## A lone surrogate stopped the leader
+
+Dated 2026-12-07. Found by the review of "Fewer copies per write". JSON can carry a lone surrogate
+(`"\ud800"`), and Python decodes it to a `str` that UTF-8 cannot encode. `_command_text` checked
+commands with `json.dumps`'s default ASCII escaping, which accepts one; storage and the transport
+write UTF-8, which raised `UnicodeEncodeError` on the append and fail-stopped the leader.
+
+- **Reproduced from a remote client, before the fix:** one request stopped the leader with a
+  surrogate in the command, and another with one in the client id. Nothing reached disk or a
+  peer: `node.propose` persists before sending, and storage encodes before it writes.
+- **Refused at the edge:** `_command_text` now encodes as the log does, UTF-8 with
+  `ensure_ascii=False`, and a command that cannot be encoded is `ValueError` in process and
+  `BadRequest` remotely. `valid_client_id` refuses an id that cannot be encoded, both on a
+  request and in `is_envelope` at apply. No old log can hold such an id, since writing one
+  crashed.
+- **What the server records:** a session's recorded outcome goes into snapshots. A result with
+  a lone surrogate is now `BadResult`, which includes in-process `propose()` without a session,
+  where the result was returned before. A `CommandFailed` message with one is escaped
+  (`backslashreplace`), so the recorded text is the same on every replica.
+- **Responses:** a query's result can echo the query, so it can hold one. Such a response goes
+  as ASCII-escaped JSON (`transport.encode(ascii=True)`), which decodes to the same string.
+  Before, encoding raised in the answering task and the client never heard back. A `QueryFailed`
+  message is escaped too.
+- **The size limit is now UTF-8 bytes.** Before, it counted the ASCII-escaped text, 6 bytes for
+  `é` and 12 for a character above U+FFFF, against 2 and 4 stored. The review computed a full
+  AppendEntries of 64 maximum-size commands for each character class: about 33.6 MB against
+  the 67.1 MB `max_frame`, so it still fits. "Under half" was already slightly off for ASCII
+  commands, by the envelope (33,578,472 bytes against 33,554,432).
+- **Tests:**
+  - remote requests with a surrogate in a command's value, a command's key and the client id
+    get `BadRequest` and every server keeps running, while a query echoing one is answered with
+    the same string and a failing one with an escaped message (`tests/test_client.py`);
+  - a command of `é`s over a third of the limit as escapes, but under it in UTF-8, is taken,
+    and one over it in UTF-8 is refused;
+  - in process, `propose` and `propose_in_session` refuse one in a command or a client id
+    (`tests/test_server.py`);
+  - a result with one is `BadResult` and is still applied, a failure message with one is
+    escaped, and the session table's snapshot encodes as UTF-8 (`tests/test_session.py`).
+  - Eight mutations each fail a test:
+    - the size measured with ASCII escapes;
+    - the client id not checked;
+    - the result not checked;
+    - `message()` not escaping;
+    - no ASCII fallback for responses;
+    - the query message not escaped;
+    - the `ascii` flag ignored;
+    - the failure message not escaped.
+  - 135 tests pass, and mypy is clean for macOS and Linux.
+- **The review** found no entry point left open. It also sent a surrogate as raw UTF-8 bytes
+  with no escape (`\xed\xa0\x80`), which `json.loads` decodes with `surrogatepass`; that is
+  refused too. It confirmed that all the new tests fail against the previous code. It found the
+  `message()` on `BadResult` unreachable, so that was removed, and found two gaps that stay
+  open:
+  - **A state machine's own snapshot data.** An application that makes a lone surrogate from a
+    valid command (`chr(0xD800)`) puts it in `snapshot()`, and every replica stops at its next
+    snapshot. That is the application breaking its contract, as a snapshot holding a set would.
+    The `StateMachine` docstring now says JSON-ready includes UTF-8.
+  - **Response size.** The ASCII fallback can triple a response: the review got a 72 MB answer
+    to a 24 MB query, over the client's 64 MB frame limit, which closes that connection. The
+    server stays up, and responses were never bounded: a large query result had the same
+    exposure before.
+

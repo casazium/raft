@@ -48,6 +48,10 @@ class Tokens:
             return len(self.tokens)
         if q == "tokens":
             return list(self.tokens)
+        if type(q) is dict and "echo" in q:
+            return q["echo"]
+        if type(q) is dict and "fail" in q:
+            raise ValueError(q["fail"])
         raise KeyError(q)
 
 
@@ -331,6 +335,54 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(s.running for s in self.servers.values()), [s.failure for s in self.servers.values()])
         # A full AppendEntries of the largest commands fits a frame.
         self.assertLessEqual(leader.max_command_bytes * leader.config.max_entries_per_message * 2, leader.transport.max_frame)
+
+    async def test_a_lone_surrogate_is_refused_and_stops_nothing(self) -> None:
+        # A string with a lone surrogate parses from JSON ("\\ud800") but UTF-8, which the log
+        # writes, cannot hold it: one such command, or client id, stopped the leader.
+        await self.cluster()
+        leader = await self.leader()
+        r, w = await asyncio.open_connection(*self.addrs[leader.id])
+        w.write(encode({"raft": 1, "client": True}))
+        reqs = [
+            '{"id":1,"op":"command","client":"c","seq":1,"command":{"add":"\\ud800"}}',
+            '{"id":2,"op":"command","client":"c","seq":1,"command":{"\\udfff":"a"}}',
+            '{"id":3,"op":"command","client":"\\ud800","seq":1,"command":{"add":"a"}}',
+            '{"id":4,"op":"query","query":{"echo":["x\\ud800y"]}}',
+            '{"id":5,"op":"query","query":{"fail":"\\ud800"}}',
+        ]
+        for text in reqs:
+            w.write(len(text).to_bytes(4, "big") + text.encode())
+        await w.drain()
+        got: dict[int, Any] = {}
+        async with asyncio.timeout(5):
+            while len(got) < len(reqs):
+                resp = await read_frame(r, 1 << 20)
+                assert resp is not None
+                got[resp["id"]] = resp
+        w.close()
+        for i in (1, 2, 3):
+            self.assertEqual(got[i]["error"], "BadRequest", got[i])
+        self.assertEqual(got[4], {"id": 4, "ok": ["x\ud800y"]})  # answered as sent, not dropped
+        self.assertEqual(got[5]["error"], "QueryFailed")
+        self.assertIn("\\ud800", got[5]["message"])  # escaped, so it can be sent
+        self.assertTrue(all(s.running for s in self.servers.values()), [s.failure for s in self.servers.values()])
+        c = self.client()
+        with self.assertRaises(ValueError):  # refused by the client before it is sent
+            await c.call({"add": "\ud800"})
+        self.assertEqual(await c.call({"add": "a"}), 1)  # 1: none of the above was applied
+
+    async def test_a_command_is_measured_in_utf8_bytes_as_the_log_stores_it(self) -> None:
+        # Two bytes each in UTF-8, six as a \\u escape: a command over a third of the limit in
+        # escapes, but under it in UTF-8, is taken, and one over it in UTF-8 is not.
+        await self.cluster()
+        c = self.client()
+        leader = await self.leader()
+        n = (leader.max_command_bytes - 100) // 2
+        self.assertEqual(await c.call({"add": "\u00e9" * n}), 1)
+        with self.assertRaises(BadRequest):
+            await c.call({"add": "\u00e9" * (leader.max_command_bytes // 2 + 1)})
+        with self.assertRaises(ValueError):
+            await leader.propose({"add": "\u00e9" * (leader.max_command_bytes // 2 + 1)})
 
     async def test_a_result_that_is_not_json_is_reported_as_applied(self) -> None:
         await self.cluster()

@@ -377,6 +377,19 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(s.running for s in c.servers.values()))
         with self.assertRaises(ValueError):
             await c.propose({"k": "a", "v": float("nan")}, timeout=5.0)
+        # A lone surrogate: JSON with ASCII escapes holds it, the log's UTF-8 cannot, and it stopped
+        # the leader. Refused before anything is proposed, as a command and as a client id.
+        for k in ("\ud800", "a\udfffb"):
+            with self.assertRaises(ValueError):
+                await c.propose({"k": k, "v": 1}, timeout=5.0)
+            with self.assertRaises(ValueError):
+                await c.propose({"k": "a", "v": [k]}, timeout=5.0)
+            with self.assertRaises(ValueError):
+                await c.servers[1].propose_in_session(k, 1, {"k": "a", "v": 1})
+            with self.assertRaises(ValueError):
+                await c.servers[1].propose_in_session("x", 1, {"k": "a", "v": k})
+        self.assertEqual(await c.propose({"k": "\u00e9\U0001f600", "v": 2}, timeout=5.0), None)
+        self.assertTrue(all(s.running for s in c.servers.values()), [s.failure for s in c.servers.values()])
 
     async def test_membership_add_a_new_server_then_remove_an_old_one(self) -> None:
         # Server 4 has an address from the start but is not an initial voter. A server that lost its
