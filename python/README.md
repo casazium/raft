@@ -132,8 +132,8 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   on macOS and about half as fast with `F_FULLFSYNC` (DECISIONS.md, "Disk I/O off the event
   loop").
 - A server that restarts after losing power, which closes none of its connections, is redialed
-  by its peers as soon as it dials them: its hello carries a number new with each start
-  (DECISIONS.md, "A peer that lost power").
+  by its peers as soon as it dials them: its hello carries a number new with each start, and
+  the connections it left from before are closed (DECISIONS.md, "A peer that lost power").
 - No authentication or encryption, between servers or from clients: run them on a network only
   they and trusted clients can reach. A client cannot evict a session that is in use, but it can
   fill the session table and keep it full, and then nobody else can open one (`SessionLimit`).

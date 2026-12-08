@@ -227,6 +227,55 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
                 w.close()
             server.close()
 
+    async def test_connections_left_by_a_peer_before_it_restarted_are_closed(self) -> None:
+        # A machine that loses power never closes its connections, so the listener's would wait on
+        # them for good. A hello with a new boot number closes those that came with another; those
+        # with the same number, and any without one, are left alone.
+        # Its own transport: peer 2 is only these hand-made connections, and dials nowhere.
+        port = free_ports(1)[0]
+        got: list[Any] = []
+        errors: list[str] = []
+        t = Transport(1, {1: ("127.0.0.1", port), 2: ("127.0.0.1", 1)}, lambda f, m: got.append(m),
+                      on_error=errors.append)
+        await t.start()
+        conns: list[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = []
+
+        async def connect(hello: dict[str, Any]) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            w.write(encode(hello) + encode(msg(len(conns), 2)))
+            conns.append((r, w))
+            await until(lambda: len(got) == len(conns))
+            return r, w
+
+        async def closed(r: asyncio.StreamReader) -> bool:
+            try:
+                async with asyncio.timeout(0.3):
+                    return await r.read(1) == b""
+            except TimeoutError:
+                return False
+            except OSError:
+                return True
+
+        try:
+            old, _ = await connect({"raft": 1, "from": 2, "boot": 111})
+            plain, _ = await connect({"raft": 1, "from": 2})
+            self.assertFalse(await closed(old))  # a hello without a number closes nothing
+            new, _ = await connect({"raft": 1, "from": 2, "boot": 222})
+            self.assertTrue(await closed(old))
+            again, _ = await connect({"raft": 1, "from": 2, "boot": 222})
+            self.assertFalse(await closed(new))
+            self.assertFalse(await closed(plain))
+            self.assertFalse(await closed(again))
+            self.assertEqual(len(t._inbound), 3)
+            self.assertEqual(len(t._inbound_boots[2]), 2)  # the closed one is forgotten
+            conns[-1][1].close()  # and so is one its peer closes
+            await until(lambda: len(t._inbound_boots[2]) == 1)
+            self.assertEqual(errors, ["closed a connection from 2 left from before it restarted"])
+        finally:
+            for _, w in conns:
+                w.close()
+            await t.stop()
+
     async def test_a_listener_that_closes_at_once_is_dialed_ever_less_often(self) -> None:
         # Its close wakes the dialer, so a listener that accepts and closes would be dialed in a
         # tight loop if every connect reset the backoff (83 and 89 connects in 2 s in two runs,

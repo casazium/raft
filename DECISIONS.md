@@ -3028,7 +3028,8 @@ not measured here).
     delayed to force it), and of 100 messages sent across it none lost or reordered.
 - **Not covered:** a peer that never restarts but whose packets are dropped (only TCP's own
   timeouts end that connection); a peer this server had never heard a hello from before it lost
-  power; and the inbound connections a dead peer leaves, which nothing closes (as before).
+  power; and the inbound connections a dead peer leaves, which nothing closes (as before; now
+  closed when it restarts, "Connections a dead peer left", below).
 - **Tests:**
   - `test_processes`: the follower that lost power hears the leader once it restarts (above).
   - `test_transport`: a peer restarted behind a connection that never closes (a proxy that keeps
@@ -3045,3 +3046,33 @@ not measured here).
   - 160 tests pass (1 skipped); mypy is clean for macOS and Linux.
 - **Not measured:** throughput. The change adds a field to the hello and a check per connection,
   nothing per message.
+
+## Connections a dead peer left
+
+A machine that loses power never closes the connections it dialed, so the listener's handler for
+each waited on it for good: one connection and task per power loss per peer. Each listener now
+remembers, per peer, the inbound connections that came with a boot number, and a hello with
+another number closes those (it cancels their handlers, whose cleanup closes the socket and
+forgets them). Hellos without the number close nothing and are not closed.
+
+- **Review** (an independent agent): cancelling is safe wherever a handler can be, in
+  `read_frame` or the `flow()` backpressure wait, since one is entered only once its hello is
+  read; nothing is logged, and nothing is left behind. It read asyncio's handler bookkeeping in
+  3.11.14 and 3.15.2 (a cancelled handler's transport is closed and nothing reported), and ran
+  `stop()` and the transport tests on both; 3.12-3.14 were not run. What it found, all run:
+  - **Two live servers with one id now cut each other's connections in turn** (7 connects each
+    in 3 s, against 1 before), losing messages. Sharing an id is unsafe for Raft anyway; each
+    such close now goes to `on_error`, logged at debug level by the server.
+  - **A hello from the dead incarnation read after the new one's** closes the live connection
+    instead; its dialer redials at once, and that hello closes the old one. Needs the old hello
+    to be read late despite the 1 s hello deadline; not fixed.
+  - **Messages the old connection still held unread are dropped** (2 of 4 with `flow` blocked),
+    where before they were delivered. Raft allows it; the docstring now says so.
+  - The test did not check that a hello without a number leaves numbered connections alone (a
+    mutant cancelling on every hello passed); it now does.
+- **Test** (`test_transport`): hand-made connections from peer 2 with boot 111, none, 222 and
+  222 again: only the first is closed, a hello without a number closes nothing, a connection its
+  peer closes is forgotten, and one error is reported. It fails against the previous transport,
+  and with no cancel, a cancel of every earlier connection, no forgetting in the cleanup, and a
+  cancel on hellos without a number. 161 tests pass (1 skipped); mypy is clean for macOS and
+  Linux.

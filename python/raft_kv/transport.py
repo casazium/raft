@@ -17,12 +17,14 @@ every connection at once is dialed less and less often. A machine that loses pow
 so its peers' connections to it stay open, and what they write is lost without an error. When it
 restarts, it dials them: its hello carries a number drawn when its transport was made ("boot"), and
 a peer that has heard another from it before drops its own connection to it and dials again, at
-once, even if a write to it is waiting for the socket's buffer to drain. Without this, the old
+once, even if a write to it is waiting for the socket's buffer to drain. Without this, that
 connection lasts until TCP itself finds it broken: a retransmission refused with a reset by the
 restarted machine, after a backoff that grows while the machine is down, or TCP giving up (reasoned
-from TCP, not measured here). Not covered: a peer that never restarts but whose packets are
-dropped, and one whose first hello since this server started comes only after it restarted. A
-message larger than max_frame is dropped at the sender, since the receiver would refuse it.
+from TCP, not measured here). It also closes the connections that came from the peer with another
+number, which a dead machine never closes, dropping whatever they still held unread. Not covered:
+a peer that never restarts but whose packets are dropped, and one whose first hello since this
+server started comes only after it restarted. A message larger than max_frame is dropped at the
+sender, since the receiver would refuse it.
 
 A leader sends a snapshot in pieces (figure 13, RaftConfig.snapshot_chunk_size), the next when the
 follower answers the last, and the current piece again with every heartbeat until it does. Here an
@@ -226,6 +228,10 @@ class Transport:
         self.boot = int.from_bytes(os.urandom(6), "big")
         self._server: Optional[asyncio.base_events.Server] = None
         self._inbound: set[asyncio.Task[None]] = set()
+        # Each peer's inbound connections that came with a boot number, and that number: when one
+        # comes with another, the peer restarted, and those from before were left by a machine
+        # that may have closed nothing. They are closed rather than kept for good.
+        self._inbound_boots: dict[NodeId, dict[asyncio.Task[None], int]] = {}
         self._stopping = False
         self.received = 0
         self.rejected = 0
@@ -305,6 +311,14 @@ class Transport:
                 if peer.boot is not None and boot != peer.boot:
                     peer.redial()
                 peer.boot = boot
+                mine = self._inbound_boots.setdefault(frm, {})
+                for other, b in list(mine.items()):
+                    if b != boot:
+                        # Reported, since two live servers given one id would cut each other's
+                        # connections in turn, and nothing else would show it.
+                        self.on_error(f"closed a connection from {frm} left from before it restarted")
+                        other.cancel()  # its finally closes it and forgets it
+                mine[task] = boot
             while True:
                 msg = await read_frame(reader, self.max_frame)
                 if msg is None:
@@ -320,4 +334,6 @@ class Transport:
             self.on_error(f"inbound connection: {e}")
         finally:
             self._inbound.discard(task)
+            for mine in self._inbound_boots.values():
+                mine.pop(task, None)
             writer.close()
