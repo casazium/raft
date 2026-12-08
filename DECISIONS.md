@@ -2806,7 +2806,8 @@ why, and moves every disk operation off the event loop.
     had them with the disk thread too: "A learner lost to a dead connection", below). In an earlier set, on this
     change before the review's fixes, a leader still stepped down (the quorum check, after 150 ms without a reply).
     Its followers' replies were waiting on their own syncs of 125-255 ms, and a follower cannot
-    truthfully reply sooner than its disk. With 500-1000 ms election timeouts, three runs of that
+    truthfully reply sooner than its disk. (It can, with less: a copy promising only what its
+    disk has, "A leader that heard from no one", below.) With 500-1000 ms election timeouts, three runs of that
     version had no new terms and no stalls (inline: new terms in one, stalls up to 767 ms).
     Elections can still begin whenever one disk sync outlasts the election timeout. Three servers
     sharing one SSD make that likelier than separate machines would.
@@ -2922,4 +2923,69 @@ why, and moves every disk operation off the event loop.
   4 of 8 points with the old dialer, 2 of 8 with the new. This contradicts "New terms: none at
   any disk-thread point" in "Disk I/O off the event loop", which was measured on a quieter
   machine: with three servers sharing one SSD under this load, a sync still outlasts the
-  election timeout often enough to start elections, with either dialer.
+  election timeout often enough to start elections, with either dialer. (Traced afterwards: what
+  it outlasted was the leader's check-quorum window, on both followers at once. "A leader that
+  heard from no one", below.)
+
+## A leader that heard from no one
+
+Under `full`, leadership changed at some benchmark points with the disk thread
+("A learner lost to a dead connection"). Traced (`bench_cluster --trace`, eight runs at 64 and
+256 clients, one with new terms):
+
+- The leader became a follower in its own term, before anyone stood: its check-quorum timer
+  (`election_timeout_min`, 150 ms) had found no reply from either follower. Both were in syncs
+  for the whole window, 2.732-3.300 s and 2.731-3.119 s, and a follower's AppendEntriesReply is
+  held until the syncs it rests on are done. The three servers' syncs ran one after another on
+  the shared SSD, 185-570 ms each.
+- The election that followed took 1.2 s and three terms: vote requests and votes wait on syncs
+  too, and two rounds split.
+
+**The fix, in the host (node.py replays the TypeScript recordings and is unchanged):** while a
+follower's AppendEntriesReply is held, a copy goes at once that promises only what its disk has:
+success, its term, which must be durable, and the highest matchIndex already told that term's
+leader in a reply that went out after its syncs (0 if none). The leader keeps the higher
+matchIndex, so the copy moves nothing, but it is contact for the quorum check and acknowledges
+the read round. etcd answers heartbeats apart from appends for the same reason. One copy at most
+each half heartbeat interval: at a whole interval, 10-12 of 12 heartbeats got one in a test,
+against 12 of 12 at half (three runs each).
+
+- **Why the matchIndex is safe.** Within a term, only its leader changes the follower's log, and
+  its entries and snapshots agree with what the follower acknowledged to it, so nothing takes
+  that index back. Keyed by term: what the last term's leader heard may since have been truncated
+  and overwritten, and if a follower's first answer in a new term is a rejection, nothing is
+  acknowledged in it yet. The acknowledged index is recorded when the reply is released, not
+  when the node makes it.
+- **Why the term must be durable.** A read round's acknowledgement needs only that the follower
+  had seen no higher term (the review), so this is caution: a copy then rests on nothing a power
+  cut could take back.
+- **Review** (an independent agent, its own mutants): no safety bug. It found that nothing
+  tested the term key (a mutant reading the index whatever its term passed every test), nor the
+  throttle; both now fail a test. The test's comment had claimed reads needed the durable term;
+  corrected. It also reasoned that at a whole interval alternate heartbeats would go without a copy;
+  measured, it was 0-2 of 12, and the throttle is now half that.
+- **Not covered.** InstallSnapshotReply is still held whole, so a leader sending a snapshot to
+  slow disks can still step down. A follower whose disk has hung now counts as reachable for as
+  long as it hangs (its votes wait on the same disk). With `pipeline=False` (not the server's
+  default), each copy makes the leader resend its unacknowledged entries, at most once each half
+  heartbeat (reasoned by the review, not run). A long sync still stalls clients: two of the 12
+  points below had p99 over 500 ms with no new terms.
+- **Tests** (`BackgroundSyncTest`):
+  - a leader stays while both followers' disks stall for 0.6 s, four windows, and commits
+    nothing they lack; it fails with no copy, with a copy claiming the held reply's matchIndex
+    (the commit advances, 3 against 2), and with the index recorded when the reply is made (the
+    review's run);
+  - a follower sends no copy in a term not on its disk (five servers, the leader stopped, the
+    follower's syncs held): fails without the check, and with it loosened to the next term (the
+    review's run);
+  - a copy claims nothing acknowledged in an earlier term, and three held answers in a row get
+    one copy: fails with the index read whatever its term (it claimed 4), and with no throttle
+    (three copies).
+  - 156 tests pass (1 skipped); mypy is clean for macOS and Linux.
+- **Measured** (`full`, interleaved with the previous commit, six rounds, writes a second,
+  medians; load average 3.3-5.9; with the throttle at a whole interval):
+
+  | Clients | Before | After | Points with new terms, before | After |
+  | --- | --- | --- | --- | --- |
+  | 64 | 1,704 (676-1,809) | 1,626 (1,116-1,782) | 2 of 6 | 0 of 6 |
+  | 256 | 5,306 (2,995-5,972) | 5,626 (3,814-5,747) | 2 of 6 | 0 of 6 |

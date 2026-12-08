@@ -135,6 +135,8 @@ one, and what three real server processes sustain, were measured on 2026-12-07 (
 "Fewer copies per write" and "Disk I/O off the event loop" for the figures since). The Python node
 costs about 13-18 times as much per entry. On one Mac, three processes on localhost committed at
 most about 21,000 writes a second with `fsync` (23,000 with the disk I/O on the event loop), and at
-most about 6,000 with `F_FULLFSYNC`, both at 256 clients. Leadership can still change when a single
-`F_FULLFSYNC` outlasts the election timeout. Phase 5's commit rates (DECISIONS.md) are for three servers sharing one
+most about 6,000 with `F_FULLFSYNC`, both at 256 clients. Leadership changed when both followers'
+syncs outlasted the leader's check-quorum window; a held reply now sends a copy promising only what
+the disk has, and no point of 12 changed leader since ("A leader that heard from no one"). A
+snapshot sent to slow disks can still do it. Phase 5's commit rates (DECISIONS.md) are for three servers sharing one
 process and one disk, so they say little about a deployment.

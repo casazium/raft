@@ -218,6 +218,13 @@ class Server:
         # to be on the disk: a leader's message goes at once only if its term is.
         self._terms: deque[tuple[int, int]] = deque()
         self._durable_term = 0
+        # The highest matchIndex this server has told the leader of a term, in a reply sent once
+        # the syncs it rested on were done: (term, matchIndex). And when an AppendEntriesReply
+        # last went out (loop time), so a held one's copy (_Host._send_reply) goes at most once each
+        # half heartbeat.
+        self._acked = (0, 0)
+        self._reply_out = float("-inf")
+        self.early_acks = 0
 
     # --- Life cycle ------------------------------------------------------------
 
@@ -597,6 +604,10 @@ class Server:
     # cannot be cut: its receiver takes all of it as committed, so one reaching past that index is
     # held until the syncs are done. Sent at once, a learner kept a write that a power cut took
     # from the leader, and the two applied different histories.
+    #
+    # A follower's AppendEntriesReply held this way sends a copy at once that promises only what
+    # its disk has (_Host._send_reply): otherwise a leader whose followers were both syncing heard
+    # from neither for its check-quorum window, and stepped down.
 
     def _persisted(self, record: PersistRecord) -> None:
         self._dirty = True
@@ -832,7 +843,40 @@ class _Host:
 
             s._hold(send)
             return
+        if kind == "AppendEntriesReply":
+            return self._send_reply(to, msg)
         s._hold(lambda: s.transport.send(to, msg))
+
+    def _send_reply(self, to: NodeId, msg: Message) -> None:
+        """A follower's answer waits for the syncs it rests on, and a sync can outlast a leader's
+        check-quorum window (election_timeout_min): with both followers syncing, it heard from
+        neither and stepped down. So while one is held, a copy goes at once that promises only what
+        is on the disk already: this term (it must be durable) and the matchIndex last told this
+        leader, which its entries cannot have taken back. The leader keeps the higher matchIndex, so
+        the copy moves nothing; it is contact, and acknowledges the read round. At most one each
+        half heartbeat interval (heartbeats arrive a little early or late: at a whole interval, 1 or 2
+        of 12 went without, against none at half), so a busy follower does not double its replies. Not
+        covered: InstallSnapshotReply, still held whole, so a leader sending a snapshot to slow
+        disks can still step down; and a follower whose disk has hung now counts as reachable,
+        though its votes wait on the same disk."""
+        s = self._s
+        loop = s._loop
+        assert loop is not None
+
+        def send() -> None:
+            if msg["success"] and msg["term"] >= s._acked[0]:
+                s._acked = (msg["term"], max(msg["matchIndex"], s._acked[1] if s._acked[0] == msg["term"] else 0))
+            s._reply_out = loop.time()
+            s.transport.send(to, msg)
+
+        held = bool(s._held) or s._dirty or s._sync_asked > s._sync_done
+        if (held and msg["term"] == s._durable_term
+                and loop.time() - s._reply_out >= s.config.heartbeat_interval_ms / 2000):
+            match = s._acked[1] if s._acked[0] == msg["term"] else 0
+            s._reply_out = loop.time()
+            s.early_acks += 1
+            s.transport.send(to, {**msg, "success": True, "matchIndex": match, "prevLogIndex": match})
+        s._hold(send)
 
     def now(self) -> float:
         assert self._s._loop is not None

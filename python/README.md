@@ -126,7 +126,9 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   faster there and does not survive the drive losing power with data in its cache.
 - The disk's writes and syncs run in order on a thread of their own (`disk_thread=True`, the
   default), so a slow sync does not stop the event loop; what rests on a sync (replies,
-  answers, a leader's snapshot past what its disk has) waits for it. `disk_thread=False` does
+  answers, a leader's snapshot past what its disk has) waits for it. A held reply to the leader
+  sends a copy at once that promises only what is on the disk, so the leader still hears from
+  it. `disk_thread=False` does
   them on the event loop, which is about 10% faster with `fsync` on macOS and about half as
   fast with `F_FULLFSYNC` (DECISIONS.md, "Disk I/O off the event loop").
 - No authentication or encryption, between servers or from clients: run them on a network only

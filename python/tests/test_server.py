@@ -1217,6 +1217,104 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(*tasks, return_exceptions=True)
             self.gate.delay.clear()
 
+    async def quick(self, n: int) -> Cluster:
+        """n servers whose check-quorum window (election_timeout_min) is 150 ms, as by default."""
+        self.cluster = c = Cluster(list(range(1, n + 1)), self.root, election_timeout_min_ms=150,
+                                   election_timeout_max_ms=300)
+        for i in c.ids:
+            await c.start(i)
+        c.servers[1]._set_timer("election", 0)
+        await until(lambda: c.servers[1].view().role == "leader")
+        return c
+
+    async def test_a_leader_stays_while_its_followers_disks_stall(self) -> None:
+        # Both followers' answers wait for their syncs. One outlasting the leader's check-quorum
+        # window had it hear from neither and step down (bench_cluster, three servers on one SSD).
+        c = await self.quick(3)
+        leader = c.servers[1]
+        self.assertIsNone(await leader.propose({"k": "a", "v": 0}))
+        term, commit = leader.view().term, leader.view().commit_index
+        self.gate.set({2, 3})
+        try:
+            x = asyncio.ensure_future(leader.propose({"k": "x", "v": 1}, timeout=10))
+            await asyncio.sleep(0.6)  # four windows
+            self.assertEqual((leader.view().role, leader.view().term), ("leader", term))
+            # and the copies promised nothing the disks lack: x is on neither follower's
+            self.assertEqual(leader.view().commit_index, commit)
+            self.assertFalse(x.done())
+            self.assertGreater(c.servers[2].early_acks + c.servers[3].early_acks, 0)
+        finally:
+            self.gate.set(set())
+        self.assertIsNone(await x)
+        self.assertEqual((leader.view().role, leader.view().term), ("leader", term))
+
+    async def test_a_follower_sends_no_copy_in_a_term_not_on_its_disk(self) -> None:
+        # A copy goes only in a term on the follower's disk. Reads would be safe without that (an
+        # acknowledged round needs only that no higher term had been seen), but a copy then rests
+        # on nothing a power cut could take back.
+        c = await self.quick(5)
+        self.assertIsNone(await c.servers[1].propose({"k": "a", "v": 0}))
+        f = c.servers[5]
+        early: list[dict[str, Any]] = []
+        real = f.transport.send
+
+        def spy(to: int, msg: dict[str, Any]) -> None:
+            if msg.get("type") == "AppendEntriesReply" and msg["term"] > old:
+                early.append(msg)
+            real(to, msg)
+
+        old = f.view().term
+        f.transport.send = spy  # type: ignore[method-assign]
+        self.gate.set({5})
+        try:
+            await c.stop(1)
+            await until(lambda: any(c.servers[i].view().role == "leader" for i in (2, 3, 4)), timeout=5)
+            await until(lambda: f.view().term > old)  # it heard the new leader, its term unsynced
+            await asyncio.sleep(0.3)
+            self.assertEqual(early, [])
+        finally:
+            self.gate.set(set())
+        await until(lambda: len(early) > 0)  # and answers once its term is on the disk
+
+    async def test_a_copy_claims_nothing_acknowledged_in_an_earlier_term(self) -> None:
+        # What a follower acknowledged to the last term's leader may be gone: the new leader can
+        # have it truncated and written other entries at those indices. If its first answer in the
+        # new term is a rejection, nothing is acknowledged in that term yet, so a copy claims 0.
+        # And held answers in quick succession get one copy between them, not one each.
+        c = await self.quick(3)
+        f = c.servers[3]
+        for i in range(3):
+            self.assertIsNone(await c.servers[1].propose({"k": f"a{i}", "v": i}))
+        term = f.view().term
+        await until(lambda: f._acked[0] == term and f._acked[1] > 0)
+        assert f.node is not None
+        host = f.node._host
+        host.persist({"termVote": {"currentTerm": term + 1, "votedFor": None}})
+        host.sync()
+        await until(lambda: f._durable_term == term + 1)
+        sent: list[dict[str, Any]] = []
+        real = f.transport.send
+
+        def spy(to: int, msg: dict[str, Any]) -> None:
+            if msg.get("type") == "AppendEntriesReply" and msg["term"] == term + 1:
+                sent.append(msg)
+            real(to, msg)
+
+        f.transport.send = spy  # type: ignore[method-assign]
+        self.gate.set({3})
+        try:
+            host.persist({"termVote": {"currentTerm": term + 1, "votedFor": None}})
+            host.sync()  # held: the gate keeps this sync out
+            f._reply_out = -math.inf
+            for _ in range(3):
+                host.send(2, {"type": "AppendEntriesReply", "term": term + 1, "success": False,
+                              "matchIndex": 9, "round": 1, "prevLogIndex": 9})
+            self.assertEqual([(m["success"], m["matchIndex"]) for m in sent], [(True, 0)])
+        finally:
+            self.gate.set(set())
+        await until(lambda: len(sent) == 4)  # the three answers, once the sync is done
+        self.assertEqual(f._acked[0], term)  # a rejection acknowledges nothing
+
     async def test_followers_hear_each_commit_once_the_sync_it_rests_on_is_done(self) -> None:
         # Under steady load a sync is always out, so the cap on leaderCommit never lifts: followers
         # must still hear what each finished sync covers, not wait for the leader's disk to go idle.
