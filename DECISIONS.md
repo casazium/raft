@@ -2712,17 +2712,21 @@ why, and moves every disk operation off the event loop.
   - **`Server(disk_thread=True)`, the default, holds effects.** The node calls `sync()` and then
     acts as if the disk had the data. So what anyone outside the process could see is held until
     every sync it may rest on is done:
-    - the messages it sends, and the answers to clients and in-process callers;
+    - the messages it sends, and the answers to clients' commands and reads (`add_server` and
+      `transfer_leadership` answer at once: they tell of no committed state);
     - an effect after a `persist()` in the same batch, which waits for the sync the batch has not
       asked for yet.
 
     From outside, that is the same as the node having waited. Applying to the state machine is
-    not held, since `snapshot()` must see every applied entry. Only one sync is in flight; the
-    next covers every request made meanwhile.
+    not held, since `snapshot()` must see every applied entry; what was applied is seen only
+    through an answer or a snapshot sent, and both wait for the syncs they rest on. Only one
+    sync is in flight; the next covers every request made meanwhile.
   - **A leader's AppendEntries, InstallSnapshot and TimeoutNow go at once,** once their term is
     on the disk: a leader may send entries before its own disk has them (dissertation section
     10.2.1). An AppendEntries' `leaderCommit` is cut to the commit index that every finished
-    sync covers. Without this, heartbeats waited behind the leader's own slow syncs.
+    sync covers. An InstallSnapshot cannot be cut, so one reaching past that index waits for
+    the syncs (added after a second review; see below). Without this, heartbeats waited behind
+    the leader's own slow syncs.
   - **`stop()`** fails callers at once, then waits for the disk thread to finish what it was
     handed (as the OS would write what it holds after a crash) and to close the files.
     `disk_thread=False` does all of it inline, as before.
@@ -2805,4 +2809,54 @@ why, and moves every disk operation off the event loop.
     version had no new terms and no stalls (inline: new terms in one, stalls up to 767 ms).
     Elections can still begin whenever one disk sync outlasts the election timeout. Three servers
     sharing one SSD make that likelier than separate machines would.
-
+- **A second review, after the change was pushed,** found a safety violation the first missed,
+  reproduced it, and found two mutations no test caught:
+  - **A leader sent a snapshot of state its disk did not have.** The node counts its own log
+    once it has asked for the sync, so a leader can commit, apply and snapshot past what its
+    disk holds. AppendEntries' `leaderCommit` was cut to what finished syncs cover, but an
+    InstallSnapshot went at once, and its receiver takes it as committed. A voter receiving it
+    is harmless (it then holds the entries itself); a learner is not. One voter committed x
+    with its sync held and sent learner 2 a snapshot holding x; after a power cut it restarted
+    without x and wrote y, and 2 kept x with a commit index ahead of the leader's (reproduced
+    twice against the pushed commit). Inline, the commit is counted only after the sync
+    returns, so this came in with the disk thread. Fixed: an InstallSnapshot whose
+    `lastIncludedIndex` is past the safe commit while a sync is out is held until the syncs
+    are done. This section's earlier claim that everything outside the process could see was
+    held was false until then.
+  - **No test checked that followers hear what each finished sync covers.** With
+    `_after_batch` never recording a commit, every test passed: the cap is lifted once syncs
+    are idle. Under steady load a sync is always out and followers' commit index would stall.
+  - **No test checked when a new term counts as durable.** Tagging a term written during a
+    sync with that sync, rather than the next, passed every test.
+  - **A review of that fix found it could stall a learner's catch-up, and reproduced it.** Until
+    a server answers a snapshot's first piece, the node sends it the newest snapshot. Held for a
+    sync, the first piece's answer came back after the leader had taken a newer snapshot, so the
+    learner stayed at the first piece and the catch-up was abandoned: 3 of 3 runs with the
+    leader's syncs slowed by 50 ms, 128 clients, `snapshot_threshold=4` and 100-byte pieces,
+    against promotion in 0.10-0.15 s without the hold. It needs a snapshot of several pieces and a
+    compaction in every wait. Fixed in the server, since `node.py` replays recordings of the
+    TypeScript node: while a snapshot is held, the leader takes no new one
+    (`config.snapshot_threshold` is set past reach, and restored when the last held snapshot
+    goes). The same runs then promoted the learner in 0.20-0.25 s, 3 of 3.
+  - The same review found a mutation that sent a snapshot exactly one entry past the safe commit
+    at once and passed every test, and four comments that overstated what is held.
+  - Five tests, together failing against six mutations:
+    - a leader sends a learner no snapshot past what its disk has, and after a power cut the
+      two agree (fix reverted);
+    - a snapshot one entry past the synced commit waits too (`>` taken as `>=`);
+    - a learner catches up while the leader compacts during slow syncs, and the leader compacts
+      again after (no pause; a pause never lifted; and no commit record, which stalls it too);
+    - followers hear each commit once the sync it rests on is done, while the next sync is out
+      (no commit record);
+    - a term written during a sync is durable only after the next (tagged with the sync then
+      running).
+  - 150 tests pass (1 skipped); mypy is clean for macOS and Linux.
+  - Holding the snapshot regardless of whether a sync is out passes every test, and is
+    equivalent: the node sends an InstallSnapshot only after the batch's sync has been asked
+    for, so with none out nothing is pending and a held effect runs at once.
+  - **Found, not fixed: a learner whose log ends at the leader's snapshot index after a leader
+    restart may never catch up.** In one test arrangement (a single voter restarted after a
+    power cut, its new snapshot at index 8 and its log to 9, the learner holding that snapshot),
+    the learner received two snapshots in 60 s and never the entry after it, and its catch-up
+    was abandoned. With the snapshot hold reverted it stalled the same way, so it is not from
+    this fix; whether it predates the disk thread was not checked.

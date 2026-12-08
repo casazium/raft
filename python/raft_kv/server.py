@@ -12,7 +12,8 @@ default here), the server ends a batch with node.end_batch() once the inbox is e
 BATCH_MAX inputs so a busy server still sends: the node then syncs the disk once for the whole batch
 and releases what it held (dissertation 10.2.2). The disk's writes and syncs run in order on a
 thread of their own, and what the node did after asking for a sync that others could see (messages,
-answers) is held until the sync is done ("Syncs off the event loop" below); the event loop goes on
+answers) is held until the sync is done, but for a leader's messages that need not wait ("Syncs off
+the event loop" below); the event loop goes on
 meanwhile, and what arrives becomes the next batch. Once INBOX_MAX inputs are waiting, the
 connections stop reading until the inbox drains below it, so a server that is behind leaves
 messages in the sockets rather than in memory, and its timers are not stuck behind a long queue.
@@ -159,6 +160,8 @@ class Server:
         self.snapshot_expansion = snapshot_expansion
         self.min_snapshot_threshold = cfg.snapshot_threshold
         self._since_snapshot = 0  # entries applied since the last snapshot taken or restored
+        self._snapshots_held = 0  # InstallSnapshots held for a sync: no new snapshot meanwhile
+        self._paused_threshold = 0  # config.snapshot_threshold while they are
         max_frame = (transport_options or {}).get("max_frame", MAX_FRAME)
         # A snapshot piece is ASCII JSON text, which JSON-encodes to at most 2 bytes a character
         # (a quote or backslash gains a backslash), plus the message's other fields.
@@ -540,12 +543,24 @@ class Server:
     def _set_snapshot_threshold(self) -> None:
         """After an entry is applied: snapshot (at the node's next check) once the log's bytes reach
         snapshot_expansion times the checkpoint's, and not before."""
-        if self.snapshot_expansion is None or self.min_snapshot_threshold <= 0:
+        if self.snapshot_expansion is None or self.min_snapshot_threshold <= 0 or self._snapshots_held:
             return
         if self.storage.log_bytes >= self.snapshot_expansion * self.storage.checkpoint_bytes:
             self.config.snapshot_threshold = max(self.min_snapshot_threshold, self._since_snapshot)
         else:
             self.config.snapshot_threshold = sys.maxsize
+
+    def _pause_compaction(self) -> None:
+        if self._snapshots_held == 0:
+            self._paused_threshold = self.config.snapshot_threshold
+            self.config.snapshot_threshold = sys.maxsize
+        self._snapshots_held += 1
+
+    def _resume_compaction(self) -> None:
+        self._snapshots_held -= 1
+        if self._snapshots_held == 0:
+            self.config.snapshot_threshold = self._paused_threshold
+            self._set_snapshot_threshold()
 
     def _read_ready(self, token: int) -> None:
         r = self._reads.pop(token, None)
@@ -566,8 +581,9 @@ class Server:
     # wait runs on a thread, and the node's effects that anyone outside this process could see
     # (messages sent, answers to clients) are held until every sync asked for before them is done.
     # From outside, that is the same as the node having waited. Applying to the state machine is
-    # not held: no one sees it except through an answer, which is held, and snapshot() must see
-    # every entry applied. One sync runs at a time; the next covers every request made meanwhile.
+    # not held, since snapshot() must see every entry applied; what was applied is seen only
+    # through an answer or a snapshot sent, and both wait for the syncs they rest on. One sync runs
+    # at a time; the next covers every request made meanwhile.
     #
     # Except a leader's AppendEntries, InstallSnapshot and TimeoutNow, which go at once once their
     # term is on the disk: a leader may send entries before its own disk has them (dissertation
@@ -577,7 +593,10 @@ class Server:
     # restarted leader writes others in the same term. A single F_FULLFSYNC took up to 613 ms here with
     # three servers flushing one SSD, and heartbeats held behind it started elections. What an
     # AppendEntries must not do early is announce a commit that counted the leader's unsynced log:
-    # its leaderCommit is cut to the latest commit index every finished sync covers.
+    # its leaderCommit is cut to the latest commit index every finished sync covers. A snapshot
+    # cannot be cut: its receiver takes all of it as committed, so one reaching past that index is
+    # held until the syncs are done. Sent at once, a learner kept a write that a power cut took
+    # from the leader, and the two applied different histories.
 
     def _persisted(self, record: PersistRecord) -> None:
         self._dirty = True
@@ -587,7 +606,8 @@ class Server:
     def _request_sync(self) -> None:
         if self._sync_asked == self._sync_done:
             # Every sync asked for is done, so the commit index as it stands rests on none pending.
-            # (The node asks before it counts anything this sync covers.)
+            # (A leader's node asks before it counts anything this sync covers. A follower's commit
+            # index came from a capped leaderCommit or a held snapshot: on a majority's disks.)
             self._safe_commit = self._node().view().commit_index
         self._sync_asked += 1
         self._dirty = False
@@ -794,9 +814,23 @@ class _Host:
         s = self._s
         kind = msg.get("type")
         if kind in _SENT_AT_ONCE and msg["term"] <= s._durable_term:
-            if kind == "AppendEntries" and s._sync_asked > s._sync_done and msg["leaderCommit"] > s._safe_commit:
+            pending = s._sync_asked > s._sync_done
+            if kind == "AppendEntries" and pending and msg["leaderCommit"] > s._safe_commit:
                 msg = {**msg, "leaderCommit": s._safe_commit}
-            s.transport.send(to, msg)
+            if not (kind == "InstallSnapshot" and pending and msg["lastIncludedIndex"] > s._safe_commit):
+                s.transport.send(to, msg)
+                return
+            # A snapshot is committed state: its receiver takes it as such, so one past what
+            # finished syncs cover waits for them, as an answer would. Meanwhile the leader takes
+            # no newer one: until a server answers a snapshot's first piece the node sends it the
+            # newest, and a newer one each wait would leave it at the first piece for ever.
+            s._pause_compaction()
+
+            def send() -> None:
+                s._resume_compaction()
+                s.transport.send(to, msg)
+
+            s._hold(send)
             return
         s._hold(lambda: s.transport.send(to, msg))
 

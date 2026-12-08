@@ -829,6 +829,8 @@ class Gate:
         self.real = real
         self.closed: set[int] = set()
         self.failing: set[int] = set()
+        self.passes: dict[int, int] = {}
+        self.delay: dict[int, float] = {}  # seconds each sync of a server takes, at least
         self.cond = threading.Condition()
         self.waiting = 0
 
@@ -837,8 +839,12 @@ class Gate:
         sid = int(name[len("raft-disk-"):].split("_")[0]) if name.startswith("raft-disk-") else None
         with self.cond:
             self.waiting += 1
-            self.cond.wait_for(lambda: sid not in self.closed)
+            self.cond.wait_for(lambda: sid not in self.closed or self.passes.get(sid, 0) > 0)
+            if sid in self.closed:
+                self.passes[sid] -= 1
             self.waiting -= 1
+        if sid is not None and sid in self.delay:
+            time.sleep(self.delay[sid])
         if sid in self.failing:
             raise OSError(5, "planted EIO")
         self.real(fd, mode)
@@ -846,6 +852,12 @@ class Gate:
     def set(self, closed: set[int]) -> None:
         with self.cond:
             self.closed = closed
+            self.cond.notify_all()
+
+    def let_one(self, sid: int) -> None:
+        """Let one sync of server sid through while it stays closed."""
+        with self.cond:
+            self.passes[sid] = self.passes.get(sid, 0) + 1
             self.cond.notify_all()
 
 
@@ -1055,6 +1067,161 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
         finally:
             release.set()  # before teardown, whose stop() waits for the disk
         self.assertEqual(await r, "v" * 2000)
+
+    async def test_a_leader_sends_no_snapshot_past_what_its_disk_has(self) -> None:
+        # The second review's reproduction. A leader counts its own log once it has asked for the
+        # sync, so it can commit, apply and snapshot past what its disk has. Its receiver takes a
+        # snapshot as committed: sent to a learner then, and the power cut, the learner kept x
+        # while the restarted leader wrote y in its place.
+        self.cluster = c = Cluster([1, 2], self.root, initial_voters=[1], snapshot_threshold=4,
+                                   server={"snapshot_expansion": None})
+        s2 = await c.start(2)
+        s1 = await c.start(1)
+        s1._set_timer("election", 0)
+        await until(lambda: s1.view().role == "leader")
+        for i in range(5):
+            self.assertIsNone(await s1.propose({"k": f"a{i}", "v": i}))
+        log1 = s1.storage._file("log", s1.storage._gen)
+        durable = os.path.getsize(log1)
+        self.gate.set({1})
+        xs = [asyncio.ensure_future(s1.propose({"k": "x", "v": i}, timeout=10)) for i in range(4)]
+        await until(lambda: s1.view().snapshot_index >= s1.view().commit_index
+                    and s1.state_machine.d.get("x") == 3)  # type: ignore[attr-defined]
+        self.assertGreater(s1.view().snapshot_index, s1._safe_commit)
+        add = asyncio.ensure_future(s1.add_server(2))
+        await asyncio.sleep(1.0)
+        self.assertNotIn("x", s2.state_machine.d)  # type: ignore[attr-defined]
+        self.assertFalse(any(x.done() for x in xs))
+        # The power is cut before the sync finishes.
+        self.gate.failing = {1}
+        self.gate.set(set())
+        await until(lambda: not s1.running)
+        for t in xs + [add]:
+            t.cancel()
+        await c.stop(1)
+        self.gate.failing = set()
+        os.truncate(log1, durable)
+        s1b = await c.start(1)
+        s1b._set_timer("election", 0)
+        await until(lambda: s1b.view().role == "leader")
+        self.assertIsNone(await s1b.propose({"k": "y", "v": 1}))
+        self.assertTrue(await s1b.add_server(2))
+        await until(lambda: s2.view().commit_index == s1b.view().commit_index)
+        self.assertEqual(s2.state_machine.d, s1b.state_machine.d)  # type: ignore[attr-defined]
+        self.assertNotIn("x", s2.state_machine.d)  # type: ignore[attr-defined]
+
+    async def test_a_snapshot_one_entry_past_the_synced_commit_waits_too(self) -> None:
+        # The boundary: a snapshot whose last entry is the only one not yet synced is held, and
+        # goes once the sync is done.
+        self.cluster = c = Cluster([1, 2], self.root, initial_voters=[1], snapshot_threshold=4,
+                                   server={"snapshot_expansion": None})
+        s2 = await c.start(2)
+        s1 = await c.start(1)
+        s1._set_timer("election", 0)
+        await until(lambda: s1.view().role == "leader")
+        i = 0
+        while i < 5 or s1.view().commit_index - s1.view().snapshot_index != 3:
+            self.assertIsNone(await s1.propose({"k": f"a{i}", "v": i}))
+            i += 1
+        self.gate.set({1})
+        x = asyncio.ensure_future(s1.propose({"k": "x", "v": 1}, timeout=10))
+        await until(lambda: s1.view().snapshot_index == s1.view().commit_index
+                    and s1.state_machine.d.get("x") == 1)  # type: ignore[attr-defined]
+        self.assertEqual(s1.view().snapshot_index, s1._safe_commit + 1)
+        add = asyncio.ensure_future(s1.add_server(2))
+        await asyncio.sleep(0.5)
+        self.assertNotIn("x", s2.state_machine.d)  # type: ignore[attr-defined]
+        self.gate.set(set())
+        self.assertEqual(await x, None)
+        self.assertTrue(await add)
+        await until(lambda: s2.state_machine.d.get("x") == 1)  # type: ignore[attr-defined]
+
+    async def test_a_learner_catches_up_while_the_leader_compacts_during_slow_syncs(self) -> None:
+        # The node sends a server the newest snapshot until it answers the first piece. Held for a
+        # sync, that piece's answer came back after the leader had taken a newer one, every time:
+        # the learner stayed at the first piece and its catch-up was abandoned (3 of 3).
+        self.cluster = c = Cluster([1, 2], self.root, initial_voters=[1], snapshot_threshold=4,
+                                   snapshot_chunk_size=100, server={"snapshot_expansion": None})
+        await c.start(2)
+        s1 = await c.start(1)
+        s1._set_timer("election", 0)
+        await until(lambda: s1.view().role == "leader")
+        for i in range(50):
+            self.assertIsNone(await s1.propose({"k": f"p{i}", "v": "z" * 100}))
+        self.gate.delay[1] = 0.05
+        stop = False
+
+        async def client(j: int) -> None:
+            while not stop:
+                try:
+                    await s1.propose({"k": f"c{j}", "v": "y" * 100}, timeout=10)
+                except Exception:
+                    await asyncio.sleep(0.01)
+
+        tasks = [asyncio.ensure_future(client(j)) for j in range(128)]
+        try:
+            await asyncio.sleep(1.0)
+            self.assertTrue(await s1.add_server(2))
+            assert s1.node is not None
+            st = s1.node.stats
+            await until(lambda: st.catch_up_promotions + st.catch_up_aborts > 0, timeout=10)
+            self.assertEqual((st.catch_up_promotions, st.catch_up_aborts), (1, 0))
+            snap = s1.view().snapshot_index
+            await until(lambda: s1.view().snapshot_index > snap)  # and it compacts again
+        finally:
+            stop = True
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self.gate.delay.clear()
+
+    async def test_followers_hear_each_commit_once_the_sync_it_rests_on_is_done(self) -> None:
+        # Under steady load a sync is always out, so the cap on leaderCommit never lifts: followers
+        # must still hear what each finished sync covers, not wait for the leader's disk to go idle.
+        c = await self.make(3)
+        leader, f = c.servers[1], c.servers[3]
+        self.assertIsNone(await leader.propose({"k": "a", "v": 0}))
+        commit = leader.view().commit_index
+        await until(lambda: f.view().commit_index == commit)
+        self.gate.set({1})
+        p = asyncio.ensure_future(leader.propose({"k": "a", "v": 1}, timeout=10))
+        await until(lambda: leader.view().commit_index > commit)  # 2 and 3 are a majority
+        first = leader.view().commit_index
+        q = asyncio.ensure_future(leader.propose({"k": "b", "v": 1}, timeout=10))
+        await until(lambda: leader.view().commit_index > first)
+        await asyncio.sleep(0.2)
+        self.assertEqual(f.view().commit_index, commit)
+        self.gate.let_one(1)  # the first sync finishes; the second is out
+        await until(lambda: f.view().commit_index == first)
+        self.assertEqual(await p, 0)
+        await asyncio.sleep(0.2)
+        self.assertEqual(f.view().commit_index, first)
+        self.assertFalse(q.done())
+        self.gate.set(set())
+        self.assertIsNone(await q)
+        await until(lambda: f.view().commit_index == leader.view().commit_index)
+
+    async def test_a_term_written_during_a_sync_is_durable_only_after_the_next(self) -> None:
+        # A term persisted while a sync runs is not covered by that sync, which may have flushed
+        # before the write. A single voter leads at once in a new term, so its messages of that
+        # term must wait for the sync after.
+        c = await self.make(1)
+        s = c.servers[1]
+        self.assertIsNone(await s.propose({"k": "a", "v": 0}))
+        term = s.view().term
+        self.assertEqual(s._durable_term, term)
+        self.gate.set({1})
+        p = asyncio.ensure_future(s.propose({"k": "a", "v": 1}, timeout=10))
+        await until(lambda: self.gate.waiting == 1)  # its sync is out
+        assert s.node is not None
+        host = s.node._host
+        host.persist({"termVote": {"currentTerm": term + 1, "votedFor": 1}})
+        host.sync()
+        self.gate.let_one(1)
+        self.assertEqual(await p, 0)
+        self.assertEqual(s._durable_term, term)
+        self.gate.set(set())
+        await until(lambda: s._durable_term == term + 1)
 
     async def test_a_sync_that_fails_stops_the_server(self) -> None:
         c = await self.make(1)
