@@ -133,7 +133,9 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   loop").
 - A server that restarts after losing power, which closes none of its connections, is redialed
   by its peers as soon as it dials them: its hello carries a number new with each start, and
-  the connections it left from before are closed (DECISIONS.md, "A peer that lost power").
+  the connections it left from before are closed (DECISIONS.md, "A peer that lost power"). A
+  peer that answers nothing for twice the longest election timeout (at least 1 s), as across a
+  path that drops packets, is dialed again (DECISIONS.md, "A path that drops packets").
 - No authentication or encryption, between servers or from clients: run them on a network only
   they and trusted clients can reach. A client cannot evict a session that is in use, but it can
   fill the session table and keep it full, and then nobody else can open one (`SessionLimit`).

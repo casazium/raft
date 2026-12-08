@@ -174,9 +174,12 @@ class Server:
         #: The largest command, encoded. A full AppendEntries (max_entries_per_message of them) then
         #: stays under half the transport's frame limit, so it is never dropped as too large.
         self.max_command_bytes = max_frame // (2 * cfg.max_entries_per_message)
+        # A peer that answers nothing for twice the longest election timeout (at least 1 s) is
+        # dialed again (Transport._watch), well past a live one's usual wait to answer.
+        silence = max(1.0, 2 * cfg.election_timeout_max_ms / 1000)
         self.transport = Transport(
             id, self.addresses, self._on_message, on_error=self._transport_error, flow=self._flow,
-            on_client=self._serve_client, **(transport_options or {})
+            on_client=self._serve_client, **{"silence": silence, **(transport_options or {})}
         )
         self.node: Optional[RaftNode] = None
         self.failure: Optional[BaseException] = None

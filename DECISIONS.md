@@ -3027,7 +3027,8 @@ not measured here).
     its hello arrives: a third connection (3 of 3 runs, with the restarted server's dialing
     delayed to force it), and of 100 messages sent across it none lost or reordered.
 - **Not covered:** a peer that never restarts but whose packets are dropped (only TCP's own
-  timeouts end that connection); a peer this server had never heard a hello from before it lost
+  timeouts end that connection; now redialed after a silence, "A path that drops packets",
+  below); a peer this server had never heard a hello from before it lost
   power; and the inbound connections a dead peer leaves, which nothing closes (as before; now
   closed when it restarts, "Connections a dead peer left", below).
 - **Tests:**
@@ -3076,3 +3077,60 @@ forgets them). Hellos without the number close nothing and are not closed.
   and with no cancel, a cancel of every earlier connection, no forgetting in the cleanup, and a
   cancel on hellos without a number. 161 tests pass (1 skipped); mypy is clean for macOS and
   Linux.
+
+## A path that drops packets
+
+A path that drops packets closes nothing, so a connection across it is kept by TCP, which
+resumes it only at its next retransmission and gives it up only much later. From the sources:
+Linux caps the retransmission timeout at 120 s (`TCP_RTO_MAX_SEC 120`, `include/net/tcp.h`),
+and `tcp_retries2`'s default of 15 "yields a hypothetical timeout of 924.6 seconds and is a lower
+bound for the effective timeout" (`Documentation/networking/ip-sysctl.rst`). macOS caps it at
+`64*TCP_RETRANSHZ` (`bsd/netinet/tcp_timer.h`, which does not define the unit). Linux's
+`TCP_USER_TIMEOUT` would bound it there, but not on macOS. So after such a path comes back, a
+peer could go unheard for up to two minutes, with no restart and no new hello to say so.
+
+- **The fix, in the transport:** each peer's dialer records when it first wrote a message the
+  peer answers (AppendEntries, InstallSnapshot, RequestVote, ReadIndex) since it last heard
+  anything from it, on this connection. A watch, every quarter `silence`, takes a peer unheard
+  for `silence` to be cut off: it reports it (`on_error`), closes that peer's connections here,
+  which tells the peer to dial again if what was lost was its way here, and dials it again.
+  `Server` sets `silence` to twice the longest election timeout, at least 1 s.
+- **Review** (an independent agent, its own runs and mutants). The first version started the
+  clock on any write, on the premise that Raft peers answer what they are sent. False: nothing
+  answers a reply. A follower's last reply to a leader that had just handed over went
+  unanswered, and it redialed the old leader after every transfer (3 of 3 runs); with heartbeats
+  of 1.2 s, each follower redialed the leader 4 times in 6 s. Fixed: only messages that are
+  answered start the clock, and `silence` follows the election timeout instead of a fixed 1 s.
+  It also found the clock surviving a connection that ended, so a peer that went down after an
+  unanswered request was reported silent once; the clock now ends with its connection. And two
+  mutants that passed every test (the clock started when a message is queued, not written; the
+  watch never stopped): both now fail one. The fixes were not reviewed again.
+- **Where a live peer can still look silent:** a stalled process, and answers held behind syncs
+  longer than `silence` (an InstallSnapshotReply waits whole for its sync). Measured in-process
+  with the first version (1 s, every write counted): no redials with normal syncs or with a
+  follower's syncs 300 ms slower; with 1.5 s slower, a follower being sent a snapshot was redialed
+  about once a second, and ended within 192 and 512 entries of the leader in two runs, against
+  192 and 384 with the watch off. Each redial lifts the transport's resend suppression for the
+  snapshot piece (reasoned by the review). A redial loses what the old connections still held.
+- **Tests** (`test_transport`, with `DropProxy`, which drops what an open connection carries
+  without closing it while new connections pass, and acknowledges what it drops, so the
+  dialer's writes never back up):
+  - a peer cut off by such a path is dialed again, and gets messages (2's own watch off, so
+    1's redial is what is tested); one whose way back went silent is told to, by 1 closing its
+    connections; one that answers is not; one that never answers is dialed once a silence (1 or
+    2 times in 2.5 s), and the watch ends with `stop()`;
+  - replies and TimeoutNow start no silence, and neither does a peer that refuses connections;
+    a peer that answered, then was sent only replies, then stopped after an unanswered request,
+    is not reported silent;
+  - `test_server`: a leadership transfer leaves no server redialing (0 in 2.5 s), and `silence`
+    is 1 s with 150-300 ms election timeouts and 4 s with 1-2 s.
+  - Mutants, each failing a test: no watch; no redial; no closing of inbound connections; never
+    marking a peer heard; the watch not resetting after it fires (7 redials in 2.5 s); a clock
+    started on every write, or when a message is queued; the request flag never cleared; the
+    clock surviving a connection's end; the watch not stopped; `silence` not derived. Not
+    covered by a test: a redial that has to abort a blocked write (the proxy never lets one
+    block; the earlier test of that path does not involve the watch).
+  - 169 tests pass (1 skipped); mypy is clean for macOS and Linux.
+- **Not measured:** throughput. A benchmark was run, but the machine's load average was 13-18
+  (from other work) and the figures were meaningless. The change adds a flag check per batch
+  of writes and one timer every quarter `silence`.

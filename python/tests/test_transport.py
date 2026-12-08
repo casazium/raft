@@ -31,11 +31,66 @@ def msg(n: int, frm: int) -> dict[str, Any]:
     return {"type": "TimeoutNow", "term": n, "leaderId": frm}
 
 
+def ask(n: int, frm: int) -> dict[str, Any]:
+    """A message a Raft peer answers (a vote request), numbered by its term: it starts the silence
+    clock, where msg's TimeoutNow does not."""
+    return {"type": "RequestVote", "term": n, "candidateId": frm, "lastLogIndex": 0, "lastLogTerm": 0}
+
+
 def reader_of(data: bytes) -> asyncio.StreamReader:
     r = asyncio.StreamReader()
     r.feed_data(data)
     r.feed_eof()
     return r
+
+
+class DropProxy:
+    """Forwards connections to `upstream`. drop_existing() makes every connection open now discard
+    what it is sent, kept open, as a path that drops packets would: neither side is told. A close
+    from upstream still reaches the dialer (the way back works); later connections pass."""
+
+    def __init__(self, upstream: tuple[str, int]) -> None:
+        self.upstream = upstream
+        self.dropping: set[int] = set()
+        self.conns: list[int] = []
+        self.server: Any = None
+
+    async def start(self, port: int) -> None:
+        self.server = await asyncio.start_server(self.accept, "127.0.0.1", port)
+
+    def drop_existing(self) -> None:
+        self.dropping.update(self.conns)
+
+    async def accept(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        try:
+            ur, uw = await asyncio.open_connection(*self.upstream)
+        except OSError:
+            w.close()
+            return
+        me = len(self.conns)
+        self.conns.append(me)
+
+        async def back() -> None:  # upstream's close, passed on
+            try:
+                await ur.read()
+            except OSError:
+                pass
+            w.close()
+
+        b = asyncio.ensure_future(back())
+        try:
+            while data := await r.read(65536):
+                if me not in self.dropping and not uw.is_closing():
+                    uw.write(data)
+        except OSError:
+            pass
+        finally:
+            b.cancel()
+            uw.close()
+            w.close()
+
+    def close(self) -> None:
+        self.server.close()
 
 
 class FrameTest(unittest.IsolatedAsyncioTestCase):
@@ -267,14 +322,163 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await closed(plain))
             self.assertFalse(await closed(again))
             self.assertEqual(len(t._inbound), 3)
-            self.assertEqual(len(t._inbound_boots[2]), 2)  # the closed one is forgotten
+            self.assertEqual(len(t._inbound_from[2]), 3)  # the closed one is forgotten
             conns[-1][1].close()  # and so is one its peer closes
-            await until(lambda: len(t._inbound_boots[2]) == 1)
+            await until(lambda: len(t._inbound_from[2]) == 2)
             self.assertEqual(errors, ["closed a connection from 2 left from before it restarted"])
         finally:
             for _, w in conns:
                 w.close()
             await t.stop()
+
+    async def silent_path(self, cut_to_2: bool, healthy: bool = False) -> None:
+        # Server 2 answers everything 1 sends, as a Raft peer does. A proxy on one direction's path
+        # then drops what the open connection carries without closing it, and a new connection
+        # gets through, as when a path that dropped packets comes back while TCP is still waiting
+        # out its retransmission backoff. Server 1 sends every 50 ms throughout.
+        p1, p2, pp = free_ports(3)
+        proxy = DropProxy(("127.0.0.1", p2 if cut_to_2 else p1))
+        await proxy.start(pp)
+        got1: list[int] = []
+        got2: list[int] = []
+        t1: Transport
+        t2: Transport
+
+        def at2(f: int, m: Any) -> None:
+            got2.append(m["term"])
+            t2.send(1, {"type": "RequestVoteReply", "term": m["term"], "voteGranted": True})
+
+        to2 = ("127.0.0.1", pp if cut_to_2 else p2)
+        to1 = ("127.0.0.1", p1 if cut_to_2 else pp)
+        t1 = Transport(1, {1: ("127.0.0.1", p1), 2: to2}, lambda f, m: got1.append(m["term"]), backoff_max=0.05)
+        # With 1's path to 2 cut, 2's own watch would also notice (it answered, then heard
+        # nothing) and close 1's connection, which reaches 1: off here, so 1's redial is tested.
+        t2 = Transport(2, {1: to1, 2: ("127.0.0.1", p2)}, at2, backoff_max=0.05,
+                       silence=None if cut_to_2 and not healthy else 1.0)
+        await t1.start()
+        await t2.start()
+        try:
+            t1.send(2, ask(0, 1))
+            await until(lambda: got1 == [0])
+            if healthy:
+                for n in range(1, 50):  # 2.5 s, longer than `silence`, with answers throughout
+                    t1.send(2, ask(n, 1))
+                    await asyncio.sleep(0.05)
+                await until(lambda: got1[-1] == 49)
+                self.assertEqual((t1.silences, t2.silences, t1._peers[2].connects), (0, 0, 1))
+                return
+            proxy.drop_existing()
+            n = 0
+            loop = asyncio.get_running_loop()
+            end = loop.time() + 3
+            while loop.time() < end and not (got1 and got1[-1] > 1 and got1[-1] >= n - 5):
+                n += 1
+                t1.send(2, ask(n, 1))
+                await asyncio.sleep(0.05)
+            self.assertGreater(got1[-1], 1, f"answers after the cut: {got1[1:]}")
+            self.assertGreaterEqual(t1.silences, 1)
+        finally:
+            await t1.stop()
+            await t2.stop()
+            proxy.close()
+
+    async def test_a_peer_that_answers_is_not_dialed_again(self) -> None:
+        await self.silent_path(cut_to_2=True, healthy=True)
+
+    async def test_a_peer_that_answered_or_went_away_is_not_reported_silent(self) -> None:
+        # 2 answers vote requests only. After one, 1 sends it only replies, which nothing answers.
+        # Then 2 stops just after a request it never answered, and 1 goes on sending to it.
+        p1, p2 = free_ports(2)
+        got1: list[int] = []
+        t2: Transport
+
+        def at2(f: int, m: Any) -> None:
+            if m["type"] == "RequestVote" and m["term"] == 0:
+                t2.send(1, {"type": "RequestVoteReply", "term": 0, "voteGranted": True})
+
+        t1 = Transport(1, {1: ("127.0.0.1", p1), 2: ("127.0.0.1", p2)}, lambda f, m: got1.append(m["term"]),
+                       backoff_max=0.05)
+        t2 = Transport(2, {1: ("127.0.0.1", p1), 2: ("127.0.0.1", p2)}, at2, backoff_max=0.05)
+        await t1.start()
+        await t2.start()
+        try:
+            t1.send(2, ask(0, 1))
+            await until(lambda: got1 == [0])
+            for n in range(1, 30):  # 1.5 s of replies
+                t1.send(2, {"type": "RequestVoteReply", "term": n, "voteGranted": False})
+                await asyncio.sleep(0.05)
+            self.assertEqual(t1.silences, 0)
+            t1.send(2, ask(1, 1))  # not answered
+            await asyncio.sleep(0.1)
+            await t2.stop()
+            for n in range(2, 30):  # 1.4 s: refused throughout
+                t1.send(2, ask(n, 1))
+                await asyncio.sleep(0.05)
+            self.assertEqual(t1.silences, 0)
+        finally:
+            await t1.stop()
+            await t2.stop()
+
+    async def test_a_peer_that_never_answers_is_dialed_again_once_a_silence(self) -> None:
+        # Cut off for good: each redial gets a connection that drops everything again. It is
+        # dialed once each `silence` (1 s), not on every check of the watch (each 0.25 s).
+        async def accept(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            while await r.read(65536):
+                pass
+            w.close()
+
+        port = free_ports(1)[0]
+        server = await asyncio.start_server(accept, "127.0.0.1", port)
+        t = Transport(1, {1: ("127.0.0.1", free_ports(1)[0]), 2: ("127.0.0.1", port)}, lambda f, m: None,
+                      backoff_max=0.05)
+        await t.start()
+        try:
+            for n in range(50):  # 2.5 s
+                t.send(2, ask(n, 1))
+                await asyncio.sleep(0.05)
+            self.assertIn(t.silences, (1, 2))
+            self.assertEqual(t._peers[2].connects, t.silences + 1)
+        finally:
+            await t.stop()
+            server.close()
+        assert t._watcher is not None
+        self.assertTrue(t._watcher.done())  # stop() ends the watch
+
+    async def test_what_nothing_answers_and_a_peer_that_is_down_start_no_silence(self) -> None:
+        # Replies and TimeoutNow are answered by nothing: a follower's last reply to a leader that
+        # stepped down must not look like a dead path (the review saw one after every leadership
+        # transfer while every write counted). And a peer that refuses connections is never
+        # written to, so it is not reported silent either, however much waits for it.
+        async def accept(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            while await r.read(65536):
+                pass
+            w.close()
+
+        port = free_ports(1)[0]
+        server = await asyncio.start_server(accept, "127.0.0.1", port)
+        down = free_ports(1)[0]
+        t = Transport(1, {1: ("127.0.0.1", free_ports(1)[0]), 2: ("127.0.0.1", port), 3: ("127.0.0.1", down)},
+                      lambda f, m: None, backoff_max=0.05)
+        await t.start()
+        try:
+            for n in range(30):  # 1.5 s
+                t.send(2, {"type": "AppendEntriesReply", "term": n, "success": True, "matchIndex": n, "round": 0})
+                t.send(2, msg(n, 1))
+                t.send(3, ask(n, 1))
+                await asyncio.sleep(0.05)
+            self.assertEqual(t.silences, 0)
+            self.assertEqual(t._peers[3].connects, 0)
+        finally:
+            await t.stop()
+            server.close()
+
+    async def test_a_peer_cut_off_by_a_silent_path_is_dialed_again(self) -> None:
+        await self.silent_path(cut_to_2=True)
+
+    async def test_a_peer_whose_way_back_went_silent_is_told_to_dial_again(self) -> None:
+        # Here 1's messages arrive and 2's answers do not: 1 closes 2's connections to it, which
+        # 2's dialer sees, so it dials again.
+        await self.silent_path(cut_to_2=False)
 
     async def test_a_listener_that_closes_at_once_is_dialed_ever_less_often(self) -> None:
         # Its close wakes the dialer, so a listener that accepts and closes would be dialed in a

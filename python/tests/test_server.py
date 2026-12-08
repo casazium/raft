@@ -1227,6 +1227,25 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
         await until(lambda: c.servers[1].view().role == "leader")
         return c
 
+    async def test_the_silence_before_a_redial_follows_the_election_timeout(self) -> None:
+        c = await self.make(1)  # election timeouts of 1-2 s here
+        self.assertEqual(c.servers[1].transport.silence, 4.0)
+
+    async def test_a_leadership_transfer_leaves_no_peer_looking_silent(self) -> None:
+        # Only messages that are answered start the transport's silence clock. When every write
+        # did, the follower that did not take over saw its last reply to the old leader go
+        # unanswered and dialed it again, after every transfer (the review, 3 of 3 runs).
+        c = await self.quick(3)
+        self.assertEqual([c.servers[i].transport.silence for i in c.ids], [1.0] * 3)  # 2 x 300 ms, at least 1 s
+        for i in range(3):
+            self.assertIsNone(await c.servers[1].propose({"k": f"t{i}", "v": i}))
+        self.assertTrue(await c.servers[1].transfer_leadership(2))
+        await until(lambda: c.servers[2].view().role == "leader")
+        for i in range(3):
+            self.assertIsNone(await c.servers[2].propose({"k": f"u{i}", "v": i}))
+        await asyncio.sleep(2.5)  # over twice `silence`
+        self.assertEqual({i: c.servers[i].transport.silences for i in c.ids}, {1: 0, 2: 0, 3: 0})
+
     async def test_a_leader_stays_while_its_followers_disks_stall(self) -> None:
         # Both followers' answers wait for their syncs. One outlasting the leader's check-quorum
         # window had it hear from neither and step down (bench_cluster, three servers on one SSD).

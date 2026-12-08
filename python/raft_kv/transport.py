@@ -21,9 +21,10 @@ once, even if a write to it is waiting for the socket's buffer to drain. Without
 connection lasts until TCP itself finds it broken: a retransmission refused with a reset by the
 restarted machine, after a backoff that grows while the machine is down, or TCP giving up (reasoned
 from TCP, not measured here). It also closes the connections that came from the peer with another
-number, which a dead machine never closes, dropping whatever they still held unread. Not covered:
-a peer that never restarts but whose packets are dropped, and one whose first hello since this
-server started comes only after it restarted. A message larger than max_frame is dropped at the
+number, which a dead machine never closes, dropping whatever they still held unread. A path that
+drops packets closes nothing either: a peer sent something it answers that stays silent for
+`silence` seconds is dialed again, and its connections here closed (_watch). Not covered: a peer
+whose first hello since this server started comes only after it restarted. A message larger than max_frame is dropped at the
 sender, since the receiver would refuse it.
 
 A leader sends a snapshot in pieces (figure 13, RaftConfig.snapshot_chunk_size), the next when the
@@ -56,6 +57,10 @@ from .types import Message, NodeId
 from .wire import check_message
 
 _LEN = struct.Struct(">I")
+#: The messages a Raft peer answers. Only these start the silence clock (Transport._watch): a reply
+#: or a TimeoutNow is answered by nothing, and a follower's last reply to a leader that has since
+#: stepped down, or a vote for a candidate that lost, would otherwise look like a dead path.
+_ANSWERED = frozenset(("AppendEntries", "InstallSnapshot", "RequestVote", "ReadIndex"))
 HELLO_VERSION = 1
 #: Default bound on one frame. An InstallSnapshot carries one piece of a snapshot (Server checks
 #: that a piece fits), so a snapshot's size is not bounded by this.
@@ -109,6 +114,10 @@ class _Peer:
         # to it is to be dropped and dialed again: the peer restarted since it was made.
         self.boot: Optional[int] = None
         self.stale = False
+        # When this server first wrote to the peer since it last heard from it (loop time), or None:
+        # Transport._watch redials a peer that has not answered for `silence` seconds.
+        self.unanswered: Optional[float] = None
+        self.asks = False  # a message that will be answered is queued and not yet written
         # The connection's writer while a write waits for the socket's buffer to drain, which a
         # dead host's never does: redial() cuts it off rather than wait for TCP to give up.
         self.draining: Optional[asyncio.StreamWriter] = None
@@ -158,6 +167,9 @@ class _Peer:
                 closed.add_done_callback(lambda _: self.wake.set())
                 # What is still queued waits for the next connection.
                 while not closed.done() and not self.stale:
+                    if self.asks and self.unanswered is None:
+                        self.unanswered = loop.time()
+                    self.asks = False
                     while self.queue:
                         writer.write(self.pop())
                     self.draining = writer
@@ -174,6 +186,9 @@ class _Peer:
             except (OSError, asyncio.TimeoutError):
                 pass
             finally:
+                # A silence is timed on one connection: one that ended is not silent, it is gone,
+                # and a peer that refuses the next is not written to, so not reported.
+                self.unanswered = None
                 if closed is not None:
                     closed.cancel()  # which also marks a reset as seen, so it is not logged
                 if writer is not None:
@@ -206,6 +221,7 @@ class Transport:
         flow: Optional[Callable[[], Awaitable[None]]] = None,
         on_client: Optional[Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]] = None,
         snapshot_resend: float = 1.0,
+        silence: Optional[float] = 1.0,
     ) -> None:
         if id not in addresses:
             raise ValueError(f"no address for this server, {id}")
@@ -221,6 +237,9 @@ class Transport:
         self.connect_timeout = connect_timeout
         self.backoff_min = backoff_min
         self.backoff_max = backoff_max
+        self.silence = silence
+        self.silences = 0
+        self._watcher: Optional[asyncio.Task[None]] = None
         self.on_error = on_error or (lambda _: None)
         self._peers = {p: _Peer(self, p, a) for p, a in self.addresses.items() if p != id}
         #: Sent in every hello, drawn afresh each time a Transport is made: a peer that hears a new
@@ -228,10 +247,11 @@ class Transport:
         self.boot = int.from_bytes(os.urandom(6), "big")
         self._server: Optional[asyncio.base_events.Server] = None
         self._inbound: set[asyncio.Task[None]] = set()
-        # Each peer's inbound connections that came with a boot number, and that number: when one
-        # comes with another, the peer restarted, and those from before were left by a machine
-        # that may have closed nothing. They are closed rather than kept for good.
-        self._inbound_boots: dict[NodeId, dict[asyncio.Task[None], int]] = {}
+        # Each peer's inbound connections, with the boot number each came with (None: none). When
+        # one comes with another number, the peer restarted, and those from before were left by a
+        # machine that may have closed nothing: they are closed rather than kept for good. All of
+        # a peer's are closed when it has gone silent (_watch).
+        self._inbound_from: dict[NodeId, dict[asyncio.Task[None], Optional[int]]] = {}
         self._stopping = False
         self.received = 0
         self.rejected = 0
@@ -243,6 +263,33 @@ class Transport:
         self._server = await asyncio.start_server(self._accept, host, port)
         for p in self._peers.values():
             p.task = asyncio.create_task(p.run(), name=f"raft-dial-{self.id}-{p.id}")
+        if self.silence is not None:
+            self._watcher = asyncio.create_task(self._watch(), name=f"raft-watch-{self.id}")
+
+    async def _watch(self) -> None:
+        """A peer sent a message it answers (_ANSWERED) that has sent nothing back for `silence`
+        seconds is taken to be cut off by a path that drops packets, which closes nothing: its connections are kept by TCP,
+        which resumes a connection only at its next retransmission, up to 120 s apart on Linux
+        (TCP_RTO_MAX_SEC), and gives one up after 924.6 s or more by default (tcp_retries2). So
+        the connection to it is dialed again, and its connections here are closed, which tells it
+        to dial again too if what was lost was its way here. Raft peers answer what they are sent,
+        so a live one is silent this long only if it is stalled or its answers wait on a disk that
+        slow (a snapshot's reply waits whole for its sync). One cut off is redialed once a silence
+        when connecting still works; when it does not, the connect timeout and backoff set the pace.
+        Server sets `silence` from its election timeout."""
+        assert self.silence is not None
+        loop = asyncio.get_running_loop()
+        while True:
+            await asyncio.sleep(self.silence / 4)
+            now = loop.time()
+            for p in self._peers.values():
+                if p.unanswered is not None and now - p.unanswered >= self.silence:
+                    p.unanswered = None
+                    self.silences += 1
+                    self.on_error(f"nothing from {p.id} for {self.silence} s: dialing it again")
+                    for task in list(self._inbound_from.get(p.id, {})):
+                        task.cancel()
+                    p.redial()
 
     def send(self, to: NodeId, msg: Message) -> None:
         peer = self._peers.get(to)
@@ -262,6 +309,8 @@ class Transport:
             self.on_error(f"dropped a {msg.get('type')} of {len(frame)} bytes to {to}: over max_frame")
             return
         peer.push(frame)
+        if msg.get("type") in _ANSWERED:
+            peer.asks = True
 
     async def stop(self) -> None:
         # A connection accepted just before this has a handler task that has not run yet, so is not
@@ -271,6 +320,8 @@ class Transport:
         if self._server is not None:
             self._server.close()
         tasks = [p.task for p in self._peers.values() if p.task is not None] + list(self._inbound)
+        if self._watcher is not None:
+            tasks.append(self._watcher)
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -311,20 +362,22 @@ class Transport:
                 if peer.boot is not None and boot != peer.boot:
                     peer.redial()
                 peer.boot = boot
-                mine = self._inbound_boots.setdefault(frm, {})
+            mine = self._inbound_from.setdefault(frm, {})
+            if type(boot) is int:
                 for other, b in list(mine.items()):
-                    if b != boot:
+                    if b is not None and b != boot:
                         # Reported, since two live servers given one id would cut each other's
                         # connections in turn, and nothing else would show it.
                         self.on_error(f"closed a connection from {frm} left from before it restarted")
                         other.cancel()  # its finally closes it and forgets it
-                mine[task] = boot
+            mine[task] = boot if type(boot) is int else None
             while True:
                 msg = await read_frame(reader, self.max_frame)
                 if msg is None:
                     return
                 check_message(frm, msg)
                 self.received += 1
+                self._peers[frm].unanswered = None  # heard from
                 self.on_message(frm, msg)
                 if self.flow is not None:
                     await self.flow()
@@ -334,6 +387,6 @@ class Transport:
             self.on_error(f"inbound connection: {e}")
         finally:
             self._inbound.discard(task)
-            for mine in self._inbound_boots.values():
+            for mine in self._inbound_from.values():
                 mine.pop(task, None)
             writer.close()
