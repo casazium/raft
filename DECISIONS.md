@@ -2754,7 +2754,12 @@ why, and moves every disk operation off the event loop.
     - three comments still described the old design.
 
     Not changed: `stop()` waits on the disk with no timeout, so a hung disk hangs it, and the
-    disk queue has no bound of its own.
+    disk queue has no bound of its own. (Measured later, 2026-12-08: a follower whose every sync
+    took 50 or 300 ms longer, under 128 clients and about 18,000 committed writes a second, had
+    at most 5 and 26 operations queued for its disk, sampled each second for 8 s; it kept within
+    about 400 entries of the leader. One sync runs at a time and covers every write queued before
+    it, so a slow sync lets writes gather but not grow without bound, as long as the writes
+    themselves keep up.)
 - **Tests:**
   - `tests/test_storage.py`: with a queue run by hand, nothing is written until it runs, the files
     then hold the calls in order with marks that claim only what came before them, a checkpoint
