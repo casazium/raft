@@ -2980,7 +2980,11 @@ against 12 of 12 at half (three runs each).
     review's run);
   - a copy claims nothing acknowledged in an earlier term, and three held answers in a row get
     one copy: fails with the index read whatever its term (it claimed 4), and with no throttle
-    (three copies).
+    (three copies). It failed once in CI (run 48120191865, ubuntu, 3.11), timing out
+    while waiting for the follower's first acknowledgement in the term read before the wait; a
+    term change meanwhile would explain it (not confirmed: 30 of 30 runs passed here). It now
+    reads the term once the acknowledgement is seen, uses 1-2 s election timeouts, and reports
+    the follower's state if it times out; both mutants still fail it.
   - 156 tests pass (1 skipped); mypy is clean for macOS and Linux.
 - **Measured** (`full`, interleaved with the previous commit, six rounds, writes a second,
   medians; load average 3.3-5.9; with the throttle at a whole interval):

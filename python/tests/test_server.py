@@ -1281,12 +1281,19 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
         # have it truncated and written other entries at those indices. If its first answer in the
         # new term is a rejection, nothing is acknowledged in that term yet, so a copy claims 0.
         # And held answers in quick succession get one copy between them, not one each.
-        c = await self.quick(3)
+        #
+        # Elections here wait 1-2 s, not 150-300 ms: it failed once in CI (ubuntu, 3.11) waiting for
+        # the follower's first acknowledgement, which a term change meanwhile would explain (not
+        # confirmed; 30 of 30 runs passed here). The term is read when the acknowledgement is seen.
+        c = await self.make(3)
         f = c.servers[3]
         for i in range(3):
             self.assertIsNone(await c.servers[1].propose({"k": f"a{i}", "v": i}))
+        try:
+            await until(lambda: f._acked[0] == f.view().term and f._acked[1] > 0)
+        except AssertionError:
+            self.fail(f"no acknowledgement in the follower's term: {f.view()}, acked {f._acked}")
         term = f.view().term
-        await until(lambda: f._acked[0] == term and f._acked[1] > 0)
         assert f.node is not None
         host = f.node._host
         host.persist({"termVote": {"currentTerm": term + 1, "votedFor": None}})
