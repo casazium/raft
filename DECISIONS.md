@@ -3127,7 +3127,8 @@ peer could go unheard for up to two minutes, with no restart and no new hello to
   - `test_server`: a leadership transfer leaves no server redialing (0 in 2.5 s), and `silence`
     is 1 s with 150-300 ms election timeouts and 4 s with 1-2 s.
   - Mutants, each failing a test: no watch; no redial; no closing of inbound connections; never
-    marking a peer heard; the watch not resetting after it fires (7 redials in 2.5 s); a clock
+    marking a peer heard; the watch not resetting after it fires (7 redials in 2.5 s; since the
+    clock ends with its connection this alone is caught by nothing, "Mutants kept as a list"); a clock
     started on every write, or when a message is queued; the request flag never cleared; the
     clock surviving a connection's end; the watch not stopped; `silence` not derived. Not
     covered by a test: a redial that has to abort a blocked write (the proxy never lets one
@@ -3214,3 +3215,44 @@ transport's `silence` (1 s with 150-300 ms election timeouts) and redialed it mi
     answer's matchIndex; naming the snapshot; every copy unthrottled (the earlier-term test);
     the released answer not recorded; no durable-term check; the round dropped.
   - 171 tests pass (1 skipped); mypy is clean for macOS and Linux.
+
+## Mutants kept as a list, and a flake runner
+
+Each change since "Disk I/O off the event loop" lists the planted bugs its tests catch, built by
+hand at the time and re-run only by hand, when someone thought to. And three timing tests failed
+only sometimes: the learner test, traced to load ("A learner test that needed a promotion"); the
+new test in "A snapshot on a slow disk" (2 of 109), traced to a race in its setup; and the CI
+flake in "A leader that heard from no one", not explained. Two tools, both in `python/tests`
+and run from `python/`:
+
+- **`tests/mutants.py` and `python3 -m tests.mutate`.** The mutants as data: exact text found once,
+  its replacement, and the tests that fail with it. Each is planted in a fresh copy of `python/`,
+  so the working tree is never changed, and is caught only if one of its own tests fails. Its
+  tests are first run unmutated, and a mutant whose text is gone or repeated is reported stale
+  rather than skipped. `--runs` repeats each, since most of these tests are timing tests;
+  `--find` lists which tests fail with a mutant, for adding one.
+  - 26 mutants, some of those named in four sections: "Disk I/O off the event loop" (6; not the
+    term tagged with the running sync), "A leader that heard from no one" (3; not the copy
+    claiming the held reply's matchIndex, the index recorded when the reply is made, or the
+    durable-term check removed), "A path that drops packets" (9; not a clock started when queued,
+    or the request flag never cleared) and "A snapshot on a slow disk" (8, all). Every other
+    section's mutants, before and between these, are not in it yet. The catching tests were found
+    by running each against all of `test_server` and `test_transport`.
+  - **What a catch shows.** One of the mutant's own tests failed, and those tests passed once
+    unmutated. A named test that fails only sometimes could still fail by chance in a mutated
+    run and look like a catch; `--runs` and `tests/flake.py` on that test are the check. A run
+    that times out is reported as such, not as a catch or a survival.
+  - **It found one claim no longer true.** "The watch not resetting after it fires" survived 3 of
+    3 runs: the watch's reset is a backstop since the clock ends with its connection, which a
+    redial ends. With both taken out it is caught; the list keeps that pair instead
+    (`clock_never_reset`). That it was caught when written (7 redials) is inferred to predate the
+    connection's reset, which the same commit added after review.
+- **Nothing runs them yet**: not CI, not `npm run check`. They are for a change's author, and
+  `python3 -m tests.mutate --runs 2` took 4 min 46 s for the 26 (the review's run, load
+  average 3-5).
+- **`python3 -m tests.flake <ids> -n 20`.** Runs each test in its own process `-n` times while
+  `--load` processes (default one per CPU) spin, and reports how many runs failed. A misspelled
+  id is refused, since unittest would load it as a test that always fails. On the commit before
+  the learner test's fix it failed that test 4 of 10 runs at the default load and 15 of 15 with
+  28 spinning, and the fixed test passed 10 of 10 with 28. The machine's own load moves these
+  numbers (load averages of 72-117 here, from other work), so they compare runs made together.

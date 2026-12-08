@@ -29,6 +29,8 @@ python3 -m raft_kv.replay ../recordings         # replay recordings made by `npm
 npm run setup:python                            # once: .venv with the pinned tools in requirements-dev.txt
 npm run typecheck:python                        # mypy --strict over the package and tests
 npm run build:python                            # sdist (tests included) and wheel in dist/, pinned setuptools
+python3 -m tests.flake <test ids> -n 20         # each test 20 times under CPU load, to find flaky ones
+python3 -m tests.mutate                         # the planted bugs in tests/mutants.py are still caught
 ```
 
 ## Use
