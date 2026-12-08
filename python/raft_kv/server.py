@@ -222,8 +222,8 @@ class Server:
         self._terms: deque[tuple[int, int]] = deque()
         self._durable_term = 0
         # The highest matchIndex this server has told the leader of a term, in a reply sent once
-        # the syncs it rested on were done: (term, matchIndex). And when an AppendEntriesReply
-        # last went out (loop time), so a held one's copy (_Host._send_reply) goes at most once each
+        # the syncs it rested on were done: (term, matchIndex). And when a reply to the leader last
+        # went out (loop time), so a held one's copy (_Host._send_reply) goes at most once each
         # half heartbeat.
         self._acked = (0, 0)
         self._reply_out = float("-inf")
@@ -846,7 +846,7 @@ class _Host:
 
             s._hold(send)
             return
-        if kind == "AppendEntriesReply":
+        if kind in ("AppendEntriesReply", "InstallSnapshotReply"):
             return self._send_reply(to, msg)
         s._hold(lambda: s.transport.send(to, msg))
 
@@ -858,27 +858,41 @@ class _Host:
         leader, which its entries cannot have taken back. The leader keeps the higher matchIndex, so
         the copy moves nothing; it is contact, and acknowledges the read round. At most one each
         half heartbeat interval (heartbeats arrive a little early or late: at a whole interval, 1 or 2
-        of 12 went without, against none at half), so a busy follower does not double its replies. Not
-        covered: InstallSnapshotReply, still held whole, so a leader sending a snapshot to slow
-        disks can still step down; and a follower whose disk has hung now counts as reachable,
-        though its votes wait on the same disk."""
+        of 12 went without, against none at half), so a busy follower does not double its replies.
+
+        An InstallSnapshotReply gets a copy too: a server taking a snapshot answers nothing else,
+        so held whole, a sync past the transport's silence had the leader redial it mid-snapshot.
+        Its copy names no snapshot (lastIncludedIndex 0; real ones start at 1), so the leader moves
+        no piece on it, and claims the same matchIndex. It is not throttled: the leader sends the
+        last piece right after the answer to the one before, and repeats it only after the
+        transport's snapshot_resend (1 s), so a copy held back then came after the silence had run
+        out. It adds at most one message per piece it is sent, repeats (one a second) included,
+        and is contact as often, too seldom for check-quorum: a leader whose majority is taking
+        snapshots on slow disks still steps down (DECISIONS.md, "A snapshot on a slow disk").
+        Not covered: a follower whose disk has hung now counts as reachable, though its votes wait
+        on the same disk."""
         s = self._s
         loop = s._loop
         assert loop is not None
 
+        snapshot = msg["type"] == "InstallSnapshotReply"
+
         def send() -> None:
-            if msg["success"] and msg["term"] >= s._acked[0]:
+            if (snapshot or msg["success"]) and msg["term"] >= s._acked[0]:
                 s._acked = (msg["term"], max(msg["matchIndex"], s._acked[1] if s._acked[0] == msg["term"] else 0))
             s._reply_out = loop.time()
             s.transport.send(to, msg)
 
         held = bool(s._held) or s._dirty or s._sync_asked > s._sync_done
         if (held and msg["term"] == s._durable_term
-                and loop.time() - s._reply_out >= s.config.heartbeat_interval_ms / 2000):
+                and (snapshot or loop.time() - s._reply_out >= s.config.heartbeat_interval_ms / 2000)):
             match = s._acked[1] if s._acked[0] == msg["term"] else 0
             s._reply_out = loop.time()
             s.early_acks += 1
-            s.transport.send(to, {**msg, "success": True, "matchIndex": match, "prevLogIndex": match})
+            if snapshot:
+                s.transport.send(to, {**msg, "matchIndex": match, "lastIncludedIndex": 0, "offset": 0})
+            else:
+                s.transport.send(to, {**msg, "success": True, "matchIndex": match, "prevLogIndex": match})
         s._hold(send)
 
     def now(self) -> float:

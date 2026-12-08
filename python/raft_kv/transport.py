@@ -274,7 +274,9 @@ class Transport:
         the connection to it is dialed again, and its connections here are closed, which tells it
         to dial again too if what was lost was its way here. Raft peers answer what they are sent,
         so a live one is silent this long only if it is stalled or its answers wait on a disk that
-        slow (a snapshot's reply waits whole for its sync). One cut off is redialed once a silence
+        slow (Server sends a copy of a held answer to a leader's AppendEntries or InstallSnapshot,
+        but only in a term on its disk, so a server that has just learned a term is silent for its
+        sync). One cut off is redialed once a silence
         when connecting still works; when it does not, the connect timeout and backoff set the pace.
         Server sets `silence` from its election timeout."""
         assert self.silence is not None

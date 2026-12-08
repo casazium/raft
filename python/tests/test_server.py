@@ -18,7 +18,7 @@ from unittest import mock
 
 from raft_kv import RaftConfig
 from raft_kv.storage import Storage
-from raft_kv.server import INBOX_MAX, NotLeader, OutcomeUnknown, ProposalLost, ReadAborted, Server, ServerStopped
+from raft_kv.server import INBOX_MAX, NotLeader, OutcomeUnknown, ProposalLost, ReadAborted, Server, ServerStopped, _Host
 from raft_kv.transport import Transport, encode
 from raft_kv.types import snapshot_text
 
@@ -1274,6 +1274,99 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
             self.gate.set(set())
         self.assertIsNone(await x)
         self.assertEqual((leader.view().role, leader.view().term), ("leader", term))
+
+    async def test_a_server_taking_a_snapshot_on_a_slow_disk_does_not_look_silent(self) -> None:
+        # Its answers to the snapshot's pieces wait for its syncs, and it gets nothing else to
+        # answer. Held whole, a sync past the transport's silence (1 s here) had the leader redial
+        # it mid-snapshot (3 of 3). The leader repeats a piece only after snapshot_resend (1 s), so
+        # the copy must go with the answer to the last piece, not wait for the repeat.
+        self.cluster = c = Cluster([1, 2, 3], self.root, transport={"queue_limit": 2},
+                                   election_timeout_min_ms=150, election_timeout_max_ms=300,
+                                   snapshot_threshold=4, snapshot_chunk_size=8000,
+                                   server={"snapshot_expansion": None})
+        for i in c.ids:
+            await c.start(i)
+        s1 = c.servers[1]
+        s1._set_timer("election", 0)
+        await until(lambda: s1.view().role == "leader")
+        # Its term on its disk first: a server that must sync a new term sends no copy (2 of 109
+        # runs stopped it before that, and it was redialed; the review's runs).
+        await until(lambda: c.servers[3]._durable_term == s1.view().term)
+        await c.stop(3)  # what the leader queues for it meanwhile is dropped (queue_limit)
+        for i in range(20):
+            self.assertIsNone(await s1.propose({"k": f"p{i}", "v": "z" * 1000}))
+        snap = s1.view().snapshot_index
+        self.assertGreater(snap, 1)
+        term, before = s1.view().term, s1.transport.silences
+        sent: list[tuple[float, dict[str, Any]]] = []
+        real = Transport.send
+
+        pieces: list[int] = []  # the offsets the leader sends 3
+
+        def spy(t: Transport, to: int, msg: dict[str, Any]) -> None:
+            if t.id == 3 and msg.get("type") == "InstallSnapshotReply":
+                sent.append((time.monotonic(), msg))
+            if t.id == 1 and to == 3 and msg.get("type") == "InstallSnapshot":
+                pieces.append(msg["offset"])
+            real(t, to, msg)
+
+        patch = mock.patch.object(Transport, "send", spy)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.gate.delay[3] = 1.3
+        t0 = time.monotonic()
+        s3 = await c.start(3)
+        try:
+            await until(lambda: s1.node is not None and s1.node._match_index.get(3, 0) >= snap, timeout=10)
+        finally:
+            self.gate.delay.clear()
+        self.assertEqual((s1.view().role, s1.view().term), ("leader", term))
+        self.assertEqual(s1.transport.silences, before)
+        copies = [(at, m) for at, m in sent if m["lastIncludedIndex"] == 0]
+        self.assertGreater(len(copies), 0)
+        self.assertLess(copies[0][0] - t0, 0.5)  # with the last piece, before any repeat
+        # and they claim nothing the disk lacks: the snapshot is not on it until the sync is done
+        self.assertTrue(all(m["matchIndex"] < snap and m["offset"] == 0 for _, m in copies), copies)
+        self.assertGreater(s3.early_acks, 0)
+        # and moved no piece: the transfer never went back to the start
+        first = next(i for i, o in enumerate(pieces) if o > 0)
+        self.assertNotIn(0, pieces[first:], pieces)
+
+    async def test_a_snapshot_answers_copy_is_kept_to_its_disk(self) -> None:
+        # Its copy goes only in a term on the disk, carries the read round, and the answer, once
+        # released, is what later copies may claim.
+        c = await self.quick(3)
+        self.assertIsNone(await c.servers[1].propose({"k": "a", "v": 0}))
+        f = c.servers[2]
+        await until(lambda: f._durable_term == c.servers[1].view().term)
+        term = f._durable_term
+        self.gate.set({2})
+        x = asyncio.ensure_future(c.servers[1].propose({"k": "b", "v": 1}))
+        await until(lambda: f._sync_asked > f._sync_done)  # its answers are held
+        await x  # committed by 1 and 3, before 3 is sent anything below
+        out: list[dict[str, Any]] = []
+        real = f.transport.send
+
+        def spy(to: int, msg: dict[str, Any]) -> None:
+            if msg.get("type") == "InstallSnapshotReply":
+                out.append(msg)
+            real(to, msg)
+
+        f.transport.send = spy  # type: ignore[method-assign]
+        # Sent to a follower, which ignores it, so the leader is not disturbed.
+        answer = {"type": "InstallSnapshotReply", "term": term, "matchIndex": 1000,
+                  "lastIncludedIndex": 1000, "offset": 123, "round": 77}
+        assert f.node is not None
+        host = f.node._host
+        assert isinstance(host, _Host)
+        before = f._acked[1] if f._acked[0] == term else 0
+        host._send_reply(3, answer)
+        self.assertEqual(out, [{**answer, "matchIndex": before, "lastIncludedIndex": 0, "offset": 0}])
+        host._send_reply(3, {**answer, "term": term + 1})  # not on its disk: no copy
+        self.assertEqual(len(out), 1)
+        self.gate.set(set())
+        await until(lambda: len(out) == 3)
+        self.assertEqual(f._acked[1], 1000)
 
     async def test_a_follower_sends_no_copy_in_a_term_not_on_its_disk(self) -> None:
         # A copy goes only in a term on the follower's disk. Reads would be safe without that (an

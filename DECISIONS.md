@@ -2970,7 +2970,8 @@ against 12 of 12 at half (three runs each).
   corrected. It also reasoned that at a whole interval alternate heartbeats would go without a copy;
   measured, it was 0-2 of 12, and the throttle is now half that.
 - **Not covered.** InstallSnapshotReply is still held whole, so a leader sending a snapshot to
-  slow disks can still step down. A follower whose disk has hung now counts as reachable for as
+  slow disks can still step down. (Since "A snapshot on a slow disk" it sends a copy too, one per
+  piece it is sent, which does not change that.) A follower whose disk has hung now counts as reachable for as
   long as it hangs (its votes wait on the same disk). With `pipeline=False` (not the server's
   default), each copy makes the leader resend its unacknowledged entries, at most once each half
   heartbeat (reasoned by the review, not run). A long sync still stalls clients: two of the 12
@@ -3106,7 +3107,8 @@ peer could go unheard for up to two minutes, with no restart and no new hello to
   mutants that passed every test (the clock started when a message is queued, not written; the
   watch never stopped): both now fail one. The fixes were not reviewed again.
 - **Where a live peer can still look silent:** a stalled process, and answers held behind syncs
-  longer than `silence` (an InstallSnapshotReply waits whole for its sync). Measured in-process
+  longer than `silence` (an InstallSnapshotReply waits whole for its sync; it sends a copy since
+  "A snapshot on a slow disk"). Measured in-process
   with the first version (1 s, every write counted): no redials with normal syncs or with a
   follower's syncs 300 ms slower; with 1.5 s slower, a follower being sent a snapshot was redialed
   about once a second, and ended within 192 and 512 entries of the leader in two runs, against
@@ -3152,3 +3154,63 @@ load average at 29, and 0 of 6 with it at 14. Traced under load (28 busy loops),
   the promotion. All three mutants it was credited with (no pause; a pause never lifted; no
   commit record) still fail it, 2 of 2 or 3 of 3 runs each. It passed 10 of 10 under the same
   load.
+
+## A snapshot on a slow disk
+
+A server being sent a snapshot answers nothing but the snapshot, and its answer to the last
+piece waits for the sync that writes it, so "A leader that heard from no one"'s copy did not
+reach it: with its syncs 1.3 s long, the leader heard nothing from it for longer than the
+transport's `silence` (1 s with 150-300 ms election timeouts) and redialed it mid-snapshot, 3 of
+3 runs (three voters, one restarted after the leader compacted, 20 KB of state in 8 KB pieces).
+
+- **The fix, in the host:** a held InstallSnapshotReply sends a copy too. It names no snapshot
+  (`lastIncludedIndex` 0, offset 0; a real snapshot starts at 1), so the leader moves no piece on
+  it, and claims the same matchIndex as an AppendEntriesReply's copy, which the leader keeps only
+  if higher. A released InstallSnapshotReply now counts as acknowledged too.
+- **Not throttled.** The leader sends the last piece as soon as the one before is answered, and
+  repeats it only after the transport's `snapshot_resend` (1 s), which suppresses the heartbeat's
+  repeats meanwhile. Under the half-heartbeat throttle the copy of the last answer was dropped (a
+  real answer had just gone), and the next one came with the repeat, at 1.09 s, just past the
+  silence deadline at 1.08 s: 5 of 5 runs had no redial, by where the watch's quarter-second
+  checks happened to fall. Unthrottled, the copy goes with the last piece (0.08 s): 6 of 6 runs
+  with 1.3 s syncs and 2 of 2 with 3.5 s had no redial. A server sends one answer per piece, so
+  this adds at most one message per piece sent, the repeats (one a second) included.
+- **Found, not fixed:**
+  - A server whose answer to the last piece is held hears nothing more for `snapshot_resend`,
+    longer than its election timeout, so it stood for pre-votes: five to each peer in one run,
+    all held behind the same sync and sent together when it was done. Its peers had heard from the
+    leader and refused them (observed in that run; not counted elsewhere).
+  - A newly added server's first answers wait for the sync that writes its term, so they send no
+    copy (by design: a copy needs a durable term), and its catch-up was abandoned with 1.3 s syncs
+    (1 run). The leader sent it nothing from 0.28 s until its held answers arrived; that the
+    catch-up was abandoned then is inferred (it is counted once in the run's stats, and an
+    abandoned server is no longer sent heartbeats).
+  - **It does not keep a leader from stepping down.** The copy is contact once per piece the
+    server is sent: the last piece, then a repeat about once a second, against a check-quorum
+    window of 150 ms. With server 2 stopped once 3 had begun answering, so the leader depended on
+    3 alone, the leader stepped down after 0.16-0.29 s with and without the change, 3 of 3 each
+    (the review's runs; 0.19-0.20 s, 3 of 3, here), and not in 0.5 s with no sync delay. It needs
+    a majority of followers taking snapshots during long syncs.
+- **Review** (an independent agent, its own runs and mutants): the change is sound; no copy moves
+  a piece or claims an index whose syncs are not done. It found:
+  - the new test flaky, 2 of 109 runs: it stopped server 3 before 3 had synced its term, so the
+    restarted 3 synced it again and sent no copy, the case above. It now waits for 3's term to be
+    durable first (15 of 15 since);
+  - the step-down above, which the first version of these notes implied was fixed (here,
+    PYTHON_PORT.md and the earlier section's "Not covered");
+  - three lines no test covered (a released answer recorded as acknowledged; the durable-term
+    check; the copy carrying the read round), each surviving every test, and two mutants (the
+    copy naming the real snapshot) caught only by the test recognising copies by
+    `lastIncludedIndex` 0, while their harm is the leader starting the transfer again;
+  - the transport's docstring saying a held answer's copy goes at once, which is true of none
+    but these (an AppendEntriesReply's waits up to half a heartbeat; vote and read answers get
+    none).
+- **Tests** (`BackgroundSyncTest`):
+  - a server taking a snapshot on a slow disk does not look silent: no redial, a copy within
+    0.5 s, copies claiming less than the snapshot, and no piece sent again from the start;
+  - a snapshot answer's copy is kept to its disk: sent once with the round and claiming the last
+    acknowledged index, none in a term not on the disk, and the released answer is acknowledged.
+  - Mutants, each failing one: the change reverted; the throttle kept; the copy claiming the
+    answer's matchIndex; naming the snapshot; every copy unthrottled (the earlier-term test);
+    the released answer not recorded; no durable-term check; the round dropped.
+  - 171 tests pass (1 skipped); mypy is clean for macOS and Linux.
