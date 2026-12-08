@@ -3134,3 +3134,21 @@ peer could go unheard for up to two minutes, with no restart and no new hello to
 - **Not measured:** throughput. A benchmark was run, but the machine's load average was 13-18
   (from other work) and the figures were meaningless. The change adds a flag check per batch
   of writes and one timer every quarter `silence`.
+
+## A learner test that needed a promotion
+
+`test_a_learner_catches_up_while_the_leader_compacts_during_slow_syncs` ("Disk I/O off the event
+loop") failed in CI (run 48144922657, attempt 3, macOS, 3.15): its catch-up was neither promoted
+nor abandoned within 10 s. Here it failed 3 of 15 runs at the commit before this one with the
+load average at 29, and 0 of 6 with it at 14. Traced under load (28 busy loops), it was not stuck:
+
+- Each snapshot, 195 pieces of 100 bytes, took about 1.5 s to send, while 128 clients had the
+  leader write about 1,000 entries. A round promotes only if it ends within
+  `election_timeout_min`, so every round overran, but each made progress, so none was abandoned:
+  round 6 at 10 s. It would be abandoned after ten rounds, about 15 s at that pace (inferred).
+- The test was written against a learner stuck at the first piece, whose matchIndex stayed 0
+  until its catch-up was abandoned. It now waits for a promotion or for the learner to take a
+  whole snapshot (matchIndex above 0), and checks nothing was abandoned, instead of requiring
+  the promotion. All three mutants it was credited with (no pause; a pause never lifted; no
+  commit record) still fail it, 2 of 2 or 3 of 3 runs each. It passed 10 of 10 under the same
+  load.
