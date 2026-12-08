@@ -128,9 +128,12 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   default), so a slow sync does not stop the event loop; what rests on a sync (replies,
   answers, a leader's snapshot past what its disk has) waits for it. A held reply to the leader
   sends a copy at once that promises only what is on the disk, so the leader still hears from
-  it. `disk_thread=False` does
-  them on the event loop, which is about 10% faster with `fsync` on macOS and about half as
-  fast with `F_FULLFSYNC` (DECISIONS.md, "Disk I/O off the event loop").
+  it. `disk_thread=False` does them on the event loop, which is about 10% faster with `fsync`
+  on macOS and about half as fast with `F_FULLFSYNC` (DECISIONS.md, "Disk I/O off the event
+  loop").
+- A server that restarts after losing power, which closes none of its connections, is redialed
+  by its peers as soon as it dials them: its hello carries a number new with each start
+  (DECISIONS.md, "A peer that lost power").
 - No authentication or encryption, between servers or from clients: run them on a network only
   they and trusted clients can reach. A client cannot evict a session that is in use, but it can
   fill the session table and keep it full, and then nobody else can open one (`SessionLimit`).
@@ -163,7 +166,8 @@ replayed from `npm run record` and `RECORD_DIR=... npm run test:replay` output. 
 The server, client and storage are tested with real processes as well (`tests/test_processes.py`,
 `tests/cluster.py`): three `tests/kv_server.py` processes behind a proxy that cuts connections
 between chosen servers, with servers killed, paused, restarted and power-cut (unsynced data
-dropped, or left torn, holed or garbled) while clients run, and every client history checked by `raft_kv/linearizability.py`, a port
+dropped, or left torn, holed or garbled; or with their connections left open and silent,
+`lose_power`) while clients run, and every client history checked by `raft_kv/linearizability.py`, a port
 of the simulator's checker. `RAFT_PROC_SECONDS`, `RAFT_PROC_SEED` and `RAFT_PROC_BUGS` lengthen,
 repeat or sabotage the fault run. They run on macOS and Linux (`tests/fileid.py`: the sync journal
 needs each file's birth time, through `statx(2)` on Linux). Results are in `DECISIONS.md`,

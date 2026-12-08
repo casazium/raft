@@ -305,6 +305,27 @@ class ProcessTest(unittest.IsolatedAsyncioTestCase):
                 self.clients.remove(cl)
                 await cl.close()
 
+    async def test_a_follower_that_lost_power_hears_the_leader_once_it_restarts(self) -> None:
+        # A machine that loses power closes no connection, so the leader's connection to it stays
+        # open and silent (cluster.py, lose_power) and writes into it raise nothing. The restarted
+        # follower dials the leader anew, but heard nothing back on the old connection: with the
+        # other follower stopped, the leader then had no majority it could hear from (3 of 3 runs
+        # before the leader redialed on the follower's new boot number; on real TCP the old
+        # connection ends once a retransmission is refused, which can take long).
+        c = await self.cluster()
+        leader = await c.wait_leader()
+        f, g = [i for i in c.ids if i != leader]
+        cl = self.client(c.addresses())
+        await cl.call({"op": "put", "key": "a", "value": "1"}, timeout=5)
+        await c.lose_power(f)
+        await asyncio.sleep(0.5)
+        await c.start_server(f)
+        await asyncio.sleep(1.0)  # its log is short: caught up long before, if it hears the leader
+        term = c.roles[leader]
+        await c.kill(g)
+        await cl.call({"op": "put", "key": "b", "value": "2"}, timeout=3)
+        self.assertEqual(c.roles[leader], term)
+
     async def test_a_stale_read_from_an_isolated_leader_is_caught(self) -> None:
         # The harness has to be able to fail. Two planted node bugs: serve reads without a quorum
         # round (readWithoutQuorum), and never step down for lack of one (checkQuorumNeverResets).

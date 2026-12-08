@@ -141,6 +141,92 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
         await until(lambda: len(self.got[2]) == 6)
         self.assertEqual([m["term"] for _, m in self.got[2]], list(range(6)))
 
+    async def test_peers_that_did_not_restart_dial_each_other_once(self) -> None:
+        # A hello with a boot number this server has not heard from that peer before means it
+        # restarted, and the connection to it is dialed again. Hellos from the same boot, as when
+        # both start, must not: each redial would bring the other's hello, and so on.
+        self.t[1].send(2, msg(0, 1))
+        self.t[2].send(1, msg(0, 2))
+        await until(lambda: len(self.got[1]) == 1 and len(self.got[2]) == 1)
+        await asyncio.sleep(0.5)
+        self.assertEqual((self.t[1]._peers[2].connects, self.t[2]._peers[1].connects), (1, 1))
+
+    async def test_a_peer_restarted_behind_a_connection_that_never_closed_gets_every_message(self) -> None:
+        # A machine that loses power closes nothing: here a proxy in front of server 2 never
+        # closes server 1's connection, and discards what comes on it once 2 is gone. Server 2
+        # restarts and dials 1 with a new boot number, so 1 drops its connection and dials again.
+        # Without that the five went into the old connection and none arrived.
+        p1, pp, p2a, p2b = free_ports(4)
+        upstream = [("127.0.0.1", p2a)]
+
+        async def accept(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            try:
+                _, uw = await asyncio.open_connection(*upstream[0])
+            except OSError:
+                w.close()
+                return
+            try:
+                while data := await r.read(65536):
+                    if not uw.is_closing():
+                        uw.write(data)
+            except OSError:
+                pass
+
+        proxy = await asyncio.start_server(accept, "127.0.0.1", pp)
+        got: list[int] = []
+        t1 = Transport(1, {1: ("127.0.0.1", p1), 2: ("127.0.0.1", pp)}, lambda f, m: None, backoff_max=0.05)
+        t2 = Transport(2, {1: ("127.0.0.1", p1), 2: ("127.0.0.1", p2a)}, lambda f, m: got.append(m["term"]),
+                       backoff_max=0.05)
+        await t1.start()
+        await t2.start()
+        try:
+            t1.send(2, msg(0, 1))
+            await until(lambda: got == [0])
+            await t2.stop()
+            upstream[0] = ("127.0.0.1", p2b)
+            t2 = Transport(2, {1: ("127.0.0.1", p1), 2: ("127.0.0.1", p2b)}, lambda f, m: got.append(m["term"]),
+                           backoff_max=0.05)
+            await t2.start()
+            # 1 redials as soon as it hears 2's hello, while it has nothing to send
+            await until(lambda: t1._peers[2].connects == 2, timeout=1)
+            for n in range(1, 6):
+                t1.send(2, msg(n, 1))
+            await until(lambda: len(got) == 6, timeout=2)
+            self.assertEqual(got, list(range(6)))
+        finally:
+            await t1.stop()
+            await t2.stop()
+            proxy.close()
+
+    async def test_a_redial_cuts_off_a_write_that_cannot_drain(self) -> None:
+        # A dead host acknowledges nothing, so once the socket's buffer is full a write waits for
+        # TCP to give up. A redial must not wait with it. Here the listener never reads.
+        held: list[asyncio.StreamWriter] = []
+
+        async def accept(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            held.append(w)
+
+        port = free_ports(1)[0]
+        server = await asyncio.start_server(accept, "127.0.0.1", port)
+        t = Transport(1, {1: ("127.0.0.1", free_ports(1)[0]), 2: ("127.0.0.1", port)}, lambda f, m: None,
+                      backoff_max=0.05)
+        await t.start()
+        try:
+            p = t._peers[2]
+            big = {"type": "TimeoutNow", "term": 1, "leaderId": 1, "pad": "x" * 100_000}
+            for _ in range(400):
+                p.push(encode(big))
+            await until(lambda: p.draining is not None)
+            await asyncio.sleep(0.1)
+            self.assertIsNotNone(p.draining)  # stuck: 40 MB, and nothing reads
+            p.redial()
+            await until(lambda: p.connects == 2, timeout=1)
+        finally:
+            await t.stop()
+            for w in held:
+                w.close()
+            server.close()
+
     async def test_a_listener_that_closes_at_once_is_dialed_ever_less_often(self) -> None:
         # Its close wakes the dialer, so a listener that accepts and closes would be dialed in a
         # tight loop if every connect reset the backoff (83 and 89 connects in 2 s in two runs,

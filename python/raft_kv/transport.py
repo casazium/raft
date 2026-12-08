@@ -13,8 +13,16 @@ its connection's read side, which the listener never writes to: a peer that clos
 restarted) is dialed again after the shortest backoff rather than found gone only when a write
 fails, so messages sent after a quiet spell are not written into a dead connection. The backoff
 returns to its shortest only after a connection that lasted backoff_max, so a listener that closes
-every connection at once is dialed less and less often. A message larger than
-max_frame is dropped at the sender, since the receiver would refuse it.
+every connection at once is dialed less and less often. A machine that loses power closes nothing,
+so its peers' connections to it stay open, and what they write is lost without an error. When it
+restarts, it dials them: its hello carries a number drawn when its transport was made ("boot"), and
+a peer that has heard another from it before drops its own connection to it and dials again, at
+once, even if a write to it is waiting for the socket's buffer to drain. Without this, the old
+connection lasts until TCP itself finds it broken: a retransmission refused with a reset by the
+restarted machine, after a backoff that grows while the machine is down, or TCP giving up (reasoned
+from TCP, not measured here). Not covered: a peer that never restarts but whose packets are
+dropped, and one whose first hello since this server started comes only after it restarted. A
+message larger than max_frame is dropped at the sender, since the receiver would refuse it.
 
 A leader sends a snapshot in pieces (figure 13, RaftConfig.snapshot_chunk_size), the next when the
 follower answers the last, and the current piece again with every heartbeat until it does. Here an
@@ -37,6 +45,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import struct
 from collections import deque
 from typing import Any, Awaitable, Callable, Optional
@@ -94,6 +103,13 @@ class _Peer:
         self.queued_bytes = 0
         self.dropped = 0
         self.connects = 0
+        # The boot number in this peer's last hello (Transport.boot), and whether the connection
+        # to it is to be dropped and dialed again: the peer restarted since it was made.
+        self.boot: Optional[int] = None
+        self.stale = False
+        # The connection's writer while a write waits for the socket's buffer to drain, which a
+        # dead host's never does: redial() cuts it off rather than wait for TCP to give up.
+        self.draining: Optional[asyncio.StreamWriter] = None
         # The last InstallSnapshot sent: (term, index, term of index, offset), when, on which connection.
         self.snap_sent: Optional[tuple[tuple[int, int, int, int], float, int]] = None
 
@@ -104,6 +120,12 @@ class _Peer:
             self.queued_bytes -= len(self.queue.popleft())
             self.dropped += 1
         self.wake.set()
+
+    def redial(self) -> None:
+        self.stale = True
+        self.wake.set()
+        if self.draining is not None:
+            self.draining.transport.abort()  # what it still holds is lost, as with any broken connection
 
     def pop(self) -> bytes:
         frame = self.queue.popleft()
@@ -120,9 +142,10 @@ class _Peer:
             try:
                 # asyncio.timeout, not wait_for: 3.11's wait_for drops a cancellation that arrives as
                 # the connection completes, and stop() then waits on this task forever.
+                self.stale = False
                 async with asyncio.timeout(self.t.connect_timeout):
                     reader, writer = await asyncio.open_connection(*self.address)
-                writer.write(encode({"raft": HELLO_VERSION, "from": self.t.id}))
+                writer.write(encode({"raft": HELLO_VERSION, "from": self.t.id, "boot": self.t.boot}))
                 self.connects += 1
                 opened = loop.time()
                 # The listener never writes, so a read returns only when it has closed. Without this
@@ -131,11 +154,16 @@ class _Peer:
                 # restarted leader went nowhere, and the leader gave up catching it up.
                 closed = asyncio.ensure_future(reader.read(1))
                 closed.add_done_callback(lambda _: self.wake.set())
-                while not closed.done():  # what is still queued waits for the next connection
+                # What is still queued waits for the next connection.
+                while not closed.done() and not self.stale:
                     while self.queue:
                         writer.write(self.pop())
-                    await writer.drain()
-                    if self.queue or closed.done():
+                    self.draining = writer
+                    try:
+                        await writer.drain()
+                    finally:
+                        self.draining = None
+                    if self.queue or closed.done() or self.stale:
                         continue
                     self.wake.clear()
                     await self.wake.wait()
@@ -193,6 +221,9 @@ class Transport:
         self.backoff_max = backoff_max
         self.on_error = on_error or (lambda _: None)
         self._peers = {p: _Peer(self, p, a) for p, a in self.addresses.items() if p != id}
+        #: Sent in every hello, drawn afresh each time a Transport is made: a peer that hears a new
+        #: one from this server knows it restarted, and drops its own connection to it.
+        self.boot = int.from_bytes(os.urandom(6), "big")
         self._server: Optional[asyncio.base_events.Server] = None
         self._inbound: set[asyncio.Task[None]] = set()
         self._stopping = False
@@ -268,6 +299,12 @@ class Transport:
                 self.on_error(f"rejected a connection with hello {hello!r}")
                 return
             frm: NodeId = hello["from"]
+            boot = hello.get("boot")
+            if type(boot) is int:
+                peer = self._peers[frm]
+                if peer.boot is not None and boot != peer.boot:
+                    peer.redial()
+                peer.boot = boot
             while True:
                 msg = await read_frame(reader, self.max_frame)
                 if msg is None:

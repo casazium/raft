@@ -2895,7 +2895,7 @@ why, and moves every disk operation off the event loop.
     second, three runs each). Setting the same wake event from the read's callback made it free.
 - **Not covered:** a peer that loses power closes nothing, so its connections are found dead
   only once a write is answered with a reset. That reset now completes the read, so the dialer
-  redials before its next write, where before it lost that write too (reasoning, not run).
+  redials before its next write, where before it lost that write too (reasoning, not run). (Now covered when it restarts: "A peer that lost power", below.)
 - **No test** checks that the queue is kept when the close is seen, or that the close is checked
   before writing: both bugs need a message queued just as the close lands, and mutations of
   either passed every test.
@@ -2989,3 +2989,50 @@ against 12 of 12 at half (three runs each).
   | --- | --- | --- | --- | --- |
   | 64 | 1,704 (676-1,809) | 1,626 (1,116-1,782) | 2 of 6 | 0 of 6 |
   | 256 | 5,306 (2,995-5,972) | 5,626 (3,814-5,747) | 2 of 6 | 0 of 6 |
+
+## A peer that lost power
+
+A machine that loses power closes no connection, so its peers' connections to it stay open.
+Connections carry messages one way, and the dialer's read side, watched since "A learner lost to a
+dead connection", sees nothing either. When the machine restarts, its peers keep writing into the
+old connection until TCP finds it broken: a retransmission refused with a reset by the restarted
+machine, after a backoff that has grown while it was down, or TCP giving up (reasoned from TCP,
+not measured here).
+
+- **Reproduced** with a new harness fault, `ProcCluster.lose_power`: a power cut whose proxy keeps
+  its peers' connections open and discards what comes on them. Unlike a dead machine the proxy
+  acknowledges what it reads, so TCP never finds the connection broken; it stands for the worst
+  case of that backoff (the review's point). A follower lost power and restarted, then the other
+  follower was stopped: the leader, left with the restarted one, could not commit a write in
+  3 s (3 of 3 runs). With `power_cut` in place of `lose_power` it could (the review, 2 of 2).
+- **The fix:** every hello carries a number drawn when the transport is made (`boot`, 48 random
+  bits). A listener that hears a different one from a peer it has heard before tells its own
+  dialer to that peer to drop the connection and dial again. A restarted server dials every peer
+  as it starts, so its peers redial it at once. Hellos without the field are accepted as before.
+  - No loop: only a hello can cause a redial, and a redial's hello carries the same number, so
+    the other side does nothing; a transport's first hello from a peer causes none.
+  - A redial cuts off a write that is waiting for the socket's buffer to drain (`abort`, losing
+    what the buffer holds): a dead machine acknowledges nothing, and the review found a redial
+    otherwise waited with the write for TCP to give up.
+  - The review found a needless redial when this server reconnects to the restarted one before
+    its hello arrives: a third connection (3 of 3 runs, with the restarted server's dialing
+    delayed to force it), and of 100 messages sent across it none lost or reordered.
+- **Not covered:** a peer that never restarts but whose packets are dropped (only TCP's own
+  timeouts end that connection); a peer this server had never heard a hello from before it lost
+  power; and the inbound connections a dead peer leaves, which nothing closes (as before).
+- **Tests:**
+  - `test_processes`: the follower that lost power hears the leader once it restarts (above).
+  - `test_transport`: a peer restarted behind a connection that never closes (a proxy that keeps
+    it open) gets every message, and is redialed while there is nothing to send; peers that did
+    not restart dial each other once; a redial cuts off a write that cannot drain (a listener
+    that never reads, 40 MB queued).
+  - Mutants: no redial; a redial on a first hello; on every hello; `stale` never reset; no wake
+    on a redial; no abort: each fails a test. A dialer loop that ignores `stale` hangs the tests.
+    Three survive: not checking `stale` after a write, which delays a redial asked for during the
+    write until the next message, within a heartbeat in Raft; clearing `stale` after the connect
+    rather than before, which is as safe (the review); and recording a peer's boot number only
+    the first time, which after its second restart would redial on each of its reconnects, an
+    extra connection each and no message lost (reasoned).
+  - 160 tests pass (1 skipped); mypy is clean for macOS and Linux.
+- **Not measured:** throughput. The change adds a field to the hello and a check per connection,
+  nothing per message.

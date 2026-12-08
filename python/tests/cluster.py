@@ -20,7 +20,7 @@ import signal
 import sys
 import tempfile
 import time
-from typing import Any, Optional, cast
+from typing import Any, Callable, Optional, cast
 
 from raft_kv.client import Client
 from raft_kv.errors import OutcomeUnknown, QueryFailed, RaftError, ReadAborted, SessionExpired, SessionLimit
@@ -37,11 +37,18 @@ CLIENT = 0  # the "sender" of a client connection
 class Proxy:
     """Stands in front of one server."""
 
-    def __init__(self, to: int, upstream: tuple[str, int], port: int, cut: set[tuple[int, int]]) -> None:
+    def __init__(self, to: int, upstream: tuple[str, int], port: int, cut: set[tuple[int, int]],
+                 silent: Optional[set[int]] = None) -> None:
         self.to = to
         self.upstream = upstream
         self.port = port
         self.cut = cut  # shared: (from, to) pairs whose traffic is discarded
+        # shared: servers that lost power. A machine that does closes nothing, so when such a
+        # server's side ends, the dialer's connection is kept open, and what comes on it discarded.
+        # Unlike a dead machine, the proxy still acknowledges what it reads, so the dialer's
+        # writes never back up and TCP never finds the connection broken: the worst case of a
+        # retransmission backoff that has grown long while the machine was down.
+        self.silent: set[int] = silent if silent is not None else set()
         self.conns: list[tuple[int, bool, list[asyncio.StreamWriter], set[asyncio.Task[None]]]] = []
         self._server: Optional[asyncio.base_events.Server] = None
         self.blackholed = 0
@@ -115,10 +122,19 @@ class Proxy:
         c = (frm, False, [writer, uw], tasks)
         self.conns.append(c)
         a = asyncio.create_task(self._pump(reader, uw))
-        b = asyncio.create_task(self._pump(ur, writer))
+        b = asyncio.create_task(self._pump(ur, writer, keep=lambda: self.to in self.silent))
         tasks.update((a, b))
         try:
-            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            if b in done and self.to in self.silent:
+                a.cancel()
+                await asyncio.gather(a, return_exceptions=True)
+                uw.close()
+                try:
+                    while await reader.read(65536):
+                        pass
+                except OSError:
+                    pass
         finally:
             self._close(c)
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -126,7 +142,8 @@ class Proxy:
                 self.conns.remove(c)
 
     @staticmethod
-    async def _pump(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+    async def _pump(r: asyncio.StreamReader, w: asyncio.StreamWriter,
+                    keep: Callable[[], bool] = lambda: False) -> None:
         try:
             while True:
                 data = await r.read(65536)
@@ -137,7 +154,8 @@ class Proxy:
         except OSError:
             pass
         finally:
-            w.close()
+            if not keep():
+                w.close()
 
 
 #: What a power cut can leave of a file's unsynced tail (cut_to_journal with a Random).
@@ -217,7 +235,8 @@ class ProcCluster:
         self.real = {i: ("127.0.0.1", ports[k]) for k, i in enumerate(self.ids)}
         self.front = {i: ("127.0.0.1", ports[n + k]) for k, i in enumerate(self.ids)}
         self.cut: set[tuple[int, int]] = set()
-        self.proxies = {i: Proxy(i, self.real[i], self.front[i][1], self.cut) for i in self.ids}
+        self.silent: set[int] = set()  # Proxy.silent
+        self.proxies = {i: Proxy(i, self.real[i], self.front[i][1], self.cut, self.silent) for i in self.ids}
         self.sync_mode = sync_mode
         self.planted_bugs = planted_bugs or []
         self.skip_sync = skip_sync
@@ -261,6 +280,7 @@ class ProcCluster:
             await self.start_server(i)
 
     async def start_server(self, i: int) -> None:
+        self.silent.discard(i)  # its new connections are answered; those it left stay silent
         addresses = {k: self.real[k] if k == i else self.front[k] for k in self.ids}
         spec = {"id": i, "addresses": addresses, "dir": os.path.join(self.root, str(i)),
                 "sync_mode": self.sync_mode, "planted_bugs": self.planted_bugs,
@@ -336,6 +356,13 @@ class ProcCluster:
         self.faults[-1] = f"power cut {i}"
         self.tails += cut_to_journal(os.path.join(self.root, str(i)), self.journal(i), self.cut_rnd)
         self.cuts += 1
+
+    async def lose_power(self, i: int) -> None:
+        """A power cut whose machine also closes no connection: its peers' connections to it stay
+        open and silent (Proxy.silent) until they close them themselves."""
+        self.silent.add(i)
+        await self.power_cut(i)
+        self.faults[-1] = f"power lost {i}"
 
     def reap(self) -> None:
         """Forget servers that exited on their own (they are in unexpected_exits), so they restart."""
