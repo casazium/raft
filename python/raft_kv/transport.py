@@ -8,7 +8,12 @@ TCP's checksum covers the bytes.
 
 Delivery is best effort, which is all Raft asks: a message sent while a peer is unreachable waits in
 a queue bounded in messages and in bytes (the oldest dropped past either bound), is lost with a
-connection that breaks, and the dialer reconnects with a growing backoff. A message larger than
+connection that breaks, and the dialer reconnects with a growing backoff. The dialer also watches
+its connection's read side, which the listener never writes to: a peer that closed it (stopped, or
+restarted) is dialed again after the shortest backoff rather than found gone only when a write
+fails, so messages sent after a quiet spell are not written into a dead connection. The backoff
+returns to its shortest only after a connection that lasted backoff_max, so a listener that closes
+every connection at once is dialed less and less often. A message larger than
 max_frame is dropped at the sender, since the receiver would refuse it.
 
 A leader sends a snapshot in pieces (figure 13, RaftConfig.snapshot_chunk_size), the next when the
@@ -106,22 +111,31 @@ class _Peer:
         return frame
 
     async def run(self) -> None:
+        loop = asyncio.get_running_loop()
         backoff = self.t.backoff_min
         while True:
             writer: Optional[asyncio.StreamWriter] = None
+            closed: Optional[asyncio.Task[bytes]] = None
+            opened = 0.0
             try:
                 # asyncio.timeout, not wait_for: 3.11's wait_for drops a cancellation that arrives as
                 # the connection completes, and stop() then waits on this task forever.
                 async with asyncio.timeout(self.t.connect_timeout):
-                    _, writer = await asyncio.open_connection(*self.address)
+                    reader, writer = await asyncio.open_connection(*self.address)
                 writer.write(encode({"raft": HELLO_VERSION, "from": self.t.id}))
                 self.connects += 1
-                backoff = self.t.backoff_min
-                while True:
+                opened = loop.time()
+                # The listener never writes, so a read returns only when it has closed. Without this
+                # watch a peer that restarted while this one was idle was found gone only when a write
+                # failed, and the writes before that were lost: a learner's first answers to a
+                # restarted leader went nowhere, and the leader gave up catching it up.
+                closed = asyncio.ensure_future(reader.read(1))
+                closed.add_done_callback(lambda _: self.wake.set())
+                while not closed.done():  # what is still queued waits for the next connection
                     while self.queue:
                         writer.write(self.pop())
                     await writer.drain()
-                    if self.queue:
+                    if self.queue or closed.done():
                         continue
                     self.wake.clear()
                     await self.wake.wait()
@@ -130,8 +144,15 @@ class _Peer:
             except (OSError, asyncio.TimeoutError):
                 pass
             finally:
+                if closed is not None:
+                    closed.cancel()  # which also marks a reset as seen, so it is not logged
                 if writer is not None:
                     writer.close()
+            # Back to the shortest wait only after a connection that lasted: a listener that accepts
+            # and closes at once (one that refuses this server's hello) is not dialed 45 times a
+            # second, as it was when every connect reset the wait.
+            if opened and loop.time() - opened >= self.t.backoff_max:
+                backoff = self.t.backoff_min
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, self.t.backoff_max)
 

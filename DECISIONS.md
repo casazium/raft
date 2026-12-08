@@ -2802,7 +2802,8 @@ why, and moves every disk operation off the event loop.
     3-9 a run inline, the longest 1,034 ms. Earlier traces of the disk thread showed stalls of
     about 230 ms while the trace writer wrote from the event loop; they went away when it got a
     thread of its own, so the trace most likely caused them.
-  - **New terms**: none at any disk-thread point; inline, 2 of 6. In an earlier set, on this
+  - **New terms**: none at any disk-thread point; inline, 2 of 6 (later runs under heavier load
+    had them with the disk thread too: "A learner lost to a dead connection", below). In an earlier set, on this
     change before the review's fixes, a leader still stepped down (the quorum check, after 150 ms without a reply).
     Its followers' replies were waiting on their own syncs of 125-255 ms, and a follower cannot
     truthfully reply sooner than its disk. With 500-1000 ms election timeouts, three runs of that
@@ -2854,9 +2855,71 @@ why, and moves every disk operation off the event loop.
   - Holding the snapshot regardless of whether a sync is out passes every test, and is
     equivalent: the node sends an InstallSnapshot only after the batch's sync has been asked
     for, so with none out nothing is pending and a held effect runs at once.
-  - **Found, not fixed: a learner whose log ends at the leader's snapshot index after a leader
-    restart may never catch up.** In one test arrangement (a single voter restarted after a
+  - **Found, not fixed here: a learner whose log ends at the leader's snapshot index after a
+    leader restart may never catch up.** (Fixed in the transport; see "A learner lost to a dead
+    connection" below.) In one test arrangement (a single voter restarted after a
     power cut, its new snapshot at index 8 and its log to 9, the learner holding that snapshot),
     the learner received two snapshots in 60 s and never the entry after it, and its catch-up
     was abandoned. With the snapshot hold reverted it stalled the same way, so it is not from
     this fix; whether it predates the disk thread was not checked.
+
+## A learner lost to a dead connection
+
+- **Found** while fixing the snapshot hold above: after a single voter restarted from a power
+  cut, learner 2, which held its snapshot, never received the entry after it, even after 60 s.
+  Reproduced at `cee97de`, and the same with the snapshot hold reverted.
+- **The cause was in the transport, not the node.**
+  - Each connection carries messages one way, and the dialer only wrote. Learner 2's connection
+    to the old leader process stayed open on its side after that process stopped, and it learned
+    otherwise only when a write failed.
+  - So its first two answers to the restarted leader went into the dead connection; the trace
+    showed both sent and none received (the leader's transport counted 0 messages in), then a
+    `ConnectionResetError` and a reconnect, with nothing left to send.
+  - The leader, hearing nothing within the check period, abandoned the catch-up, and then sent 2
+    nothing more: it was no longer a member or being caught up. `add_server` had already returned
+    True, since it answers when catch-up starts, and nothing retries it.
+  - The dialer has written without reading since the Python host began (`1d6b6fc`, phase 5),
+    long before the disk thread; whether restart timing made this likelier since was not checked.
+- **The fix:** the dialer reads from its connection, which the listener never writes to, so the
+  read returns only when the peer closes it (or resets it). A callback on that read wakes the
+  dialer, which then leaves the queue as it is and dials again after the backoff. Messages sent
+  in a quiet spell after a peer restarted now go on a new connection.
+  - The backoff returns to its shortest only after a connection that lasted `backoff_max`, not
+    on every connect. The review found that with the reset on connect, a listener that accepts
+    and closes at once (one refusing this server's hello, say, when address lists disagree) was
+    dialed in a tight loop once the dialer woke on closes: 83 and 89 connects in 2 s in two
+    runs, against 1 with the old dialer, which sat on the dead connection while idle.
+  - A first version waited on the wake event and the read with `asyncio.wait`, creating a task
+    per wake: under `fsync` it cost 13% at 256 clients (medians 16,544 against 18,964 writes a
+    second, three runs each). Setting the same wake event from the read's callback made it free.
+- **Not covered:** a peer that loses power closes nothing, so its connections are found dead
+  only once a write is answered with a reset. That reset now completes the read, so the dialer
+  redials before its next write, where before it lost that write too (reasoning, not run).
+- **No test** checks that the queue is kept when the close is seen, or that the close is checked
+  before writing: both bugs need a message queued just as the close lands, and mutations of
+  either passed every test.
+- **Tests:**
+  - `test_transport`: a peer that restarted while this one was idle gets every message. Against
+    the old dialer, none of the five sent after the restart arrived (5 of 5 runs).
+  - `test_transport`: a listener that closes every connection at once is dialed ever less
+    often (between 4 and 12 times in 2 s with `backoff_max` 0.32 s). It fails with the backoff
+    reset on connect, and with no wake on close (the dialer then never redials while idle).
+  - A mutation whose loop does not end on a close spins without yielding and hangs the tests.
+  - `test_server`, `BackgroundSyncTest`: a learner catches up with a leader restarted after a
+    power cut, and the two agree. It failed 3 of 3 against the old dialer and passed 3 of 3.
+  - 153 tests pass (1 skipped); mypy is clean for macOS and Linux.
+- **Measured** (interleaved, writes a second, three runs under `fsync`, four under `full`; load
+  average 3.7-7.2; before the backoff change above, which touches only reconnecting):
+
+  | Sync | Clients | Old dialer | New dialer |
+  | --- | --- | --- | --- |
+  | `fsync` | 64 | 16,180 (15,881-16,193) | 15,643 (15,458-16,529) |
+  | `fsync` | 256 | 19,843 (18,832-20,008) | 20,336 (20,123-20,594) |
+  | `full` | 64 | 1,371 (910-1,730) | 1,700 (1,167-1,737) |
+  | `full` | 256 | 5,485 (5,056-6,042) | 5,726 (3,584-6,093) |
+
+  Medians, with ranges (`full`: the mean of the middle two). Every slow `full` run had new terms:
+  4 of 8 points with the old dialer, 2 of 8 with the new. This contradicts "New terms: none at
+  any disk-thread point" in "Disk I/O off the event loop", which was measured on a quieter
+  machine: with three servers sharing one SSD under this load, a sync still outlasts the
+  election timeout often enough to start elections, with either dialer.

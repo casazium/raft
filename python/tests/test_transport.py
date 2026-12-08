@@ -126,6 +126,47 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(got), 1 + 10 + 2)  # what the queue held, and at most a write or two to a dead socket
         self.assertGreater(self.t[1].dropped, 0)
 
+    async def test_a_peer_that_restarted_while_this_one_was_idle_gets_every_message(self) -> None:
+        # The dialer watches its connection for the peer's close: a peer that went away and came
+        # back while nothing was sent is dialed again before the next write, so nothing is lost.
+        # Without the watch the five went into the old connection and none arrived (5 of 5 runs).
+        self.t[1].send(2, msg(0, 1))
+        await until(lambda: len(self.got[2]) == 1)
+        await self.t[2].stop()
+        self.t[2] = self.make(2)
+        await self.t[2].start()
+        await asyncio.sleep(0.3)  # nothing is sent meanwhile
+        for n in range(1, 6):
+            self.t[1].send(2, msg(n, 1))
+        await until(lambda: len(self.got[2]) == 6)
+        self.assertEqual([m["term"] for _, m in self.got[2]], list(range(6)))
+
+    async def test_a_listener_that_closes_at_once_is_dialed_ever_less_often(self) -> None:
+        # Its close wakes the dialer, so a listener that accepts and closes would be dialed in a
+        # tight loop if every connect reset the backoff (83 and 89 connects in 2 s in two runs,
+        # against 1 before the dialer watched for closes). Now the wait grows: 20, 40, 80 ms ...
+        # then backoff_max.
+        connects = 0
+
+        async def accept(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            nonlocal connects
+            connects += 1
+            w.close()
+
+        port = free_ports(1)[0]
+        server = await asyncio.start_server(accept, "127.0.0.1", port)
+        t = Transport(1, {1: ("127.0.0.1", free_ports(1)[0]), 2: ("127.0.0.1", port)}, lambda f, m: None,
+                      backoff_max=0.32)
+        await t.start()
+        try:
+            await asyncio.sleep(2.0)
+        finally:
+            await t.stop()
+            server.close()
+            await server.wait_closed()
+        self.assertGreaterEqual(connects, 4)  # it keeps trying
+        self.assertLessEqual(connects, 12)  # 0.02 + ... + 0.32, then a dial every 0.32 s: about 9
+
     async def test_a_bad_hello_or_message_closes_the_connection(self) -> None:
         for hello, then in (
             ({"raft": 1, "from": 7}, None),  # not a peer

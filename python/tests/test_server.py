@@ -1136,6 +1136,48 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await add)
         await until(lambda: s2.state_machine.d.get("x") == 1)  # type: ignore[attr-defined]
 
+    async def test_a_learner_catches_up_with_a_leader_restarted_after_a_power_cut(self) -> None:
+        # Learner 2's connection to the old leader stayed open after it stopped, so its first
+        # answers to the restarted leader went into it and were lost; the leader abandoned the
+        # catch-up and 2 never got the entry after the snapshot (the transport now watches for
+        # the peer's close).
+        self.cluster = c = Cluster([1, 2], self.root, initial_voters=[1], snapshot_threshold=4,
+                                   server={"snapshot_expansion": None})
+        s2 = await c.start(2)
+        s1 = await c.start(1)
+        s1._set_timer("election", 0)
+        await until(lambda: s1.view().role == "leader")
+        i = 0
+        while i < 5 or s1.view().commit_index - s1.view().snapshot_index != 3:
+            self.assertIsNone(await s1.propose({"k": f"a{i}", "v": i}))
+            i += 1
+        log1 = s1.storage._file("log", s1.storage._gen)
+        durable = os.path.getsize(log1)
+        self.gate.set({1})
+        x = asyncio.ensure_future(s1.propose({"k": "x", "v": 1}, timeout=10))
+        await until(lambda: s1.view().snapshot_index == s1.view().commit_index
+                    and s1.state_machine.d.get("x") == 1)  # type: ignore[attr-defined]
+        add = asyncio.ensure_future(s1.add_server(2))
+        await asyncio.sleep(0.5)
+        self.gate.failing = {1}  # the power is cut before the sync finishes
+        self.gate.set(set())
+        await until(lambda: not s1.running)
+        for t in (x, add):
+            t.cancel()
+        await c.stop(1)
+        self.gate.failing = set()
+        os.truncate(log1, durable)
+        s1b = await c.start(1)
+        s1b._set_timer("election", 0)
+        await until(lambda: s1b.view().role == "leader")
+        self.assertIsNone(await s1b.propose({"k": "y", "v": 1}))
+        self.assertTrue(await s1b.add_server(2))
+        await until(lambda: s1b.view().voters == (1, 2))
+        self.assertIsNone(await s1b.propose({"k": "z", "v": 1}))
+        await until(lambda: s2.view().commit_index == s1b.view().commit_index)
+        self.assertEqual(s2.state_machine.d, s1b.state_machine.d)  # type: ignore[attr-defined]
+        self.assertNotIn("x", s2.state_machine.d)  # type: ignore[attr-defined]
+
     async def test_a_learner_catches_up_while_the_leader_compacts_during_slow_syncs(self) -> None:
         # The node sends a server the newest snapshot until it answers the first piece. Held for a
         # sync, that piece's answer came back after the leader had taken a newer one, every time:
