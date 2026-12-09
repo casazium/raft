@@ -3614,18 +3614,20 @@ real-process tests (`tests/kv_server.py`) all end with SIGKILL, so none would sa
 Coverage measured once can slip unnoticed. CI now fails below a floor on each side.
 
 - **TypeScript:** `npm run coverage`, which CI's typescript job runs in place of `npm test`: the
-  same tests under Node's built-in coverage, over `src/` and `sim/`, failing below 99% of lines,
-  96% of branches and 98% of functions. Measured: 99.21%, 96.02% and 98.59%, the same on Node 24
-  (CI's) and 26. These figures did not change between runs here: the tests are seeded simulations.
+  same tests under Node's built-in coverage, over `src/` and `sim/`, failing below 100% of lines,
+  98% of branches and 99% of functions (raised from 99/96/98 when the gaps were closed: "TypeScript
+  coverage", below). Measured: 100.00%, 98.43% and 99.72% on Node 24.21.0, the same in every run
+  here and the reviewer's: the tests are seeded simulations, and `src/` and `sim/` read no clock,
+  `Math.random` or `process`.
 - **Node reads a floor as a whole number:** in Node 24's `src/node_options-inl.h` the value is parsed
   with `strtoull`, into a `uint64_t` (found by the review). Checked here on 24.21.0 and 26.14.0:
   with 99.21% of lines, `--test-coverage-lines=99.5` passes; one test file alone, at 94.43% of
   lines, is told "does not meet threshold of 99%" for a floor of 99.9. And a value that is not a
   number, `--test-coverage-lines=abc`, becomes 0: no floor and no warning (the review), so a typo
-  in the script switches a floor off silently. So the floors are whole numbers, and the branch
-  floor sits 0.02 points under the figure: a new branch in `src/` or `sim/` that no test takes
-  fails CI (the review added one untaken `if` to `src/rng.ts`: 95.96%, exit 1). That is the point
-  of it; lower the floor only with a reason written here. CI pins Node 24.21.0, the version
+  in the script switches a floor off silently. So the floors are whole numbers, and the line
+  floor is the figure itself: a new line in `src/` or `sim/` that no test runs fails CI. (At the
+  earlier floors the review added one untaken `if` to `src/rng.ts`: 95.96% of branches, exit 1.)
+  That is the point of it; lower the floor only with a reason written here. CI pins Node 24.21.0, the version
   measured, since another minor version could count branches differently.
 - **Python:** `fail_under = 99` in `python/pyproject.toml`, of combined statement and branch
   coverage, with `precision = 2`. Without the precision, coverage.py rounds the total to as many
@@ -3638,9 +3640,10 @@ Coverage measured once can slip unnoticed. CI now fails below a floor on each si
   timing. The review simulated Linux by removing `fcntl.F_FULLFSYNC`: one statement more missed
   (`storage.py` 87), about 99.41%; `raft_kv` has no other platform branch. `npm run coverage:python`
   fails below the floor too.
-- **Each floor shown to fail:** without `test/pipeline.test.ts`, TypeScript branch coverage falls
-  to 95.88% and `npm run coverage` exits 1 ("95.88% branch coverage does not meet threshold of
-  96%"). With only `tests.test_rng` and `tests.test_node`, `coverage report` exits 2. The full
+- **Each floor shown to fail:** at the first floors, without `test/pipeline.test.ts`, TypeScript
+  branch coverage fell to 95.88% and `npm run coverage` exited 1 ("95.88% branch coverage does not
+  meet threshold of 96%"). At the present ones, without `test/sim-paths.test.ts`, all three fail:
+  99.45% of lines, 96.82% of branches, 98.87% of functions, exit 1. With only `tests.test_rng` and `tests.test_node`, `coverage report` exits 2. The full
   suites pass: exit 0 for both.
 - **Nothing else changes in the build:** the sdist built with a `.coverage` file beside it does not
   contain it (103 files, none of them coverage data).
@@ -3651,3 +3654,45 @@ Coverage measured once can slip unnoticed. CI now fails below a floor on each si
   the newest 24.x rather than the version measured (now pinned). It found the `if:` conditions
   exact complements, a failing test under coverage still failing the step, the sdist unchanged, and
   TypeScript coverage identical over four runs.
+
+## TypeScript coverage
+
+The TypeScript twin of "Measured coverage": the gaps Node's coverage showed in `src/` and `sim/`,
+closed or accounted for. From 99.21% of lines, 96.02% of branches and 98.59% of functions (223
+tests) to 100.00%, 98.43% and 99.72% (247 tests), on Node 24.21.0; the floors went up with it
+("Coverage floors").
+
+- **New tests:** `test/paths.test.ts` (the node: a leader ignoring AppendEntries and
+  InstallSnapshot in its own term, a snapshot transfer that arrived whole but did not take starting
+  again, a lease from answers to a round never sent, a catch-up refused during a transfer and
+  counted, a term asked for inside the snapshot, replies from a server the leader did not track,
+  `Rng.pick` on an empty list) and `test/sim-paths.test.ts` (the replayer's errors, the recorder's
+  throws and re-entry check, the invariant checker's snapshot verdicts, the linearizability
+  search budget, `localReads`, `traceLog`, recording to sinks, and smaller simulator paths). They
+  mirror `python/tests/test_node_paths.py` where the paths are the same.
+- **A bug they found:** the replayer's "unknown input" and "expected an input" errors named the line
+  after the one at fault, since they were written after `take()` had moved past it. They now name
+  that line, as `python/raft_kv/replay.py` does, at the first input and at later ones.
+- **Removed:** `InvariantChecker.committedCount` and `EventQueue.size`, which nothing called
+  (`viz/` included). And `checkKey`'s separate branch for reaching the end of the list, whose body
+  was the same, statement for statement, as the branch for meeting a return; it is merged into it,
+  as in Python, so no verdict or step count can change. It was never taken either: every entry
+  behind the walk is a call, and while returns are left one of them is ahead. A counter in it saw
+  0 visits in 200,000 random histories, and old and new gave the same verdict on 200,000 more.
+- **26 mutants, one per newly tested path, all caught** by the new tests (each in a copy of the
+  tree, running only the file meant to catch it). They are not kept: TypeScript has no mutant
+  harness, its planted bugs (`plantedBugs`) serve that end for the protocol.
+- **Left uncovered, 26 branches:** defaults on maps that always hold the key at that point
+  (`node.ts` 809, 865, 1088, 1110, 1158, 1161, 1215, 1237, 1289, 1407; `invariants.ts` 181, 216,
+  269; `linearizability.ts` 133; `simulator.ts` 882, 1144); the simulator's checks on itself,
+  which fire only if it is wrong (`simulator.ts` 597, 614, 717, 985, 1040, 1109); two guards in
+  the node held unreachable by other rules, a transfer target that stopped being a voter (1288:
+  no change is placed during a transfer) and fewer held indices than a quorum (1410); `clip` of no
+  line (`recording.ts` 261: an input runs only once its last line is in); and the lost-write
+  verdict (`scenario.ts` 236), which no correct run gives. One function: the checker's default
+  snapshot chain, used only by runs that take no snapshot.
+- **Review** (an independent agent, its own baseline, runs and 13 mutants of its own, all caught):
+  confirmed the figures, the replayer fix, the merge, and the removals; found the never-committed
+  snapshot verdict untested though easily testable (now tested), a lease assertion that reads a
+  private method for a guard with no public effect (kept, and the test now says so), a wrong
+  reason in a comment, and this section and the floor figures missing or stale (fixed).

@@ -140,17 +140,7 @@ export function checkKey(all: readonly HistoryOp[], budget = 2_000_000): boolean
   let steps = 0;
   while (returnsLeft > 0) {
     if (++steps > budget) return null;
-    if (entry === null) {
-      // Only open calls remain ahead, yet some return is still unplaced: backtrack.
-      const top = stack.pop();
-      if (!top) return false;
-      mark(top.entry.op, false);
-      state = top.state;
-      unlift(top.entry);
-      entry = top.entry.next;
-      continue;
-    }
-    if (entry.isCall) {
+    if (entry !== null && entry.isCall) {
       const [ok, next] = step(state, ops[entry.op] as HistoryOp);
       if (ok) {
         mark(entry.op, true);
@@ -167,7 +157,9 @@ export function checkKey(all: readonly HistoryOp[], budget = 2_000_000): boolean
       }
       entry = entry.next;
     } else {
-      // A return whose operation is not yet linearized: something earlier must move.
+      // A return whose operation is not yet linearized: something earlier must move. (Or the
+      // end of the list, as python/raft_kv/linearizability.py allows. It is never reached: every
+      // entry behind the walk is a call, and returnsLeft returns are still in the list.)
       const top = stack.pop();
       if (!top) return false;
       mark(top.entry.op, false);

@@ -9,10 +9,6 @@ export class EventQueue<T> {
   private heap: Scheduled<T>[] = [];
   private seq = 0;
 
-  get size(): number {
-    return this.heap.length;
-  }
-
   push(time: number, item: T): void {
     this.heap.push({ time, seq: this.seq++, item });
     this.up(this.heap.length - 1);

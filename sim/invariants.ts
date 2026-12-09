@@ -121,10 +121,6 @@ export class InvariantChecker {
     this.snapshotChain = snapshotChain;
   }
 
-  get committedCount(): number {
-    return this.committed.length;
-  }
-
   /** A node lost its volatile state (crash and restart). */
   onRestart(id: NodeId): void {
     this.mirrors.delete(id);

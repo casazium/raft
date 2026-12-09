@@ -168,6 +168,11 @@ export class Replayer {
     return `line ${this.replayed + this.i + 1}`;
   }
 
+  /** The line take() just returned. */
+  private taken(): string {
+    return `line ${this.replayed + this.i}`;
+  }
+
   private take(): unknown[] {
     const line = this.buf[this.i];
     if (line === undefined) throw new ReplayMismatch(`${this.where()}: the node went on past the end of the recording`);
@@ -195,7 +200,7 @@ export class Replayer {
     this.endIfThrow();
     const want = this.buf[this.i];
     const ev = this.take();
-    if (ev[0] !== kind) throw new ReplayMismatch(`line ${this.replayed + this.i}: node asked for ${kind}, recording has ${clip(want)}`);
+    if (ev[0] !== kind) throw new ReplayMismatch(`${this.taken()}: node asked for ${kind}, recording has ${clip(want)}`);
     return ev[1];
   }
 
@@ -224,9 +229,9 @@ export class Replayer {
     try {
       const node = this.ensureNode();
       const ev = this.take();
-      if (ev[0] !== 'call') throw new ReplayMismatch(`${this.where()}: expected an input, recording has ${clip(this.buf[this.i - 1])}, which the node did not do`);
+      if (ev[0] !== 'call') throw new ReplayMismatch(`${this.taken()}: expected an input, recording has ${clip(this.buf[this.i - 1])}, which the node did not do`);
       const [, name, args] = ev as [string, string, unknown[]];
-      if (!(INPUTS as readonly string[]).includes(name)) throw new ReplayMismatch(`${this.where()}: unknown input ${name}`);
+      if (!(INPUTS as readonly string[]).includes(name)) throw new ReplayMismatch(`${this.taken()}: unknown input ${name}`);
       const target = node as unknown as Record<string, (...a: unknown[]) => unknown>;
       const ret = (target[name] as (...a: unknown[]) => unknown).apply(node, args);
       this.expectOut(['ret', ret ?? null]);
