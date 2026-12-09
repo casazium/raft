@@ -3460,6 +3460,10 @@ none.
     restarted; pieces not progress; an unmoved matchIndex counted as progress; never given up;
     patience 9 and 11 (the replay of seed 20). 7 of 7 caught.
   - 176 tests pass (1 skipped); mypy is clean for macOS and Linux.
+- **Found, not fixed:** with 1.3 s syncs the leader redialed the new server once (1 run, the
+  progress check off so the catch-up ran on): its first answer waits for its term's sync and sends
+  no copy, longer than the transport's `silence` (1 s); none with 0.7 s. Not pursued: with the
+  check on, a catch-up at syncs that long is given up at about 1.7 s anyway.
 - **Review** (an independent agent, its own runs and mutants): the node change is correct and the
   two languages agree line for line; the motivation reproduced. It found:
   - the "before" seed figures copied from earlier sections rather than measured (corrected above,
