@@ -1429,7 +1429,8 @@ retries, and gets each command applied once.
 - **Snapshot resend, in the transport.** The same InstallSnapshot (term, last included index and
   term) to the same peer on the same connection is dropped if one went less than
   `snapshot_resend` (1 s) ago. Dropping is always allowed in Raft, and a lost copy is replaced
-  after the interval or on a new connection. This is in the transport, not the node, so replay
+  after the interval or on a new connection. (Since 2026-12-09 it goes without its text instead
+  of being dropped: "A snapshot repeated without its text".) This is in the transport, not the node, so replay
   against the TypeScript recordings is unchanged; chunking (figure 13) would have changed the node.
   (Since 2026-12-05 it did, and the key is the piece: term, index, term of index, and offset.)
 - **Found while testing on 3.15:** `Transport.stop()` hung when a peer's connection was accepted
@@ -2974,7 +2975,8 @@ against 12 of 12 at half (three runs each).
   measured, it was 0-2 of 12, and the throttle is now half that.
 - **Not covered.** InstallSnapshotReply is still held whole, so a leader sending a snapshot to
   slow disks can still step down. (Since "A snapshot on a slow disk" it sends a copy too, one per
-  piece it is sent, which does not change that.) A follower whose disk has hung now counts as reachable for as
+  piece it is sent, which does not change that. Since "A snapshot repeated without its text" a
+  repeat goes every heartbeat, and it no longer steps down in the reproduction.) A follower whose disk has hung now counts as reachable for as
   long as it hangs (its votes wait on the same disk). With `pipeline=False` (not the server's
   default), each copy makes the leader resend its unacknowledged entries, at most once each half
   heartbeat (reasoned by the review, not run). A long sync still stalls clients: two of the 12
@@ -3179,18 +3181,22 @@ transport's `silence` (1 s with 150-300 ms election timeouts) and redialed it mi
   silence deadline at 1.08 s: 5 of 5 runs had no redial, by where the watch's quarter-second
   checks happened to fall. Unthrottled, the copy goes with the last piece (0.08 s): 6 of 6 runs
   with 1.3 s syncs and 2 of 2 with 3.5 s had no redial. A server sends one answer per piece, so
-  this adds at most one message per piece sent, the repeats (one a second) included.
+  this adds at most one message per piece sent, the repeats (one a second) included. (Since "A
+  snapshot repeated without its text", repeats without their text, one a heartbeat, are answered
+  too, each with a copy while the answer is held.)
 - **Found, not fixed:**
   - A server whose answer to the last piece is held hears nothing more for `snapshot_resend`,
-    longer than its election timeout, so it stood for pre-votes: five to each peer in one run,
-    all held behind the same sync and sent together when it was done. Its peers had heard from the
-    leader and refused them (observed in that run; not counted elsewhere).
+    longer than its election timeout (fixed since, "A snapshot repeated without its text"), so
+    it stood for pre-votes: five to each peer in one run, all held behind the same sync and sent
+    together when it was done. Its peers had heard from the leader and refused them (observed in
+    that run; not counted elsewhere).
   - A newly added server's first answers wait for the sync that writes its term, so they send no
     copy (by design: a copy needs a durable term), and its catch-up was abandoned with 1.3 s syncs
     (1 run). The leader sent it nothing from 0.28 s until its held answers arrived; that the
     catch-up was abandoned then is inferred (it is counted once in the run's stats, and an
     abandoned server is no longer sent heartbeats).
-  - **It does not keep a leader from stepping down.** The copy is contact once per piece the
+  - **It does not keep a leader from stepping down** (fixed since, "A snapshot repeated without
+    its text"). The copy is contact once per piece the
     server is sent: the last piece, then a repeat about once a second, against a check-quorum
     window of 150 ms. With server 2 stopped once 3 had begun answering, so the leader depended on
     3 alone, the leader stepped down after 0.16-0.29 s with and without the change, 3 of 3 each
@@ -3264,7 +3270,7 @@ and run from `python/`:
 
 ### The rest of the named mutants
 
-The list now holds the 54 mutants named by "Disk I/O off the event loop" (17, one of them a
+The list then held the 54 mutants named by "Disk I/O off the event loop" (17, one of them a
 dirty-flag mutant added here) and every section after it: "A learner lost to a dead connection"
 (2), "A leader that heard from no one" (6), "A peer that lost power" (6), "Connections a dead
 peer left" (4), "A path that drops packets" (11) and "A snapshot on a slow disk" (8). Mutants a
@@ -3325,3 +3331,51 @@ GitHub's hosted Ubuntu runner, Python 3.11, one run of each mutant:
   robust to a term change.)
 - **The weekly run stops** if the repository has no activity for 60 days: GitHub disables
   scheduled workflows in public repositories then.
+
+## A snapshot repeated without its text
+
+The leader repeats the piece a server has not yet answered with every heartbeat, and the
+transport dropped a repeat sent less than `snapshot_resend` (1 s) after the whole piece ("Snapshot
+resend, in the transport"). So a server taking a snapshot on a slow disk heard nothing from the
+leader for up to a second, and two findings of "A snapshot on a slow disk" followed: it asked for
+votes, and its answers, once a piece, were too seldom for the leader's check-quorum.
+
+- **The change, in the transport:** a repeat inside `snapshot_resend` goes with `data` "" and
+  `done` false instead of not at all. The whole piece still goes once per interval, and the
+  repeats between do not put it off. A follower answers a repeat from its offset alone; one that
+  never got the piece takes the empty text as nothing new and asks for the same offset again, and
+  `done` false keeps it from installing what it has. `snapshots_suppressed` now counts these.
+- **Reproduced** (three voters, 20 KB of state in 8 KB pieces, server 3 restarted after the
+  leader compacted, its syncs delayed; 150-300 ms election timeouts), before and after:
+  - Server 2 stopped once 3 was answering, so the leader depended on 3: the leader stepped down
+    after 0.26-0.28 s with 1.3 s syncs and 0.20 s with 3.5 s, 3 of 3 each, timed from when the
+    stop returned (the review's runs: 0.19-0.20 s, 3 of 3 each); after, it stayed and 3 took the
+    whole snapshot, 3 of 3 each (the review's too).
+  - Nothing stopped: server 3 sent 10 vote requests with 1.3 s syncs (2 of 2 runs) and 24-34 with
+    3.5 s (7 of 7); after, none (2 of 2 and 19 of 19).
+  - Once in those 19 runs with 3.5 s syncs, after the change, the leader lost its term 1.85 s in
+    with every server up. Not explained: it did not recur in the 17 runs after it, nor in the 7
+    before the change, nor in the review's 24 (inferred, not verified: a process stall under
+    load, with 150 ms election timeouts at load averages of 20-40).
+- **A hung disk:** a follower whose disk hangs now keeps a leader that depends on it in office
+  for as long as it hangs, as "A leader that heard from no one" records for AppendEntries; with
+  the repeats it does so while taking a snapshot too. The review measured the held answers: 70
+  copies and 70 held answers released together with 3.5 s syncs, against about 4 before, and no
+  more AppendEntries sent to the server afterwards.
+- **Not throttled, still:** the snapshot answer's copy went unthrottled because the next one came
+  only with the whole repeat, a second later. With text-less repeats a heartbeat apart that
+  reason is gone; it is left as it is (the throttle mutant still fails its test).
+- **Cost:** a repeat is the piece's fields without its text, 156-175 bytes framed with three
+  voters (the review's range; 164 and 171 here), once a heartbeat to each server taking a
+  snapshot, and each is answered (with a copy, while the answer is held).
+- **Tests:**
+  - `SnapshotResendTest`: repeats inside the interval go without their text and with `done`
+    false, repeats do not put off the whole piece, and a new piece, snapshot, term or connection
+    goes whole at once.
+  - `BackgroundSyncTest`: a leader keeps a server taking a snapshot on a slow disk in touch: no
+    vote requests from it, and the leader keeps its term once 2 stops. It failed 2 of 2 against
+    the old transport (the leader stepped down).
+  - Mutants, in `tests/mutants.py`: repeats dropped (both tests); the text kept; `done` kept; the
+    interval restarted by each repeat (the resend test).
+  - 174 tests pass (1 skipped); mypy is clean for macOS and Linux. Both new tests passed 10 of
+    10 with 4 processes spinning (load average 46.6, from other work).

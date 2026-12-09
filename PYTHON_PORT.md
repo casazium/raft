@@ -138,6 +138,7 @@ most about 21,000 writes a second with `fsync` (23,000 with the disk I/O on the 
 most about 6,000 with `F_FULLFSYNC`, both at 256 clients. Leadership changed when both followers'
 syncs outlasted the leader's check-quorum window; a held reply now sends a copy promising only what
 the disk has, and no point of 12 changed leader since ("A leader that heard from no one"). A held
-answer to a snapshot sends one too, but only one per piece, about once a second, so followers
-taking snapshots on slow disks can still do it ("A snapshot on a slow disk"). Phase 5's commit rates (DECISIONS.md) are for three servers sharing one
+answer to a snapshot sends one too, and since the leader repeats the piece without its text with
+every heartbeat, a copy as often, so followers taking snapshots on slow disks no longer do it ("A
+snapshot repeated without its text"; before, a leader depending on one stepped down 3 of 3). Phase 5's commit rates (DECISIONS.md) are for three servers sharing one
 process and one disk, so they say little about a deployment.

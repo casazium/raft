@@ -1,6 +1,7 @@
 """raft_kv.transport: frames, the hello, delivery between two transports, and reconnecting."""
 
 import asyncio
+import json
 import socket
 import unittest
 from typing import Any
@@ -109,30 +110,42 @@ class FrameTest(unittest.IsolatedAsyncioTestCase):
 
 
 class SnapshotResendTest(unittest.IsolatedAsyncioTestCase):
-    async def test_the_same_piece_goes_once_per_interval_and_anything_new_at_once(self) -> None:
+    async def test_the_same_piece_goes_whole_once_per_interval_and_anything_new_at_once(self) -> None:
         addrs = {1: ("127.0.0.1", free_ports(1)[0]), 2: ("127.0.0.1", 1)}
-        t = Transport(1, addrs, lambda f, m: None, snapshot_resend=0.2)
+        t = Transport(1, addrs, lambda f, m: None, snapshot_resend=1.0)
         q = t._peers[2].queue
 
         def snap(term: int, index: int, rnd: int, offset: int = 0) -> dict[str, Any]:
             return {
                 "type": "InstallSnapshot", "term": term, "leaderId": 1, "lastIncludedIndex": index, "lastIncludedTerm": 1,
-                "config": [1, 2], "offset": offset, "data": "x", "done": False, "round": rnd,
+                "config": [1, 2], "offset": offset, "data": "x", "done": True, "round": rnd,
             }
 
+        def sent() -> list[tuple[int, int, int, str, bool]]:
+            out = []
+            for frame in q:
+                m = json.loads(frame[4:])
+                out.append((m["term"], m["lastIncludedIndex"], m["offset"], m["data"], m["done"]))
+            q.clear()
+            return out
+
         for rnd in range(5):
-            t.send(2, snap(1, 10, rnd))  # every heartbeat: one copy goes
-        self.assertEqual((len(q), t.snapshots_suppressed), (1, 4))
+            t.send(2, snap(1, 10, rnd))  # every heartbeat: the piece once, then without its text
+        self.assertEqual(sent(), [(1, 10, 0, "x", True)] + [(1, 10, 0, "", False)] * 4)
+        self.assertEqual(t.snapshots_suppressed, 4)
         t.send(2, snap(1, 10, 5, offset=1))  # the next piece
         t.send(2, snap(1, 20, 9))  # a newer snapshot
         t.send(2, snap(2, 20, 9))  # a new term
-        self.assertEqual(len(q), 4)
-        await asyncio.sleep(0.25)
-        t.send(2, snap(2, 20, 10))  # the interval has passed: a lost copy is replaced
-        self.assertEqual(len(q), 5)
+        self.assertEqual(sent(), [(1, 10, 1, "x", True), (1, 20, 0, "x", True), (2, 20, 0, "x", True)])
+        for rnd in range(10, 13):  # 0.1, 0.2 and 0.3 s later: without the text
+            await asyncio.sleep(0.1)
+            t.send(2, snap(2, 20, rnd))
+        await asyncio.sleep(0.75)
+        t.send(2, snap(2, 20, 13))  # past the interval: whole, the repeats meanwhile not counting
+        self.assertEqual(sent(), [(2, 20, 0, "", False)] * 3 + [(2, 20, 0, "x", True)])
         t._peers[2].connects += 1
-        t.send(2, snap(2, 20, 11))  # a new connection: the last copy may have died with the old one
-        self.assertEqual(len(q), 6)
+        t.send(2, snap(2, 20, 15))  # a new connection: the last copy may have died with the old one
+        self.assertEqual(sent(), [(2, 20, 0, "x", True)])
 
 
 class TransportTest(unittest.IsolatedAsyncioTestCase):

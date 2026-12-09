@@ -27,6 +27,8 @@ _SYNC = "tests.test_server.BackgroundSyncTest"
 _STO = "tests.test_storage.StorageTest"
 _TR = "tests.test_transport.TransportTest"
 
+_STRIP = 'msg = {**msg, "data": "", "done": False}  # the piece, without its text'
+_RESEND = _TR[:-len("TransportTest")] + "SnapshotResendTest.test_the_same_piece_goes_whole_once_per_interval_and_anything_new_at_once"
 _SNAP_COPY = '{**msg, "matchIndex": match, "lastIncludedIndex": 0, "offset": 0}'
 _THROTTLE = "and (snapshot or loop.time() - s._reply_out"
 
@@ -238,4 +240,15 @@ MUTANTS: tuple[Mutant, ...] = (
            (('                    self.asks = False\n', ''),),
            (_TR + ".test_a_peer_that_answered_or_went_away_is_not_reported_silent",),
            'A path that drops packets'),
+    # "A snapshot repeated without its text"
+    Mutant("repeat_dropped", _T, ((_STRIP, "return"),),
+           (_RESEND, _SYNC + ".test_a_leader_keeps_a_server_taking_a_snapshot_on_a_slow_disk_in_touch"),
+           "A snapshot repeated without its text"),
+    Mutant("repeat_keeps_text", _T, ((_STRIP, "pass"),), (_RESEND,), "A snapshot repeated without its text"),
+    Mutant("repeat_keeps_done", _T, ((_STRIP, 'msg = {**msg, "data": ""}'),), (_RESEND,),
+           "A snapshot repeated without its text"),
+    Mutant("repeat_restarts_interval", _T,
+           (("            else:\n                peer.snap_sent = (key, now, peer.connects)",
+             "            if True:\n                peer.snap_sent = (key, now, peer.connects)"),),
+           (_RESEND,), "A snapshot repeated without its text"),
 )

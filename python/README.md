@@ -145,8 +145,8 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   13), one in flight per follower, so a snapshot of any size reaches a lagging follower; `Server`
   refuses a piece size whose message could exceed `max_frame`. The state machine's snapshot must be
   JSON-ready. A follower holds the pieces in memory until the last, and starts over after a
-  restart. The same piece goes to a follower at most once a second per connection, not on every
-  heartbeat.
+  restart. The same piece goes whole to a follower at most once a second per connection; the
+  heartbeats in between repeat it without its text, so the follower still hears from the leader.
 - When to snapshot: by default (`snapshot_expansion=4.0`) a server snapshots once its log file
   since the last snapshot is 4 times the size of that snapshot's checkpoint file (dissertation
   section 5.1.2). `RaftConfig.snapshot_threshold` (32 by default) is the fewest entries between

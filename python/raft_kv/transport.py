@@ -30,10 +30,12 @@ sender, since the receiver would refuse it.
 A leader sends a snapshot in pieces (figure 13, RaftConfig.snapshot_chunk_size), the next when the
 follower answers the last, and the current piece again with every heartbeat until it does. Here an
 InstallSnapshot carrying the same piece (term, snapshot and offset) as one sent to the same peer on
-the same connection less than snapshot_resend seconds ago is dropped before it is even encoded. Only
-its read round differs between copies, so a follower whose copy or reply was lost answers that
-leader's read rounds again after at most snapshot_resend. Dropping is always allowed: the node
-already treats any message as possibly lost.
+the same connection less than snapshot_resend seconds ago goes without its text (data "", done
+false). A follower answers a repeat from its offset alone, and one missing the piece takes the empty
+text as nothing new and asks for the same offset again; the whole piece goes again after at most
+snapshot_resend. Dropped instead, as it was, a server taking a snapshot heard nothing from the leader
+for snapshot_resend, longer than an election timeout, and its answers were the leader's only contact
+with it: with its syncs slow and a majority depending on it, the leader stepped down within 0.3 s.
 
 Remote clients (raft_kv.client) connect to the same port with the hello {"raft": 1, "client": true};
 such a connection is handed to on_client, which reads requests and writes responses on it.
@@ -256,7 +258,7 @@ class Transport:
         self.received = 0
         self.rejected = 0
         self.too_large = 0
-        self.snapshots_suppressed = 0
+        self.snapshots_suppressed = 0  # repeats of a piece sent without its text
 
     async def start(self) -> None:
         host, port = self.addresses[self.id]
@@ -303,8 +305,9 @@ class Transport:
             last = peer.snap_sent
             if last is not None and last[0] == key and last[2] == peer.connects and now - last[1] < self.snapshot_resend:
                 self.snapshots_suppressed += 1
-                return
-            peer.snap_sent = (key, now, peer.connects)
+                msg = {**msg, "data": "", "done": False}  # the piece, without its text
+            else:
+                peer.snap_sent = (key, now, peer.connects)
         frame = encode(msg)
         if len(frame) - _LEN.size > self.max_frame:
             self.too_large += 1

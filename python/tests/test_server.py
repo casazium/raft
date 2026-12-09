@@ -1280,8 +1280,9 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
     async def test_a_server_taking_a_snapshot_on_a_slow_disk_does_not_look_silent(self) -> None:
         # Its answers to the snapshot's pieces wait for its syncs, and it gets nothing else to
         # answer. Held whole, a sync past the transport's silence (1 s here) had the leader redial
-        # it mid-snapshot (3 of 3). The leader repeats a piece only after snapshot_resend (1 s), so
-        # the copy must go with the answer to the last piece, not wait for the repeat.
+        # it mid-snapshot (3 of 3). The leader repeats a piece whole only after snapshot_resend
+        # (1 s; without its text in between since "A snapshot repeated without its text"), so the
+        # copy must go with the answer to the last piece, not wait for the repeat.
         self.cluster = c = Cluster([1, 2, 3], self.root, transport={"queue_limit": 2},
                                    election_timeout_min_ms=150, election_timeout_max_ms=300,
                                    snapshot_threshold=4, snapshot_chunk_size=8000,
@@ -1333,6 +1334,53 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
         # and moved no piece: the transfer never went back to the start
         first = next(i for i, o in enumerate(pieces) if o > 0)
         self.assertNotIn(0, pieces[first:], pieces)
+
+    async def test_a_leader_keeps_a_server_taking_a_snapshot_on_a_slow_disk_in_touch(self) -> None:
+        # The leader repeats the piece it waits on with every heartbeat, without its text inside
+        # snapshot_resend. Dropped instead, the server heard nothing for 1 s: it asked for votes
+        # (10 times in a run with 1.3 s syncs), and its answers, once a piece, were the leader's
+        # only contact with it, so a leader depending on it stepped down (3 of 3, after 0.26 s).
+        self.cluster = c = Cluster([1, 2, 3], self.root, transport={"queue_limit": 2},
+                                   election_timeout_min_ms=150, election_timeout_max_ms=300,
+                                   snapshot_threshold=4, snapshot_chunk_size=8000,
+                                   server={"snapshot_expansion": None})
+        for i in c.ids:
+            await c.start(i)
+        s1 = c.servers[1]
+        s1._set_timer("election", 0)
+        await until(lambda: s1.view().role == "leader")
+        await until(lambda: c.servers[3]._durable_term == s1.view().term)  # so its answers send copies
+        await c.stop(3)
+        for i in range(20):
+            self.assertIsNone(await s1.propose({"k": f"p{i}", "v": "z" * 1000}))
+        snap, term = s1.view().snapshot_index, s1.view().term
+        votes: list[dict[str, Any]] = []
+        pieces: list[int] = []
+        real = Transport.send
+
+        def spy(t: Transport, to: int, msg: dict[str, Any]) -> None:
+            if t.id == 3 and msg.get("type") == "RequestVote":
+                votes.append(msg)
+            if t.id == 1 and to == 3 and msg.get("type") == "InstallSnapshot":
+                pieces.append(msg["offset"])
+            real(t, to, msg)
+
+        patch = mock.patch.object(Transport, "send", spy)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.gate.delay[3] = 1.3
+        try:
+            await c.start(3)
+            await until(lambda: any(o > 0 for o in pieces), timeout=10)  # answering, on a slow disk
+            await asyncio.sleep(0.6)  # longer than any election timeout: nothing else for it to hear
+            await c.stop(2)  # the leader now has only 3 to count
+            await until(lambda: s1.view().role != "leader"
+                        or (s1.node is not None and s1.node._match_index.get(3, 0) >= snap), timeout=10)
+        finally:
+            self.gate.delay.clear()
+        self.assertEqual((s1.view().role, s1.view().term), ("leader", term))
+        self.assertEqual(votes, [])
+        self.assertGreater(s1.transport.snapshots_suppressed, 0)
 
     async def test_an_effect_asked_for_after_a_write_waits_for_the_sync_not_yet_asked_for(self) -> None:
         # A write marks the disk dirty until the sync for it is asked for, and an effect held

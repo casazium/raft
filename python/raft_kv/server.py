@@ -864,11 +864,13 @@ class _Host:
         so held whole, a sync past the transport's silence had the leader redial it mid-snapshot.
         Its copy names no snapshot (lastIncludedIndex 0; real ones start at 1), so the leader moves
         no piece on it, and claims the same matchIndex. It is not throttled: the leader sends the
-        last piece right after the answer to the one before, and repeats it only after the
+        last piece right after the answer to the one before, and repeated it only after the
         transport's snapshot_resend (1 s), so a copy held back then came after the silence had run
-        out. It adds at most one message per piece it is sent, repeats (one a second) included,
-        and is contact as often, too seldom for check-quorum: a leader whose majority is taking
-        snapshots on slow disks still steps down (DECISIONS.md, "A snapshot on a slow disk").
+        out. (Since repeats go without their text every heartbeat, that reason is gone; it is left
+        unthrottled.) It adds at most one message per piece or repeat it is sent. The repeats in between,
+        one a heartbeat, go without their text and are answered too, so the copies are contact
+        often enough for check-quorum (DECISIONS.md, "A snapshot repeated without its text");
+        before, a leader whose majority was taking snapshots on slow disks stepped down.
         Not covered: a follower whose disk has hung now counts as reachable, though its votes wait
         on the same disk."""
         s = self._s
