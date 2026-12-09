@@ -3680,8 +3680,8 @@ tests) to 100.00%, 98.43% and 99.72% (247 tests), on Node 24.21.0; the floors we
   behind the walk is a call, and while returns are left one of them is ahead. A counter in it saw
   0 visits in 200,000 random histories, and old and new gave the same verdict on 200,000 more.
 - **26 mutants, one per newly tested path, all caught** by the new tests (each in a copy of the
-  tree, running only the file meant to catch it). They are not kept: TypeScript has no mutant
-  harness, its planted bugs (`plantedBugs`) serve that end for the protocol.
+  tree, running only the file meant to catch it). Kept since in `test/mutants.ts` and checked by
+  `npm run mutate` in CI ("TypeScript mutants kept as a list").
 - **Left uncovered, 26 branches:** defaults on maps that always hold the key at that point
   (`node.ts` 809, 865, 1088, 1110, 1158, 1161, 1215, 1237, 1289, 1407; `invariants.ts` 181, 216,
   269; `linearizability.ts` 133; `simulator.ts` 882, 1144); the simulator's checks on itself,
@@ -3696,3 +3696,50 @@ tests) to 100.00%, 98.43% and 99.72% (247 tests), on Node 24.21.0; the floors we
   snapshot verdict untested though easily testable (now tested), a lease assertion that reads a
   private method for a guard with no public effect (kept, and the test now says so), a wrong
   reason in a comment, and this section and the floor figures missing or stale (fixed).
+
+## TypeScript mutants kept as a list
+
+The 26 mutants that proved the tests of "TypeScript coverage" lived in a scratch file, so nothing
+would notice a later change that left one uncaught. They are now `test/mutants.ts`, run by
+`scripts/mutate.ts` (`npm run mutate`), the TypeScript twin of Python's `tests/mutate.py` ("Mutants
+kept as a list, and a flake runner"), with the same rules where they carry over:
+
+- **Caught only by its own tests:** each mutant names its test file and the top-level tests, by
+  exact name, of which one must fail. A failure elsewhere in the file does not count. Results come
+  from a reporter (`scripts/mutate-reporter.ts`) that prints one JSON line per top-level test, so
+  nothing is read from human output.
+- **Judged only when it can be:** its tests are run once unmutated first; if one fails, is skipped
+  or does not finish there, the mutant is NOT CHECKED. If none of its tests runs once it is
+  planted (an edit that stops the file loading), it is NOT RUN, never caught or survived: stricter
+  than Python, which sees only syntax errors. Text found 0 or 2+ times is STALE. A run past
+  `--timeout` is TIMED OUT. A list naming a test its file lacks, or has twice, is an error (exit 2):
+  with two tests of one name, either failing would have counted as a catch.
+- **One run each:** Python's `--runs` exists for timing tests; these tests are seeded simulations
+  that read no clock, so one run decides.
+- **The tree is never touched:** each mutant is planted in a fresh copy. Each test run is its own
+  process group, killed whole on a timeout or on SIGTERM or SIGINT (exit 143 or 130), and the
+  copies are removed.
+- **In CI, not a separate workflow:** the 26 take about 6 seconds, so CI's typescript job runs
+  them after coverage, with a 60-second limit per run so a hanging mutant cannot take the job's 15
+  minutes. Python's take about 7 minutes and keep their own workflow.
+- **Shown to work:** all 26 caught; and in a copy with a list of deliberately bad mutants, each
+  verdict appears as it should: SURVIVED, STALE (0 and 8 matches), NOT RUN (a syntax error), NOT
+  CHECKED (a test failing unmutated, and a skipped one), TIMED OUT (an infinite loop, 10 s), plus
+  exit 2 for a duplicated test name, a bare `--timeout`, an unknown mutant or option and a missing
+  test file. `test/mutate.test.ts` pins the verdicts, argument parsing, the reporter's lines and
+  planting (including replacement text holding `$&`).
+- **One mutant is equivalent in behavior:** `lease-unsent-round-zero`. Without the guard the
+  lease expiry is NaN, and `holdsLease()` is false either way; only the test's read of the private
+  `leaseExpiry()` sees it. Kept, and labeled in the list, since the guard keeps the expiry a number
+  for any later use of it.
+- **Review** (an independent agent, its own probes): confirmed the verdict rules, that each
+  mutant fails only its own test and on an assertion about the behavior named, the reporter's
+  round trip of awkward names, and determinism. Found: SIGTERM ignored until the run ended, since
+  the first runner was synchronous (now asynchronous, and the handler kills the running group);
+  a duplicated test name counted as caught; a skipped named test reported as missing; a bare
+  `--timeout` accepted; CI's 600-second default against a 15-minute job; `import.meta.main`, which
+  Node's documentation gives as "Added in: v24.2.0, v22.18.0" (checked here: undefined on 22.17.0),
+  so on 24.0 and 24.1, which `engines` admits, the script would have been a silent no-op (now a
+  path comparison); a test title promising a check it did not make; and this section cited before it
+  existed. All fixed.
+

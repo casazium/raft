@@ -30,6 +30,11 @@ jobs:
       # The tests, with floors on line, branch and function coverage of src/ and sim/ (DECISIONS.md,
       # "Coverage floors"). Node reads each floor as a whole number.
       - run: npm run coverage
+      # The planted bugs in test/mutants.ts must each fail one of their tests (scripts/mutate.ts;
+      # DECISIONS.md, "TypeScript mutants kept as a list"). Seconds, so here rather than in the
+      # Mutants workflow. Exits 1 on any mutant not caught; each line says why. Each runs in under a
+      # second here; a minute's limit keeps a hanging one from taking the job's 15.
+      - run: npm run mutate -- --timeout 60
 
   python:
     # Both run everything, the real-process tests included (tests/fileid.py).
