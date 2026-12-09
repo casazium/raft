@@ -128,6 +128,7 @@ class Server:
         transport_options: Optional[dict[str, Any]] = None,
         snapshot_expansion: Optional[float] = 4.0,
         disk_thread: bool = True,
+        copy_limit: Optional[float] = 5.0,
     ) -> None:
         self.id = id
         self.addresses = dict(addresses)
@@ -158,6 +159,18 @@ class Server:
         #: snapshot_threshold it started with; short of them, to no limit. None keeps that fixed
         #: threshold, and so does a threshold of 0 or less (no snapshots).
         self.snapshot_expansion = snapshot_expansion
+        if copy_limit is not None and not (type(copy_limit) in (int, float)
+                                           and math.isfinite(copy_limit) and copy_limit > 0):
+            raise ValueError("copy_limit must be a positive number of seconds, or None")
+        #: A held answer sends a copy (_Host._send_reply) only while the sync now running (with
+        #: whatever was queued ahead of it on the disk thread) has run less than this many
+        #: seconds; past it the disk is taken to have hung. Otherwise a
+        #: follower whose disk hung kept its leader in office for as long as it hung, even when a
+        #: majority without that leader could elect another (DECISIONS.md, "A follower whose disk
+        #: hung"). None: copies however long the sync runs.
+        self.copy_limit = copy_limit
+        #: Copies not sent because the sync had run past copy_limit.
+        self.copies_withheld = 0
         self.min_snapshot_threshold = cfg.snapshot_threshold
         self._since_snapshot = 0  # entries applied since the last snapshot taken or restored
         self._snapshots_held = 0  # InstallSnapshots held for a sync: no new snapshot meanwhile
@@ -207,6 +220,7 @@ class Server:
         self._sync_asked = 0  # syncs the node asked for
         self._sync_done = 0  # of those, how many are known to be on the disk
         self._sync_running = False
+        self._sync_started = 0.0  # loop time the running sync was handed to the disk
         # What the node did after asking for a sync, held until that sync is done: (sync, effect).
         self._held: deque[tuple[int, Callable[[], None]]] = deque()
         self.held_max = 0
@@ -645,6 +659,7 @@ class Server:
                 pass  # the loop has closed: the server is long stopped
 
         self._sync_running = True
+        self._sync_started = loop.time()
         f.add_done_callback(done)
 
     def _synced(self, f: "concurrent.futures.Future[None]", upto: int) -> None:
@@ -872,8 +887,10 @@ class _Host:
         one a heartbeat, go without their text and are answered too, so the copies are contact
         often enough for check-quorum (DECISIONS.md, "A snapshot repeated without its text");
         before, a leader whose majority was taking snapshots on slow disks stepped down.
-        Not covered: a follower whose disk has hung now counts as reachable, though its votes wait
-        on the same disk."""
+        No copy goes once the sync now running has run past copy_limit (5 s by default): a
+        follower whose disk had hung counted as reachable for as long as it hung, and kept a leader
+        that could commit nothing in office while a majority without it could have elected another
+        (DECISIONS.md, "A follower whose disk hung")."""
         s = self._s
         loop = s._loop
         assert loop is not None
@@ -887,7 +904,10 @@ class _Host:
             s.transport.send(to, msg)
 
         held = bool(s._held) or s._dirty or s._sync_asked > s._sync_done
-        if (held and msg["term"] == s._durable_term
+        if (held and s.copy_limit is not None and s._sync_running
+                and loop.time() - s._sync_started > s.copy_limit):
+            s.copies_withheld += 1
+        elif (held and msg["term"] == s._durable_term
                 and (snapshot or loop.time() - s._reply_out >= s.config.heartbeat_interval_ms / 2000)):
             match = s._acked[1] if s._acked[0] == msg["term"] else 0
             s._reply_out = loop.time()

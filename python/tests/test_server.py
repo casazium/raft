@@ -1258,6 +1258,93 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
         finally:
             self.gate.delay.clear()
 
+    async def test_a_follower_whose_disk_hung_keeps_no_leader_in_office(self) -> None:
+        # Five voters; 1 leads, cut off from 3 and 5, and 4's disk hangs. Copies of 4's held
+        # answers kept 1 hearing from a majority (2 and 4), so it stayed while no write could
+        # commit, and 2, hearing from it, refused 3's and 5's pre-votes: 0 of 9 writes in 5 s.
+        # Past copy_limit 4 sends no copies, 1 steps down, and 2, 3 and 5 elect a leader.
+        self.cluster = c = Cluster([1, 2, 3, 4, 5], self.root, election_timeout_min_ms=150,
+                                   election_timeout_max_ms=300, server={"copy_limit": 1.0})
+        for i in c.ids:
+            await c.start(i)
+        s1 = c.servers[1]
+        s1._set_timer("election", 0)
+        await until(lambda: s1.view().role == "leader")
+        self.assertIsNone(await s1.propose({"k": "a", "v": 0}))
+        term = s1.view().term
+        await until(lambda: all(c.servers[i]._durable_term == term for i in c.ids))
+        cut = {(1, 3), (3, 1), (1, 5), (5, 1)}
+        for i, srv in c.servers.items():
+            def send(to: int, msg: dict[str, Any], i: int = i, real: Any = srv.transport.send) -> None:
+                if (i, to) not in cut:
+                    real(to, msg)
+            srv.transport.send = send  # type: ignore[method-assign]
+        self.gate.set({4})
+        # A write, so 4 has a sync that never ends. (With nothing to sync it answers heartbeats
+        # at once, and 1 rightly stays.)
+        stuck = asyncio.ensure_future(s1.propose({"k": "x", "v": 1}, timeout=10))
+        try:
+            await asyncio.sleep(0.5)  # under the limit, 4's copies keep 1 in office
+            self.assertFalse(stuck.done())
+            self.assertEqual((s1.view().role, s1.view().term), ("leader", term))
+            self.assertEqual(c.servers[4].copies_withheld, 0)
+
+            def new_leader() -> Optional[Server]:
+                return next((c.servers[i] for i in (2, 3, 5)
+                             if c.servers[i].view().role == "leader" and c.servers[i].view().term > term), None)
+
+            await until(lambda: new_leader() is not None, timeout=5)
+            self.assertNotEqual(s1.view().role, "leader")
+            self.assertGreater(c.servers[4].copies_withheld, 0)
+            leader = new_leader()
+            assert leader is not None
+            self.assertIsNone(await leader.propose({"k": "b", "v": 1}, timeout=5))
+        finally:
+            self.gate.set(set())
+            await asyncio.gather(stuck, return_exceptions=True)
+
+    async def test_a_slow_disk_that_works_keeps_sending_copies_past_the_limit(self) -> None:
+        # Each sync is under copy_limit, one after another for longer than it: the age is the
+        # running sync's, so copies keep going and the leader, which depends on 3, keeps its term.
+        self.cluster = c = Cluster([1, 2, 3], self.root, election_timeout_min_ms=150,
+                                   election_timeout_max_ms=300, server={"copy_limit": 1.0})
+        for i in c.ids:
+            await c.start(i)
+        s1 = c.servers[1]
+        s1._set_timer("election", 0)
+        await until(lambda: s1.view().role == "leader")
+        self.assertIsNone(await s1.propose({"k": "a", "v": 0}))
+        term = s1.view().term
+        await until(lambda: c.servers[3]._durable_term == term)
+        cut = {(1, 2), (2, 1)}
+        for i, srv in c.servers.items():
+            def send(to: int, msg: dict[str, Any], i: int = i, real: Any = srv.transport.send) -> None:
+                if (i, to) not in cut:
+                    real(to, msg)
+            srv.transport.send = send  # type: ignore[method-assign]
+        self.gate.delay[3] = 0.6
+        try:
+            t0 = asyncio.get_running_loop().time()
+            n = 0
+            while asyncio.get_running_loop().time() - t0 < 3.0:
+                await s1.propose({"k": "w", "v": n}, timeout=5)
+                n += 1
+            self.assertGreaterEqual(n, 3)
+            self.assertEqual((s1.view().role, s1.view().term), ("leader", term))
+            self.assertEqual(c.servers[3].copies_withheld, 0)
+            self.assertGreater(c.servers[3].early_acks, 0)
+        finally:
+            self.gate.delay.clear()
+
+    def test_copy_limit_must_be_a_positive_number_or_none(self) -> None:
+        self.assertEqual(Server(1, {1: ("127.0.0.1", 1)}, os.path.join(self.root, "default"), KV()).copy_limit, 5.0)
+        for n, bad in enumerate((0, -1, float("nan"), float("inf"), True, "5")):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                Server(1, {1: ("127.0.0.1", 1)}, os.path.join(self.root, f"bad{n}"), KV(), copy_limit=bad)  # type: ignore[arg-type]
+        for n, good in enumerate((None, 0.5, 5)):
+            self.assertEqual(Server(1, {1: ("127.0.0.1", 1)}, os.path.join(self.root, f"good{n}"), KV(),
+                                    copy_limit=good).copy_limit, good)
+
     async def quick(self, n: int) -> Cluster:
         """n servers whose check-quorum window (election_timeout_min) is 150 ms, as by default."""
         self.cluster = c = Cluster(list(range(1, n + 1)), self.root, election_timeout_min_ms=150,

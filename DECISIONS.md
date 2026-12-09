@@ -2980,7 +2980,8 @@ against 12 of 12 at half (three runs each).
   slow disks can still step down. (Since "A snapshot on a slow disk" it sends a copy too, one per
   piece it is sent, which does not change that. Since "A snapshot repeated without its text" a
   repeat goes every heartbeat, and it no longer steps down in the reproduction.) A follower whose disk has hung now counts as reachable for as
-  long as it hangs (its votes wait on the same disk). With `pipeline=False` (not the server's
+  long as it hangs (its votes wait on the same disk). (Since "A follower whose disk hung": until its
+  first sync after the hang has run `copy_limit`, 5 s by default.) With `pipeline=False` (not the server's
   default), each copy makes the leader resend its unacknowledged entries, at most once each half
   heartbeat (reasoned by the review, not run). A long sync still stalls clients: two of the 12
   points below had p99 over 500 ms with no new terms.
@@ -3363,7 +3364,7 @@ votes, and its answers, once a piece, were too seldom for the leader's check-quo
     before the change, nor in the review's 24 (inferred, not verified: a process stall under
     load, with 150 ms election timeouts at load averages of 20-40).
 - **A hung disk:** a follower whose disk hangs now keeps a leader that depends on it in office
-  for as long as it hangs, as "A leader that heard from no one" records for AppendEntries; with
+  for as long as it hangs (since "A follower whose disk hung", until its first sync after the hang has run `copy_limit`), as "A leader that heard from no one" records for AppendEntries; with
   the repeats it does so while taking a snapshot too. The review measured the held answers: 70
   copies and 70 held answers released together with 3.5 s syncs, against about 4 before, and no
   more AppendEntries sent to the server afterwards.
@@ -3481,3 +3482,62 @@ none.
   - nothing pinning the number 10 (now the seed-20 fixture);
   - probe figures it could not reproduce (re-run, above), and seed 2 called unchanged when only
     its counts are.
+
+## A follower whose disk hung
+
+While a follower's answer waits for a sync, a copy goes at once ("A leader that heard from no
+one"), so the leader keeps hearing from it however long the sync takes. A disk that has hung
+looks the same as a slow one, forever. Earlier sections recorded this as not covered. It has a
+cost: with a partial partition it keeps a leader in office that can commit nothing while a
+majority without it could elect another.
+
+- **Reproduced** (five voters on one machine, 150-300 ms election timeouts; the test's sends
+  dropped between 1 and 3 and between 1 and 5; server 4's syncs held for good; one write at a
+  time, each given 0.5 s, 0.1 s apart): server 1 stayed leader in term 1 and 0 of 9 writes committed in 5 s.
+  Server 2 heard from 1, so it refused 3's and 5's pre-votes, and 4's vote would wait on its
+  disk. Without the hang, 48 of 48 committed. With the copies switched off, 1 stepped down, 2 was
+  elected in term 2 by 0.61 s, and 42 of 43 committed.
+- **The change, in the server:** `copy_limit` (seconds, 5.0 by default; None for no limit). A
+  held answer sends no copy once the sync it waits for has run longer than that, and
+  `copies_withheld` counts the copies not sent. Past the limit the disk is taken to have hung: the
+  leader hears nothing from that follower, and check-quorum does the rest.
+- **Why 5 s:** the copies are there for slow disks that work. With three servers flushing one SSD
+  with `F_FULLFSYNC`, single syncs took up to about 761 ms in a probe and 613 ms traced in the
+  server ("Cheaper checkpoints"; "Disk I/O off the event loop"), and checkpoints, which a sync can queue
+  behind on the disk thread, up to 1.6 s. The tests delay syncs by up to 1.3 s, and reproductions
+  in this file used up to 3.5 s. Below the limit nothing changes: the age is the running sync's,
+  measured from when it was handed to the disk thread, so back-to-back syncs each under the limit
+  keep the copies going (the review: syncs of 3.0 and 4.5 s for 20 s each, the leader kept, 100
+  of 100 writes, 0 copies withheld).
+- **The cost above the limit,** a slow disk that works: the review's run, three servers with
+  the leader depending on one whose syncs took 6.0 s, 30 s: with no limit, 150 of 150 writes
+  committed and the leader stayed; with 5 s, it lost office at 5.42 s, there was no leader until
+  24.12 s, and 26 of 150 committed. The same happened to every slow disk before the copies. And a
+  follower past the limit is redialed again by the leader's transport (5 times in 12 s against
+  none, a hung follower that was not needed for a majority; 60 of 60 writes either way).
+- **Measured after,** the same probe with the default 5 s (2 runs): 1 stepped down, 2 was elected
+  in term 2, and writes committed again from 5.58-5.59 s; 4 withheld 108-109 copies.
+- **Only with a sync waiting:** a follower with nothing to sync answers heartbeats at once, hung
+  disk or not, and the leader rightly stays. Once any sync is pending (a write, a new term, a
+  vote), every later answer is held behind it, and the limit applies.
+- **Not covered: a leader whose own disk hangs.** It keeps sending heartbeats and keeps its term
+  ("Disk I/O off the event loop" tests this for 2.5 s), and nothing it waits on is answered: the
+  review held leader 1's syncs for 10 s with three servers and 0 of 50 writes were answered, the
+  leader still in term 1. `copy_limit` does not touch it.
+- **Tests:** `BackgroundSyncTest`, with `copy_limit` 1 s: at 0.5 s the leader is still in office
+  (copies still go), and later a leader among 2, 3 and 5 commits a write, with copies withheld.
+  `copy_limit` takes a positive number or None. Mutants: the limit ignored; the sync's start not
+  recorded (so every running sync looks old, which also fails five earlier slow-disk tests); a
+  withheld copy sent anyway. Each fails the new test. The new test passed 20 of 20 with 14
+  processes spinning (load average 31.0).
+  - A second test, from the review: a follower whose syncs take 0.6 s, one after another for 3 s,
+    with `copy_limit` 1 s, keeps the leader that depends on it, and withholds nothing. Mutant: the
+    age never reset between syncs (caught 2 of 2). And the default is checked to be 5 s (mutant:
+    no limit by default, caught 2 of 2; before, it failed nothing). The second test passed 20 of
+    20 with 14 processes spinning (load average up to 51.5).
+  - 179 tests pass (1 skipped); mypy is clean for macOS and Linux.
+- **Review** (an independent agent, its own runs and mutants): the failure is real, the fix works
+  and only removes messages. It found nothing testing the default or the reset between syncs (both
+  now tested), the cost above the limit and the redials (above), the leader's own hung disk (not
+  covered, above), and three wrong statements here: that earlier sections called this harmless,
+  the probe's write pacing, and 613 ms as the slowest sync measured.

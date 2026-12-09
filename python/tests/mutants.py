@@ -38,6 +38,10 @@ _IN_PIECES = _PIECES + "test_a_server_caught_up_by_a_snapshot_in_pieces_is_not_g
 _SLOW_NEW = _SYNC + ".test_a_new_server_on_a_slow_disk_is_caught_up_not_given_up_on"
 _REPLAY = "tests.test_replay.ReplayTest.test_every_fixture_replays_exactly"
 _NEW_SLOW = "A new server's first answers on a slow disk"
+_HUNG = _SYNC + ".test_a_follower_whose_disk_hung_keeps_no_leader_in_office"
+_HUNG_SEC = "A follower whose disk hung"
+_SLOW_OK = _SYNC + ".test_a_slow_disk_that_works_keeps_sending_copies_past_the_limit"
+_LIMIT_VALID = _SYNC + ".test_copy_limit_must_be_a_positive_number_or_none"
 
 MUTANTS: tuple[Mutant, ...] = (
     # "Disk I/O off the event loop"
@@ -271,4 +275,17 @@ MUTANTS: tuple[Mutant, ...] = (
            (_PATIENT, _IN_PIECES, _SLOW_NEW), _NEW_SLOW),
     Mutant("never_given_up", _N, (("if c.stalls >= CATCH_UP_PATIENCE:", "if False:"),),
            (_PATIENT, _IN_PIECES, _SLOW_NEW), _NEW_SLOW),
+    # "A follower whose disk hung"
+    Mutant("copy_limit_ignored", _S, (("        if (held and s.copy_limit is not None and s._sync_running",
+                                       "        if (False and s.copy_limit is not None and s._sync_running"),),
+           (_HUNG,), _HUNG_SEC),
+    Mutant("sync_start_unrecorded", _S, (("        self._sync_started = loop.time()\n", ""),),
+           (_HUNG,), _HUNG_SEC),
+    Mutant("withheld_copy_sent", _S, (("            s.copies_withheld += 1\n        elif (held", "            s.copies_withheld += 1\n        if (held"),),
+           (_HUNG,), _HUNG_SEC),
+    Mutant("sync_age_never_reset", _S, (("        self._sync_started = loop.time()\n",
+                                         "        self._sync_started = self._sync_started or loop.time()\n"),),
+           (_SLOW_OK,), _HUNG_SEC),
+    Mutant("copy_limit_off_by_default", _S, (("        copy_limit: Optional[float] = 5.0,", "        copy_limit: Optional[float] = None,"),),
+           (_LIMIT_VALID,), _HUNG_SEC),
 )

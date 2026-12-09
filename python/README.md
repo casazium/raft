@@ -130,7 +130,9 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   default), so a slow sync does not stop the event loop; what rests on a sync (replies,
   answers, a leader's snapshot past what its disk has) waits for it. A held reply to the leader
   sends a copy at once that promises only what is on the disk, so the leader still hears from
-  it. `disk_thread=False` does them on the event loop, which is about 10% faster with `fsync`
+  it, until the sync has run for `copy_limit` seconds (5.0 by default; None for no limit): past
+  that the disk is taken to have hung, and the leader hears nothing, so a majority without it
+  can elect another (DECISIONS.md, "A follower whose disk hung"). `disk_thread=False` does them on the event loop, which is about 10% faster with `fsync`
   on macOS and about half as fast with `F_FULLFSYNC` (DECISIONS.md, "Disk I/O off the event
   loop").
 - A server that restarts after losing power, which closes none of its connections, is redialed
