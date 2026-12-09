@@ -3252,7 +3252,7 @@ and run from `python/`:
     redial ends. With both taken out it is caught; the list keeps that pair instead
     (`clock_never_reset`). That it was caught when written (7 redials) is inferred to predate the
     connection's reset, which the same commit added after review.
-- **Nothing runs them yet**: not CI, not `npm run check`. They are for a change's author, and
+- **Nothing runs them yet** (superseded: a workflow does, "The mutants in a workflow"): not CI, not `npm run check`. They are for a change's author, and
   `python3 -m tests.mutate --runs 2` took 4 min 46 s for the 26 (the review's run, load
   average 3-5); 11 min 54 s for the 54 of "The rest of the named mutants".
 - **`python3 -m tests.flake <ids> -n 20`.** Runs each test in its own process `-n` times while
@@ -3302,3 +3302,26 @@ are not in it.
   still reported as surviving (the review's finding).
 - **Result:** 54 of 54 caught, 2 of 2 runs each (load average 2.5-5.7 at the end).
 - 173 tests pass (1 skipped); mypy is clean for macOS and Linux.
+
+## The mutants in a workflow
+
+`python3 -m tests.mutate` ran only when someone ran it, and the last change found two mutants its
+sections called caught that no test caught any more. `.github/workflows/mutants.yml` runs it on
+GitHub's hosted Ubuntu runner, Python 3.11, one run of each mutant:
+
+- **When:** a push to main that changes `python/raft_kv`, `python/tests` or the workflow; weekly
+  (Mondays, 06:17 UTC); and by hand. Not in CI: it took 11 min 54 s for two runs of each here,
+  and one run of each took the review 7 min 12 s (real time; 47 s of CPU, since the tests mostly wait on timers), and not on pull requests: this repository has had none (`gh pr list --state all`, 2026-12-08).
+- **It fails** on a mutant that survives, is stale, times out, or cannot be checked because its
+  tests fail unmutated, and exits 2 on a mutant naming no test or a missing one. Checked in a
+  copy of `python/` with one mutant's test swapped for one that does not catch it, another's
+  text changed, and `no_drain_abort` given a 0.3 s timeout: SURVIVED, STALE and NOT CHECKED,
+  each exit 1 (the review repeated these and the exit-2 cases).
+- **What one run per mutant cannot tell:** a mutant caught only sometimes passes or fails by
+  chance; a test that flakes unmutated fails the run as NOT CHECKED; and one that flakes in a
+  mutated run counts as a catch, which can hide a survivor, and nothing in the run shows it. A red
+  line names the mutant; `--runs` and `tests/flake.py` tell these apart. (Five mutants name the
+  earlier-term copy test, which failed unmutated once in CI on ubuntu 3.11, before it was made
+  robust to a term change.)
+- **The weekly run stops** if the repository has no activity for 60 days: GitHub disables
+  scheduled workflows in public repositories then.

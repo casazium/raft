@@ -22,7 +22,8 @@ The tests that catch a mutant are mostly timing tests, so `--runs` runs each mut
 once and reports how many runs caught it: a mutant caught 2 of 3 times is caught by luck. Load
 from other work changes timing too (tests/flake.py).
 
-Exit status 1 if any mutant survived, was stale, or its tests failed unmutated.
+Exit status 1 if any mutant survived, timed out, was stale, or its tests failed unmutated; 2 if
+a mutant names no test or one that does not exist.
 """
 
 import argparse

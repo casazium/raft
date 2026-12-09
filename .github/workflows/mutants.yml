@@ -1,0 +1,40 @@
+name: Mutants
+
+# The planted bugs in python/tests/mutants.py, each in its own copy of python/, must still fail one
+# of their tests (python/tests/mutate.py; DECISIONS.md, "Mutants kept as a list"). A separate
+# workflow from CI because it takes about 7 minutes: it runs when the code or tests the mutants
+# are planted in change on main, weekly, and by hand.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "python/raft_kv/**"
+      - "python/tests/**"
+      - ".github/workflows/mutants.yml"
+  schedule:
+    - cron: "17 6 * * 1"  # Mondays, 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutants-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: python
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      # Exits 1 if any mutant survives, times out, is stale, or cannot be checked because its
+      # tests fail unmutated; each mutant's line says which.
+      - run: python -m tests.mutate
