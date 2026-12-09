@@ -3541,3 +3541,70 @@ majority without it could elect another.
   now tested), the cost above the limit and the redials (above), the leader's own hung disk (not
   covered, above), and three wrong statements here: that earlier sections called this harmless,
   the probe's write pacing, and 613 ms as the slowest sync measured.
+
+## Measured coverage
+
+Coverage of the Python package was never measured. It is now, with coverage.py 7.18.0, pinned in
+`python/requirements-dev.txt` and set in `python/pyproject.toml` (branch coverage, `raft_kv`
+only): `npm run coverage:python`. It measures the test process only: the servers of the
+real-process tests (`tests/kv_server.py`) all end with SIGKILL, so none would save its data.
+
+- **Before**, the suite at 240ff9c (179 tests), measured by the review on a clean copy: 94.9%
+  combined; 96.1% of statements (119 of 3,045 missed) and 91.4% of branches (90 of 1,042 missed).
+  The lowest were `replay.py` (72%: its command line had no test) and `rng.py` (89%: `chance` and
+  `pick` never called from Python). Most of `node.py`'s misses were paths the recorded fixtures
+  never take, reached in Python only through replay.
+- **After** (239 tests, 1 skipped): 99.4% combined; 99.6% of statements (11 missed) and 98.8% of
+  branches (12 missed). Ten modules are at 100%. TypeScript, measured with Node's built-in
+  coverage over `src/` and `sim/` before this change, was 99.2% of lines and 96.0% of branches;
+  no TypeScript changed.
+- **The new tests** check what happens on each path, not only that it runs: positive cases and the
+  refusals beside them. `tests/test_node_paths.py` drives the node directly: misdirected messages,
+  ReadIndex refusals, the refusals of `change_config`, `add_server` and `transfer_leadership` (each
+  case one that only its own check refuses), `pipeline=False`, the cap on held messages, a snapshot
+  whose every piece arrived but did not take, the ten-round catch-up limit, and a lease claimed for
+  a round never sent. `tests/test_server_paths.py` covers constructor and start-up refusals, a start
+  that cannot listen (the directory is released, with and without the disk thread), the
+  torn-tail warning, timeouts, a change whose caller gave up before the inbox reached it, and an
+  error inside a batch stopping the server. Also: the replay command line, storage's checkpoint and
+  sync-mark checks and its fsync fallback, the client's connection loss, the linearizability
+  checker's unknown kind and inconclusive verdict, and the transport's two refusals.
+  `tests/rng_vectors.json` gains `chance` and `pick` from the TypeScript; the existing fields are
+  unchanged.
+- **Mutants:** 58, listed in `tests/mutants.py` under this section, each caught by the tests named
+  for it (58 of 58). Not every new test has one: 14 of the 60 new tests are named by none. Writing
+  them found two tests that could not fail: the `change_config` refusals of an empty and an unknown
+  voter list were also refused as two changes at once, and the "caller gave up" test asked for a
+  change that was no change. Both were rewritten.
+- **Two things learned:** a `change_config` with `timeout=0` is still made (the inbox runs before
+  the timer) while the caller is told `OutcomeUnknown`, which allows either outcome; now a test. And
+  the checker with too small a budget reports a failing history as ok and inconclusive: "ok" with
+  "inconclusive" means no failure was found, not that none exists.
+- **What is not covered, and why:**
+  - Unreachable, kept as guards (five places): `node.py` 1082 (a transfer whose target stopped
+    being a voter: membership cannot change during a transfer), 1182 (fewer counts than a
+    majority: there is one per voter), 1324 (a second log change before the first is persisted:
+    every path persists after one); `linearizability.py` 94 and 110 (the search reaches the last
+    entry only after every operation has returned, and then it has already answered); and
+    `server.py` 815 and 822, `_drop_proposal` and `_drop_read` cancelling a future not yet done
+    (through `_wait`, the timeout or cancellation has already cancelled it).
+  - `replay.py` 223, `sys.exit(main())`: run only as a program, which a test does, in another
+    process.
+  - `server.py`, paths that need a race: a storage close that fails during stop (299), a read
+    aborted or restored after its caller gave up (489, 491, 564), the loop closed before a sync
+    finished (658), an answer settled after its caller gave up (699), a client gone while its
+    answer is written (726). Which of these a run reaches
+    varies, so the missed counts above move by about one between runs.
+- **Review** (an independent agent, its own coverage runs and mutants). It found:
+  - `client.py` 78, filed here first as unreachable, is a race the guard is needed for: a request
+    cancelled in the same step as the connection's end is still pending, already cancelled, when
+    the reader fails the rest. Without the guard the reader dies on it and the other requests
+    hang until their timeouts (run, both ways). Now a test, and a mutant.
+  - Two `server.py` paths filed as races are cheap to test: a full inbox making the transport
+    wait, and a read that times out leaving another read in place. Both now tested.
+  - Four of its mutants survived the new tests: a `{"synced": true}` mark counted as 1, the
+    catch-up's end not moved each round, a lease from time 0 instead of none, and (not this
+    change's case) the lease floor removed. The first three are now caught; mutants added.
+  - Overclaims, fixed: "one or more mutants per new test" (14 have none), a test named for gzip
+    that read only plain files, an `assertRaises(Exception)` now `ServerStopped`, and the "before"
+    counts, which mixed partial-branch lines (73) with the "after" figure's missed branches.

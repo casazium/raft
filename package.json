@@ -13,6 +13,7 @@
     "test:python": "cd python && python3 -m unittest discover -s tests -t .",
     "typecheck": "tsc",
     "typecheck:python": "cd python && .venv/bin/python -m mypy",
+    "coverage:python": "cd python && .venv/bin/python -m coverage run -m unittest discover -s tests -t . && .venv/bin/python -m coverage report",
     "build:python": "cd python && .venv/bin/python -m build --no-isolation --outdir dist .",
     "setup:python": "cd python && python3 -m venv .venv && .venv/bin/python -m pip install --disable-pip-version-check -r requirements-dev.txt",
     "check": "npm run typecheck && npm run typecheck:python && npm test && npm run test:python",

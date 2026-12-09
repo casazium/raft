@@ -55,6 +55,66 @@ class Tokens:
         raise KeyError(q)
 
 
+class ConnTest(unittest.IsolatedAsyncioTestCase):
+    """One connection, against a server that hangs up instead of answering."""
+
+    async def test_a_request_in_flight_fails_when_the_server_hangs_up_and_later_ones_fail_at_once(self) -> None:
+        from raft_kv.client import _Conn
+
+        got: list[Any] = []
+
+        async def hang_up(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            got.append(await read_frame(reader, 1 << 20))  # the hello
+            got.append(await read_frame(reader, 1 << 20))  # the request, never answered
+            writer.close()
+
+        server = await asyncio.start_server(hang_up, "127.0.0.1", 0)
+        self.addCleanup(server.close)
+        addr = server.sockets[0].getsockname()[:2]
+        c = _Conn(addr, 1 << 20)
+        await c.open(1.0)
+        self.addAsyncCleanup(c.close)
+        with self.assertRaisesRegex(ConnectionError, "closed"):
+            await c.request({"op": "get", "key": "k"}, 5.0)
+        self.assertEqual(got[1], {"op": "get", "key": "k", "id": 1})
+        self.assertTrue(c.closed)
+        self.assertEqual(c.pending, {})
+        with self.assertRaisesRegex(ConnectionError, "connection to .* closed"):
+            await c.request({"op": "get", "key": "k"}, 5.0)
+        self.assertEqual(c.next_id, 1)  # refused before an id was spent
+
+    async def test_a_request_cancelled_as_the_connection_closes_does_not_strand_the_others(self) -> None:
+        from raft_kv.client import _Conn
+
+        async def hold(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            await asyncio.sleep(10)
+
+        server = await asyncio.start_server(hold, "127.0.0.1", 0)
+        self.addCleanup(server.close)
+        c = _Conn(server.sockets[0].getsockname()[:2], 1 << 20)
+        await c.open(1.0)
+        self.addAsyncCleanup(c.close)
+        t1 = asyncio.ensure_future(c.request({"op": "get"}, 5.0))
+        t2 = asyncio.ensure_future(c.request({"op": "get"}, 5.0))
+        await until(lambda: len(c.pending) == 2)
+        # In one step: the connection ends and t1's caller gives up, so t1's future is already
+        # cancelled, and still pending, when the reader fails what is left.
+        assert c.reader is not None
+        c.reader.feed_eof()
+        t1.cancel()
+        with self.assertRaisesRegex(ConnectionError, "closed"):
+            await asyncio.wait_for(t2, 1.0)  # failed at once, not left to its 5 s timeout
+        with self.assertRaises(asyncio.CancelledError):
+            await t1
+        assert c.task is not None
+        await c.task
+        self.assertIsNone(c.task.exception())  # the reader ended cleanly
+
+    def test_a_client_needs_at_least_one_address(self) -> None:
+        with self.assertRaisesRegex(ValueError, "no server addresses"):
+            Client([])
+
+
 class ClientTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.root = tempfile.mkdtemp()

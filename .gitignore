@@ -7,3 +7,5 @@ __pycache__/
 python/build/
 python/dist/
 python/.venv/
+python/.coverage
+python/htmlcov/

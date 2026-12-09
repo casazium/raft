@@ -311,5 +311,74 @@ class StorageTest(unittest.TestCase):
         self.assertEqual(state, {"currentTerm": 1, "votedFor": None, "log": [], "snapshot": None})
 
 
+    def test_sync_mode_must_be_known(self) -> None:
+        for mode in ("full", "fsync"):
+            Storage(self.path(mode), 1, sync_mode=mode)
+        for bad in ("", "FULL", "none"):
+            with self.assertRaisesRegex(ValueError, "sync_mode is one of"):
+                Storage(self.path("bad"), 1, sync_mode=bad)
+
+    def test_full_sync_falls_back_to_fsync_where_the_file_system_refuses(self) -> None:
+        import fcntl
+        from unittest import mock
+
+        from raft_kv import storage
+
+        calls: list[str] = []
+
+        def refuse(fd: int, op: int, *a: Any) -> int:
+            calls.append("fcntl")
+            raise OSError(45, "Operation not supported")
+
+        with mock.patch.object(fcntl, "F_FULLFSYNC", 51, create=True), \
+                mock.patch.object(fcntl, "fcntl", refuse), \
+                mock.patch.object(os, "fsync", lambda fd: calls.append("fsync")):  # the modules storage uses
+            storage._full_sync(7, "full")
+            self.assertEqual(calls, ["fcntl", "fsync"])
+            calls.clear()
+            storage._full_sync(7, "fsync")  # fsync mode never asks for F_FULLFSYNC
+            self.assertEqual(calls, ["fsync"])
+
+    def test_a_sync_mark_counts_only_when_it_is_one_synced_integer(self) -> None:
+        from raft_kv.storage import _marks_from
+
+        frames = [b"not json", b'{"synced": 7}', b'{"synced": "99"}', b'{"synced": 99, "x": 1}', b"[99]",
+                  b'{"synced": true}', b'{"synced": 5}']
+        data = b"".join(encode_frame(f) for f in frames)
+        self.assertEqual(_marks_from(data, 0), 7)  # the most any valid mark says; the rest are ignored
+        self.assertEqual(_marks_from(data[: len(encode_frame(frames[0]))], 0), 0)  # no mark at all
+        self.assertEqual(_marks_from(encode_frame(b'{"synced": true}'), 0), 0)  # true is not 1 here
+
+    def test_a_damaged_checkpoint_refuses_to_open(self) -> None:
+        snap = {"lastIncludedIndex": 1, "lastIncludedTerm": 1, "config": [1], "data": None}
+        s, _ = self.open()
+        s.persist({"termVote": {"currentTerm": 1, "votedFor": None}, "log": {"from": 1, "entries": [{"term": 1, "command": None}]}})
+        s.persist({"snapshot": snap})
+        s.close()
+        cp = os.path.join(self.path(), "checkpoint-00000000000000000001")
+        with open(cp, "rb") as f:
+            good = f.read()
+        for name, bad in (("two frames", good + good), ("torn", good[:-1]), ("empty", b"")):
+            with self.subTest(name):
+                with open(cp, "wb") as f:
+                    f.write(bad)
+                with self.assertRaisesRegex(StorageError, "checkpoint-1 is not one valid frame"):
+                    self.open()
+        with open(cp, "wb") as f:
+            f.write(good)
+        _, state = self.open()
+        self.assertEqual(state["snapshot"], snap)  # type: ignore[index]
+
+    def test_sync_and_persist_on_storage_that_is_not_open_are_refused(self) -> None:
+        s = Storage(self.path(), 1, sync_mode=SYNC)
+        with self.assertRaisesRegex(StorageError, "storage is not open"):
+            s.sync()
+        s.open()
+        s.sync()
+        s.close()
+        with self.assertRaisesRegex(StorageError, "storage is not open"):
+            s.sync()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -537,6 +537,32 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(connects, 4)  # it keeps trying
         self.assertLessEqual(connects, 12)  # 0.02 + ... + 0.32, then a dial every 0.32 s: about 9
 
+    async def test_a_server_must_have_its_own_address(self) -> None:
+        with self.assertRaisesRegex(ValueError, "no address for this server, 3"):
+            Transport(3, self.addrs, lambda f, m: None)
+
+    async def test_a_connection_whose_handler_runs_after_stop_is_closed_unread(self) -> None:
+        # stop() cannot cancel a handler task that has not run yet; when it runs it closes at once.
+        t = self.t[1]
+        await t.stop()
+
+        class Writer:
+            closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        w = Writer()
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"anything at all")
+        reader.feed_eof()
+        await t._accept(reader, w)  # type: ignore[arg-type]
+        self.assertTrue(w.closed)
+        self.assertEqual(t._inbound, set())
+        self.assertEqual(await reader.read(), b"anything at all")  # nothing was read from it
+        self.t[1] = self.make(1)  # tearDown stops a fresh one
+        await self.t[1].start()
+
     async def test_a_bad_hello_or_message_closes_the_connection(self) -> None:
         for hello, then in (
             ({"raft": 1, "from": 7}, None),  # not a peer

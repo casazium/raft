@@ -111,6 +111,9 @@ iteration differs).
    imported as `raft_kv` (`raft` was taken), MIT; `mypy --strict` clean over the package and tests;
    Python 3.11 or newer. The sdist and wheel are built and tested; uploading is left to the owner.
 
+Coverage of the package is measured (`npm run coverage:python`; DECISIONS.md, "Measured
+coverage"): 99.4% of statements and branches together, from 94.9% before.
+
 ## What stays out at first
 
 The simulator, visualizer and soak scripts stay in TypeScript and keep being the place a protocol

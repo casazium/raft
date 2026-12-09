@@ -43,3 +43,14 @@ raft_kv = ["py.typed"]
 python_version = "3.11"
 strict = true
 files = ["raft_kv", "tests"]
+
+# python3 -m coverage run -m unittest discover -s tests -t . && python3 -m coverage report
+# Measures the test process only. The real-process tests' servers (tests/kv_server.py) are not
+# measured: every one ends with SIGKILL, as a crash, so none would save its data.
+[tool.coverage.run]
+branch = true
+source = ["raft_kv"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false

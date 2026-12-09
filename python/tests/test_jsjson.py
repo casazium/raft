@@ -20,6 +20,11 @@ class JsJsonTest(unittest.TestCase):
         for x in (float("inf"), float("nan")):
             with self.assertRaises(ValueError):
                 number(x)
+        with self.assertRaisesRegex(TypeError, "bool is not a number"):
+            number(True)
+        for v in (object(), {1, 2}, b"x", [object()]):
+            with self.assertRaisesRegex(TypeError, "cannot encode"):
+                dumps(v)
 
     def test_structures_keep_key_order_and_have_no_spaces(self) -> None:
         v = {"b": 1.0, "a": [None, True, "x\né"], "c": {}}

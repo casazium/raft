@@ -100,6 +100,27 @@ class HandBuilt(unittest.TestCase):
     def test_budget(self) -> None:
         self.assertIsNone(check_key([append("a", 0, 9), append("b", 1, 9), get("ab", 10, 11)], budget=1))
 
+    def test_an_unknown_kind_is_refused(self) -> None:
+        with self.assertRaisesRegex(ValueError, "unknown kind 'delete'"):
+            check_key([put("a", 0, 1), op("delete", "", 2, 3)])
+
+    def test_a_history_is_inconclusive_when_a_key_runs_out_of_budget_and_none_fails(self) -> None:
+        hard = [dict(o, key="h") for o in (append("a", 0, 9), append("b", 1, 9), get("ab", 10, 11))]
+        easy = [dict(o, key="e") for o in (put("x", 0, 1), get("x", 2, 3))]
+        r = check_history(hard + easy, budget=1)
+        self.assertEqual(r, {"ok": True, "inconclusive": True, "keys": 2, "ops": 5, "open": 0})
+        self.assertEqual(check_history(hard + easy)["inconclusive"], False)  # with budget, decided
+        unfinished = dict(append("q", 4, None), key="e")  # an open write is counted, and can be left out
+        self.assertEqual(check_history(hard + easy + [unfinished]),
+                         {"ok": True, "inconclusive": False, "keys": 2, "ops": 6, "open": 1})
+        bad = [dict(o, key="z") for o in (put("a", 0, 1), get("b", 2, 3))]
+        self.assertEqual(check_history(hard + bad),
+                         {"ok": False, "key": "z", "inconclusive": False, "keys": 2, "ops": 5, "open": 0})
+        # A budget too small to finish a failing key reports it inconclusive, not ok and not failed:
+        # "ok" with "inconclusive" means no failure was found, not that none exists.
+        self.assertEqual(check_history(hard + bad, budget=1),
+                         {"ok": True, "inconclusive": True, "keys": 2, "ops": 5, "open": 0})
+
 
 class AgreesWithTypeScript(unittest.TestCase):
     def test_vectors(self) -> None:
