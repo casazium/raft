@@ -3369,7 +3369,13 @@ votes, and its answers, once a piece, were too seldom for the leader's check-quo
   more AppendEntries sent to the server afterwards.
 - **Not throttled, still:** the snapshot answer's copy went unthrottled because the next one came
   only with the whole repeat, a second later. With text-less repeats a heartbeat apart that
-  reason is gone; it is left as it is (the throttle mutant still fails its test).
+  reason is gone; it is left as it is (the throttle mutant still fails its test). (Measured
+  since, 2026-12-09: throttled at half a heartbeat, server 3 sent 25 copies instead of 26 in each
+  of this section's two slow-disk snapshot tests, 2 runs each. A server whose answers are held
+  is sent about one message a heartbeat, so a second copy within half of one is rare. Not
+  throttled: it would save about 4% of these copies. With text-less repeats the silence test
+  passes throttled; only the test that calls `_send_reply` directly and expects a copy at once
+  fails.)
 - **Cost:** a repeat is the piece's fields without its text, 156-175 bytes framed with three
   voters (the review's range; 164 and 171 here), once a heartbeat to each server taking a
   snapshot, and each is answered (with a copy, while the answer is held).

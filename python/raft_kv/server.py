@@ -867,7 +867,8 @@ class _Host:
         last piece right after the answer to the one before, and repeated it only after the
         transport's snapshot_resend (1 s), so a copy held back then came after the silence had run
         out. (Since repeats go without their text every heartbeat, that reason is gone; it is left
-        unthrottled.) It adds at most one message per piece or repeat it is sent. The repeats in between,
+        unthrottled: throttled, it sent 25 copies instead of 26 in the slow-disk snapshot tests,
+        since a server whose answers are held is sent about one message a heartbeat.) It adds at most one message per piece or repeat it is sent. The repeats in between,
         one a heartbeat, go without their text and are answered too, so the copies are contact
         often enough for check-quorum (DECISIONS.md, "A snapshot repeated without its text");
         before, a leader whose majority was taking snapshots on slow disks stepped down.
