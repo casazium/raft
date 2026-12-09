@@ -3608,3 +3608,46 @@ real-process tests (`tests/kv_server.py`) all end with SIGKILL, so none would sa
   - Overclaims, fixed: "one or more mutants per new test" (14 have none), a test named for gzip
     that read only plain files, an `assertRaises(Exception)` now `ServerStopped`, and the "before"
     counts, which mixed partial-branch lines (73) with the "after" figure's missed branches.
+
+## Coverage floors
+
+Coverage measured once can slip unnoticed. CI now fails below a floor on each side.
+
+- **TypeScript:** `npm run coverage`, which CI's typescript job runs in place of `npm test`: the
+  same tests under Node's built-in coverage, over `src/` and `sim/`, failing below 99% of lines,
+  96% of branches and 98% of functions. Measured: 99.21%, 96.02% and 98.59%, the same on Node 24
+  (CI's) and 26. These figures did not change between runs here: the tests are seeded simulations.
+- **Node reads a floor as a whole number:** in Node 24's `src/node_options-inl.h` the value is parsed
+  with `strtoull`, into a `uint64_t` (found by the review). Checked here on 24.21.0 and 26.14.0:
+  with 99.21% of lines, `--test-coverage-lines=99.5` passes; one test file alone, at 94.43% of
+  lines, is told "does not meet threshold of 99%" for a floor of 99.9. And a value that is not a
+  number, `--test-coverage-lines=abc`, becomes 0: no floor and no warning (the review), so a typo
+  in the script switches a floor off silently. So the floors are whole numbers, and the branch
+  floor sits 0.02 points under the figure: a new branch in `src/` or `sim/` that no test takes
+  fails CI (the review added one untaken `if` to `src/rng.ts`: 95.96%, exit 1). That is the point
+  of it; lower the floor only with a reason written here. CI pins Node 24.21.0, the version
+  measured, since another minor version could count branches differently.
+- **Python:** `fail_under = 99` in `python/pyproject.toml`, of combined statement and branch
+  coverage, with `precision = 2`. Without the precision, coverage.py rounds the total to as many
+  places as a whole-number floor has, none, so 98.51% passed a floor of 99 (found by the review:
+  38 untested statements added to `storage.py` gave 98.52% and exit 0). With it, 98.95% fails and
+  99.44% passes (`coverage.results.should_fail_under`, called directly). One CI cell,
+  Ubuntu with 3.11, runs the suite under coverage.py and reports; the other three run it as before.
+  The floor is under the 99.4% measured on macOS ("Measured coverage") because CI measures on Linux,
+  where macOS-only paths such as `F_FULLFSYNC` are not taken, and a few server paths depend on
+  timing. The review simulated Linux by removing `fcntl.F_FULLFSYNC`: one statement more missed
+  (`storage.py` 87), about 99.41%; `raft_kv` has no other platform branch. `npm run coverage:python`
+  fails below the floor too.
+- **Each floor shown to fail:** without `test/pipeline.test.ts`, TypeScript branch coverage falls
+  to 95.88% and `npm run coverage` exits 1 ("95.88% branch coverage does not meet threshold of
+  96%"). With only `tests.test_rng` and `tests.test_node`, `coverage report` exits 2. The full
+  suites pass: exit 0 for both.
+- **Nothing else changes in the build:** the sdist built with a `.coverage` file beside it does not
+  contain it (103 files, none of them coverage data).
+- **Review** (an independent agent, its own runs and source changes): the Python floor bound at
+  98.5, not 99 (now `precision = 2`, above); the Node source for whole-number floors, and that a
+  non-numeric floor is silently none; an example here that could not happen as written (the
+  "threshold of 99%" message came from a single test file, now said so); and CI's Node resolving to
+  the newest 24.x rather than the version measured (now pinned). It found the `if:` conditions
+  exact complements, a failing test under coverage still failing the step, the sdist unchanged, and
+  TypeScript coverage identical over four runs.

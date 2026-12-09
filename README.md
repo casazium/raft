@@ -20,6 +20,7 @@ npm run replay -- 329 --profile membership --bug multiServerChange   # trace one
 npm run test:replay                    # the tests, every node recorded and replayed into a twin
 npm run record -- --seeds 20 --out recordings # record runs at the node boundary, for a port to replay
 npm run test:python                    # the Python port's tests (python/README.md)
+npm run coverage                       # the tests, failing below the coverage floors CI enforces
 npm run viz                            # build viz/dist/raft-viz.html; open it in a browser
 npm run viz:serve                      # or build and serve it at http://localhost:4180/
 ```

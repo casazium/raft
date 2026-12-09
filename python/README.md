@@ -28,7 +28,7 @@ python3 -m unittest discover -s tests -t .      # or: npm run test:python, from 
 python3 -m raft_kv.replay ../recordings         # replay recordings made by `npm run record`
 npm run setup:python                            # once: .venv with the pinned tools in requirements-dev.txt
 npm run typecheck:python                        # mypy --strict over the package and tests
-npm run coverage:python                         # the suite under coverage.py: line and branch coverage of raft_kv
+npm run coverage:python                         # the suite under coverage.py; fails below fail_under (pyproject.toml), as CI does
 npm run build:python                            # sdist (tests included) and wheel in dist/, pinned setuptools
 python3 -m tests.flake <test ids> -n 20         # each test 20 times under CPU load, to find flaky ones
 python3 -m tests.mutate                         # the planted bugs in tests/mutants.py are still caught (also .github/workflows/mutants.yml)

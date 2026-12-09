@@ -52,5 +52,11 @@ branch = true
 source = ["raft_kv"]
 
 [tool.coverage.report]
+# A floor, not the figure: 99.4% on macOS (DECISIONS.md, "Measured coverage"). CI checks it on Linux,
+# where macOS-only paths (F_FULLFSYNC) are not taken, and a few server paths depend on timing.
+fail_under = 99
+# Without this, a whole-number fail_under is compared with the total rounded to 0 places: 98.51
+# would pass a floor of 99 (coverage.results.should_fail_under).
+precision = 2
 show_missing = true
 skip_covered = false
