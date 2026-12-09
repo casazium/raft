@@ -1227,6 +1227,37 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(*tasks, return_exceptions=True)
             self.gate.delay.clear()
 
+    async def test_a_new_server_on_a_slow_disk_is_caught_up_not_given_up_on(self) -> None:
+        # Its first progress takes two syncs: the answer to the first AppendEntries waits for its
+        # term's, then the entries'. The leader gave a catch-up up after one check (150 ms) without
+        # progress, so with syncs over about 150 ms it was given up on before its answers arrived
+        # (0.2, 0.5 and 1.3 s, 1 run each). Now ten checks after the first, about 1.65 s.
+        self.cluster = c = Cluster([1, 2, 3, 4], self.root, initial_voters=[1, 2, 3],
+                                   election_timeout_min_ms=150, election_timeout_max_ms=300)
+        for i in (1, 2, 3):
+            await c.start(i)
+        s1 = c.servers[1]
+        s1._set_timer("election", 0)
+        await until(lambda: s1.view().role == "leader")
+        for i in range(20):
+            self.assertIsNone(await s1.propose({"k": f"p{i}", "v": i}))
+        assert s1.node is not None
+        st = s1.node.stats
+        # One that never answers is still given up on.
+        t0 = asyncio.get_running_loop().time()
+        self.assertTrue(await s1.add_server(4))
+        await until(lambda: st.catch_up_aborts == 1, timeout=5)
+        self.assertGreaterEqual(asyncio.get_running_loop().time() - t0, 1.4)
+        self.gate.delay[4] = 0.4
+        try:
+            await c.start(4)
+            self.assertTrue(await s1.add_server(4))
+            await until(lambda: st.catch_up_promotions + st.catch_up_aborts > 1, timeout=10)
+            self.assertEqual((st.catch_up_promotions, st.catch_up_aborts), (1, 1))
+            await until(lambda: s1.view().voters == (1, 2, 3, 4))
+        finally:
+            self.gate.delay.clear()
+
     async def quick(self, n: int) -> Cluster:
         """n servers whose check-quorum window (election_timeout_min) is 150 ms, as by default."""
         self.cluster = c = Cluster(list(range(1, n + 1)), self.root, election_timeout_min_ms=150,

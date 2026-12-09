@@ -50,6 +50,12 @@ PLANTED_BUGS = (
 #: RaftConfig.snapshot_chunk_size when unset (src/node.ts DEFAULT_SNAPSHOT_CHUNK).
 DEFAULT_SNAPSHOT_CHUNK = 1 << 20
 
+#: Progress checks in a row, an election timeout apart, that a server being caught up may go
+#: without taking anything before it is given up on (src/node.ts CATCH_UP_PATIENCE). The first check
+#: only records where the server stands, so it is given up on about 1.65 s in at the default 150 ms:
+#: enough for a new server's first two syncs at up to about 0.8 s each.
+CATCH_UP_PATIENCE = 10
+
 DEFAULT_TIMINGS = {
     "election_timeout_min_ms": 150,
     "election_timeout_max_ms": 300,
@@ -165,16 +171,18 @@ class _FollowerRead:
 
 
 class _CatchUp:
-    __slots__ = ("id", "round", "end", "started_at", "checked", "pieces")
+    __slots__ = ("id", "round", "end", "started_at", "checked", "pieces", "stalls")
 
     def __init__(self, id: NodeId, round: int, end: int, started_at: float, checked: int) -> None:
         self.id = id
         self.round = round
         self.end = end
         self.started_at = started_at
-        # match_index at the last check, and whether the server has taken snapshot pieces since.
+        # match_index at the last check, whether the server has taken snapshot pieces since, and
+        # how many checks in a row have found no progress.
         self.checked = checked
         self.pieces = False
+        self.stalls = 0
 
 
 class RaftNode:
@@ -1018,13 +1026,22 @@ class RaftNode:
         c.started_at = now
 
     def _check_catch_up(self) -> None:
+        """Every election timeout: a server that has taken nothing for CATCH_UP_PATIENCE checks in
+        a row is given up on. One check was too few: a server's answers wait for its disk, and a
+        new one's first progress takes two syncs (its term, then the entries), so syncs over about
+        150 ms had it given up on before it answered (DECISIONS.md, "A new server's first answers
+        on a slow disk")."""
         c = self._catch_up
         if self._role != "leader" or c is None:
             return
         match = self._match_index.get(c.id, 0)
         # A snapshot moves match_index only with its last piece, so pieces taken count as progress.
-        if match <= c.checked and not c.pieces:
-            return self._abort_catch_up()
+        if match > c.checked or c.pieces:
+            c.stalls = 0
+        else:
+            c.stalls += 1
+            if c.stalls >= CATCH_UP_PATIENCE:
+                return self._abort_catch_up()
         c.checked = match
         c.pieces = False
         self._host.set_timer("catchUp", self._config.election_timeout_min_ms)

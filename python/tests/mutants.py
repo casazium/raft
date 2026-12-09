@@ -31,6 +31,13 @@ _STRIP = 'msg = {**msg, "data": "", "done": False}  # the piece, without its tex
 _RESEND = _TR[:-len("TransportTest")] + "SnapshotResendTest.test_the_same_piece_goes_whole_once_per_interval_and_anything_new_at_once"
 _SNAP_COPY = '{**msg, "matchIndex": match, "lastIncludedIndex": 0, "offset": 0}'
 _THROTTLE = "and (snapshot or loop.time() - s._reply_out"
+_N = "raft_kv/node.py"
+_PIECES = "tests.test_snapshot_pieces.PiecesTest."
+_PATIENT = _PIECES + "test_a_server_being_caught_up_is_given_up_on_after_patience_checks_without_progress"
+_IN_PIECES = _PIECES + "test_a_server_caught_up_by_a_snapshot_in_pieces_is_not_given_up_on_while_pieces_arrive"
+_SLOW_NEW = _SYNC + ".test_a_new_server_on_a_slow_disk_is_caught_up_not_given_up_on"
+_REPLAY = "tests.test_replay.ReplayTest.test_every_fixture_replays_exactly"
+_NEW_SLOW = "A new server's first answers on a slow disk"
 
 MUTANTS: tuple[Mutant, ...] = (
     # "Disk I/O off the event loop"
@@ -251,4 +258,17 @@ MUTANTS: tuple[Mutant, ...] = (
            (("            else:\n                peer.snap_sent = (key, now, peer.connects)",
              "            if True:\n                peer.snap_sent = (key, now, peer.connects)"),),
            (_RESEND,), "A snapshot repeated without its text"),
+    # "A new server's first answers on a slow disk"
+    Mutant("patience_one", _N, (("CATCH_UP_PATIENCE = 10", "CATCH_UP_PATIENCE = 1"),),
+           (_SLOW_NEW, _REPLAY), _NEW_SLOW),  # the unit tests count to CATCH_UP_PATIENCE, whatever it is
+    Mutant("patience_nine", _N, (("CATCH_UP_PATIENCE = 10", "CATCH_UP_PATIENCE = 9"),), (_REPLAY,), _NEW_SLOW),
+    Mutant("patience_eleven", _N, (("CATCH_UP_PATIENCE = 10", "CATCH_UP_PATIENCE = 11"),), (_REPLAY,), _NEW_SLOW),
+    Mutant("stalls_never_reset", _N, (("            c.stalls = 0\n        else:", "            pass\n        else:"),),
+           (_PATIENT, _IN_PIECES), _NEW_SLOW),
+    Mutant("pieces_not_progress", _N, (("if match > c.checked or c.pieces:", "if match > c.checked:"),),
+           (_IN_PIECES,), _NEW_SLOW),
+    Mutant("copy_is_progress", _N, (("if match > c.checked or c.pieces:", "if match >= c.checked or c.pieces:"),),
+           (_PATIENT, _IN_PIECES, _SLOW_NEW), _NEW_SLOW),
+    Mutant("never_given_up", _N, (("if c.stalls >= CATCH_UP_PATIENCE:", "if False:"),),
+           (_PATIENT, _IN_PIECES, _SLOW_NEW), _NEW_SLOW),
 )

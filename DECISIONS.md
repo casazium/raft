@@ -642,7 +642,8 @@ Settled with the owner on 2026-11-28, before any code was written.
     round adds the server sooner and still keeps the gap under an election timeout.
   - Given up after 10 long rounds, or when the server's `matchIndex` has not moved between two
     checks an election timeout apart. **That progress check is mine;** the dissertation says to
-    abort an unavailable server but not how to tell.
+    abort an unavailable server but not how to tell. (Since "A new server's first answers on a
+    slow disk": not moved for `CATCH_UP_PATIENCE`, 10, checks in a row.)
   - Catch-up state is the leader's alone, nothing in the log. A leader that loses office drops it;
     the caller sees the change placed, or not.
 - **Only the new `catchup` profile uses it.** Its nemesis adds a server through `addServer`; every
@@ -662,13 +663,15 @@ Settled with the owner on 2026-11-28, before any code was written.
   | Bug | Caught | Control |
   | --- | --- | --- |
   | `promoteBeforeCaughtUp`: the change placed at once | liveness only: both failures above come back | addServer, same seeds |
-  | `countLearnerAcks`: the newcomer counts toward commitment | scripted: 9 of 10 seeds, leader completeness; none in 10,000 catchup-profile seeds, but 2 in 10,000 once in-flight messages cross cuts (5366, 8215; see that section) | the same 10 runs clean |
+  | `countLearnerAcks`: the newcomer counts toward commitment | scripted: 9 of 10 seeds, leader completeness; none in 10,000 catchup-profile seeds, but 2 in 10,000 once in-flight messages cross cuts (5366, 8215; see that section). Measured at `15f05bc`: scripted 10 of 10, catchup 1 in 10,000 (1314), crossing 2 (2933, 5327); since "A new server's first answers on a slow disk", catchup 10 in 10,000 | the same 10 runs clean |
 
   - **`countLearnerAcks`,** scripted: cut the leader off with the spare, start catching the spare up,
     write on the leader. Leader and newcomer make 2 of 3 and "commit"; the other two elect a leader
     that lacks those entries. The leader has to be cut off with the newcomer, mid catch-up, while
     writes arrive. Random faults never lined that up in 10,000 catchup seeds; with in-flight
-    messages crossing cuts they did twice in 10,000.
+    messages crossing cuts they did twice in 10,000. (At `15f05bc` they lined it up in 1
+    catchup seed of 10,000; since catch-ups last longer, "A new server's first answers on a slow
+    disk", in 10.)
   - **Dropped: `promoteAfterAnyRound`** (place the change after round 1 however long it took). In
     the probe above it gave the same 30 ms worst case as the correct rule, and it never failed
     1,000 catchup seeds, so no test here could tell the two apart.
@@ -3192,7 +3195,9 @@ transport's `silence` (1 s with 150-300 ms election timeouts) and redialed it mi
     that run; not counted elsewhere).
   - A newly added server's first answers wait for the sync that writes its term, so they send no
     copy (by design: a copy needs a durable term), and its catch-up was abandoned with 1.3 s syncs
-    (1 run). The leader sent it nothing from 0.28 s until its held answers arrived; that the
+    (1 run). (Since "A new server's first answers on a slow disk": the leader waits ten checks
+    after the first, about 1.65 s, which covers syncs up to about 0.8 s; at 1.0 and 1.3 s it is
+    still given up on.) The leader sent it nothing from 0.28 s until its held answers arrived; that the
     catch-up was abandoned then is inferred (it is counted once in the run's stats, and an
     abandoned server is no longer sent heartbeats).
   - **It does not keep a leader from stepping down** (fixed since, "A snapshot repeated without
@@ -3379,3 +3384,90 @@ votes, and its answers, once a piece, were too seldom for the leader's check-quo
     interval restarted by each repeat (the resend test).
   - 174 tests pass (1 skipped); mypy is clean for macOS and Linux. Both new tests passed 10 of
     10 with 4 processes spinning (load average 46.6, from other work).
+
+## A new server's first answers on a slow disk
+
+A leader gave up a catch-up when the server's matchIndex had not moved, and it had taken no
+snapshot piece, between two checks `election_timeout_min` apart ("Catching up new servers").
+On a disk, a server's answers wait for the syncs they rest on, and a new server's first progress
+takes two: the answer to the first AppendEntries waits for the sync of its term (so it sends no
+copy, "A snapshot on a slow disk"), and the entries it is then sent wait for the next. With
+150-300 ms election timeouts, a server added to three voters with no writes going on was given
+up on at 0.30-0.31 s with syncs of 0.2, 0.5 and 1.3 s (1 run each), and promoted at 0.10 s with
+none.
+
+- **The change, in both nodes:** given up only after `CATCH_UP_PATIENCE` (10) checks in a row
+  without progress. The first check only records where the server stands, so a server that never
+  answers is given up on about 1.65 s in at the default 150 ms (1.657-1.675 s, the review's 4
+  runs), against 0.30-0.32 s before. Progress (matchIndex moved, or a snapshot piece
+  taken) starts the count again. A copy of a held answer claims no more than before, so it is not
+  progress. The 10 rounds and the round rule are unchanged.
+- **Measured, the same probe after** (2 runs each, load average 13-20 from other work): promoted
+  with syncs of 0.2, 0.5 and 0.7 s, at 0.51, 1.09-1.11 and 1.48 s; given up on at 1.68-1.69 s
+  with 1.0 s and 1.69-1.70 s with 1.3 s. With the progress check switched off, the same: 0.46-0.51,
+  1.07-1.09 and 1.48 s, and 1.0 and 1.3 s promoted at 2.10-2.11 and 2.67-2.71 s, two syncs each.
+  (A first run of this probe gave 0.58, 1.16 and 1.54 s with the change; the review measured 0.41,
+  1.01 and 1.42 s with and without it. Inferred: load.)
+- **What it does not change:** with writes going on, every round ends with a sync of what was
+  written meanwhile, so a server whose syncs take longer than an election timeout never has a
+  short round, and the round rule gives it up, as the dissertation intends. In the probe, with
+  four clients writing: promoted with 0.05 s syncs; with 0.2 s syncs given up after ten rounds at
+  3.3-4.6 s, with the progress check on or off, and with 0.5 s at 10.2-11.3 s (1 run each here
+  and in the review; the old check gave 0.2 s up at 0.30 s).
+- **The cost:** a server that is down is given up on after about 1.65 s instead of 0.3 s, and
+  until then the leader refuses another `addServer`. A direct `changeConfig` and a leadership
+  transfer are still accepted (neither checks for a catch-up; the review's run, the same before and
+  after). Writes do not wait: the server counts toward no majority.
+- **Simulator, catchup profile, 10,000 seeds:** 0 failing, 0 inconclusive, before and after.
+
+  | | Catch-ups | Promoted | Given up | Config changes placed |
+  | --- | --- | --- | --- | --- |
+  | Before (`15f05bc`) | 13,054 | 10,288 | 2,558 | 22,723 |
+  | After | 12,801 | 10,783 | 1,335 | 23,263 |
+
+  Given up roughly halves, and promotions rise by 495. Catch-ups ending neither way (the leader
+  lost office, or the run ended) rose from 208 to 683; inferred, not traced, because they now
+  last longer. Also inferred, not traced: the simulator has
+  no disk delays, so the difference is servers that were cut off, crashed or slowed by message
+  delays for a while, which the old check gave up on at once.
+  - The planted `countLearnerAcks` is now found by random faults: 10 of 10,000 catchup seeds
+    (66, 81, 257, 668, 1314, 3984, 4026, 4803, 5186, 8188), against 1 (1314) at `15f05bc`; with
+    in-flight messages crossing cuts, 10 of 10,000 too (66, 257, 1145, 2933, 3984, 4026, 5186,
+    8188, 9443, 9684), against 2 (2933, 5327). Each seed is clean without the bug. Both "before"
+    figures were measured at `15f05bc` (here and by the review): the recorded ones, none and 2
+    (5327, 7052), were from earlier changes and had moved unrecorded. Inferred, not traced: a
+    catch-up lasts longer, so a cut has longer to land in one. The pinned test is catchup 66,
+    without crossing. The scripted test catches it with 10 of 10 seeds, before and after (the
+    9 of 10 recorded under "Catching up new servers" had also moved).
+  - Catchup seed 2, the visualizer's example, keeps its counts (3 catch-ups, 2 promoted, 1 given
+    up), but not its run: 11,542 steps against 11,533, and a different trace hash.
+- **Recordings:** catchup seed 1 never reaches the changed path; re-recorded, it was identical
+  byte for byte, as were all the fixtures' replays. Seed 45, the first in which a catch-up is
+  kept through a check that found nothing and then promoted, is a new fixture
+  (`profile-catchup-seed45`); with the old rule its replay diverges at the first such check.
+  Seed 20, which gives a catch-up up through the count, is another (`profile-catchup-seed20`):
+  with a patience of 9 or 11 its replay diverges, so it pins the number in both languages, which
+  nothing else did (the review: 9 and 11 passed every test in both).
+- **Tests:**
+  - TypeScript: the patience and the restart of the count (`catchup.test.ts`), and pieces
+    counting as progress through nine empty checks each (`snapshots.test.ts`). 223 pass.
+  - Python: the same two in `test_snapshot_pieces.py`, and `BackgroundSyncTest`: a server that
+    never answers is given up on, not before 1.4 s, and one with 0.4 s syncs is promoted. It
+    fails with a patience of 1, which is the old rule (2 of 2 runs, as a mutant), and passed 20 of
+    20 with 14 processes spinning (load average 36.5).
+  - Mutants, in `tests/mutants.py`: patience 1 (the server test and the replay; the unit tests
+    count to `CATCH_UP_PATIENCE`, whatever it is, so they cannot catch it); the count never
+    restarted; pieces not progress; an unmoved matchIndex counted as progress; never given up;
+    patience 9 and 11 (the replay of seed 20). 7 of 7 caught.
+  - 176 tests pass (1 skipped); mypy is clean for macOS and Linux.
+- **Review** (an independent agent, its own runs and mutants): the node change is correct and the
+  two languages agree line for line; the motivation reproduced. It found:
+  - the "before" seed figures copied from earlier sections rather than measured (corrected above,
+    re-measured here: 10,000 seeds of each, the code at `15f05bc`);
+  - 1.5 s, where the first check only records the starting point, so about 1.65 s (corrected in
+    both nodes' comments, the test and here);
+  - a claim that the leader accepts no other configuration change meanwhile: only `addServer` is
+    refused;
+  - nothing pinning the number 10 (now the seed-20 fixture);
+  - probe figures it could not reproduce (re-run, above), and seed 2 called unchanged when only
+    its counts are.

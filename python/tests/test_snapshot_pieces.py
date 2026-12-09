@@ -5,6 +5,7 @@ import unittest
 from typing import Any, Optional
 
 from raft_kv import RaftNode
+from raft_kv.node import CATCH_UP_PATIENCE
 from raft_kv.types import snapshot_text
 
 from .test_node import Host, config
@@ -190,11 +191,36 @@ class PiecesTest(unittest.TestCase):
         for offset in (10, 20, 30, 40):
             piece(offset)
             n.on_timer("catchUp")
+            # then one check short of giving up, each time: the next piece starts the count again
+            for _ in range(1, CATCH_UP_PATIENCE):
+                n.on_timer("catchUp")
             self.assertIsNotNone(n.view().catch_up, f"after the piece ending at {offset}")
         piece(40)  # a repeat is not progress
         n.on_timer("catchUp")
         self.assertIsNone(n.view().catch_up)
         self.assertEqual(n.stats.catch_up_aborts, 1)
+
+    def test_a_server_being_caught_up_is_given_up_on_after_patience_checks_without_progress(self) -> None:
+        # One check without progress was enough before, and a new server's first answers wait for
+        # two syncs: with syncs over about 150 ms it was given up on before it answered.
+        n = snapshot_leader(Recorder(), [0, 1, 2, 3])
+        self.assertTrue(n.add_server(3))  # the round ends at index 6
+        n.on_timer("catchUp")  # the first check records the starting point
+        for i in range(1, CATCH_UP_PATIENCE):
+            n.on_timer("catchUp")
+            self.assertIsNotNone(n.view().catch_up, f"{i} checks with nothing taken")
+        # An answer moving its matchIndex, short of the round's end, starts the count again.
+        n.on_message(3, {"type": "AppendEntriesReply", "term": 4, "success": True, "matchIndex": 5, "round": 0})
+        n.on_timer("catchUp")  # the check that finds it
+        for _ in range(1, CATCH_UP_PATIENCE):
+            n.on_timer("catchUp")
+        self.assertIsNotNone(n.view().catch_up, "an answer, then one check short of the limit")
+        # A copy of a held answer claims no more than before: not progress.
+        n.on_message(3, {"type": "AppendEntriesReply", "term": 4, "success": True, "matchIndex": 5, "round": 0})
+        n.on_timer("catchUp")
+        self.assertIsNone(n.view().catch_up)
+        self.assertEqual(n.stats.catch_up_aborts, 1)
+        self.assertEqual(n.view().voters, (0, 1, 2))
 
     def test_snapshot_chunk_size_must_be_a_positive_integer(self) -> None:
         for bad in (0, -1, 1.5, float("nan"), True, 2**53):

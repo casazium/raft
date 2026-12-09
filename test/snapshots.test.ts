@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { KvStore, type KvCommand } from '../src/kv.ts';
-import { RaftNode, defaultTimings, type PlantedBugs } from '../src/node.ts';
+import { CATCH_UP_PATIENCE, RaftNode, defaultTimings, type PlantedBugs } from '../src/node.ts';
 import type { Host, InstallSnapshot, LogEntry, Message, NodeId, PersistentState, Snapshot } from '../src/types.ts';
 import { snapshotText } from '../src/types.ts';
 import { SimDisk } from '../sim/disk.ts';
@@ -461,6 +461,8 @@ test('a server being caught up by a snapshot in pieces is not given up on while 
   for (const offset of [10, 20, 30, 40]) {
     piece(offset);
     n.onTimer('catchUp');
+    // then one check short of giving up, each time: the next piece starts the count again
+    for (let i = 1; i < CATCH_UP_PATIENCE; i++) n.onTimer('catchUp');
     assert.deepEqual(n.view().catchUp, { id: 3, round: 1 }, `after the piece ending at ${offset}`);
   }
   piece(40); // a repeat is not progress

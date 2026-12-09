@@ -171,6 +171,14 @@ export interface RaftConfig {
 /** RaftConfig.snapshotChunkSize when unset. */
 export const DEFAULT_SNAPSHOT_CHUNK = 1 << 20;
 
+/**
+ * Progress checks in a row, an election timeout apart, that a server being caught up may go without
+ * taking anything before it is given up on. The first check only records where the server stands,
+ * so it is given up on about 1.65 s in at the default 150 ms: enough for a new server's first two
+ * syncs at up to about 0.8 s each.
+ */
+export const CATCH_UP_PATIENCE = 10;
+
 export const defaultTimings = {
   electionTimeoutMinMs: 150,
   electionTimeoutMaxMs: 300,
@@ -298,10 +306,12 @@ export class RaftNode {
   /**
    * Catching up a new server before it votes (dissertation 4.2.1): the server; the round; the index
    * the round ends at (the leader's last index when it began) and the local time it began; and the
-   * server's matchIndex at the last progress check.
+   * server's matchIndex at the last progress check, whether it has taken snapshot pieces since, and
+   * how many checks in a row have found no progress.
    */
-  /** checked: matchIndex at the last check; pieces: snapshot pieces the server has taken since. */
-  private catchUp: { id: NodeId; round: number; end: number; startedAt: number; checked: number; pieces: boolean } | null = null;
+  private catchUp: {
+    id: NodeId; round: number; end: number; startedAt: number; checked: number; pieces: boolean; stalls: number;
+  } | null = null;
 
   /** Counts since this node object was made. Metrics only: nothing in the protocol reads them. */
   readonly stats: NodeStats = {
@@ -1178,8 +1188,9 @@ export class RaftNode {
    *
    * Replication is split into rounds. Each round ends when the server holds every entry the
    * leader's log had when the round began. A round that took less than an election timeout means
-   * the server is close enough, and the change is placed. After 10 rounds without one, or an
-   * election timeout with no progress at all, the leader gives up. Either way the caller learns
+   * the server is close enough, and the change is placed. After 10 rounds without one, or
+   * CATCH_UP_PATIENCE election timeouts in a row with no progress at all, the leader gives up.
+   * Either way the caller learns
    * nothing back: it sees the change placed, or not, in the log.
    */
   addServer(id: NodeId): boolean {
@@ -1188,7 +1199,7 @@ export class RaftNode {
     if (this.termAt(this.commitIndex) !== this.currentTerm || this.configIndex > this.commitIndex) return false;
     if (this.bugs.promoteBeforeCaughtUp) return this.promote(id);
     const now = this.host.now();
-    this.catchUp = { id, round: 1, end: this.lastLogIndex(), startedAt: now, checked: -1, pieces: false };
+    this.catchUp = { id, round: 1, end: this.lastLogIndex(), startedAt: now, checked: -1, pieces: false, stalls: 0 };
     if (!this.nextIndex.has(id)) {
       this.nextIndex.set(id, this.lastLogIndex() + 1);
       this.matchIndex.set(id, 0);
@@ -1214,13 +1225,19 @@ export class RaftNode {
     c.startedAt = now;
   }
 
-  /** Every election timeout: a server that has taken nothing since the last check is given up on. */
+  /**
+   * Every election timeout: a server that has taken nothing for CATCH_UP_PATIENCE checks in a row is
+   * given up on. One check was too few: a server's answers wait for its disk, and a new one's first
+   * progress takes two syncs (its term, then the entries), so syncs over about 150 ms had it given
+   * up on before it answered (DECISIONS.md, "A new server's first answers on a slow disk").
+   */
   private checkCatchUp(): void {
     const c = this.catchUp;
     if (this.role !== 'leader' || c === null) return;
     const match = this.matchIndex.get(c.id) ?? 0;
     // A snapshot moves matchIndex only with its last piece, so pieces taken count as progress.
-    if (match <= c.checked && !c.pieces) return this.abortCatchUp();
+    if (match > c.checked || c.pieces) c.stalls = 0;
+    else if (++c.stalls >= CATCH_UP_PATIENCE) return this.abortCatchUp();
     c.checked = match;
     c.pieces = false;
     this.host.setTimer('catchUp', this.config.electionTimeoutMinMs);

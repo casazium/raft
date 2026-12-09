@@ -10,6 +10,10 @@ from raft_kv.replay import THROW, ReplayMismatch, incarnations, replay, replay_f
 
 FIX = os.path.join(os.path.dirname(__file__), "fixtures")
 PROFILES = ["default", "sparse", "membership", "lease", "catchup", "transfer", "follower", "inflight"]
+# Further seeds, for paths seed 1 does not reach: catchup 45 keeps a catch-up through a check that
+# found no progress, and catchup 20 gives one up after CATCH_UP_PATIENCE such checks, so a patience
+# of 9 or 11 diverges from it (node.CATCH_UP_PATIENCE).
+EXTRA = ["profile-catchup-seed20", "profile-catchup-seed45"]
 
 
 def fixture(name: str) -> str:
@@ -34,7 +38,7 @@ def without_bug(inc: list[str], bug: str) -> list[str]:
 class ReplayTest(unittest.TestCase):
     def test_every_fixture_replays_exactly(self) -> None:
         names = sorted(f for f in os.listdir(FIX) if f.endswith(".jsonl.gz"))
-        self.assertEqual(len(names), len(PROFILES) + len(PLANTED_BUGS))
+        self.assertEqual(len(names), len(PROFILES) + len(EXTRA) + len(PLANTED_BUGS))
         thrown = 0
         for f in names:
             path, n, lines, t, err = replay_file(os.path.join(FIX, f))

@@ -1,7 +1,7 @@
 // Catching up a new server as a non-voting member before it is added (dissertation 4.2.1).
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { RaftNode, defaultTimings, type PlantedBugs, type RaftConfig } from '../src/node.ts';
+import { CATCH_UP_PATIENCE, RaftNode, defaultTimings, type PlantedBugs, type RaftConfig } from '../src/node.ts';
 import type { AppendEntriesReply, Host, Message, NodeId, TimerKind } from '../src/types.ts';
 import { InvariantViolation, Simulator } from '../sim/simulator.ts';
 import { profiles, soak } from '../sim/scenario.ts';
@@ -105,7 +105,7 @@ test('a round shorter than an election timeout ends in the configuration change'
   assert.equal(n.stats.catchUpPromotions, 1);
 });
 
-test('given up after 10 long rounds, or an election timeout with no progress', () => {
+test('given up after 10 long rounds, or CATCH_UP_PATIENCE checks in a row with no progress', () => {
   const r = rig();
   const n = leader(r);
   n.addServer(3);
@@ -123,10 +123,28 @@ test('given up after 10 long rounds, or an election timeout with no progress', (
   const m = leader(r2);
   m.addServer(3);
   m.onTimer('catchUp'); // nothing yet: the first check only records the starting point
-  assert.notEqual(m.view().catchUp, null);
+  for (let i = 1; i < CATCH_UP_PATIENCE; i++) {
+    m.onTimer('catchUp');
+    assert.notEqual(m.view().catchUp, null, `${i} checks with nothing taken`);
+  }
   m.onTimer('catchUp');
   assert.equal(m.view().catchUp, null, 'still nothing: given up');
   assert.equal(m.stats.catchUpAborts, 1);
+
+  // Progress starts the count again: a server whose answers each wait out a long sync is kept.
+  const r3 = rig();
+  const k = leader(r3);
+  for (const x of ['a', 'b', 'c']) k.propose(x);
+  k.addServer(3); // the round ends at index 4
+  k.onTimer('catchUp');
+  for (let i = 1; i < CATCH_UP_PATIENCE; i++) k.onTimer('catchUp');
+  k.onMessage(3, ack(2));
+  k.onTimer('catchUp'); // the check that finds it
+  for (let i = 1; i < CATCH_UP_PATIENCE; i++) k.onTimer('catchUp');
+  assert.notEqual(k.view().catchUp, null, 'an answer, then one check short of the limit');
+  k.onTimer('catchUp');
+  assert.equal(k.view().catchUp, null);
+  assert.equal(k.stats.catchUpAborts, 1);
 });
 
 test('planted promoteBeforeCaughtUp places the change at once', () => {
@@ -266,9 +284,8 @@ function learnerSide(seed: number, bugs?: PlantedBugs): string | null {
 
 test('planted countLearnerAcks: the leader and the server it is catching up commit without a majority', () => {
   // The leader has to be cut off with the newcomer, mid catch-up, while writes arrive. Random faults
-  // never lined this up in 10,000 catchup-profile seeds. With in-flight messages crossing cuts
-  // (as in the inflight profile) they do, twice in 10,000: seeds 5366 and 8215. Too few to say
-  // the crossing is why. Scripted, 9 of 10 seeds catch it.
+  // line that up in 10 of 10,000 catchup-profile seeds (the next test). Scripted, 10 of 10 seeds
+  // catch it, before CATCH_UP_PATIENCE too.
   let caught = 0;
   for (let seed = 1; seed <= 10; seed++) {
     if (/leader completeness/.test(learnerSide(seed, { countLearnerAcks: true }) ?? '')) caught++;
@@ -277,10 +294,12 @@ test('planted countLearnerAcks: the leader and the server it is catching up comm
   assert.ok(caught >= 8, `caught ${caught} of 10`);
 });
 
-test('planted countLearnerAcks is found by random faults once in-flight messages cross cuts: seed 5327', () => {
-  // With shared read rounds, 2 of 10,000 (5327, 7052); pipelining alone, once (3494); before it,
-  // 5366 and 8215.
-  const crossing = { ...profiles.catchup, network: { inFlightCrossesCuts: true } };
-  assert.match(soak(5327, { ...crossing, plantedBugs: { countLearnerAcks: true } }).violation ?? '', /leader completeness/);
-  assert.equal(soak(5327, crossing).violation, null);
+test('planted countLearnerAcks is found by random faults: catchup seed 66', () => {
+  // 10 of 10,000 catchup seeds (66, 81, 257, 668, 1314, 3984, 4026, 4803, 5186, 8188) since a
+  // catch-up is given up only after CATCH_UP_PATIENCE checks without progress: it lasts longer, so a
+  // cut has longer to land in it. Before, 1 in 10,000 (1314), and with in-flight messages crossing
+  // cuts 2 (2933, 5327; earlier 3494, and 5366 and 8215). With crossing now, 10 of 10,000 as well
+  // (66, 257, 1145, 2933, 3984, 4026, 5186, 8188, 9443, 9684).
+  assert.match(soak(66, { ...profiles.catchup, plantedBugs: { countLearnerAcks: true } }).violation ?? '', /leader completeness/);
+  assert.equal(soak(66, profiles.catchup).violation, null);
 });
