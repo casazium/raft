@@ -2773,11 +2773,14 @@ why, and moves every disk operation off the event loop.
     - a single voter sends a learner nothing until its term is synced, and after a power cut
       the two agree (the review's reproduction);
     - a follower read answered by a snapshot install waits for its checkpoint (the review's
-      reproduction);
+      reproduction; by 2026-12-08 its read found an earlier sync still out, so it no longer
+      fails without the mid-batch rule, "The rest of the named mutants");
     - stopping fails callers at once, then waits for the disk;
     - a failing sync stops the server;
     - `disk_thread=False` still works.
-  - Ten mutations each fail a test, among them:
+  - Ten mutations each fail a test, among them (of these, effects in mid-batch not held failed
+    no test by 2026-12-08, when the list in "Mutants kept as a list" took them in; a direct test
+    covers it since, "The rest of the named mutants"):
     - effects never held;
     - effects in mid-batch not held;
     - leader messages sent whatever their term;
@@ -3105,7 +3108,8 @@ peer could go unheard for up to two minutes, with no restart and no new hello to
   It also found the clock surviving a connection that ended, so a peer that went down after an
   unanswered request was reported silent once; the clock now ends with its connection. And two
   mutants that passed every test (the clock started when a message is queued, not written; the
-  watch never stopped): both now fail one. The fixes were not reviewed again.
+  watch never stopped): both now fail one. (The first did not by 2026-12-08, and a test was added
+  for it then: "The rest of the named mutants".) The fixes were not reviewed again.
 - **Where a live peer can still look silent:** a stalled process, and answers held behind syncs
   longer than `silence` (an InstallSnapshotReply waits whole for its sync; it sends a copy since
   "A snapshot on a slow disk"). Measured in-process
@@ -3236,7 +3240,8 @@ and run from `python/`:
     claiming the held reply's matchIndex, the index recorded when the reply is made, or the
     durable-term check removed), "A path that drops packets" (9; not a clock started when queued,
     or the request flag never cleared) and "A snapshot on a slow disk" (8, all). Every other
-    section's mutants, before and between these, are not in it yet. The catching tests were found
+    section's mutants, before and between these, are not in it yet. (Superseded: 54 since, "The
+    rest of the named mutants".) The catching tests were found
     by running each against all of `test_server` and `test_transport`.
   - **What a catch shows.** One of the mutant's own tests failed, and those tests passed once
     unmutated. A named test that fails only sometimes could still fail by chance in a mutated
@@ -3249,10 +3254,51 @@ and run from `python/`:
     connection's reset, which the same commit added after review.
 - **Nothing runs them yet**: not CI, not `npm run check`. They are for a change's author, and
   `python3 -m tests.mutate --runs 2` took 4 min 46 s for the 26 (the review's run, load
-  average 3-5).
+  average 3-5); 11 min 54 s for the 54 of "The rest of the named mutants".
 - **`python3 -m tests.flake <ids> -n 20`.** Runs each test in its own process `-n` times while
   `--load` processes (default one per CPU) spin, and reports how many runs failed. A misspelled
   id is refused, since unittest would load it as a test that always fails. On the commit before
   the learner test's fix it failed that test 4 of 10 runs at the default load and 15 of 15 with
   28 spinning, and the fixed test passed 10 of 10 with 28. The machine's own load moves these
   numbers (load averages of 72-117 here, from other work), so they compare runs made together.
+
+### The rest of the named mutants
+
+The list now holds the 54 mutants named by "Disk I/O off the event loop" (17, one of them a
+dirty-flag mutant added here) and every section after it: "A learner lost to a dead connection"
+(2), "A leader that heard from no one" (6), "A peer that lost power" (6), "Connections a dead
+peer left" (4), "A path that drops packets" (11) and "A snapshot on a slow disk" (8). Mutants a
+section records as surviving stay out of it, and sections before "Disk I/O off the event loop"
+are not in it.
+
+- **Finding their tests.** The 27 named mutants not yet listed were each run against every test
+  in `test_server`, `test_transport`, `test_storage` and `test_power_cut` (78 s unmutated). A
+  mutant lists the failing tests of its section's own class where any fail (some also list
+  `StorageTest` or `BackgroundSyncTest` tests, since several fail), and a few of them where many
+  do. Also left out: the two mutants recorded as hanging the tests (a dialer loop not ending on
+  a close; one ignoring `stale`). The leader section's "no throttle" is in the list once, as the
+  slow-disk section's `every_copy_unthrottled`.
+- **Two claims were no longer true:**
+  - The clock started when a message is queued ("A path that drops packets") failed no test.
+    The test meant for it dials a peer that is down with `backoff_max` 0.05 s, and each failed
+    connect resets the clock, so a clock started early never reaches `silence`. A new test, a
+    peer that is down between slow redials is not silent, uses the default 1 s and a 0.3 s
+    `silence`; it fails 3 of 3 with the mutant and passes without it.
+  - Effects in mid-batch not held ("Disk I/O off the event loop") failed no test, nor did a
+    hold ignoring the dirty flag (added here). The node hands its messages over only after
+    asking for its sync, but answers to clients are held mid-batch, and can find the disk dirty:
+    in `BackgroundSyncTest` and `test_power_cut`, once in 13,600 holds over four runs, but
+    under mixed load (8 writers, 8 readers, half on a follower; the review's probe) 61-74 of
+    about 4,700 holds per run, and 80 of 4,704 here, every one a read answer. The tests that
+    reach the rule find a sync already out: the follower read answered by a snapshot install,
+    the first review's reproduction, found an earlier sync outstanding in 4 of 4 runs of this
+    review's probe, and the mutant passes it. Whether answering those reads early could be seen by a client was not established (inferred
+    not for reads of committed state; the snapshot install is the case that could). A direct
+    test, an effect asked for after a write waits for the sync not yet asked for, fails with
+    both.
+- **`mutate` reports a mutant that does not compile** once planted as stale, with the reason.
+  Without that no test runs and it is reported as surviving, which reads as a weak test. Two
+  candidates did not compile as first written. An edit that compiles but fails on import is
+  still reported as surviving (the review's finding).
+- **Result:** 54 of 54 caught, 2 of 2 runs each (load average 2.5-5.7 at the end).
+- 173 tests pass (1 skipped); mypy is clean for macOS and Linux.

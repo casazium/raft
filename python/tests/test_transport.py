@@ -472,6 +472,24 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
             await t.stop()
             server.close()
 
+    async def test_a_peer_that_is_down_between_slow_redials_is_not_silent(self) -> None:
+        # The clock starts when a request is written, and a peer refusing connections is never
+        # written to. With requests queued for it and the redials up to backoff_max (1 s by
+        # default) apart, a clock started when a request is queued outlived a 0.3 s silence; at
+        # backoff_max 0.05 s each failed connect reset it first, and nothing caught that mutant.
+        down = free_ports(1)[0]
+        t = Transport(1, {1: ("127.0.0.1", free_ports(1)[0]), 3: ("127.0.0.1", down)},
+                      lambda f, m: None, silence=0.3)
+        await t.start()
+        try:
+            for n in range(40):  # 2 s: the redials are 0.64 s and then 1 s apart
+                t.send(3, ask(n, 1))
+                await asyncio.sleep(0.05)
+            self.assertEqual(t.silences, 0)
+            self.assertEqual(t._peers[3].connects, 0)
+        finally:
+            await t.stop()
+
     async def test_a_peer_cut_off_by_a_silent_path_is_dialed_again(self) -> None:
         await self.silent_path(cut_to_2=True)
 

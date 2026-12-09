@@ -14,7 +14,9 @@ rule out a named test that fails only sometimes, which would look like a catch: 
 caught by a timing test `--runs` and check the test with tests/flake.py. A run that times out is
 reported as such, neither caught nor passed. A mutant whose text
 is no longer in the code, or is there more than once, is reported stale: the code moved and the
-mutant must be rewritten, not dropped.
+mutant must be rewritten, not dropped. So is one that does not compile once planted: no test
+would run, and it would be reported as surviving. (Only a syntax error is found this way; an
+edit that fails on import is still reported as surviving.)
 
 The tests that catch a mutant are mostly timing tests, so `--runs` runs each mutant more than
 once and reports how many runs caught it: a mutant caught 2 of 3 times is caught by luck. Load
@@ -58,6 +60,10 @@ def apply(root: str, m: Mutant) -> Optional[str]:
         if n != 1:
             return f"{m.path}: found {n} times: {old.strip()[:60]!r}"
         text = text.replace(old, new)
+    try:
+        compile(text, p, "exec")
+    except SyntaxError as e:  # no test would run, and it would be reported as surviving
+        return f"{m.path}: does not compile once planted: {e}"
     with open(p, "w") as f:
         f.write(text)
     return None

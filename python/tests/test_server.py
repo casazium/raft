@@ -1027,7 +1027,9 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
     async def test_a_follower_read_waits_for_the_snapshot_it_was_answered_from(self) -> None:
         # The review's reproduction. Installing a snapshot answers waiting follower reads in the
         # middle of a batch, before the batch has asked for the sync that puts the snapshot on the
-        # disk: an answer there must wait for that sync too.
+        # disk: an answer there must wait for that sync too. (Here the read finds an earlier sync
+        # still out, so the answer is held without that rule, which this test no longer fails;
+        # the direct test of it is test_an_effect_asked_for_after_a_write_waits_for_the_sync_not_yet_asked_for.)
         real_ckpt = Storage._checkpoint
         blocked = threading.Event()
         release = threading.Event()
@@ -1331,6 +1333,29 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
         # and moved no piece: the transfer never went back to the start
         first = next(i for i, o in enumerate(pieces) if o > 0)
         self.assertNotIn(0, pieces[first:], pieces)
+
+    async def test_an_effect_asked_for_after_a_write_waits_for_the_sync_not_yet_asked_for(self) -> None:
+        # A write marks the disk dirty until the sync for it is asked for, and an effect held
+        # meanwhile waits for that sync too. The node hands its messages over only after asking
+        # for its sync, but answers to clients can be held while dirty (read answers under mixed
+        # load, 80 of 4,704 holds in one probe). No other test fails without the rule: those that
+        # reach it find a sync already outstanding. So it is tested here, directly.
+        c = await self.quick(1)
+        s = c.servers[1]
+        self.assertIsNone(await s.propose({"k": "a", "v": 0}))
+        await until(lambda: s._sync_asked == s._sync_done)
+        done: list[int] = []
+        self.gate.set({1})
+        assert s.node is not None
+        s.node._host.persist({"log": {"from": s.node._last_log_index() + 1, "entries": []}})  # writes nothing new
+        s._hold(lambda: done.append(1))
+        await asyncio.sleep(0.05)
+        self.assertEqual(done, [])  # no sync asked for yet, and the effect waits for it
+        s._request_sync()
+        await asyncio.sleep(0.05)
+        self.assertEqual(done, [])  # asked for, but held at the disk
+        self.gate.set(set())
+        await until(lambda: done == [1])
 
     async def test_a_snapshot_answers_copy_is_kept_to_its_disk(self) -> None:
         # Its copy goes only in a term on the disk, carries the read round, and the answer, once
