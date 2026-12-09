@@ -3743,3 +3743,48 @@ kept as a list, and a flake runner"), with the same rules where they carry over:
   path comparison); a test title promising a check it did not make; and this section cited before it
   existed. All fixed.
 
+## Local CI runs
+
+GitHub's hosted macOS runners are sometimes never acquired ("The job was not acquired by Runner of
+type hosted even after multiple attempts"): on three of the four pushes from 408e23d to b0dfa1b one
+macOS cell did not run, leaving CI red with nothing wrong. Each time the python job was run here by
+hand and its result posted as a commit status, `local / macOS (3.11, 3.15)`. `python3 -m
+tests.local_ci` is that procedure, so it is the same each time and cannot post what it did not see.
+
+- **What it runs:** on a clean `git archive` export of the commit, never the working tree, the
+  suite under each Python, a wheel built with the pinned setuptools, the suite again from that
+  wheel installed into a fresh venv per Python and run from outside the source tree (`-I`), and
+  mypy. Each step runs in a process group of its own, killed whole on a timeout (600 s a step).
+- **How it differs from CI, said in the status it posts** ("the same from one wheel, mypy on
+  3.11"): mypy runs once, under `.venv`'s 3.11, as in CI's 3.11 cells; CI's 3.15 cells run the same
+  check (pyproject.toml targets 3.11) under 3.15, which would need the tools installed under 3.15,
+  so downloaded. The wheel is built once, not per cell, and the 3.11 suite runs under `.venv`, which
+  has the dev tools installed. The wheel goes in with `--no-index --no-deps`, the same as CI's pip
+  since `raft_kv` has no dependencies.
+- **It posts only a pass:** with `--post`, a status goes up only if every step passed. A suite
+  counts as passed only if unittest printed OK, exited 0 and ran at least one test; a crash, a
+  missing verdict or a timeout fails it. The commit is checked to be on GitHub before the run, not
+  found out by a refused post ten minutes later. A failed run posts nothing and keeps each step's
+  output; a passing one removes it. The description is kept within GitHub's 140 characters
+  without ever cutting the verdict.
+- **Shown:** a full run on b0dfa1b passed every step in 9 min 55 s, as the hand runs had. With one
+  interpreter replaced by a wrapper whose unittest fails, and `--post`: the step was named FAILED,
+  exit 1, nothing posted (the commit's statuses stayed at one), the logs kept. And on a scratch commit
+  that contains it, so its own tests ran in the export and from the wheel: 268 tests each, all four
+  suites OK, 9 min 43 s, nothing left behind.
+- **Its tests,** `tests/test_local_ci.py`, replace `.venv`, git and GitHub rather than rely on them,
+  because CI's wheel step runs the suite from a copy of `tests/` alone; they pass there under both
+  Pythons. They cover the verdict reading, the description, posting and refusing to post, each
+  step of the pipeline failing in turn, the usage errors, the logs kept or removed, and a timeout
+  killing a test's own child. 14 mutants of the script, all caught.
+- **Review** (an independent agent, its own runs on scratch commits): found that four of the
+  first tests passed only inside a checkout, so any commit containing them would have failed its
+  own local run, and CI's wheel step (fixed as above); that the status did not say how it differs
+  from CI, though the docstring said it did, and that the mypy difference was misdescribed (CI
+  checks the 3.11 target in both cells); the pipeline itself untested (seven of its mutants
+  survived); `--timeout nan` and a non-Python accepted; a local-only commit found out only by the
+  post; 1200 s a step against CI's 20 minutes a job; a timed-out step's stderr lost; and this
+  section cited before it existed. All fixed. It also noticed a `python3.15 -m unittest discover`
+  left running in `python/` for 4 days 20 hours, parent PID 1: an orphan of an earlier run, not
+  of this tool.
+

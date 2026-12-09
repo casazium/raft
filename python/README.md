@@ -32,6 +32,7 @@ npm run coverage:python                         # the suite under coverage.py; f
 npm run build:python                            # sdist (tests included) and wheel in dist/, pinned setuptools
 python3 -m tests.flake <test ids> -n 20         # each test 20 times under CPU load, to find flaky ones
 python3 -m tests.mutate                         # the planted bugs in tests/mutants.py are still caught (also .github/workflows/mutants.yml)
+python3 -m tests.local_ci --commit <sha> --post  # CI's python job on this machine, posting a status if it passes
 ```
 
 ## Use
