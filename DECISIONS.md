@@ -4097,8 +4097,53 @@ that moves by itself hides a real change of the same size, and "TypeScript cover
   the client test's `every_retry_moves_on` is caught only by the attempt count (the client moves
   to the dead address, comes back and still gets its answer). It also found, outside this
   change, that `OutcomeUnknown` dropped from the answers that move the client on is caught only
-  by a real-process test (`test_a_stale_read_from_an_isolated_leader_is_caught`).
+  by a real-process test (`test_a_stale_read_from_an_isolated_leader_is_caught`). (Since "Answers
+  that move the client on", a direct test catches it too.)
 - **Not done:** the other race-only paths "Measured coverage" lists (a storage close failing
   during stop, a read aborted or restored after its caller gave up, the loop closed before a
   sync finished, a client gone while its answer is written) were missed in every one of the nine
   runs, so they do not move the figure; they stay uncovered.
+
+## Answers that move the client on
+
+The client moves to the next address on a server it cannot reach, and on `NotLeader` naming no
+leader, the server itself or a malformed address, `ServerStopped` and `OutcomeUnknown`; it
+follows `NotLeader` naming another server as a redirect; when the server it fails at was reached
+by redirect, it skips that server if the turn comes to it; and when several calls fail at one
+server at once, only the first moves it on. The review of "Coverage that varied by timing" found
+that `OutcomeUnknown` dropped from that list survived every test in `tests.test_client` and was
+caught only by `test_a_stale_read_from_an_isolated_leader_is_caught`, a real-process test
+(checked: in a copy, `tests.test_client` 16 of 16 pass with it, and the process test fails).
+`ServerStopped` and `NotLeader` moving the client on had no direct test either (the redirect
+did: `test_calls_and_queries_reach_the_leader_from_any_first_address`).
+
+- **The change:** three tests against fake servers, the client's attempts, redirects, turn and
+  target checked after each:
+  - each answer that moves it on (to the second address, 2 attempts, no redirect); `NotLeader`
+    naming another server (straight there, 1 redirect, its turn unchanged); and a server reached
+    by redirect that then answers `ServerStopped` (skipped in turn, so the client goes on to the
+    third, 3 attempts);
+  - a first address where nothing listens: the client goes to the second (2 attempts);
+  - two calls at once failing at a first address where nothing listens: the client moves on
+    once, to the second, and the third is never asked (the retry pause is 0.5 s, so both fail
+    before either retries; 40 of 40 runs of the test class passed).
+- **Mutants** (`tests/mutants.py`, this section), 9 of 9 caught by the new tests: each of
+  `OutcomeUnknown`, `ServerStopped` and `NotLeader` dropped from the list; a redirect taken to the
+  server itself; a malformed address followed; a named leader ignored; the failed server not
+  skipped; a client staying on a server it cannot reach; two failures moving it on twice. Of
+  these, the review reports that two survived the whole suite before: a client staying on a dead
+  server (it built one that kept trying the dead address until it timed out), and two failures
+  moving it on twice (that only costs a skipped server, since the turn wraps). The
+  failed server not skipped survived until the redirect-then-stop case was added.
+- 286 tests pass (1 skipped); mypy is clean; coverage unchanged at 99.54%, `client.py` 100%
+  (every line was already run; what was missing was a test that would fail).
+- **Review** (an independent agent, its own runs at the base and with the change, and mutants):
+  the expected values, worked by hand from the code, hold; it reports the first test passing 100
+  of 100 in a row and 200 of 200 across 8 parallel workers. It found the two surviving mutants above, a
+  malformed address untested, the fake servers leaving connections unclosed (26 warnings under
+  `PYTHONDEVMODE`, now 0), and that the first version said `NotLeader` had no direct test when
+  its redirect had one.
+- **Not done:** mutants that change only when the client pauses survive `tests.test_client`:
+  the pause before a second redirect moved to the first, or dropped; the pause after a move-on or
+  a connection error dropped. They change how fast a client retries, not where it
+  goes.

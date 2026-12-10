@@ -53,6 +53,8 @@ _SNAP_NEXT = _STO + ".test_the_next_checkpoint_is_made_from_the_state_a_snapshot
 _ONE_ENC = "One encoding per snapshot"
 _STAY = "tests.test_client.ConnTest.test_a_retry_that_names_no_other_server_stays_on_the_same_one"
 _TIMING = "Coverage that varied by timing"
+_MOVE = "tests.test_client.ConnTest.test_an_answer_that_may_mean_a_lost_leader_moves_the_client_to_the_next_server"
+_MOVES = "Answers that move the client on"
 _COV = "Measured coverage"
 _LCIP = "tests/local_ci.py"
 _LCI = "tests.test_local_ci."
@@ -587,4 +589,26 @@ MUTANTS: tuple[Mutant, ...] = (
            (_STAY,), _TIMING),
     Mutant("proposal_lost_not_retried", "raft_kv/client.py", (('_RETRY = {"NotLeader", "ProposalLost", ', '_RETRY = {"NotLeader", '),),
            (_STAY,), _TIMING),
+    # "Answers that move the client on"
+    Mutant("outcome_unknown_stays", "raft_kv/client.py", (('            if kind in ("NotLeader", "ServerStopped", "OutcomeUnknown"):', '            if kind in ("NotLeader", "ServerStopped"):'),),
+           (_MOVE,), _MOVES),
+    Mutant("server_stopped_stays", "raft_kv/client.py", (('            if kind in ("NotLeader", "ServerStopped", "OutcomeUnknown"):', '            if kind in ("NotLeader", "OutcomeUnknown"):'),),
+           (_MOVE,), _MOVES),
+    Mutant("not_leader_stays", "raft_kv/client.py", (('            if kind in ("NotLeader", "ServerStopped", "OutcomeUnknown"):', '            if kind in ("ServerStopped", "OutcomeUnknown"):'),),
+           (_MOVE,), _MOVES),
+    Mutant("redirect_to_itself", "raft_kv/client.py", (('            if kind == "NotLeader" and isinstance(addr, list) and len(addr) == 2 and tuple(addr) != target:', '            if kind == "NotLeader" and isinstance(addr, list) and len(addr) == 2:'),),
+           (_MOVE,), _MOVES),
+    Mutant("named_leader_ignored", "raft_kv/client.py", (('            if kind == "NotLeader" and isinstance(addr, list) and len(addr) == 2 and tuple(addr) != target:', '            if False:'),),
+           (_MOVE,), _MOVES),
+    Mutant("move_on_to_the_same_server", "raft_kv/client.py", (("        if nxt == failed:\n", "        if False:\n"),),
+           (_MOVE,), _MOVES),
+    Mutant("stays_on_a_dead_server", "raft_kv/client.py", (("""            except (OSError, ConnectionError, TimeoutError):
+                self._next_target(target)
+""", """            except (OSError, ConnectionError, TimeoutError):
+"""),),
+           ("tests.test_client.ConnTest.test_a_server_that_cannot_be_reached_moves_the_client_on",), _MOVES),
+    Mutant("moved_on_twice", "raft_kv/client.py", (("        if self._target != failed:\n            return", "        if False:\n            return"),),
+           ("tests.test_client.ConnTest.test_two_calls_failing_at_one_server_move_the_client_on_once",), _MOVES),
+    Mutant("malformed_address_followed", "raft_kv/client.py", (("isinstance(addr, list) and len(addr) == 2 and tuple(addr) != target", "isinstance(addr, list) and tuple(addr) != target"),),
+           (_MOVE,), _MOVES),
 )

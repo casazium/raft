@@ -8,7 +8,7 @@ import shutil
 import tempfile
 import time
 import unittest
-from typing import Any, Optional, cast
+from typing import Any, Callable, Optional, cast
 
 from raft_kv import RaftConfig
 from raft_kv.client import Client
@@ -137,6 +137,99 @@ class ConnTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(c._send({"op": "query"}), 5.0), 7)
         self.assertEqual([r["op"] for r in got], ["query"] * 3)
         self.assertEqual((c.attempts, c.redirects, c._turn, c._target), (3, 0, 0, tuple(addr)))
+
+    async def _fake(self, answer: Callable[[tuple[str, int]], dict[str, Any]]) -> tuple[tuple[str, int], list[Any]]:
+        """A server answering every request with answer(its own address); returns that and the requests."""
+        got: list[Any] = []
+
+        async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                await read_frame(reader, 1 << 20)  # the hello
+                while True:
+                    req = await read_frame(reader, 1 << 20)
+                    if not isinstance(req, dict):
+                        return
+                    got.append(req)
+                    writer.write(encode({**answer(addr), "id": req["id"]}))
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(serve, "127.0.0.1", 0)
+        self.addCleanup(server.close)
+        addr = cast(tuple[str, int], tuple(server.sockets[0].getsockname()[:2]))
+        return addr, got
+
+
+    async def test_an_answer_that_may_mean_a_lost_leader_moves_the_client_to_the_next_server(self) -> None:
+        # NotLeader (naming no leader, the server itself or a malformed address), ServerStopped
+        # and OutcomeUnknown each send the client to the next address; NotLeader naming another
+        # server sends it there, as a redirect. Before this test, OutcomeUnknown moving the
+        # client on was caught only by a real-process test (DECISIONS.md, "Answers that move
+        # the client on").
+        fake = self._fake
+        cases: list[tuple[str, Callable[[tuple[str, int]], dict[str, Any]], int]] = [
+            ("NotLeader naming no leader", lambda me: {"error": "NotLeader", "message": "x"}, 0),
+            ("NotLeader naming itself", lambda me: {"error": "NotLeader", "message": "x", "address": list(me)}, 0),
+            ("NotLeader naming a malformed address",
+             lambda me: {"error": "NotLeader", "message": "x", "address": [me[0], me[1], 0]}, 0),
+            ("ServerStopped", lambda me: {"error": "ServerStopped", "message": "x"}, 0),
+            ("OutcomeUnknown", lambda me: {"error": "OutcomeUnknown", "message": "x"}, 0),
+        ]
+        for name, answer, redirects in cases:
+            with self.subTest(name):
+                first, got1 = await fake(answer)
+                second, got2 = await fake(lambda me: {"ok": 7})
+                c = Client([first, second], retry_pause=0.01)
+                self.addAsyncCleanup(c.close)
+                self.assertEqual(await asyncio.wait_for(c._send({"op": "query"}), 5.0), 7)
+                self.assertEqual((len(got1), len(got2)), (1, 1))
+                self.assertEqual((c.attempts, c.redirects, c._turn, c._target), (2, redirects, 1, second))
+        with self.subTest("NotLeader naming another server"):
+            second, got2 = await fake(lambda me: {"ok": 7})
+            first, got1 = await fake(lambda me: {"error": "NotLeader", "message": "x", "address": list(second)})
+            third, got3 = await fake(lambda me: {"ok": 8})
+            c = Client([first, third, second], retry_pause=0.01)
+            self.addAsyncCleanup(c.close)
+            self.assertEqual(await asyncio.wait_for(c._send({"op": "query"}), 5.0), 7)
+            self.assertEqual((len(got1), len(got2), len(got3)), (1, 1, 0))
+            self.assertEqual((c.attempts, c.redirects, c._turn, c._target), (2, 1, 0, second))
+        with self.subTest("a server redirected to that then stops"):
+            # The client was at the first address in turn and went to the second by redirect: when
+            # the second fails, the next in turn is the second itself, so it is skipped.
+            second, got2 = await fake(lambda me: {"error": "ServerStopped", "message": "x"})
+            first, got1 = await fake(lambda me: {"error": "NotLeader", "message": "x", "address": list(second)})
+            third, got3 = await fake(lambda me: {"ok": 9})
+            c = Client([first, second, third], retry_pause=0.01)
+            self.addAsyncCleanup(c.close)
+            self.assertEqual(await asyncio.wait_for(c._send({"op": "query"}), 5.0), 9)
+            self.assertEqual((len(got1), len(got2), len(got3)), (1, 1, 1))
+            self.assertEqual((c.attempts, c.redirects, c._turn, c._target), (3, 1, 2, third))
+
+    async def test_a_server_that_cannot_be_reached_moves_the_client_on(self) -> None:
+        # A connection refused is a failure like ServerStopped: the client goes to the next
+        # address. Without this test, a client that stayed on a dead address went unnoticed by
+        # the whole suite (DECISIONS.md, "Answers that move the client on").
+        (dead,) = free_ports(1)
+        live, got = await self._fake(lambda me: {"ok": 7})
+        c = Client([("127.0.0.1", dead), live], retry_pause=0.01)
+        self.addAsyncCleanup(c.close)
+        self.assertEqual(await asyncio.wait_for(c._send({"op": "query"}), 5.0), 7)
+        self.assertEqual(len(got), 1)
+        self.assertEqual((c.attempts, c.redirects, c._turn, c._target), (2, 0, 1, live))
+
+    async def test_two_calls_failing_at_one_server_move_the_client_on_once(self) -> None:
+        # Concurrent calls that fail at the same server each report it; only the first moves the
+        # client on, so the second does not skip the next server (it would go straight to the
+        # third). The retry pause is long so that both have failed before either tries again.
+        (dead,) = free_ports(1)
+        second, got2 = await self._fake(lambda me: {"ok": 2})
+        third, got3 = await self._fake(lambda me: {"ok": 3})
+        c = Client([("127.0.0.1", dead), second, third], retry_pause=0.5)
+        self.addAsyncCleanup(c.close)
+        a = await asyncio.wait_for(asyncio.gather(c._send({"op": "query"}), c._send({"op": "query"})), 5.0)
+        self.assertEqual(a, [2, 2])
+        self.assertEqual((len(got2), len(got3)), (2, 0))
+        self.assertEqual((c.attempts, c._turn, c._target), (4, 1, second))
 
     def test_a_client_needs_at_least_one_address(self) -> None:
         with self.assertRaisesRegex(ValueError, "no server addresses"):
