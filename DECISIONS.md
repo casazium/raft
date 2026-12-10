@@ -4220,3 +4220,12 @@ else, is inferred: its log shows only the timeout, and the load then was other p
   `test_a_leader_whose_disk_hung_gives_way_to_another` and
   `test_a_new_server_on_a_slow_disk_is_caught_up_not_given_up_on`. That load is far beyond any
   seen in CI or `local_ci`, and none was traced, so they are candidates, not cases of this.
+- **The five again, alone** (2026-12-10, on 91fdd81): ten runs of only these five, not the whole
+  class, under 28 busy loops (twice this machine's 14 cores) while an unrelated emulator took
+  most of the rest. The 1-minute load read after each run rose from 18 to 98. All ten passed,
+  each run taking 7.1 to 7.9 s. No heavier run was made, because the machine was already busy
+  with that other work. So they hold to a load of about 7 per core, and failed only at 15 to 19
+  per core. Their timers are short: elections at 150 to 300 ms, and one test asserts that no
+  election happens for 1 s. A loop starved that hard is expected to miss them as the protocol
+  should, which a longer deadline would not cure, so they are left as they are. That
+  expectation is untested, since none was traced.
