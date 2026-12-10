@@ -79,7 +79,8 @@ class PostTest(unittest.TestCase):
     def test_a_failing_run_is_never_posted(self) -> None:
         r = passing()
         r.steps.append(Step("build", False))
-        with mock.patch.object(subprocess, "run") as run:
+        done = subprocess.CompletedProcess([], 0, "success\n", "")
+        with mock.patch.object(subprocess, "run", return_value=done) as run:
             with self.assertRaisesRegex(ValueError, "not posted"):
                 local_ci.post(r, "o/r")
             empty = Report(SHA, ["3.11.14"])  # no steps at all is not a pass either
@@ -108,12 +109,15 @@ class PostTest(unittest.TestCase):
 class FakeSteps:
     """Stands in for every command run_all runs: each answers as told, so each can be made to fail."""
 
-    def __init__(self, fail: str = "", wheel: bool = True) -> None:
-        self.fail = fail  # which step fails: "mypy", "tests-3.15.2", "wheel-3.11.14", "venv", "crash"...
-        self.wheel = wheel
+    def __init__(self, fail: str = "", wheels: int = 1) -> None:
+        self.fail = fail  # which step fails: "mypy", "tests-3.15.2", "wheel-3.11.14", "venv", "pip", "build", "crash"...
+        self.wheels = wheels
         self.commands: list[list[str]] = []
+        self.cwds: list[str] = []
+        self.exported: list[str] = []
 
     def export(self, commit: str, into: str) -> Optional[str]:
+        self.exported.append(commit)
         if self.fail == "export":
             return "fatal: not a tree object"
         os.makedirs(os.path.join(into, "python", "tests"))
@@ -121,17 +125,18 @@ class FakeSteps:
 
     def sh(self, args: list[str], cwd: str, log: str, timeout: float) -> tuple[int, str]:
         self.commands.append(list(args))
+        self.cwds.append(cwd)
         if "mypy" in args:
             return (1, "error: x\nFound 1 error") if self.fail == "mypy" else (0, "Success: no issues found")
         if "build" in args:
-            if self.wheel:
-                os.makedirs(os.path.join(cwd, "dist"), exist_ok=True)
-                open(os.path.join(cwd, "dist", "raft_kv-0.1.0-py3-none-any.whl"), "w").close()
-            return 0, ""
+            os.makedirs(os.path.join(cwd, "dist"), exist_ok=True)
+            for n in range(self.wheels):  # a failed build can still leave a wheel behind
+                open(os.path.join(cwd, "dist", f"raft_kv-0.1.{n}-py3-none-any.whl"), "w").close()
+            return (1, "error") if self.fail == "build" else (0, "")
         if "venv" in args:
             return (1, "") if self.fail == "venv" else (0, "")
         if "pip" in args:
-            return 0, ""
+            return (1, "") if self.fail == "pip" else (0, "")
         if "unittest" in args:
             where = "wheel" if "-I" in args else "tests"
             version = args[0].split("@")[-1].split(os.sep)[0] if "@" in args[0] else ""
@@ -154,8 +159,14 @@ class RunAllTest(unittest.TestCase):
                 mock.patch.object(local_ci, "export", side_effect=fake.export), \
                 mock.patch.object(local_ci, "sh", side_effect=fake.sh), \
                 mock.patch.object(local_ci, "VENV_PYTHON", "/venv/python"):
-            return local_ci.run_all(SHA, self.PYTHONS, self.VERSIONS, os.path.join(work, "w"),
-                                    work, 10, lambda s: None)
+            r = local_ci.run_all(SHA, self.PYTHONS, self.VERSIONS, os.path.join(work, "w"),
+                                 work, 10, lambda s: None)
+            # Everything runs in the export of SHA, never in this checkout.
+            self.assertEqual(fake.exported, [SHA])
+            w = os.path.realpath(os.path.join(work, "w"))
+            for cwd in fake.cwds:
+                self.assertTrue(os.path.realpath(cwd) == w or os.path.realpath(cwd).startswith(w + os.sep), cwd)
+            return r
 
     def failed(self, r: Report) -> list[str]:
         return [s.name for s in r.steps if not s.ok]
@@ -185,15 +196,21 @@ class RunAllTest(unittest.TestCase):
         self.assertEqual(len(self.failed(r)), 4)
         self.assertIn("no unittest verdict", r.steps[2].note)
 
-    def test_no_wheel_stops_before_the_wheel_suites(self) -> None:
-        r = self.run_with(FakeSteps(wheel=False))
-        self.assertFalse(r.ok)
-        self.assertEqual(r.steps[-1].name, "build")
-        self.assertEqual(self.failed(r), ["build"])
+    def test_a_build_without_exactly_one_wheel_stops_before_the_wheel_suites(self) -> None:
+        for fake in (FakeSteps(wheels=0), FakeSteps(wheels=2), FakeSteps("build")):
+            r = self.run_with(fake)
+            self.assertFalse(r.ok)
+            self.assertEqual(r.steps[-1].name, "build")
+            self.assertEqual(self.failed(r), ["build"])
+
+    def test_a_wheel_that_will_not_install_fails_its_suite(self) -> None:
+        r = self.run_with(FakeSteps("pip"))
+        self.assertEqual(self.failed(r), ["tests from the wheel, Python 3.11.14", "tests from the wheel, Python 3.15.2"])
 
     def test_a_failed_export_runs_nothing(self) -> None:
         fake = FakeSteps("export")
-        r = self.run_with(fake)
+        with mock.patch("shutil.copytree", side_effect=AssertionError("ran past a failed export")):
+            r = self.run_with(fake)
         self.assertEqual([(s.name, s.ok) for s in r.steps], [("export", False)])
         self.assertEqual(fake.commands, [])
 
@@ -325,6 +342,32 @@ class ShTest(unittest.TestCase):
             self.fail("the test's child outlived the timeout")
 
 
+class ExportTest(unittest.TestCase):
+    def export(self, archive: "subprocess.CompletedProcess[bytes]",
+               untar: "Optional[subprocess.CompletedProcess[bytes]]" = None) -> tuple[Optional[str], list[list[str]]]:
+        answers = [archive] + ([untar] if untar else [])
+        with mock.patch.object(subprocess, "run", side_effect=answers) as run:
+            why = local_ci.export(SHA, "/into")
+        return why, [c.args[0] for c in run.call_args_list]
+
+    def test_the_commit_asked_for_is_the_one_exported(self) -> None:
+        why, calls = self.export(subprocess.CompletedProcess([], 0, b"tar bytes", b""),
+                                 subprocess.CompletedProcess([], 0, b"", b""))
+        self.assertIsNone(why)
+        self.assertEqual(calls, [["git", "archive", SHA, "python"], ["tar", "-x", "-C", "/into"]])
+
+    def test_each_failure_is_named(self) -> None:
+        why, calls = self.export(subprocess.CompletedProcess([], 128, b"", b"fatal: not a tree object"))
+        self.assertEqual((why, len(calls)), ("fatal: not a tree object", 1))
+        # tar would accept nothing and extract nothing; it must not be asked.
+        why, calls = self.export(subprocess.CompletedProcess([], 0, b"", b""),
+                                 subprocess.CompletedProcess([], 0, b"", b""))
+        self.assertEqual((why, len(calls)), ("git archive gave nothing", 1))
+        why, _ = self.export(subprocess.CompletedProcess([], 0, b"tar bytes", b""),
+                             subprocess.CompletedProcess([], 2, b"", b"tar: disk full"))
+        self.assertEqual(why, "tar: disk full")
+
+
 class OriginTest(unittest.TestCase):
     def remote(self, url: str) -> str:
         done = subprocess.CompletedProcess([], 0, url + "\n", "")
@@ -348,6 +391,9 @@ class OriginTest(unittest.TestCase):
         self.assertEqual(run.call_args.args[0][:3], ["gh", "api", "repos/o/r/commits/" + SHA])
         self.assertNotIn("POST", run.call_args.args[0])
         with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "404")):
+            self.assertFalse(local_ci.on_github("o/r", SHA))
+        # GitHub resolves a prefix or a branch to some commit; only the very one counts.
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "b" * 40 + "\n", "")):
             self.assertFalse(local_ci.on_github("o/r", SHA))
 
 

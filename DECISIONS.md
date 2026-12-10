@@ -3775,8 +3775,23 @@ tests.local_ci` is that procedure, so it is the same each time and cannot post w
 - **Its tests,** `tests/test_local_ci.py`, replace `.venv`, git and GitHub rather than rely on them,
   because CI's wheel step runs the suite from a copy of `tests/` alone; they pass there under both
   Pythons. They cover the verdict reading, the description, posting and refusing to post, each
-  step of the pipeline failing in turn, the usage errors, the logs kept or removed, and a timeout
-  killing a test's own child. 14 mutants of the script, all caught.
+  step of the pipeline failing in turn, that every step runs in the export of the commit asked
+  for and never in the checkout, the usage errors, the logs kept or removed, and a timeout
+  killing a test's own child.
+- **Its mutants,** 30, are kept in `tests/mutants.py` (section "Local CI runs"), so the Mutants
+  workflow checks them with the rest; each fails its named test on an assertion, not a crash.
+  A second review of the first 17 found three caught only by a crash (an IndexError, a
+  FileNotFoundError, and a mock whose missing return code raised the wrong error), and eleven
+  more faults no test caught. The worst were three ways of testing something other than the
+  commit the status is posted to: exporting HEAD, or running the suites or mypy in the working
+  tree. Others were a build's exit status or a second wheel ignored, an empty archive or a failed
+  `tar` accepted, a failed `pip install` ignored, and `on_github` taking any commit GitHub
+  returned. The tests now check each of these, and each is a mutant; the two crash-caught
+  mutants were replaced by ones a test asserts on. The last two of the eleven are left
+  uncovered, as the review rated them low: removing the `.venv` existence check (`version_of`
+  refuses the missing interpreter anyway, with a less helpful message), and removing the `^`/`$`
+  anchors from the verdict pattern (it would then match "OK" inside a line of test output, but
+  the last match still decides, and unittest's verdict line is normally the last thing it prints).
 - **Review** (an independent agent, its own runs on scratch commits): found that four of the
   first tests passed only inside a checkout, so any commit containing them would have failed its
   own local run, and CI's wheel step (fixed as above); that the status did not say how it differs
