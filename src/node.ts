@@ -199,6 +199,11 @@ export interface NodeStats {
   /** Catch-ups that ended in a placed configuration change, and catch-ups given up. */
   catchUpPromotions: number;
   catchUpAborts: number;
+  /**
+   * Catch-ups ended by the leader leaving office: a later leader does not carry them on, and the
+   * caller learns of it only from the configuration not changing.
+   */
+  catchUpDrops: number;
 }
 
 /**
@@ -321,6 +326,7 @@ export class RaftNode {
     transferWins: 0,
     catchUpPromotions: 0,
     catchUpAborts: 0,
+    catchUpDrops: 0,
   };
 
   /** Leading, with a lease that has not run out on this node's clock. For checkers. */
@@ -1243,6 +1249,12 @@ export class RaftNode {
     this.host.setTimer('catchUp', this.config.electionTimeoutMinMs);
   }
 
+  private dropCatchUp(): void {
+    if (this.catchUp === null) return;
+    this.catchUp = null;
+    this.stats.catchUpDrops++;
+  }
+
   private abortCatchUp(): void {
     this.catchUp = null;
     this.stats.catchUpAborts++;
@@ -1471,7 +1483,7 @@ export class RaftNode {
     this.preVotes = null;
     this.transferTarget = null;
     this.campaignByTransfer = false;
-    this.catchUp = null;
+    this.dropCatchUp();
     // Transfers belong to a leader term: a later leader starts its own.
     this.snapshotSent.clear();
     this.snapshotTextCache = null;
@@ -1651,7 +1663,7 @@ export class RaftNode {
   private stepDown(): void {
     this.role = 'follower';
     this.transferTarget = null;
-    this.catchUp = null;
+    this.dropCatchUp();
     this.snapshotSent.clear();
     this.snapshotTextCache = null;
     this.recentActive.clear();

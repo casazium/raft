@@ -1252,8 +1252,20 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
         try:
             await c.start(4)
             self.assertTrue(await s1.add_server(4))
-            await until(lambda: st.catch_up_promotions + st.catch_up_aborts > 1, timeout=10)
-            self.assertEqual((st.catch_up_promotions, st.catch_up_aborts), (1, 1))
+            # Any ending: promoted, given up, or dropped by s1 leaving office (a later leader does
+            # not carry a catch-up on). Each says which if it is not the promotion expected.
+            def ended() -> bool:
+                return st.catch_up_promotions + st.catch_up_aborts + st.catch_up_drops > 1
+
+            try:
+                await until(ended, timeout=10)
+            except AssertionError:
+                pass
+            v = s1.view()
+            self.assertEqual((st.catch_up_promotions, st.catch_up_aborts, st.catch_up_drops), (1, 1, 0),
+                             f"promotions, aborts, drops; s1 {v.role} in term {v.term}, catching up {v.catch_up}"
+                             + (f", s1 failed: {s1.failure!r}" if s1.failure is not None else "")
+                             + ("" if ended() else ", no ending after 10 s"))
             await until(lambda: s1.view().voters == (1, 2, 3, 4))
         finally:
             self.gate.delay.clear()

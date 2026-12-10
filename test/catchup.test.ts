@@ -147,6 +147,51 @@ test('given up after 10 long rounds, or CATCH_UP_PATIENCE checks in a row with n
   assert.equal(k.stats.catchUpAborts, 1);
 });
 
+test('a catch-up ended by the leader leaving office is counted as dropped, and only then', () => {
+  // A newer term: the leader adopts it and its catch-up goes with its office.
+  const r = rig();
+  const n = leader(r);
+  assert.equal(n.addServer(3), true);
+  n.onMessage(1, { type: 'RequestVoteReply', term: 2, voteGranted: false });
+  assert.equal(n.view().role, 'follower');
+  assert.equal(n.view().catchUp, null);
+  assert.deepEqual([n.stats.catchUpDrops, n.stats.catchUpPromotions, n.stats.catchUpAborts], [1, 0, 0]);
+
+  // Check-quorum: a leader that has heard from no majority steps down, its catch-up with it.
+  const r2 = rig();
+  const m = leader(r2);
+  assert.equal(m.addServer(3), true);
+  m.onTimer('quorum'); // heard from 1 since the start
+  assert.notEqual(m.view().catchUp, null);
+  m.onTimer('quorum'); // heard from nobody since
+  assert.equal(m.view().role, 'follower');
+  assert.deepEqual([m.stats.catchUpDrops, m.stats.catchUpPromotions, m.stats.catchUpAborts], [1, 0, 0]);
+
+  // Leaving office with no catch-up running drops nothing, and neither does a promotion or an abort.
+  const r3 = rig();
+  const k = leader(r3);
+  k.onMessage(1, { type: 'RequestVoteReply', term: 2, voteGranted: false });
+  assert.equal(k.view().role, 'follower');
+  assert.equal(k.stats.catchUpDrops, 0);
+  const r4 = rig();
+  const p = leader(r4);
+  assert.equal(p.addServer(3), true);
+  p.onMessage(3, ack(1)); // caught up within the first round: promoted
+  assert.equal(p.addServer(3), false);
+  p.onTimer('quorum');
+  p.onTimer('quorum');
+  assert.equal(p.view().role, 'follower');
+  assert.deepEqual([p.stats.catchUpDrops, p.stats.catchUpPromotions, p.stats.catchUpAborts], [0, 1, 0]);
+  const r5 = rig();
+  const q = leader(r5);
+  assert.equal(q.addServer(3), true);
+  for (let i = 0; i <= CATCH_UP_PATIENCE; i++) q.onTimer('catchUp');
+  assert.equal(q.view().catchUp, null);
+  q.onMessage(1, { type: 'RequestVoteReply', term: 2, voteGranted: false });
+  assert.equal(q.view().role, 'follower');
+  assert.deepEqual([q.stats.catchUpDrops, q.stats.catchUpPromotions, q.stats.catchUpAborts], [0, 0, 1]);
+});
+
 test('planted promoteBeforeCaughtUp places the change at once', () => {
   const r = rig();
   const n = leader(r, { promoteBeforeCaughtUp: true });

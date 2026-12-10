@@ -46,6 +46,7 @@ _COV = "Measured coverage"
 _LCIP = "tests/local_ci.py"
 _LCI = "tests.test_local_ci."
 _LCS = "Local CI runs"
+_DROP = "Catch-ups dropped by a leader leaving office"
 _NP = "tests.test_node_paths."
 _SP = "tests.test_server_paths.ServerPathsTest."
 _RT = "tests.test_replay.ReplayToolTest."
@@ -428,6 +429,12 @@ MUTANTS: tuple[Mutant, ...] = (
            ("tests.test_rng.RngTest.test_chance_at_its_edges_and_pick_from_nothing",), _COV),
     Mutant("chance_inverted", "raft_kv/rng.py", (("        return self.float() < p", "        return self.float() > p"),),
            ("tests.test_rng.RngTest.test_matches_typescript", "tests.test_rng.RngTest.test_chance_at_its_edges_and_pick_from_nothing"), _COV),
+    Mutant("catch_up_drop_uncounted_new_term", _N, (("        self._campaign_by_transfer = False\n        self._drop_catch_up()", "        self._campaign_by_transfer = False\n        self._catch_up = None"),),
+           (_NP + "CatchUpTest.test_a_catch_up_ended_by_the_leader_leaving_office_is_counted_as_dropped_and_only_then",), _DROP),
+    Mutant("catch_up_drop_uncounted_step_down", _N, (("        self._transfer_target = None\n        self._drop_catch_up()\n        self._snapshot_sent.clear()", "        self._transfer_target = None\n        self._catch_up = None\n        self._snapshot_sent.clear()"),),
+           (_NP + "CatchUpTest.test_a_catch_up_ended_by_the_leader_leaving_office_is_counted_as_dropped_and_only_then",), _DROP),
+    Mutant("catch_up_drop_counted_without_one", _N, (("        if self._catch_up is not None:\n            self._catch_up = None\n            self.stats.catch_up_drops += 1", "        if True:\n            self._catch_up = None\n            self.stats.catch_up_drops += 1"),),
+           (_NP + "CatchUpTest.test_a_catch_up_ended_by_the_leader_leaving_office_is_counted_as_dropped_and_only_then",), _DROP),
     # Local CI runs: tests/local_ci.py posts commit statuses, so the faults that matter most are those that would post a success it did not see.
     Mutant("local_ci_mypy_exit_ignored", _LCIP, (("step(\"mypy\", code == 0,", "step(\"mypy\", True,"),),
            (_LCI + "RunAllTest.test_each_failing_step_fails_the_run",), _LCS),

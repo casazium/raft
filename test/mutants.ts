@@ -203,6 +203,27 @@ const COVERAGE: Mutant[] = [
     file: "test/sim-paths.test.ts",
     tests: ["a snapshot through an index no server has committed is caught"],
   },
+  {
+    name: "drop-uncounted-new-term",
+    path: "src/node.ts",
+    edits: [["    this.campaignByTransfer = false;\n    this.dropCatchUp();", "    this.campaignByTransfer = false;\n    this.catchUp = null;"]],
+    file: "test/catchup.test.ts",
+    tests: ["a catch-up ended by the leader leaving office is counted as dropped, and only then"],
+  },
+  {
+    name: "drop-uncounted-step-down",
+    path: "src/node.ts",
+    edits: [["    this.transferTarget = null;\n    this.dropCatchUp();\n    this.snapshotSent.clear();", "    this.transferTarget = null;\n    this.catchUp = null;\n    this.snapshotSent.clear();"]],
+    file: "test/catchup.test.ts",
+    tests: ["a catch-up ended by the leader leaving office is counted as dropped, and only then"],
+  },
+  {
+    name: "drop-counted-without-a-catch-up",
+    path: "src/node.ts",
+    edits: [["    if (this.catchUp === null) return;\n    this.catchUp = null;\n    this.stats.catchUpDrops++;", "    this.catchUp = null;\n    this.stats.catchUpDrops++;"]],
+    file: "test/catchup.test.ts",
+    tests: ["a catch-up ended by the leader leaving office is counted as dropped, and only then"],
+  },
 ];
 
 export const MUTANTS: readonly Mutant[] = [...COVERAGE];

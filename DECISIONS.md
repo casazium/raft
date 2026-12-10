@@ -3803,3 +3803,38 @@ tests.local_ci` is that procedure, so it is the same each time and cannot post w
   left running in `python/` for 4 days 20 hours, parent PID 1: an orphan of an earlier run, not
   of this tool.
 
+
+## Catch-ups dropped by a leader leaving office
+
+`local_ci` on ad75f61 failed one run in four: under Python 3.15, inside the full suite,
+`test_a_new_server_on_a_slow_disk_is_caught_up_not_given_up_on` waited 10 s for its second
+catch-up to be promoted or given up on, and saw neither. It did not happen again: not in 30 runs
+of the test alone at a load average of 57, nor 100 at up to 120 with every change of leadership
+logged, nor 6 runs of the whole `test_server` module. Forcing a campaign mid catch-up did not
+unseat the leader (the others' leader contact refused it), and nor did stalling the shared event
+loop for a second (every server stalls with it).
+
+- **What reading the code found,** in both ports and confirmed by an independent review: every
+  way a catch-up ends is counted as a promotion or an abort, except one. A leader that leaves
+  office, by adopting a newer term or stepping down (a failed quorum check, or leaving its own
+  committed configuration), cleared its catch-up and counted nothing. Clearing it is right: a
+  later leader does not carry a predecessor's catch-up on, and the caller of `add_server` learns
+  of it from the configuration not changing. But the test waited on the two counters, so it would
+  wait out its 10 s for an ending it could not see. That fits the failure; it is not shown to be
+  its cause, since it never recurred.
+- **The change:** a third counter, `catch_up_drops` / `catchUpDrops`, counted where a catch-up is
+  cleared on leaving office, and only if there was one. Becoming leader also clears it, but no
+  catch-up can exist there (one exists only while leading, and a leader reaches neither election
+  path), so it counts nothing. Recordings and the simulator read no node stats, so neither changes;
+  the simulator's summaries do not tally drops.
+- **The test** now waits for any of the three endings and, failing, names them with s1's role,
+  term, catch-up and whether its server failed. With s1 made to step down it fails in under 2 s
+  with `(0, 1, 1) != (1, 1, 0)` and "s1 follower in term 1"; with no ending at all, after 10 s
+  with "no ending after 10 s". The review found two other ways to see no ending that the counter
+  cannot show: s1's server failing (stopping cancels its timers, leaving the catch-up set), which
+  the message now names, and an event loop so starved that ten checks take over 10 s.
+- **Tests,** in both ports: a newer term, and a failed quorum check, each end a catch-up as one
+  drop and no promotion or abort; leaving office with no catch-up, or after a promotion or an
+  abort, counts no drop (each asserting the node did leave office). Mutants, three in each port,
+  all caught on an assertion: the drop uncounted at either site, and a drop counted with no
+  catch-up.

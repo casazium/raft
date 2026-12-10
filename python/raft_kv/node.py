@@ -115,6 +115,9 @@ class NodeStats:
     transfer_wins: int = 0
     catch_up_promotions: int = 0
     catch_up_aborts: int = 0
+    # Catch-ups ended by the leader leaving office: a later leader does not carry them on, and the
+    # caller learns of it only from the configuration not changing.
+    catch_up_drops: int = 0
 
 
 @dataclass(frozen=True)
@@ -1046,6 +1049,11 @@ class RaftNode:
         c.pieces = False
         self._host.set_timer("catchUp", self._config.election_timeout_min_ms)
 
+    def _drop_catch_up(self) -> None:
+        if self._catch_up is not None:
+            self._catch_up = None
+            self.stats.catch_up_drops += 1
+
     def _abort_catch_up(self) -> None:
         self._catch_up = None
         self.stats.catch_up_aborts += 1
@@ -1238,7 +1246,7 @@ class RaftNode:
         self._pre_votes = None
         self._transfer_target = None
         self._campaign_by_transfer = False
-        self._catch_up = None
+        self._drop_catch_up()
         # Transfers belong to a leader term: a later leader starts its own.
         self._snapshot_sent.clear()
         self._snapshot_text_cache = None
@@ -1393,7 +1401,7 @@ class RaftNode:
     def _step_down(self) -> None:
         self._role = "follower"
         self._transfer_target = None
-        self._catch_up = None
+        self._drop_catch_up()
         self._snapshot_sent.clear()
         self._snapshot_text_cache = None
         self._recent_active.clear()

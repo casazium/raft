@@ -332,6 +332,41 @@ class CatchUpTest(unittest.TestCase):
         self.assertEqual((n.stats.catch_up_aborts, n.stats.catch_up_promotions), (1, 0))
 
 
+    def test_a_catch_up_ended_by_the_leader_leaving_office_is_counted_as_dropped_and_only_then(self) -> None:
+        def counts(n: RaftNode) -> tuple[int, int, int]:
+            return (n.stats.catch_up_drops, n.stats.catch_up_promotions, n.stats.catch_up_aborts)
+
+        # A newer term: the leader adopts it and its catch-up goes with its office.
+        n, h = self.new()
+        self.assertTrue(n.add_server(3))
+        n.on_message(1, {"type": "RequestVoteReply", "term": 3, "voteGranted": False})
+        self.assertEqual((n.view().role, n.view().catch_up, counts(n)), ("follower", None, (1, 0, 0)))
+        # Check-quorum: a leader that has heard from no majority steps down, its catch-up with it.
+        n, h = self.new()
+        self.assertTrue(n.add_server(3))
+        n.on_timer("quorum")  # heard from 1 since the start
+        self.assertIsNotNone(n.view().catch_up)
+        n.on_timer("quorum")  # heard from nobody since
+        self.assertEqual((n.view().role, counts(n)), ("follower", (1, 0, 0)))
+        # Leaving office with no catch-up running drops nothing, nor does a promotion or an abort.
+        n, h = self.new()
+        n.on_message(1, {"type": "RequestVoteReply", "term": 3, "voteGranted": False})
+        self.assertEqual((n.view().role, counts(n)), ("follower", (0, 0, 0)))
+        n, h = self.new()
+        self.assertTrue(n.add_server(3))
+        n.on_message(3, ack(2, 1))  # caught up within the first round: promoted
+        n.on_timer("quorum")
+        n.on_timer("quorum")
+        self.assertEqual((n.view().role, counts(n)), ("follower", (0, 1, 0)))
+        n, h = self.new()
+        self.assertTrue(n.add_server(3))
+        for _ in range(node.CATCH_UP_PATIENCE + 1):
+            n.on_timer("catchUp")
+        self.assertIsNone(n.view().catch_up)
+        n.on_message(1, {"type": "RequestVoteReply", "term": 3, "voteGranted": False})
+        self.assertEqual((n.view().role, counts(n)), ("follower", (0, 0, 1)))
+
+
 class PipelineRefusalTest(unittest.TestCase):
     def test_a_refusal_that_would_not_move_next_index_back_sends_nothing(self) -> None:
         n, h = committed_leader([0, 1, 2])
