@@ -109,8 +109,13 @@ export class KvStore {
     return { data: [...this.data.entries()], applied: [...this.appliedIds], sessions };
   }
 
-  /** Stable serialization of the data (not the ids), for comparing replicas. */
+  /**
+   * Stable serialization of the data (not the ids), for comparing replicas. The comparator has no
+   * branches: written `a < b ? -1 : a > b ? 1 : 0`, its last arm never ran (map keys are unique),
+   * and Node's merge of the test processes' coverage kept or dropped that arm by the order it read
+   * them, so CI reported it in one run in eight (DECISIONS.md, "Uncovered branches by line").
+   */
   fingerprint(): string {
-    return JSON.stringify([...this.data.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+    return JSON.stringify([...this.data.entries()].sort(([a], [b]) => Number(a > b) - Number(a < b)));
   }
 }

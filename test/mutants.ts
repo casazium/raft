@@ -226,4 +226,120 @@ const COVERAGE: Mutant[] = [
   },
 ];
 
-export const MUTANTS: readonly Mutant[] = [...COVERAGE];
+/** DECISIONS.md "Uncovered branches by line": the lcov report's reader. */
+const UNCOVERED: Mutant[] = [
+  {
+    name: "lcov-functions-unsorted",
+    path: "scripts/uncovered.ts",
+    edits: [["      cur.functions.sort((a, b) => a.line - b.line || Number(a.name > b.name) - Number(a.name < b.name));\n", ""]],
+    file: "test/uncovered.test.ts",
+    tests: ["lists the lines, branches and functions never run, per file, in line order"],
+  },
+  {
+    name: "lcov-fnda-matched-by-last-name",
+    path: "scripts/uncovered.ts",
+    edits: [["        const fn = fns[calls++];", "        const fn = fns.findLast((x) => x.name === name); calls++;"]],
+    file: "test/uncovered.test.ts",
+    tests: ["lists the lines, branches and functions never run, per file, in line order"],
+  },
+  {
+    name: "lcov-fnda-name-unchecked",
+    path: "scripts/uncovered.ts",
+    edits: [["        if (fn.name !== name) {", "        if (false) {"]],
+    file: "test/uncovered.test.ts",
+    tests: ["refuses what is not lcov as Node writes it"],
+  },
+  {
+    name: "lcov-fnda-count-unchecked",
+    path: "scripts/uncovered.ts",
+    edits: [["      if (calls !== fns.length) throw", "      if (false) throw"]],
+    file: "test/uncovered.test.ts",
+    tests: ["refuses what is not lcov as Node writes it"],
+  },
+  {
+    name: "lcov-fn-after-fnda-accepted",
+    path: "scripts/uncovered.ts",
+    edits: [["        if (calls > 0) throw new Error", "        if (false) throw new Error"]],
+    file: "test/uncovered.test.ts",
+    tests: ["refuses what is not lcov as Node writes it"],
+  },
+  {
+    name: "fingerprint-unsorted",
+    path: "src/kv.ts",
+    edits: [["sort(([a], [b]) => Number(a > b) - Number(a < b))", "sort(() => 0)"]],
+    file: "test/invariants.test.ts",
+    tests: ["kv: the fingerprint orders keys by UTF-16 code unit, whatever order they were written in"],
+  },
+  {
+    name: "fingerprint-reversed",
+    path: "src/kv.ts",
+    edits: [["sort(([a], [b]) => Number(a > b) - Number(a < b))", "sort(([a], [b]) => Number(a < b) - Number(a > b))"]],
+    file: "test/invariants.test.ts",
+    tests: ["kv: the fingerprint orders keys by UTF-16 code unit, whatever order they were written in"],
+  },
+  {
+    name: "fingerprint-locale-order",
+    path: "src/kv.ts",
+    edits: [["sort(([a], [b]) => Number(a > b) - Number(a < b))", "sort(([a], [b]) => a.localeCompare(b))"]],
+    file: "test/invariants.test.ts",
+    tests: ["kv: the fingerprint orders keys by UTF-16 code unit, whatever order they were written in"],
+  },
+  {
+    name: "lcov-dash-refused",
+    path: "scripts/uncovered.ts",
+    edits: [["if (taken === '-' || count(taken, where) === 0)", "if (count(taken, where) === 0)"]],
+    file: "test/uncovered.test.ts",
+    tests: ["lists the lines, branches and functions never run, per file, in line order"],
+  },
+  {
+    name: "lcov-line-never-run-ignored",
+    path: "scripts/uncovered.ts",
+    edits: [["if (count(hits, where) === 0) cur.lines.push", "if (false) cur.lines.push"]],
+    file: "test/uncovered.test.ts",
+    tests: ["lists the lines, branches and functions never run, per file, in line order"],
+  },
+  {
+    name: "lcov-function-never-called-ignored",
+    path: "scripts/uncovered.ts",
+    edits: [["        if (n === 0) cur.functions.push(fn);", "        if (false) cur.functions.push(fn);"]],
+    file: "test/uncovered.test.ts",
+    tests: ["lists the lines, branches and functions never run, per file, in line order"],
+  },
+  {
+    name: "lcov-lines-unsorted",
+    path: "scripts/uncovered.ts",
+    edits: [["      cur.lines.sort((a, b) => a - b);\n", ""]],
+    file: "test/uncovered.test.ts",
+    tests: ["lists the lines, branches and functions never run, per file, in line order"],
+  },
+  {
+    name: "lcov-starts-shared-between-records",
+    path: "scripts/uncovered.ts",
+    edits: [["      fns = [];\n      calls = 0;\n", ""]],
+    file: "test/uncovered.test.ts",
+    tests: ["function starts belong to their own record"],
+  },
+  {
+    name: "lcov-unended-record-accepted",
+    path: "scripts/uncovered.ts",
+    edits: [["  if (cur !== null) throw new Error(`the record for", "  if (false) throw new Error(`the record for"]],
+    file: "test/uncovered.test.ts",
+    tests: ["refuses what is not lcov as Node writes it"],
+  },
+  {
+    name: "lcov-unknown-tag-accepted",
+    path: "scripts/uncovered.ts",
+    edits: [["      throw new Error(`${where}: unknown tag", "      void (`${where}: unknown tag"]],
+    file: "test/uncovered.test.ts",
+    tests: ["refuses what is not lcov as Node writes it"],
+  },
+  {
+    name: "lcov-no-records-reported",
+    path: "scripts/uncovered.ts",
+    edits: [["  if (files.length === 0) {", "  if (false) {"]],
+    file: "test/uncovered.test.ts",
+    tests: ["the command prints the report and exits 0; a usage error, a missing file, no records or bad lcov exit 2"],
+  },
+];
+
+export const MUTANTS: readonly Mutant[] = [...COVERAGE, ...UNCOVERED];

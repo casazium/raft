@@ -148,6 +148,18 @@ test('kv: append keeps order, put overwrites, fingerprints compare', () => {
   assert.throws(() => a.apply({ nope: true }));
 });
 
+test('kv: the fingerprint orders keys by UTF-16 code unit, whatever order they were written in', () => {
+  // "\uffff" is one code unit above the high surrogate that starts "\u{1f600}", so it sorts after it.
+  const keys = ['b', 'a', 'B', 'ab', '', '\u00e9', 'z', '\uffff', '\u{1f600}'];
+  const order = ['', 'B', 'a', 'ab', 'b', 'z', '\u00e9', '\u{1f600}', '\uffff'];
+  const fwd = new KvStore();
+  const back = new KvStore();
+  keys.forEach((k, i) => fwd.apply({ id: `f${i}`, op: 'put', key: k, value: k }));
+  [...keys].reverse().forEach((k, i) => back.apply({ id: `b${i}`, op: 'put', key: k, value: k }));
+  assert.equal(fwd.fingerprint(), JSON.stringify(order.map((k) => [k, k])));
+  assert.equal(back.fingerprint(), fwd.fingerprint());
+});
+
 test('kv sessions: a repeated (client, seq) is answered from the session, not applied again', () => {
   const kv = new KvStore();
   const w = { id: 'a1', op: 'append', key: 'k', value: 'x,', client: 'a', seq: 1 } as const;

@@ -30,6 +30,14 @@ jobs:
       # The tests, with floors on line, branch and function coverage of src/ and sim/ (DECISIONS.md,
       # "Coverage floors"). Node reads each floor as a whole number.
       - run: npm run coverage
+      # Every line, branch and function left uncovered, by file and line, from the lcov report the
+      # step above writes. Node's table lists lines only: one run in eight reported a branch of
+      # src/kv.ts more than the others, never taken (Node merges each test process's coverage in
+      # directory order, and that decided whether it counted), and the log could not say where
+      # (DECISIONS.md, "Uncovered branches by line"). A report, not a check; it runs when the
+      # floors fail too, and is skipped when there is no report to read (the tests never ran).
+      - run: npm run coverage:uncovered
+        if: ${{ !cancelled() && hashFiles('lcov.info') != '' }}
       # The planted bugs in test/mutants.ts must each fail one of their tests (scripts/mutate.ts;
       # DECISIONS.md, "TypeScript mutants kept as a list"). Seconds, so here rather than in the
       # Mutants workflow. Exits 1 on any mutant not caught; each line says why. Each runs in under a

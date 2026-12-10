@@ -3967,3 +3967,78 @@ writes and syncs to its disk thread).
   the fold drops no longer checked (fixed above), the two surviving log-path mutants, the
   duplicate mutant, and that the snapshot path's counting changed too.
   - 280 tests pass (1 skipped); mypy is clean; coverage 99.44%, `storage.py` 100%.
+
+## Uncovered branches by line
+
+CI's TypeScript coverage changed with no TypeScript changed: on 1d3514e, `src/kv.ts` reported
+98.04% of branches and the total 98.37%. The other 7 runs since the floors ("Coverage floors")
+reported `kv.ts` at 100%: 02e22a7 before it, 7ff8067 after, and five earlier, of which all but
+the first (da2f315, before "TypeScript coverage", 96.02%) reported the total at 98.43%. Node's
+table names uncovered lines, never branches, and its line column was empty, so the log could
+not say where.
+
+- **What it was** (found by the review, then checked here against Node's source and rerun):
+  - Node's test runner merges the coverage of each test process in the order it reads them from
+    a directory (`opendirSync`, unsorted; `internal/test_runner/coverage` in Node 24.21.0). Its
+    `mergeCoverageRanges` keeps a range with count 0 from the files merged so far only when the
+    next file has a count-0 range containing it or inside it. So how many never-run ranges
+    survive, and so how many branches are counted, can depend on that order.
+  - `KvStore.fingerprint()` sorted with `(a < b ? -1 : a > b ? 1 : 0)`. Its last arm never runs,
+    since map keys are unique, and the processes that call it report that never-run range in
+    different shapes.
+  - Reproduced: the 36 per-process coverage files of one local run (kept with
+    `NODE_V8_COVERAGE`), merged by Node's own `TestCoverage` in shuffled orders. In 5 of 400
+    orders, `kv.ts` had 50 of 51 branches and the total 1,633 of 1,660, which Node prints as
+    98.04% and 98.37%, CI's figures; in the other 395, 50 of 50 and 1,633 of 1,659. The one
+    branch beyond the 26 always uncovered was `src/kv.ts:114`, the comparator. (The review's own
+    runs: 2 of 300 and 9 of 1,000.) So the run that said 51 was the accurate one.
+  - Inference, not observed: that CI's run went this way (the figures match exactly, but its
+    order cannot be seen), and that a Linux runner's directory order varies from run to run.
+  - Not reproduced by whole runs: 3 runs of `npm run coverage` and 16 of a loop on this Mac gave
+    98.43% each (the loop's later runs on part-changed code, so it says little), and the order
+    there evidently held.
+- **The risk:** the line floor is 100%. A never-run range in the shapes that make one line
+  count, merged the same way, would fail CI at random. None was seen, but the mechanism allows
+  it.
+- **The fix, at the cause:** the comparator is `Number(a > b) - Number(a < b)`: the same order
+  (UTF-16 code units), 0 for equal keys, and no branch. After it, the same experiment on a fresh
+  run gave one answer in 400 of 400 orders: `kv.ts` 48 of 48, total 1,631 of 1,657 (98.43%),
+  the same 26 branches uncovered in every order. Lines are unaffected: 4,702 of 4,702 in every
+  order. Nothing else in `src/` or `sim/` varied across those orders.
+  - Nothing had tested the sort at all: both stores in the fingerprint test wrote their keys in
+    the same order. A test now writes keys in two orders, including an empty key, upper and lower
+    case, a prefix, an accented letter, an astral character and U+FFFF (which sorts after the
+    astral character's high surrogate), and checks the exact output; it passes on the old
+    comparator too. Mutants, all caught: the sort removed, reversed, and by `localeCompare`.
+- **And a report, for whatever comes next:** `npm run coverage` also writes `lcov.info` (Node's
+  lcov reporter beside its spec reporter; checked that a missed floor still exits 1 with its
+  message, and that a failing test still exits 1). `scripts/uncovered.ts` reads it and prints
+  every line, branch and function never run, by file and line: `npm run coverage:uncovered`, a
+  CI step after the floors, run even when they fail but skipped when there is no `lcov.info`. A
+  report, not a check: it exits 0 once printed, 2 on a usage error or a file that is missing,
+  holds no record, or is not lcov as Node writes it. Today it shows 0 lines, 26 branches (the
+  ones "TypeScript coverage" left uncovered on purpose) and 1 function, `snapshotChain` in
+  `sim/invariants.ts` at line 120.
+  - Node writes each record's FN lines, then the FNDA lines in the same order, and names repeat
+    within a file (`sim/recording.ts` has 11 names used more than once, such as two classes'
+    `apply`). The script pairs them by position; a first version paired by name and gave the wrong line when the first of
+    two same-named functions was the one never called (the review's reproduction).
+  - It accepts taken "-" in BRDA, which the lcov format allows; Node 24 always writes a number.
+- **Tests** (`test/uncovered.test.ts`, 6): lines, branches and functions never run, per file and
+  in line order, with functions listed out of line order, a name used twice and names holding
+  commas; the report's totals and lines; CRLF and blank lines; 19 malformed inputs refused,
+  each with its message; FNDA lines paired with their own record's FN lines; the command's
+  output and exit status for a report, its default file, and five failures.
+  - Mutants (`test/mutants.ts`, 13 for the script, all caught): "-" refused; a line never run
+    ignored; a function never called ignored; lines, or functions, left unsorted; FN lines
+    shared between records; FNDA paired by the last FN of its name; an FNDA's name, or the FNDA
+    count, unchecked; FN after FNDA accepted; a record without its end accepted; an unknown tag
+    accepted; no records reported as a report. With the three for the sort, 45 TypeScript
+    mutants, all caught.
+  - 264 TypeScript tests pass; tsc is clean; coverage 100.00% lines, 98.43% branches, 99.72%
+    functions (`scripts/` is not measured).
+- **Review** (an independent agent; it read Node's coverage and lcov reporter source and
+  reproduced the merge): found the cause above, which the first version of this section called
+  unknown; the parser's pairing by name; a mutant that survived (functions unsorted); that Node
+  never writes "-"; that 98.04% alone also fits 100 of 102 (the total rules that out: 1,683 of
+  1,711 prints as 98.36%); and a CI step that would fail a second time when the tests never ran.
