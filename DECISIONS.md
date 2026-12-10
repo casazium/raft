@@ -3523,7 +3523,8 @@ majority without it could elect another.
 - **Not covered: a leader whose own disk hangs.** It keeps sending heartbeats and keeps its term
   ("Disk I/O off the event loop" tests this for 2.5 s), and nothing it waits on is answered: the
   review held leader 1's syncs for 10 s with three servers and 0 of 50 writes were answered, the
-  leader still in term 1. `copy_limit` does not touch it.
+  leader still in term 1. `copy_limit` does not touch it. (Covered since "A leader whose disk
+  hung": past `copy_limit` the leader sends nothing at once, and another is elected.)
 - **Tests:** `BackgroundSyncTest`, with `copy_limit` 1 s: at 0.5 s the leader is still in office
   (copies still go), and later a leader among 2, 3 and 5 commits a write, with copies withheld.
   `copy_limit` takes a positive number or None. Mutants: the limit ignored; the sync's start not
@@ -3539,7 +3540,7 @@ majority without it could elect another.
 - **Review** (an independent agent, its own runs and mutants): the failure is real, the fix works
   and only removes messages. It found nothing testing the default or the reset between syncs (both
   now tested), the cost above the limit and the redials (above), the leader's own hung disk (not
-  covered, above), and three wrong statements here: that earlier sections called this harmless,
+  covered, above; since covered, "A leader whose disk hung"), and three wrong statements here: that earlier sections called this harmless,
   the probe's write pacing, and 613 ms as the slowest sync measured.
 
 ## Measured coverage
@@ -3838,3 +3839,67 @@ loop for a second (every server stalls with it).
   abort, counts no drop (each asserting the node did leave office). Mutants, three in each port,
   all caught on an assertion: the drop uncounted at either site, and a drop counted with no
   catch-up.
+
+## A leader whose disk hung
+
+"A follower whose disk hung" recorded the leader's own hung disk as not covered. A leader's
+AppendEntries, InstallSnapshot and TimeoutNow go at once, before its own sync (they need only
+its term on the disk), so its heartbeats kept its followers for as long as its disk hung, while
+nothing it waited on was answered and no other server could be elected.
+
+- **Reproduced** (three voters on one machine, 150-300 ms election timeouts, the default
+  `copy_limit` of 5 s; leader 1's syncs held for 12 s; one write at a time against whichever
+  server leads, each given 0.5 s, 0.1 s apart; 2 runs): 0 of 20 writes answered in time, and 1 was
+  still leader in term 1 at the end. They were committed: the review found 1's commit index at 22
+  when the hang ended (the no-op and every write), the followers' at 2 (their leaderCommit is
+  capped to what 1's finished syncs cover), and all three at 22 after. What failed is the answers.
+- **The change, in the server:** past `copy_limit`, the same limit a follower's copies stop at, a
+  server sends none of the messages that go at once; `sends_withheld` counts them. Its followers
+  hear nothing, time out and elect another; the old leader steps down by check-quorum or on the
+  new term. Only messages are removed, which Raft allows. Everything else a server sends already
+  waits for its sync. `Server._disk_hung()` is the test both paths now share: a sync running, and
+  running longer than `copy_limit`.
+- **Measured after,** the same probe (2 runs): server 3 was elected in term 2 at 5.42 s and
+  5.44 s; 64 of 73 and 63 of 72 writes answered in time; 1 ended as a follower in term 2, having
+  withheld 8 and 6 messages.
+- **The cost:** a leader whose disk works but whose syncs run past 5 s loses office, the trade
+  "A follower whose disk hung" made for followers. So does one whose sync waits more than 5 s
+  behind a checkpoint, since the age counts whatever was queued ahead of the sync on the disk
+  thread (checkpoints of up to 1.6 s are recorded there). A leader with nothing to sync is never
+  taken to have hung: the age is the running sync's.
+- **TimeoutNow is withheld too,** which the review noted would be safe to send (its target already
+  holds the leader's log) and would hand over sooner. Left in: one rule for every message that
+  goes at once, and the followers elect another 150-300 ms later anyway.
+- **Python only.** The TypeScript node's only host is the simulator, which has no disk thread.
+- **Tests** (`BackgroundSyncTest`, `copy_limit` 1 s or 0.3 s):
+  - a leader whose syncs are held keeps its term at 0.5 s, sending, and is replaced by 2 or 3
+    later, which commits a write; once its disk is back it catches up as a follower;
+  - a leader whose syncs each take 0.6 s, one after another for 3 s, keeps its term and withholds
+    nothing;
+  - a leader idle for over three limits after its last sync keeps its term and withholds nothing;
+  - `_Host.send` with a fake clock: AppendEntries, InstallSnapshot and TimeoutNow all go at
+    exactly the limit and are all withheld 1 ms past it; they go again once the sync is done, and
+    with `copy_limit` None.
+  - Mutants (`tests/mutants.py`, section "A leader whose disk hung"), each caught by its listed
+    test: the leader's check removed; a withheld message sent anyway; withheld and not counted;
+    the age ignored (fails 15 of `BackgroundSyncTest`'s 32 tests); a hang without a running sync
+    (caught by the idle test, and with `disk_thread=False` by `test_inline_syncs_still_work`);
+    every message withheld, not only those sent at once (caught by the follower's hung-disk test,
+    on its `copies_withheld` count: what the mutant does, dropping held replies and votes rather
+    than holding them, is safe and untested); only AppendEntries withheld; the limit at three
+    times its value; and at `>=` rather than `>`. The last three, from the review, survived every
+    earlier test and are caught by the fake-clock test. The follower's `copy_limit_ignored` was
+    rewritten for the shared check. One near-equivalent the review found survives: the check
+    also requiring the message's term on the disk.
+  - 276 tests pass (1 skipped); mypy is clean; coverage 99.44%, with every new line run.
+  - One full run under coverage, at a load average of 76 (another project's processes), failed
+    `test_a_leader_keeps_a_server_taking_a_snapshot_on_a_slow_disk_in_touch`: its leader stepped
+    down in term 1. The cause is not known; that run did not record `sends_withheld`, and the
+    change acts only once the leader's own sync, which that test does not delay, has run 5 s.
+    Rerun 8 times (load average 76 before, 52 after), with `sends_withheld` printed: 8 passed, 0
+    withheld each time.
+- **Review** (an independent agent, its own probe and mutants): safe, and it works: the old
+  leader steps down, cannot raise its term while hung (its pre-votes are held), and ended a
+  follower in term 2, caught up, in 6 of 6 runs including a 25 s hang. It found "committed" where
+  the probe measured answers, the TimeoutNow and checkpoint points, the two surviving mutants
+  above, and 13 for 14 failing tests (15 since the fake-clock test).

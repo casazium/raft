@@ -1348,6 +1348,123 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
         finally:
             self.gate.delay.clear()
 
+    async def test_a_leader_whose_disk_hung_gives_way_to_another(self) -> None:
+        # Three voters; 1 leads and its disk hangs. Its heartbeats need no sync, so they kept
+        # going: 2 and 3 stayed followers, and nothing was answered for as long as it hung (the
+        # review of "A follower whose disk hung": 0 of 50 writes in 10 s). Past copy_limit 1 sends
+        # nothing at once, 2 or 3 is elected, and writes commit there.
+        self.cluster = c = Cluster([1, 2, 3], self.root, election_timeout_min_ms=150,
+                                   election_timeout_max_ms=300, server={"copy_limit": 1.0})
+        for i in c.ids:
+            await c.start(i)
+        s1 = c.servers[1]
+        s1._set_timer("election", 0)
+        await until(lambda: s1.view().role == "leader")
+        self.assertIsNone(await s1.propose({"k": "a", "v": 0}))
+        term = s1.view().term
+        self.gate.set({1})
+        # A write, so 1 has a sync that never ends.
+        stuck = asyncio.ensure_future(s1.propose({"k": "x", "v": 1}, timeout=10))
+        try:
+            await asyncio.sleep(0.5)  # under the limit, 1 keeps sending and keeps its term
+            self.assertFalse(stuck.done())
+            self.assertEqual((s1.view().role, s1.view().term), ("leader", term))
+            self.assertEqual([c.servers[i].view().term for i in (2, 3)], [term, term])
+            self.assertEqual(s1.sends_withheld, 0)
+
+            def new_leader() -> Optional[Server]:
+                return next((c.servers[i] for i in (2, 3)
+                             if c.servers[i].view().role == "leader" and c.servers[i].view().term > term), None)
+
+            await until(lambda: new_leader() is not None, timeout=5)
+            await until(lambda: s1.view().role != "leader", timeout=2)
+            self.assertGreater(s1.sends_withheld, 0)
+            leader = new_leader()
+            assert leader is not None
+            self.assertIsNone(await leader.propose({"k": "b", "v": 1}, timeout=5))
+        finally:
+            self.gate.set(set())
+            await asyncio.gather(stuck, return_exceptions=True)
+        # The disk back, 1 catches up as a follower of the new leader.
+        await until(lambda: s1.view().commit_index >= leader.view().commit_index, timeout=5)
+        self.assertEqual(s1.view().role, "follower")
+
+    async def test_a_leader_on_a_slow_disk_that_works_keeps_its_term(self) -> None:
+        # The leader's syncs each take 0.6 s, one after another for 3 s, under copy_limit 1:
+        # the age is the running sync's, so it keeps sending and keeps its term.
+        self.cluster = c = Cluster([1, 2, 3], self.root, election_timeout_min_ms=150,
+                                   election_timeout_max_ms=300, server={"copy_limit": 1.0})
+        for i in c.ids:
+            await c.start(i)
+        s1 = c.servers[1]
+        s1._set_timer("election", 0)
+        await until(lambda: s1.view().role == "leader")
+        self.assertIsNone(await s1.propose({"k": "a", "v": 0}))
+        term = s1.view().term
+        self.gate.delay[1] = 0.6
+        try:
+            t0 = asyncio.get_running_loop().time()
+            n = 0
+            while asyncio.get_running_loop().time() - t0 < 3.0:
+                await s1.propose({"k": "w", "v": n}, timeout=5)
+                n += 1
+            self.assertGreaterEqual(n, 3)
+            self.assertEqual((s1.view().role, s1.view().term), ("leader", term))
+            self.assertEqual([c.servers[i].view().term for i in c.ids], [term] * 3)
+            self.assertEqual(s1.sends_withheld, 0)
+        finally:
+            self.gate.delay.clear()
+
+    async def test_a_leader_idle_past_the_limit_after_a_sync_keeps_its_term(self) -> None:
+        # Only a sync still running counts: the last one ended long ago, so heartbeats go.
+        self.cluster = c = Cluster([1, 2, 3], self.root, election_timeout_min_ms=150,
+                                   election_timeout_max_ms=300, server={"copy_limit": 0.3})
+        for i in c.ids:
+            await c.start(i)
+        s1 = c.servers[1]
+        s1._set_timer("election", 0)
+        await until(lambda: s1.view().role == "leader")
+        self.assertIsNone(await s1.propose({"k": "a", "v": 0}))
+        term = s1.view().term
+        await asyncio.sleep(1.0)  # over three limits with no sync running
+        self.assertFalse(s1._sync_running)
+        self.assertEqual([c.servers[i].view().term for i in c.ids], [term] * 3)
+        self.assertEqual(s1.view().role, "leader")
+        self.assertEqual(s1.sends_withheld, 0)
+        self.assertIsNone(await s1.propose({"k": "b", "v": 1}, timeout=2))
+
+    def test_past_the_limit_every_message_sent_at_once_is_withheld_and_not_before(self) -> None:
+        # Each kind that goes at once, at the limit and just past it, with the loop's clock set.
+        s = Server(1, {1: ("127.0.0.1", 1), 2: ("127.0.0.1", 2)}, os.path.join(self.root, "unit"), KV(),
+                   copy_limit=1.0)
+        clock = mock.Mock()
+        s._loop = clock
+        sent: list[dict[str, Any]] = []
+        s.transport.send = lambda to, msg: sent.append(msg)  # type: ignore[method-assign]
+        s._durable_term = 1
+        s._sync_asked, s._sync_running, s._sync_started = 1, True, 100.0
+        msgs: list[dict[str, Any]] = [
+            {"type": "AppendEntries", "term": 1, "leaderCommit": 0},
+            {"type": "InstallSnapshot", "term": 1, "lastIncludedIndex": 0},
+            {"type": "TimeoutNow", "term": 1},
+        ]
+        host = _Host(s)
+        clock.time.return_value = 101.0  # at the limit: not past it
+        for m in msgs:
+            host.send(2, m)
+        self.assertEqual((sent, s.sends_withheld), (msgs, 0))
+        clock.time.return_value = 101.001
+        for m in msgs:
+            host.send(2, m)
+        self.assertEqual((len(sent), s.sends_withheld), (3, 3))
+        s._sync_running = False  # the sync done: they go again, however long ago it started
+        host.send(2, msgs[0])
+        self.assertEqual((len(sent), s.sends_withheld), (4, 3))
+        s.copy_limit = None
+        s._sync_running = True
+        host.send(2, msgs[2])
+        self.assertEqual((len(sent), s.sends_withheld), (5, 3))
+
     def test_copy_limit_must_be_a_positive_number_or_none(self) -> None:
         self.assertEqual(Server(1, {1: ("127.0.0.1", 1)}, os.path.join(self.root, "default"), KV()).copy_limit, 5.0)
         for n, bad in enumerate((0, -1, float("nan"), float("inf"), True, "5")):

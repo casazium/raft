@@ -145,5 +145,7 @@ answer to a snapshot sends one too, and since the leader repeats the piece witho
 every heartbeat, a copy as often, so followers taking snapshots on slow disks no longer do it ("A
 snapshot repeated without its text"; before, a leader depending on one stepped down 3 of 3).
 Copies stop once a sync has run past `copy_limit` (5 s), so a follower whose disk hung keeps a
-leader in office no longer than that after its first sync since ("A follower whose disk hung"). Phase 5's commit rates (DECISIONS.md) are for three servers sharing one
+leader in office no longer than that after its first sync since ("A follower whose disk hung"),
+and a leader whose own disk hung stops sending past the same limit, so another is elected ("A
+leader whose disk hung"). Phase 5's commit rates (DECISIONS.md) are for three servers sharing one
 process and one disk, so they say little about a deployment.

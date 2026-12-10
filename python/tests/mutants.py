@@ -42,6 +42,11 @@ _HUNG = _SYNC + ".test_a_follower_whose_disk_hung_keeps_no_leader_in_office"
 _HUNG_SEC = "A follower whose disk hung"
 _SLOW_OK = _SYNC + ".test_a_slow_disk_that_works_keeps_sending_copies_past_the_limit"
 _LIMIT_VALID = _SYNC + ".test_copy_limit_must_be_a_positive_number_or_none"
+_LEADER_HUNG = _SYNC + ".test_a_leader_whose_disk_hung_gives_way_to_another"
+_LEADER_SLOW = _SYNC + ".test_a_leader_on_a_slow_disk_that_works_keeps_its_term"
+_LEADER_IDLE = _SYNC + ".test_a_leader_idle_past_the_limit_after_a_sync_keeps_its_term"
+_WITHHELD_UNIT = _SYNC + ".test_past_the_limit_every_message_sent_at_once_is_withheld_and_not_before"
+_LEADER_HUNG_SEC = "A leader whose disk hung"
 _COV = "Measured coverage"
 _LCIP = "tests/local_ci.py"
 _LCI = "tests.test_local_ci."
@@ -286,8 +291,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant("never_given_up", _N, (("if c.stalls >= CATCH_UP_PATIENCE:", "if False:"),),
            (_PATIENT, _IN_PIECES, _SLOW_NEW), _NEW_SLOW),
     # "A follower whose disk hung"
-    Mutant("copy_limit_ignored", _S, (("        if (held and s.copy_limit is not None and s._sync_running",
-                                       "        if (False and s.copy_limit is not None and s._sync_running"),),
+    Mutant("copy_limit_ignored", _S, (("        if held and s._disk_hung():", "        if False and s._disk_hung():"),),
            (_HUNG,), _HUNG_SEC),
     Mutant("sync_start_unrecorded", _S, (("        self._sync_started = loop.time()\n", ""),),
            (_HUNG,), _HUNG_SEC),
@@ -298,6 +302,33 @@ MUTANTS: tuple[Mutant, ...] = (
            (_SLOW_OK,), _HUNG_SEC),
     Mutant("copy_limit_off_by_default", _S, (("        copy_limit: Optional[float] = 5.0,", "        copy_limit: Optional[float] = None,"),),
            (_LIMIT_VALID,), _HUNG_SEC),
+    # "A leader whose disk hung"
+    Mutant("leader_hang_ignored", _S, (("        if kind in _SENT_AT_ONCE and s._disk_hung():",
+                                        "        if False and s._disk_hung():"),),
+           (_LEADER_HUNG,), _LEADER_HUNG_SEC),
+    Mutant("leader_withheld_sent", _S, (("            s.sends_withheld += 1\n            return\n",
+                                         "            s.sends_withheld += 1\n"),),
+           (_LEADER_HUNG,), _LEADER_HUNG_SEC),
+    Mutant("leader_withheld_uncounted", _S, (("            s.sends_withheld += 1\n", ""),),
+           (_LEADER_HUNG,), _LEADER_HUNG_SEC),
+    Mutant("hang_without_age", _S, (("                and self._loop.time() - self._sync_started > self.copy_limit)",
+                                     "                )"),),
+           (_LEADER_SLOW, _SLOW_OK), _LEADER_HUNG_SEC),
+    Mutant("hang_without_a_running_sync", _S, (("        return (self.copy_limit is not None and self._sync_running\n",
+                                                "        return (self.copy_limit is not None\n"),),
+           (_LEADER_IDLE,), _LEADER_HUNG_SEC),
+    Mutant("every_message_withheld", _S, (("        if kind in _SENT_AT_ONCE and s._disk_hung():",
+                                           "        if s._disk_hung():"),),
+           (_HUNG,), _LEADER_HUNG_SEC),
+    Mutant("only_append_entries_withheld", _S, (("        if kind in _SENT_AT_ONCE and s._disk_hung():",
+                                                 '        if kind == "AppendEntries" and s._disk_hung():'),),
+           (_WITHHELD_UNIT,), _LEADER_HUNG_SEC),
+    Mutant("hung_at_three_limits", _S, (("self._loop.time() - self._sync_started > self.copy_limit)",
+                                         "self._loop.time() - self._sync_started > 3 * self.copy_limit)"),),
+           (_WITHHELD_UNIT,), _LEADER_HUNG_SEC),
+    Mutant("hung_at_the_limit", _S, (("self._loop.time() - self._sync_started > self.copy_limit)",
+                                      "self._loop.time() - self._sync_started >= self.copy_limit)"),),
+           (_WITHHELD_UNIT,), _LEADER_HUNG_SEC),
     # "Measured coverage": one for each path the coverage tests were written for.
     Mutant("base36_zero_empty", _N, (('    if n == 0:\n        return "0"', '    if False:\n        return "0"'),),
            (_NP + "AccessorTest.test_base36_at_zero_and_across_a_digit",), _COV),

@@ -167,10 +167,14 @@ class Server:
         #: seconds; past it the disk is taken to have hung. Otherwise a
         #: follower whose disk hung kept its leader in office for as long as it hung, even when a
         #: majority without that leader could elect another (DECISIONS.md, "A follower whose disk
-        #: hung"). None: copies however long the sync runs.
+        #: hung"). A leader sends nothing at once (_Host.send) past it either: its heartbeats kept
+        #: its followers for as long as its own disk hung, while nothing it waited on was answered
+        #: (DECISIONS.md, "A leader whose disk hung"). None: no limit.
         self.copy_limit = copy_limit
         #: Copies not sent because the sync had run past copy_limit.
         self.copies_withheld = 0
+        #: A leader's messages not sent at once because its own sync had run past copy_limit.
+        self.sends_withheld = 0
         self.min_snapshot_threshold = cfg.snapshot_threshold
         self._since_snapshot = 0  # entries applied since the last snapshot taken or restored
         self._snapshots_held = 0  # InstallSnapshots held for a sync: no new snapshot meanwhile
@@ -646,6 +650,12 @@ class Server:
         if not self._sync_running:
             self._start_sync()
 
+    def _disk_hung(self) -> bool:
+        """The sync now running has run past copy_limit: the disk is taken to have hung."""
+        assert self._loop is not None
+        return (self.copy_limit is not None and self._sync_running
+                and self._loop.time() - self._sync_started > self.copy_limit)
+
     def _start_sync(self) -> None:
         assert self._loop is not None
         loop = self._loop
@@ -842,6 +852,12 @@ class _Host:
     def send(self, to: NodeId, msg: Message) -> None:
         s = self._s
         kind = msg.get("type")
+        if kind in _SENT_AT_ONCE and s._disk_hung():
+            # A leader whose disk has hung sends nothing, so its followers elect another; at
+            # once, its heartbeats kept them for as long as it hung while nothing it waited on was
+            # answered (DECISIONS.md, "A leader whose disk hung"). Dropping a message is safe.
+            s.sends_withheld += 1
+            return
         if kind in _SENT_AT_ONCE and msg["term"] <= s._durable_term:
             pending = s._sync_asked > s._sync_done
             if kind == "AppendEntries" and pending and msg["leaderCommit"] > s._safe_commit:
@@ -904,8 +920,7 @@ class _Host:
             s.transport.send(to, msg)
 
         held = bool(s._held) or s._dirty or s._sync_asked > s._sync_done
-        if (held and s.copy_limit is not None and s._sync_running
-                and loop.time() - s._sync_started > s.copy_limit):
+        if held and s._disk_hung():
             s.copies_withheld += 1
         elif (held and msg["term"] == s._durable_term
                 and (snapshot or loop.time() - s._reply_out >= s.config.heartbeat_interval_ms / 2000)):
