@@ -58,6 +58,7 @@ _MOVES = "Answers that move the client on"
 _UM = "tests.test_transport.UntilMovingTest"
 _PACED = "A catch-up test paced by the machine"
 _RACE = "Race paths, reached directly"
+_KEPT = "A transfer kept through compaction"
 _LC = "tests.test_server_paths.LoopClosedTest."
 _COV = "Measured coverage"
 _LCIP = "tests/local_ci.py"
@@ -628,7 +629,7 @@ MUTANTS: tuple[Mutant, ...] = (
            (_UM + ".test_it_fails_one_stall_window_after_progress_stops",), _PACED),
     Mutant("snapshot_transfer_restarts_on_every_newer_snapshot", _N,
            (('        if sent is None or (sent["snapshot"] is not current and sent["offset"] == 0):', '        if sent is None or sent["snapshot"] is not current:'),),
-           (_SYNC + ".test_a_learner_catches_up_while_the_leader_compacts_during_slow_syncs",), _PACED),
+           (_PIECES + "test_a_transfer_under_way_keeps_its_snapshot_when_the_leader_compacts", _REPLAY), _KEPT),
     Mutant("snapshot_never_installs", _N,
            (('            data = json.loads("".join(got["parts"]))', '            data = json.loads("".join(got["parts"]) + "x")'),),
            (_SYNC + ".test_a_learner_catches_up_while_the_leader_compacts_during_slow_syncs",), _PACED),
@@ -710,4 +711,17 @@ MUTANTS: tuple[Mutant, ...] = (
            (_SP + "test_a_snapshot_restored_past_a_proposal_whose_caller_gave_up_leaves_it",), _RACE),
     Mutant("sync_handed_over_for_none", _S, (("                loop.call_soon_threadsafe(self._synced, f, upto)", "                loop.call_soon_threadsafe(self._synced, f, 0)"),),
            (_LC + "test_a_sync_done_while_the_loop_runs_is_handed_to_it",), _RACE),
+    # "A transfer kept through compaction"
+    Mutant("snapshot_transfer_never_takes_the_newest", _N,
+           (('        if sent is None or (sent["snapshot"] is not current and sent["offset"] == 0):', '        if sent is None:'),),
+           (_PIECES + "test_a_transfer_not_yet_under_way_takes_the_newest_snapshot",), _KEPT),
+    Mutant("snapshot_transfer_resumes_from_the_start", _N,
+           (('        snap, text, offset = sent["snapshot"], sent["text"], sent["offset"]', '        snap, text, offset = sent["snapshot"], sent["text"], 0'),),
+           (_PIECES + "test_a_transfer_under_way_keeps_its_snapshot_when_the_leader_compacts",), _KEPT),
+    Mutant("snapshot_piece_names_the_newest_term", _N,
+           (('                "lastIncludedTerm": snap["lastIncludedTerm"],', '                "lastIncludedTerm": current["lastIncludedTerm"],'),),
+           (_PIECES + "test_a_transfer_under_way_keeps_its_snapshot_when_the_leader_compacts",), _KEPT),
+    Mutant("snapshot_transfer_switches_just_after_starting", _N,
+           (('(sent["snapshot"] is not current and sent["offset"] == 0)', '(sent["snapshot"] is not current and sent["offset"] <= 10)'),),
+           (_PIECES + "test_a_transfer_under_way_keeps_its_snapshot_when_the_leader_compacts",), _KEPT),
 )

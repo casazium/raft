@@ -222,6 +222,51 @@ class PiecesTest(unittest.TestCase):
         self.assertEqual(n.stats.catch_up_aborts, 1)
         self.assertEqual(n.view().voters, (0, 1, 2))
 
+    def test_a_transfer_under_way_keeps_its_snapshot_when_the_leader_compacts(self) -> None:
+        # The leader takes a newer snapshot while server 2 is part way through the old one. The
+        # transfer goes on with the old one's text from where it was; only once it is done does
+        # the next transfer take the newest. Restarting on every newer snapshot could keep a slow
+        # server from ever finishing (DECISIONS.md, "A transfer kept through compaction").
+        h = Compacting()
+        n = compacting_leader(h)
+        old, new = snapshot_text(BIG), snapshot_text(NEWER)
+
+        # Each piece names its snapshot by index and last term: the old one is (4, 3), the newer (7, 4).
+        def to2() -> list[tuple[int, int, int, str]]:
+            return [(m["lastIncludedIndex"], m["lastIncludedTerm"], m["offset"], m["data"]) for to, m in h.sent
+                    if to == 2 and m["type"] == "InstallSnapshot"]
+
+        h.sent.clear()
+        n.on_message(2, {"type": "AppendEntriesReply", "term": 4, "success": False, "matchIndex": 2, "round": 0})
+        self.assertEqual(to2(), [(4, 3, 0, old[:10])])
+        reply(n, 2, 10)
+        compact(n)
+        h.sent.clear()
+        n.on_timer("heartbeat")  # at once: the first offset past 0 is already under way
+        self.assertEqual(to2(), [(4, 3, 10, old[10:20])])
+        h.sent.clear()
+        reply(n, 2, 20)
+        self.assertEqual(to2(), [(4, 3, 20, old[20:30])])  # the old snapshot, from where it was
+        h.sent.clear()
+        reply(n, 2, len(old) - 3)
+        self.assertEqual(to2(), [(4, 3, len(old) - 3, old[-3:])])
+        h.sent.clear()
+        reply(n, 2, len(old), match=4)  # installed: the server now needs what comes after index 4
+        self.assertEqual(to2(), [(7, 4, 0, new[:10])])  # inside the newer snapshot, so that one, from 0
+
+    def test_a_transfer_not_yet_under_way_takes_the_newest_snapshot(self) -> None:
+        # Only the first piece has gone, and no reply has moved it: nothing is lost by switching.
+        h = Compacting()
+        n = compacting_leader(h)
+        new = snapshot_text(NEWER)
+        n.on_message(2, {"type": "AppendEntriesReply", "term": 4, "success": False, "matchIndex": 2, "round": 0})
+        self.assertEqual(n._snapshot_sent[2]["offset"], 0)
+        compact(n)
+        h.sent.clear()
+        n.on_timer("heartbeat")
+        self.assertEqual([(m["lastIncludedIndex"], m["lastIncludedTerm"], m["offset"], m["data"]) for to, m in h.sent
+                          if to == 2 and m["type"] == "InstallSnapshot"], [(7, 4, 0, new[:10])])
+
     def test_snapshot_chunk_size_must_be_a_positive_integer(self) -> None:
         for bad in (0, -1, 1.5, float("nan"), True, 2**53):
             with self.assertRaises(ValueError, msg=repr(bad)):
@@ -241,6 +286,45 @@ def snapshot_leader(h: Recorder, cluster: Optional[list[int]] = None) -> RaftNod
     n.on_message(1, {"type": "AppendEntriesReply", "term": 4, "success": True, "matchIndex": 6, "round": 0})
     assert n.view().commit_index == 6
     return n
+
+
+NEWER = {"kv": [["c", "a newer snapshot, longer than one piece"]]}
+
+
+class Compacting(Recorder):
+    """A host whose state machine, snapshotted, is NEWER."""
+
+    def snapshot(self) -> Any:
+        return NEWER
+
+
+def compacting_leader(h: Recorder) -> RaftNode:
+    """As snapshot_leader, but taking a snapshot every three entries applied: the next commit (index 7) takes one."""
+    stored = {
+        "currentTerm": 3, "votedFor": None, "log": [{"term": 3, "command": "e5"}],
+        "snapshot": {"lastIncludedIndex": 4, "lastIncludedTerm": 3, "config": [0, 1, 2], "data": BIG},
+    }
+    n = RaftNode(0, [0, 1, 2], h, config(snapshot_chunk_size=10, snapshot_threshold=3, initial_voters=[0, 1, 2]), stored)
+    n.start()
+    n.on_timer("election")
+    n.on_message(1, {"type": "RequestVoteReply", "term": 4, "voteGranted": True})
+    n.on_message(1, {"type": "AppendEntriesReply", "term": 4, "success": True, "matchIndex": 6, "round": 0})
+    snap = n.snapshot_info()
+    assert n.view().commit_index == 6 and snap is not None and snap["lastIncludedIndex"] == 4
+    return n
+
+
+def compact(n: RaftNode) -> None:
+    """Commit one more entry (index 7) through server 1, which makes the leader take a snapshot there."""
+    n.propose("e7")
+    n.on_message(1, {"type": "AppendEntriesReply", "term": 4, "success": True, "matchIndex": 7, "round": 0})
+    snap = n.snapshot_info()
+    assert snap is not None and snap["lastIncludedIndex"] == 7 and snap["data"] == NEWER
+
+
+def reply(n: RaftNode, frm: int, offset: int, match: int = 0) -> None:
+    n.on_message(frm, {"type": "InstallSnapshotReply", "term": 4, "matchIndex": match, "lastIncludedIndex": 4,
+                       "offset": offset, "round": 0})
 
 
 if __name__ == "__main__":

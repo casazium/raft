@@ -4186,7 +4186,9 @@ else, is inferred: its log shows only the timeout, and the load then was other p
   pieces taken, to the node too: two such mutants in `node.py` were caught only by the 120 s
   timeout (122.6 s against 12.6 s with the fixed 10 s, the review's run). With the furthest
   offset, a circle stops counting once it has gone round once: with each of those two mutants
-  the test now fails with "no progress in 15.0 s", after 37.9 and 17.8 s in all.
+  the test now fails with "no progress in 15.0 s", after 37.9 and 17.8 s in all. (Not every
+  time: on CI at a3a03da the test passed in about 31 s under the first of them, and the mutant
+  survived. It is now named for direct tests too; see "A transfer kept through compaction".)
 - **Checked:** under 160 busy loops the test passed 5 of 5, in 14.6 to 16.7 s (its whole run,
   including the 1 s of writes before the catch-up and the wait for another compaction after).
   All five mutants that list it still fail it: the three it was written with (no compaction
@@ -4205,7 +4207,8 @@ else, is inferred: its log shows only the timeout, and the load then was other p
   until the moves-then-stops test); the timeout removed (this first hung its test, which the
   mutant runner counts as not caught, so that test is now bounded from outside); the condition
   ignored. In `node.py`, the two circles: a transfer that restarts on every newer snapshot, and a
-  learner that never installs what it was sent.
+  learner that never installs what it was sent. (The first is now named for other tests
+  instead; see "A transfer kept through compaction".)
 - 290 tests pass (1 skipped); mypy is clean; coverage 99.54% (`raft_kv` only, so the helper is
   not counted).
 - **Review** (an independent agent, its own load runs, traces and mutants): the timings and run
@@ -4295,3 +4298,57 @@ Results:
   read check, by `test_a_read_is_aborted_when_its_leader_steps_down`, and replay ignoring
   `main()`'s status, by the test that runs it in another process. It found no flakiness in 20
   runs, and no warnings under `PYTHONDEVMODE`.
+
+## A transfer kept through compaction
+
+The Mutants run on a3a03da failed: 216 of 217 caught. The survivor,
+`snapshot_transfer_restarts_on_every_newer_snapshot`, makes a leader that takes a newer snapshot
+restart every transfer in progress from the newest. It was caught on 91fdd81's run after about
+34 s, and survived on a3a03da's, where its test passed in about 31 s. Its one test,
+`test_a_learner_catches_up_while_the_leader_compacts_during_slow_syncs`, catches it only if the
+leader compacts again before each transfer finishes. On a fast enough runner the learner
+finishes first, so the catch depends on timing. That a faster run let it through is my
+inference, not reproduced.
+
+It did not need to survive. `tests.test_replay.ReplayTest.test_every_fixture_replays_exactly`
+already fails under it, every time, because the replay fixtures recorded from the TypeScript
+take this path (the review found it, and `--find` confirms it). `tests/mutants.py` named only the
+cluster test, and a mutant is caught only if a test named for it fails. It is now named for the
+replay test and for a direct test.
+
+The behaviour now has two direct tests in `tests/test_snapshot_pieces.py`, which drive a leader
+node by hand with a 10-character chunk size and a snapshot every three entries:
+
+- **A transfer under way keeps its snapshot:** server 2 has taken the first 10 characters of
+  the snapshot at index 4 (last term 3), and the leader commits index 7 and takes a newer
+  snapshot there (last term 4). A heartbeat at once still sends the old snapshot's piece from
+  offset 10, and the pieces after it, at offset 20 and the last, are the old snapshot's too,
+  under its own index and term. Once server 2 has installed the old
+  snapshot (`matchIndex` 4), the next transfer takes the newest, index 7, from offset 0.
+- **A transfer not yet under way takes the newest:** with only the first piece sent and no
+  reply that moved it, a newer snapshot replaces the old one, and the heartbeat sends the newest
+  from offset 0.
+
+Mutants (`tests/mutants.py`, this section), each caught 5 of 5 (`--runs 5`):
+
+- `snapshot_transfer_restarts_on_every_newer_snapshot`, now named for the first test instead of
+  the cluster test.
+- A transfer that never switches to the newest, even before it starts.
+- A transfer that resends from offset 0 every time.
+- From the review: a piece that names the newest snapshot's term over the old snapshot's text
+  (it would install index 4's state labelled term 4), and a transfer that still switches at the
+  first offset past 0. Both survived every test before.
+
+The review also ran mutants of its own on the transfer code. It reports that most are caught
+here or by older tests, and three are not (not rerun here):
+- The offset reset made strict (`>` for `>=`).
+- The finished transfer never deleted, or deleted with `>` for `>=`. That one changes nothing
+  anyone sees: the leftover entry resets to 0 and switches to the newest anyway.
+- The piece naming the newest config. That one is equivalent in this setup, where the config
+  does not change.
+
+The TypeScript node has the same condition (`src/node.ts`) and no direct test of it. The replay
+fixtures, recorded from it, check the Python against it.
+
+Results: 301 tests pass (1 skipped), mypy is clean, coverage is unchanged at 99.83%, and
+`tests/mutants.py` holds 221 mutants.
