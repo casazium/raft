@@ -112,7 +112,8 @@ iteration differs).
    Python 3.11 or newer. The sdist and wheel are built and tested; uploading is left to the owner.
 
 Coverage of the package is measured (`npm run coverage:python`; DECISIONS.md, "Measured
-coverage"): 99.4% of statements and branches together, from 94.9% before.
+coverage"): 99.4% of statements and branches together, from 94.9% before; 99.83% since
+DECISIONS.md, "Race paths, reached directly".
 
 ## What stays out at first
 

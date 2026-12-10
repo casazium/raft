@@ -3593,16 +3593,17 @@ real-process tests (`tests/kv_server.py`) all end with SIGKILL, so none would sa
     `server.py` 815 and 822, `_drop_proposal` and `_drop_read` cancelling a future not yet done
     (through `_wait`, the timeout or cancellation has already cancelled it). (Since "Coverage that
     varied by timing", a direct test of `_drop_proposal` runs the first; still not through
-    `_wait`.)
+    `_wait`. Since "Race paths, reached directly", one of `_drop_read` runs the second.)
   - `replay.py` 223, `sys.exit(main())`: run only as a program, which a test does, in another
-    process.
+    process. (Since "Race paths, reached directly", also run in the test process.)
   - `server.py`, paths that need a race: a storage close that fails during stop (299), a read
     aborted or restored after its caller gave up (489, 491, 564), the loop closed before a sync
     finished (658), an answer settled after its caller gave up (699), a client gone while its
     answer is written (726). Which of these a run reaches
     varies, so the missed counts above move by about one between runs. (Since "Coverage that
     varied by timing", the answer settled after its caller gave up has a direct test, and so do
-    the two other paths CI's runs were seen to vary on.)
+    the two other paths CI's runs were seen to vary on. Since "Race paths, reached directly",
+    every path in this list has one.)
 - **Review** (an independent agent, its own coverage runs and mutants). It found:
   - `client.py` 78, filed here first as unreachable, is a race the guard is needed for: a request
     cancelled in the same step as the connection's end is still pending, already cancelled, when
@@ -3647,7 +3648,7 @@ Coverage measured once can slip unnoticed. CI now fails below a floor on each si
   where macOS-only paths such as `F_FULLFSYNC` are not taken, and a few server paths depend on
   timing. The review simulated Linux by removing `fcntl.F_FULLFSYNC`: one statement more missed
   (`storage.py` 87), about 99.41%; `raft_kv` has no other platform branch. `npm run coverage:python`
-  fails below the floor too.
+  fails below the floor too. (Since "Race paths, reached directly", the floor is 99.5.)
 - **Each floor shown to fail:** at the first floors, without `test/pipeline.test.ts`, TypeScript
   branch coverage fell to 95.88% and `npm run coverage` exited 1 ("95.88% branch coverage does not
   meet threshold of 96%"). At the present ones, without `test/sim-paths.test.ts`, all three fail:
@@ -4067,7 +4068,7 @@ once line numbers are mapped across the commits that did change `raft_kv` (02e22
   the client tries the same server again rather than moving on. Missed once, in c25c590, the
   branch 226 to 230.
 
-The floor is 99% with about half a point to spare, so this failed nothing; but a coverage figure
+The floor is 99% with about half a point to spare (99.5 since "Race paths, reached directly"), so this failed nothing; but a coverage figure
 that moves by itself hides a real change of the same size, and "TypeScript coverage" and
 "Uncovered branches by line" found the same kind of thing on the TypeScript side.
 
@@ -4104,7 +4105,8 @@ that moves by itself hides a real change of the same size, and "TypeScript cover
 - **Not done:** the other race-only paths "Measured coverage" lists (a storage close failing
   during stop, a read aborted or restored after its caller gave up, the loop closed before a
   sync finished, a client gone while its answer is written) were missed in every one of the nine
-  runs, so they do not move the figure; they stay uncovered.
+  runs, so they do not move the figure; they stay uncovered. (Since "Race paths, reached
+  directly", each has a direct test.)
 
 ## Answers that move the client on
 
@@ -4229,3 +4231,67 @@ else, is inferred: its log shows only the timeout, and the load then was other p
   election happens for 1 s. A loop starved that hard is expected to miss them as the protocol
   should, which a longer deadline would not cure, so they are left as they are. That
   expectation is untested, since none was traced.
+
+## Race paths, reached directly
+
+"Measured coverage" left `server.py` paths to races that the cluster tests reach only by chance,
+and "Coverage that varied by timing" left four of them uncovered. Each is now reached by a
+test that sets up the state the race would leave, and checks what the path does there:
+
+- **A storage close that fails during stop:** closing the log fails with EIO on the disk thread.
+  `stop()` still finishes, the disk thread is still shut down, a second `stop()` returns, and
+  calls fail with `ServerStopped`. A new server then opens the same directory, which needed a
+  fix, below.
+- **Reads after a change of term or role:** with nothing changed since the last batch, no read is
+  looked at. After a change, a read from an older term is aborted with `ReadAborted`, and one whose
+  caller already gave up is removed and left as it was. A read in the current term is kept, and so
+  is a leader's read while the server still leads.
+- **A snapshot restored past a proposal whose caller gave up:** that proposal is left as it was.
+  The one beside it at the same index gets `OutcomeUnknown`, and so does one at the snapshot's
+  last index. One past the snapshot waits on.
+- **`_drop_read`:** it cancels the dropped read and removes only it; a read already answered is
+  left with its answer. This path was filed as unreachable through `_wait`, which is still so.
+- **The loop closed before a sync finished:** the callback drops the result and logs nothing
+  where an exception would go, and releases nothing. With the loop open, the same callback hands
+  the result over, and what waited on the syncs it covers is released.
+- **A client gone while its answers are written:** `CLIENT_IN_FLIGHT + 2` answers each fail in
+  `drain()`, where asyncio reports a closed connection. Each one frees its slot, so one more answer after them is written, and no task leaves an
+  exception that nobody retrieved.
+- **`replay.py`'s last line** is run in the test process too, on an empty directory: status 0 and
+  "0 files". As `__main__`, `replay_file` cannot be pickled for the worker processes, so files are
+  replayed only by the test that runs it in another process.
+
+**A fix it found.** `Storage._close_now` closed the log and then the lock, with nothing between
+them to catch a failure. When closing the log failed, the lock stayed open with its `flock`
+held, and the directory stayed locked until the process exited. A server stopped that way could
+not be started again in the same process ("is in use by another process"). The review showed
+this, and the first version of the test hid it: its fake close closed the real files and then
+reported the failure. The lock is now closed in a `finally`. Each fd is forgotten before its
+close, because after a failed close Linux and macOS have already released it, and closing it
+again could close a reused one. `tests.test_storage` gains a test that a failed log close still
+releases the lock and closes nothing twice, and the server's test fails the real close.
+
+Results:
+
+- 299 tests pass (1 skipped). mypy is clean. `tests/mutants.py` holds 217 mutants.
+- Coverage on macOS is 99.83%, up from 99.54%: 2 statements and 5 branches missed. What is left
+  is the five guards "Measured coverage" lists as unreachable: `node.py` 1090, 1190 and the
+  1332 branch, and the two `linearizability.py` branches.
+- The floor in `python/pyproject.toml` rises from 99 to 99.5. It is not at the figure because CI
+  measures on Linux, where `storage.py` 87 (`F_FULLFSYNC`) is not taken.
+- **Mutants** (`tests/mutants.py`, this section): 17, all caught. They cover each guard
+  removed, each path made to do too much (every read aborted, a stale read kept, a read dropped
+  with every other one) and the slot never freed. Four came from the review: the lock not
+  released after a failed log close, the log fd closed again, a restore that misses its last
+  index, and a sync handed over for none.
+- One mutant first timed out instead of failing: a stop that raises left teardown waiting on a
+  second stop forever. That test now stops its server itself, under a bound.
+- **Review** (an independent agent, its own coverage runs, a simulated Linux run and 17 mutants
+  of its own). Coverage and the floor held: 99.83% on macOS, and 99.81% with `F_FULLFSYNC`
+  removed, where the only new miss is `storage.py` 87. It found the lock above and these test
+  gaps, all fixed: no proposal at the snapshot's last index, the handed-over sync checked only
+  by a flag, the client-gone test failing in `write()` rather than `drain()`, and an assertion
+  that could not fail. Two of its survivors are caught by older tests: the role clause of the
+  read check, by `test_a_read_is_aborted_when_its_leader_steps_down`, and replay ignoring
+  `main()`'s status, by the test that runs it in another process. It found no flakiness in 20
+  runs, and no warnings under `PYTHONDEVMODE`.

@@ -365,12 +365,17 @@ class Storage:
         return self._submit(self._close_now)
 
     def _close_now(self) -> None:
-        if self._log_fd >= 0:
-            os.close(self._log_fd)
-            self._log_fd = -1
-        if self._lock_fd >= 0:
-            os.close(self._lock_fd)
-            self._lock_fd = -1
+        # The lock is released even if closing the log fails (EIO, say), or the directory would
+        # stay locked until the process exits. Each fd is forgotten before its close: after a
+        # failed close it may already be released and reused, so it is never closed twice.
+        log_fd, self._log_fd = self._log_fd, -1
+        lock_fd, self._lock_fd = self._lock_fd, -1
+        try:
+            if log_fd >= 0:
+                os.close(log_fd)
+        finally:
+            if lock_fd >= 0:
+                os.close(lock_fd)
 
     # --- Generations -----------------------------------------------------------
 

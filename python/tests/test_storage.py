@@ -1,6 +1,7 @@
 """raft_kv.storage: what is synced comes back, a torn tail is cut, corruption refuses to open."""
 
 import concurrent.futures
+import errno
 import json
 import os
 import random
@@ -8,6 +9,7 @@ import shutil
 import tempfile
 import unittest
 from typing import Any, Optional
+from unittest import mock
 
 from raft_kv import apply_record
 from raft_kv.replay import incarnations
@@ -208,6 +210,27 @@ class StorageTest(unittest.TestCase):
         s.close()
         with self.assertRaises(StorageError):
             Storage(self.path(), 2).open()
+
+    def test_a_log_whose_close_fails_still_releases_the_lock_and_closes_nothing_twice(self) -> None:
+        s, _ = self.open()
+        log_fd, real_close = s._log_fd, os.close
+        closed: list[int] = []
+
+        def close(fd: int) -> None:
+            closed.append(fd)
+            real_close(fd)  # released, as Linux and macOS do even when close reports an error
+            if fd == log_fd:
+                raise OSError(errno.EIO, "close failed")
+
+        with mock.patch("os.close", close):
+            with self.assertRaisesRegex(OSError, "close failed"):
+                s.close()
+            s.close()  # a second close has nothing left to close
+        self.assertEqual(len(closed), 2)
+        self.assertEqual(closed[0], log_fd)
+        again = Storage(self.path(), 1, sync_mode=SYNC)
+        self.addCleanup(again.close)
+        again.open()  # not refused as in use: the lock went with the failed close
 
     def test_on_another_thread_the_disk_sees_the_calls_in_order(self) -> None:
         # run_on with a queue run by hand: the calls do their bookkeeping at once and their I/O

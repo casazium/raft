@@ -172,6 +172,24 @@ class ReplayToolTest(unittest.TestCase):
                                capture_output=True, text=True, timeout=60)
             self.assertEqual(p.returncode, status, p.stderr)
 
+    def test_run_as_a_program_in_this_process_it_exits_with_main_s_status(self) -> None:
+        # Run here so coverage sees the module's last line. Run as __main__, replay_file cannot be
+        # pickled for the worker processes, so this replays no files: an empty directory, status 0,
+        # and the file count said. The test above checks both statuses in another process.
+        import runpy
+        import warnings
+
+        empty = os.path.join(self.tmp, "none")
+        os.mkdir(empty)
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", ["replay", empty, "-j", "1"]), warnings.catch_warnings(), \
+                contextlib.redirect_stdout(out):
+            warnings.simplefilter("ignore", RuntimeWarning)  # runpy: the module is already imported
+            with self.assertRaises(SystemExit) as e:
+                runpy.run_module("raft_kv.replay", run_name="__main__")
+        self.assertEqual(e.exception.code, 0)
+        self.assertTrue(out.getvalue().startswith("0 files, 0 replayed exactly"), out.getvalue())
+
     def test_find_walks_directories_and_keeps_files_named(self) -> None:
         os.makedirs(os.path.join(self.tmp, "d", "e"))
         for name in ("d/b.jsonl", "d/a.jsonl.gz", "d/e/c.jsonl", "d/notes.txt"):

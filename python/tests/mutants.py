@@ -57,6 +57,8 @@ _MOVE = "tests.test_client.ConnTest.test_an_answer_that_may_mean_a_lost_leader_m
 _MOVES = "Answers that move the client on"
 _UM = "tests.test_transport.UntilMovingTest"
 _PACED = "A catch-up test paced by the machine"
+_RACE = "Race paths, reached directly"
+_LC = "tests.test_server_paths.LoopClosedTest."
 _COV = "Measured coverage"
 _LCIP = "tests/local_ci.py"
 _LCI = "tests.test_local_ci."
@@ -630,4 +632,82 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant("snapshot_never_installs", _N,
            (('            data = json.loads("".join(got["parts"]))', '            data = json.loads("".join(got["parts"]) + "x")'),),
            (_SYNC + ".test_a_learner_catches_up_while_the_leader_compacts_during_slow_syncs",), _PACED),
+    # "Race paths, reached directly"
+    Mutant("stop_raises_a_failed_close", _S, (("""                try:
+                    await asyncio.wrap_future(closed)
+                except Exception:
+                    pass  # it failed and stopped the server already, or the disk did
+""", """                await asyncio.wrap_future(closed)
+"""),),
+           (_SP + "test_a_storage_close_that_fails_during_stop_still_stops",), _RACE),
+    Mutant("stop_skips_the_disk_after_a_failed_close", _S, (("""                except Exception:
+                    pass  # it failed and stopped the server already, or the disk did
+            if self._disk is not None:
+                self._disk.shutdown(wait=False)
+""", """                except Exception:
+                    self._stopped.set_result(None)
+                    return
+            if self._disk is not None:
+                self._disk.shutdown(wait=False)
+"""),),
+           (_SP + "test_a_storage_close_that_fails_during_stop_still_stops",), _RACE),
+    Mutant("every_read_aborted_on_a_change", _S, (("            if r.term != v.term or (r.as_leader and v.role != \"leader\"):", "            if True:"),),
+           (_SP + "test_a_change_of_term_or_role_aborts_only_the_reads_it_strands",), _RACE),
+    Mutant("stale_read_kept", _S, (("            if r.term != v.term or (r.as_leader and v.role != \"leader\"):", "            if r.as_leader and v.role != \"leader\":"),),
+           (_SP + "test_a_change_of_term_or_role_aborts_only_the_reads_it_strands",), _RACE),
+    Mutant("abort_settles_a_read_already_given_up", _S, (("                if not r.fut.done():\n                    r.fut.set_exception(ReadAborted(", "                if True:\n                    r.fut.set_exception(ReadAborted("),),
+           (_SP + "test_a_change_of_term_or_role_aborts_only_the_reads_it_strands",), _RACE),
+    Mutant("restore_settles_a_proposal_already_given_up", _S, (("                if not p.fut.done():\n                    p.fut.set_exception(OutcomeUnknown(", "                if True:\n                    p.fut.set_exception(OutcomeUnknown("),),
+           (_SP + "test_a_snapshot_restored_past_a_proposal_whose_caller_gave_up_leaves_it",), _RACE),
+    Mutant("drop_read_leaves_it_waiting", _S, (("        if not fut.done():\n            fut.cancel()\n\n    def _fail_all", "\n    def _fail_all"),),
+           (_SP + "test_a_read_dropped_by_its_caller_is_cancelled_and_only_it",), _RACE),
+    Mutant("drop_read_drops_every_read", _S, (("        for t, r in list(self._reads.items()):\n            if r.fut is fut:\n                del self._reads[t]", "        for t, r in list(self._reads.items()):\n            del self._reads[t]"),),
+           (_SP + "test_a_read_dropped_by_its_caller_is_cancelled_and_only_it",), _RACE),
+    Mutant("sync_callback_raises_on_a_closed_loop", _S, (("""            try:
+                loop.call_soon_threadsafe(self._synced, f, upto)
+            except RuntimeError:
+                pass  # the loop has closed: the server is long stopped
+""", """            loop.call_soon_threadsafe(self._synced, f, upto)
+"""),),
+           (_LC + "test_a_sync_done_after_the_loop_closed_is_dropped_quietly",), _RACE),
+    Mutant("sync_callback_never_hands_over", _S, (("                loop.call_soon_threadsafe(self._synced, f, upto)", "                pass"),),
+           (_LC + "test_a_sync_done_while_the_loop_runs_is_handed_to_it",), _RACE),
+    Mutant("answer_raises_when_the_client_is_gone", _S, (("            except (OSError, ConnectionError):\n                pass  # the client went away", "            except ValueError:\n                pass  # the client went away"),),
+           (_SP + "test_a_client_gone_while_its_answers_are_written_frees_their_slots",), _RACE),
+    Mutant("answer_keeps_its_slot", _S, (("            finally:\n                slots.release()", "            finally:\n                pass"),),
+           (_SP + "test_a_client_gone_while_its_answers_are_written_frees_their_slots",), _RACE),
+    Mutant("replay_program_exits_zero", _R, (("    sys.exit(main())", "    sys.exit(0)"),),
+           (_RT + "test_run_as_a_program_in_this_process_it_exits_with_main_s_status",), _RACE),
+    Mutant("failed_log_close_keeps_the_lock", _ST, (("""        try:
+            if log_fd >= 0:
+                os.close(log_fd)
+        finally:
+            if lock_fd >= 0:
+                os.close(lock_fd)""", """        if log_fd >= 0:
+            os.close(log_fd)
+        if lock_fd >= 0:
+            os.close(lock_fd)"""),),
+           (_STO + ".test_a_log_whose_close_fails_still_releases_the_lock_and_closes_nothing_twice",
+            _SP + "test_a_storage_close_that_fails_during_stop_still_stops"), _RACE),
+    Mutant("failed_log_close_closed_again", _ST, (("""        log_fd, self._log_fd = self._log_fd, -1
+        lock_fd, self._lock_fd = self._lock_fd, -1
+        try:
+            if log_fd >= 0:
+                os.close(log_fd)
+        finally:
+            if lock_fd >= 0:
+                os.close(lock_fd)""", """        log_fd, lock_fd = self._log_fd, self._lock_fd
+        self._lock_fd = -1
+        try:
+            if log_fd >= 0:
+                os.close(log_fd)
+                self._log_fd = -1
+        finally:
+            if lock_fd >= 0:
+                os.close(lock_fd)"""),),
+           (_STO + ".test_a_log_whose_close_fails_still_releases_the_lock_and_closes_nothing_twice",), _RACE),
+    Mutant("restore_misses_its_last_index", _S, (('        for index in [i for i in self._proposals if i <= snap["lastIncludedIndex"]]:', '        for index in [i for i in self._proposals if i < snap["lastIncludedIndex"]]:'),),
+           (_SP + "test_a_snapshot_restored_past_a_proposal_whose_caller_gave_up_leaves_it",), _RACE),
+    Mutant("sync_handed_over_for_none", _S, (("                loop.call_soon_threadsafe(self._synced, f, upto)", "                loop.call_soon_threadsafe(self._synced, f, 0)"),),
+           (_LC + "test_a_sync_done_while_the_loop_runs_is_handed_to_it",), _RACE),
 )
