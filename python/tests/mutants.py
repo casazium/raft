@@ -51,6 +51,8 @@ _SNAP_BAD = _STO + ".test_a_snapshot_record_that_is_not_json_changes_nothing"
 _SNAP_OK = _STO + ".test_a_snapshot_record_is_written_as_the_checkpoint_of_the_folded_state"
 _SNAP_NEXT = _STO + ".test_the_next_checkpoint_is_made_from_the_state_a_snapshot_record_left"
 _ONE_ENC = "One encoding per snapshot"
+_STAY = "tests.test_client.ConnTest.test_a_retry_that_names_no_other_server_stays_on_the_same_one"
+_TIMING = "Coverage that varied by timing"
 _COV = "Measured coverage"
 _LCIP = "tests/local_ci.py"
 _LCI = "tests.test_local_ci."
@@ -570,4 +572,19 @@ MUTANTS: tuple[Mutant, ...] = (
            (_STO + ".test_a_record_that_is_not_json_changes_nothing",), _ONE_ENC),
     Mutant("snapshot_rest_unchecked", _ST, (('            _dumps({k: v for k, v in record.items() if k != "snapshot"})\n', ""),),
            (_STO + ".test_a_snapshot_record_with_parts_that_are_not_json_changes_nothing",), _ONE_ENC),
+    # "Coverage that varied by timing"
+    Mutant("held_answer_to_a_done_future", _S, (("""        def settle() -> None:
+            if fut.done():
+                return
+""", """        def settle() -> None:
+"""),),
+           (_SYNC + ".test_an_answer_held_for_a_sync_is_dropped_if_its_caller_gave_up_meanwhile",), _TIMING),
+    Mutant("drop_takes_the_whole_index", _S, (("            if kept:\n                self._proposals[i] = kept", "            if False:\n                self._proposals[i] = kept"),),
+           (_SYNC + ".test_a_dropped_proposal_leaves_others_at_its_index_waiting",), _TIMING),
+    Mutant("drop_keeps_its_own", _S, (("            kept = [p for p in ps if p.fut is not fut]", "            kept = list(ps)"),),
+           (_SYNC + ".test_a_dropped_proposal_leaves_others_at_its_index_waiting",), _TIMING),
+    Mutant("every_retry_moves_on", "raft_kv/client.py", (('            if kind in ("NotLeader", "ServerStopped", "OutcomeUnknown"):', "            if True:"),),
+           (_STAY,), _TIMING),
+    Mutant("proposal_lost_not_retried", "raft_kv/client.py", (('_RETRY = {"NotLeader", "ProposalLost", ', '_RETRY = {"NotLeader", '),),
+           (_STAY,), _TIMING),
 )

@@ -1433,6 +1433,48 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(s1.sends_withheld, 0)
         self.assertIsNone(await s1.propose({"k": "b", "v": 1}, timeout=2))
 
+    async def test_an_answer_held_for_a_sync_is_dropped_if_its_caller_gave_up_meanwhile(self) -> None:
+        # A caller that timed out or was cancelled while the answer waited for its sync has a
+        # future already done: settling it would raise InvalidStateError, which _synced takes
+        # as a failure and stops the server. In the full suite this was reached only by timing,
+        # so CI's coverage of it varied (DECISIONS.md, "Coverage that varied by timing").
+        s = Server(1, {1: ("127.0.0.1", 1)}, os.path.join(self.root, "unit"), KV())
+        loop = asyncio.get_running_loop()
+        gone, kept, failed = loop.create_future(), loop.create_future(), loop.create_future()
+        s._sync_asked = 1  # one sync asked for and not done: answers wait for it
+        s._after_sync(gone, "late")
+        s._after_sync(kept, "answer")
+        s._after_sync(failed, exc=ProposalLost("x"))
+        gone.cancel()
+        self.assertEqual(len(s._held), 3)
+        self.assertFalse(kept.done() or failed.done())
+        s._release(1)  # the sync they rest on is done
+        self.assertTrue(gone.cancelled())
+        self.assertEqual(kept.result(), "answer")
+        with self.assertRaises(ProposalLost):
+            failed.result()
+        self.assertEqual(len(s._held), 0)
+
+    async def test_a_dropped_proposal_leaves_others_at_its_index_waiting(self) -> None:
+        # Two proposals can wait at one index (a leader that lost its entry and led again placed a
+        # second there). A caller that gives up drops only its own; the last one dropped takes the
+        # index with it. In the full suite the index that keeps another was reached only by timing
+        # (DECISIONS.md, "Coverage that varied by timing").
+        from raft_kv.server import _Proposal
+
+        s = Server(1, {1: ("127.0.0.1", 1)}, os.path.join(self.root, "unit"), KV())
+        loop = asyncio.get_running_loop()
+        mine, theirs = loop.create_future(), loop.create_future()
+        a, b = _Proposal(1, mine, True), _Proposal(2, theirs, True)
+        s._proposals = {5: [a, b]}
+        s._drop_proposal(mine)
+        self.assertEqual(s._proposals, {5: [b]})
+        self.assertTrue(mine.cancelled())
+        self.assertFalse(theirs.done())
+        s._drop_proposal(theirs)
+        self.assertEqual(s._proposals, {})
+        self.assertTrue(theirs.cancelled())
+
     def test_past_the_limit_every_message_sent_at_once_is_withheld_and_not_before(self) -> None:
         # Each kind that goes at once, at the limit and just past it, with the loop's clock set.
         s = Server(1, {1: ("127.0.0.1", 1), 2: ("127.0.0.1", 2)}, os.path.join(self.root, "unit"), KV(),

@@ -3589,14 +3589,18 @@ real-process tests (`tests/kv_server.py`) all end with SIGKILL, so none would sa
     every path persists after one); `linearizability.py` 94 and 110 (the search reaches the last
     entry only after every operation has returned, and then it has already answered); and
     `server.py` 815 and 822, `_drop_proposal` and `_drop_read` cancelling a future not yet done
-    (through `_wait`, the timeout or cancellation has already cancelled it).
+    (through `_wait`, the timeout or cancellation has already cancelled it). (Since "Coverage that
+    varied by timing", a direct test of `_drop_proposal` runs the first; still not through
+    `_wait`.)
   - `replay.py` 223, `sys.exit(main())`: run only as a program, which a test does, in another
     process.
   - `server.py`, paths that need a race: a storage close that fails during stop (299), a read
     aborted or restored after its caller gave up (489, 491, 564), the loop closed before a sync
     finished (658), an answer settled after its caller gave up (699), a client gone while its
     answer is written (726). Which of these a run reaches
-    varies, so the missed counts above move by about one between runs.
+    varies, so the missed counts above move by about one between runs. (Since "Coverage that
+    varied by timing", the answer settled after its caller gave up has a direct test, and so do
+    the two other paths CI's runs were seen to vary on.)
 - **Review** (an independent agent, its own coverage runs and mutants). It found:
   - `client.py` 78, filed here first as unreachable, is a race the guard is needed for: a request
     cancelled in the same step as the connection's end is still pending, already cancelled, when
@@ -4042,3 +4046,59 @@ not say where.
   unknown; the parser's pairing by name; a mutant that survived (functions unsorted); that Node
   never writes "-"; that 98.04% alone also fits 100 of 102 (the total rules that out: 1,683 of
   1,711 prints as 98.36%); and a CI step that would fail a second time when the tests never ran.
+
+## Coverage that varied by timing
+
+The Python coverage that CI's Linux 3.11 job measures moved between 11 and 12 statements missed
+without the code moving it: b0dfa1b, c8fad5f and ad75f61 changed nothing in `raft_kv` and read
+12, 11 and 12 (99.41%, 99.46%, 99.41%); 7ff8067 to c25c590, also with no change there, 12 then
+11. The tables of the nine runs since the floors (da2f315 to c25c590) differ in three places,
+once line numbers are mapped across the commits that did change `raft_kv` (02e22a7, 1d3514e,
+7ff8067), each a path that only a race reaches:
+
+- `server.py`, an answer held for a sync whose caller gave up while it waited (`_after_sync`'s
+  `settle` finding the future done): missed in 5 of the 9 (da2f315, 3cd55e0, b0dfa1b, 1d3514e,
+  7ff8067; line 699 in the first three, 709 since), run in the other 4.
+- `server.py`, a caller giving up on a proposal while another proposal at the same index still
+  waits (`_drop_proposal` keeping the rest): missed once, in ad75f61 (line 811 there).
+- `client.py`, a retryable answer that names no other server (`ProposalLost` or `ReadAborted`):
+  the client tries the same server again rather than moving on. Missed once, in c25c590, the
+  branch 226 to 230.
+
+The floor is 99% with about half a point to spare, so this failed nothing; but a coverage figure
+that moves by itself hides a real change of the same size, and "TypeScript coverage" and
+"Uncovered branches by line" found the same kind of thing on the TypeScript side.
+
+- **The change:** a direct test for each, so no timing decides whether they run:
+  - three answers held for one sync, one of whose callers gives up before it is done: that one
+    stays cancelled, the others get their result or exception, and nothing is left held. (Without
+    the check, settling it raises `InvalidStateError`, which `_synced` takes as a failure: the
+    server stops.)
+  - two callers' proposals at one index: dropping one caller's leaves the other's waiting and
+    cancels the dropped future, and dropping the other's then removes the index. (A first version
+    also put one caller's future at a second index; the review showed that cannot happen, since
+    each future is tracked once.)
+  - a fake server answering `ProposalLost`, then `ReadAborted`, then a result, with a second
+    address where nothing listens: the client asks the same server three times, is never
+    redirected and never moves on.
+- **Checked:** the three tests alone, under coverage, run `server.py` 709 and 821 and take
+  `client.py` 226 to 230. They also run 825, `_drop_proposal` cancelling a future not yet done,
+  recorded in "Measured coverage" as unreachable through `_wait` (still true there).
+- **Mutants** (`tests/mutants.py`, this section), 5 of 5 caught by their listed tests: the
+  done-check in `settle` removed (it then raises `InvalidStateError`); every retryable answer
+  moving the client on; `ProposalLost` not retried; a drop taking the whole index; a drop keeping
+  its own proposal.
+- 283 tests pass (1 skipped); mypy is clean; coverage 99.54% (9 statements and 10 branches
+  missed, from 11 and 12), `client.py` 100%.
+- **Review** (an independent agent, from the nine CI logs itself, its own coverage runs and
+  mutants): the three paths are all that varied, the run lists and counts hold, the tests passed
+  60 of 60 in a row, and each mutant fails for the reason intended. It found the opening's first
+  version citing runs that did change `raft_kv`, the unreachable shared future above, and that
+  the client test's `every_retry_moves_on` is caught only by the attempt count (the client moves
+  to the dead address, comes back and still gets its answer). It also found, outside this
+  change, that `OutcomeUnknown` dropped from the answers that move the client on is caught only
+  by a real-process test (`test_a_stale_read_from_an_isolated_leader_is_caught`).
+- **Not done:** the other race-only paths "Measured coverage" lists (a storage close failing
+  during stop, a read aborted or restored after its caller gave up, the loop closed before a
+  sync finished, a client gone while its answer is written) were missed in every one of the nine
+  runs, so they do not move the figure; they stay uncovered.

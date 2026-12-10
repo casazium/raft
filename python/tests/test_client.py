@@ -110,6 +110,34 @@ class ConnTest(unittest.IsolatedAsyncioTestCase):
         await c.task
         self.assertIsNone(c.task.exception())  # the reader ended cleanly
 
+    async def test_a_retry_that_names_no_other_server_stays_on_the_same_one(self) -> None:
+        # ProposalLost and ReadAborted are retried where they came from: only NotLeader,
+        # ServerStopped and OutcomeUnknown move the client on. In the full suite this path was
+        # reached only by timing, so CI's coverage of it varied (DECISIONS.md, "Coverage that
+        # varied by timing").
+        got: list[Any] = []
+        answers: list[dict[str, Any]] = [{"error": "ProposalLost", "message": "x"},
+                                         {"error": "ReadAborted", "message": "y"}, {"ok": 7}]
+
+        async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            await read_frame(reader, 1 << 20)  # the hello
+            for a in answers:
+                req = await read_frame(reader, 1 << 20)
+                assert isinstance(req, dict)
+                got.append(req)
+                writer.write(encode({**a, "id": req["id"]}))
+            await asyncio.sleep(10)
+
+        server = await asyncio.start_server(serve, "127.0.0.1", 0)
+        self.addCleanup(server.close)
+        addr = server.sockets[0].getsockname()[:2]
+        (unused,) = free_ports(1)  # where the client would go next; nothing listens there
+        c = Client([addr, ("127.0.0.1", unused)], retry_pause=0.01)
+        self.addAsyncCleanup(c.close)
+        self.assertEqual(await asyncio.wait_for(c._send({"op": "query"}), 5.0), 7)
+        self.assertEqual([r["op"] for r in got], ["query"] * 3)
+        self.assertEqual((c.attempts, c.redirects, c._turn, c._target), (3, 0, 0, tuple(addr)))
+
     def test_a_client_needs_at_least_one_address(self) -> None:
         with self.assertRaisesRegex(ValueError, "no server addresses"):
             Client([])
