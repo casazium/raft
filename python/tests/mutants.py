@@ -47,6 +47,10 @@ _LEADER_SLOW = _SYNC + ".test_a_leader_on_a_slow_disk_that_works_keeps_its_term"
 _LEADER_IDLE = _SYNC + ".test_a_leader_idle_past_the_limit_after_a_sync_keeps_its_term"
 _WITHHELD_UNIT = _SYNC + ".test_past_the_limit_every_message_sent_at_once_is_withheld_and_not_before"
 _LEADER_HUNG_SEC = "A leader whose disk hung"
+_SNAP_BAD = _STO + ".test_a_snapshot_record_that_is_not_json_changes_nothing"
+_SNAP_OK = _STO + ".test_a_snapshot_record_is_written_as_the_checkpoint_of_the_folded_state"
+_SNAP_NEXT = _STO + ".test_the_next_checkpoint_is_made_from_the_state_a_snapshot_record_left"
+_ONE_ENC = "One encoding per snapshot"
 _COV = "Measured coverage"
 _LCIP = "tests/local_ci.py"
 _LCI = "tests.test_local_ci."
@@ -527,4 +531,43 @@ MUTANTS: tuple[Mutant, ...] = (
            (_LCI + "ShTest.test_a_timeout_kills_the_group_and_keeps_what_was_written",), _LCS),
     Mutant("local_ci_verdict_cut", _LCIP, (("    return f\"{head}{versions[:max(room, 0)]}; {verdict}\"[:DESCRIPTION_MAX]", "    return text[:DESCRIPTION_MAX]"),),
            (_LCI + "DescribeTest.test_never_longer_than_github_keeps_and_the_verdict_is_never_cut",), _LCS),
+    # "One encoding per snapshot"
+    Mutant("snapshot_folded_in_place", _ST, (('None if self._state is None else {**self._state, "log": list(self._state["log"])}', "self._state"),),
+           (_SNAP_BAD,), _ONE_ENC),
+    Mutant("snapshot_log_shared", _ST, (('"log": list(self._state["log"])}', '"log": self._state["log"]}'),),
+           (_SNAP_BAD,), _ONE_ENC),
+    Mutant("snapshot_counted_before_encoding", _ST, (("""            frame = encode_frame(_dumps({"node": self.node_id, "state": state}))
+            self.writes += 1
+""", """            self.writes += 1
+            frame = encode_frame(_dumps({"node": self.node_id, "state": state}))
+"""),),
+           (_SNAP_BAD,), _ONE_ENC),
+    Mutant("checkpoint_of_the_record", _ST, (('_dumps({"node": self.node_id, "state": state})', '_dumps({"node": self.node_id, "state": record})'),),
+           (_SNAP_OK,), _ONE_ENC),
+    Mutant("snapshot_state_not_kept", _ST, (("            self._state = state\n", ""),),
+           (_SNAP_NEXT,), _ONE_ENC),
+    Mutant("log_write_counted_before_fold", _ST, (("""            self._state = _fold(self._state, record)  # a ValueError, changing nothing, if it does not meet the log
+            self.writes += 1
+""", """            self.writes += 1
+            self._state = _fold(self._state, record)
+"""),),
+           (_STO + ".test_a_record_that_is_not_json_changes_nothing",), _ONE_ENC),
+    Mutant("log_folded_before_encoding", _ST, (("""            frame = encode_frame(_dumps(record))
+            self._state = _fold(self._state, record)  # a ValueError, changing nothing, if it does not meet the log
+""", """            self._state = _fold(self._state, record)
+            frame = encode_frame(_dumps(record))
+"""),),
+           (_STO + ".test_a_record_that_is_not_json_changes_nothing",), _ONE_ENC),
+    Mutant("log_size_before_fold", _ST, (("""            frame = encode_frame(_dumps(record))
+            self._state = _fold(self._state, record)  # a ValueError, changing nothing, if it does not meet the log
+            self.writes += 1
+            self._size += len(frame)
+""", """            frame = encode_frame(_dumps(record))
+            self._size += len(frame)
+            self._state = _fold(self._state, record)
+            self.writes += 1
+"""),),
+           (_STO + ".test_a_record_that_is_not_json_changes_nothing",), _ONE_ENC),
+    Mutant("snapshot_rest_unchecked", _ST, (('            _dumps({k: v for k, v in record.items() if k != "snapshot"})\n', ""),),
+           (_STO + ".test_a_snapshot_record_with_parts_that_are_not_json_changes_nothing",), _ONE_ENC),
 )

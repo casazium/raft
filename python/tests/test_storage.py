@@ -302,14 +302,86 @@ class StorageTest(unittest.TestCase):
     def test_a_record_that_is_not_json_changes_nothing(self) -> None:
         s, _ = self.open()
         s.persist({"termVote": {"currentTerm": 1, "votedFor": None}})
+        size = s.log_bytes
         with self.assertRaises(ValueError):
             s.persist({"log": {"from": 1, "entries": [{"term": 1, "command": float("nan")}]}})
         with self.assertRaises(ValueError):  # does not meet the log, and is checked before anything changes
             s.persist({"termVote": {"currentTerm": 5, "votedFor": 2}, "log": {"from": 3, "entries": []}})
+        self.assertEqual((s.writes, s.log_bytes), (1, size))  # neither is counted or written
+        # Nor folded into the state in memory, which a checkpoint writes out whole.
+        snap = {"lastIncludedIndex": 0, "lastIncludedTerm": 0, "config": [1], "data": None}
+        s.persist({"snapshot": snap})
+        s.close()
+        _, state = self.open()
+        self.assertEqual(state, {"currentTerm": 1, "votedFor": None, "log": [], "snapshot": snap})
+
+    def test_a_snapshot_record_with_parts_that_are_not_json_changes_nothing(self) -> None:
+        # Parts outside the snapshot, including any the fold would drop, are checked as before.
+        s, _ = self.open()
+        s.persist({"termVote": {"currentTerm": 1, "votedFor": None}})
+        snap = {"lastIncludedIndex": 1, "lastIncludedTerm": 1, "config": [1], "data": None}
+        for bad in ({"termVote": {"currentTerm": 2, "votedFor": 1, "x": float("nan")}},
+                    {"log": {"from": float("nan"), "entries": []}},
+                    {"x": object()}):
+            with self.assertRaises((ValueError, TypeError), msg=repr(bad)):
+                s.persist({"snapshot": snap, **bad})
+        self.assertEqual((s.writes, s.checkpoints), (1, 0))
         s.close()
         _, state = self.open()
         self.assertEqual(state, {"currentTerm": 1, "votedFor": None, "log": [], "snapshot": None})
 
+
+    def test_a_snapshot_record_that_is_not_json_changes_nothing(self) -> None:
+        # Checked by encoding the checkpoint it makes, from a copy of the state: the stored log,
+        # which the snapshot would cut, is left as it was.
+        s, _ = self.open()
+        entries = [{"term": 1, "command": i} for i in range(1, 6)]
+        s.persist({"termVote": {"currentTerm": 1, "votedFor": None}, "log": {"from": 1, "entries": entries}})
+        counts = (s.writes, s.checkpoints, s.checkpoint_bytes)
+        for bad in (float("nan"), "\ud800", object()):
+            with self.assertRaises((ValueError, TypeError), msg=repr(bad)):
+                s.persist({"snapshot": {"lastIncludedIndex": 3, "lastIncludedTerm": 1, "config": [1], "data": {"x": bad}},
+                           "termVote": {"currentTerm": 2, "votedFor": 1},
+                           "log": {"from": 4, "entries": [{"term": 2, "command": "y"}]}})
+        self.assertEqual((s.writes, s.checkpoints, s.checkpoint_bytes), counts)
+        s.persist({"log": {"from": 6, "entries": [{"term": 1, "command": 6}]}})  # meets the log as it was
+        # A checkpoint writes the whole state: none of the failed records' terms or votes are in it.
+        snap = {"lastIncludedIndex": 2, "lastIncludedTerm": 1, "config": [1], "data": None}
+        s.persist({"snapshot": snap})
+        s.close()
+        _, state = self.open()
+        self.assertEqual(state, {"currentTerm": 1, "votedFor": None, "snapshot": snap,
+                                 "log": entries[2:] + [{"term": 1, "command": 6}]})
+
+    def test_a_snapshot_record_is_written_as_the_checkpoint_of_the_folded_state(self) -> None:
+        s, _ = self.open()
+        entries = [{"term": 1, "command": i} for i in range(1, 6)]
+        s.persist({"termVote": {"currentTerm": 1, "votedFor": None}, "log": {"from": 1, "entries": entries}})
+        snap = {"lastIncludedIndex": 3, "lastIncludedTerm": 1, "config": [1], "data": {"x": "é"}}
+        s.persist({"snapshot": snap, "termVote": {"currentTerm": 2, "votedFor": 1},
+                   "log": {"from": 5, "entries": [{"term": 2, "command": "y"}]}})
+        self.assertEqual(s.checkpoints, 1)
+        s.persist({"log": {"from": 6, "entries": [{"term": 2, "command": "z"}]}})  # after the checkpoint
+        s.close()
+        _, state = self.open()
+        self.assertEqual(state, {"currentTerm": 2, "votedFor": 1, "snapshot": snap,
+                                 "log": [entries[3], {"term": 2, "command": "y"}, {"term": 2, "command": "z"}]})
+
+    def test_the_next_checkpoint_is_made_from_the_state_a_snapshot_record_left(self) -> None:
+        # Not reopened in between: the state in memory, not the one read back, makes the second.
+        s, _ = self.open()
+        entries = [{"term": 1, "command": i} for i in range(1, 6)]
+        s.persist({"termVote": {"currentTerm": 1, "votedFor": None}, "log": {"from": 1, "entries": entries}})
+        s.persist({"snapshot": {"lastIncludedIndex": 3, "lastIncludedTerm": 1, "config": [1], "data": None},
+                   "termVote": {"currentTerm": 2, "votedFor": 1},
+                   "log": {"from": 5, "entries": [{"term": 2, "command": "y"}]}})
+        s.persist({"log": {"from": 6, "entries": [{"term": 2, "command": "z"}, {"term": 2, "command": "w"}]}})
+        snap2 = {"lastIncludedIndex": 5, "lastIncludedTerm": 2, "config": [1], "data": None}
+        s.persist({"snapshot": snap2})
+        s.close()
+        _, state = self.open()
+        self.assertEqual(state, {"currentTerm": 2, "votedFor": 1, "snapshot": snap2,
+                                 "log": [{"term": 2, "command": "z"}, {"term": 2, "command": "w"}]})
 
     def test_sync_mode_must_be_known(self) -> None:
         for mode in ("full", "fsync"):

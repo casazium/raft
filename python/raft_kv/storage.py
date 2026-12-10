@@ -310,19 +310,29 @@ class Storage:
     def persist(self, record: PersistRecord) -> None:
         if not self._open:
             raise StorageError("storage is not open")
-        payload = _dumps(record)  # before anything changes: a record that cannot be written changes nothing
-        self.writes += 1
-        self._state = _fold(self._state, record)
+        # Encoded before anything changes: a record that cannot be written changes nothing. A
+        # snapshot record is written as the checkpoint of the state it makes, which holds its
+        # snapshot whole, so that is the snapshot's one encoding: folded into a copy, the stored
+        # log (which it would cut) left as it is until the encoding has worked. The rest of the
+        # record, small, is still encoded alone, since the fold drops what it does not know.
+        # (Before, the whole record was encoded alone as that check: about half of persist()'s
+        # time on a snapshot, DECISIONS.md "One encoding per snapshot".)
         if "snapshot" in record:
+            _dumps({k: v for k, v in record.items() if k != "snapshot"})
+            state = _fold(None if self._state is None else {**self._state, "log": list(self._state["log"])}, record)
+            frame = encode_frame(_dumps({"node": self.node_id, "state": state}))
+            self.writes += 1
+            self._state = state
             gen = self._gen + 1
-            frame = encode_frame(_dumps({"node": self.node_id, "state": self._state}))
             self._gen = gen
             self._size = 0
             self.checkpoint_bytes = len(frame)
             self.checkpoints += 1
             self._io(lambda: self._checkpoint(gen, frame))
         else:
-            frame = encode_frame(payload)
+            frame = encode_frame(_dumps(record))
+            self._state = _fold(self._state, record)  # a ValueError, changing nothing, if it does not meet the log
+            self.writes += 1
             self._size += len(frame)
             self._io(lambda: _write_all(self._log_fd, frame))
 

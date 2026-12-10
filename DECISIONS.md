@@ -2531,6 +2531,7 @@ the Python server snapshots.
     leadership did not move, so the CPU still limits it there.
 - **Not done:** `persist()` still encodes a snapshot record only to check it can be encoded, then
   the checkpoint encodes the state again. That is now once per snapshot, not every 32 entries.
+  (Done since "One encoding per snapshot".)
 
 ## Fewer copies per write
 
@@ -3903,3 +3904,66 @@ nothing it waited on was answered and no other server could be elected.
   follower in term 2, caught up, in 6 of 6 runs including a 25 s hang. It found "committed" where
   the probe measured answers, the TimeoutNow and checkpoint points, the two surviving mutants
   above, and 13 for 14 failing tests (15 since the fake-clock test).
+
+## One encoding per snapshot
+
+"When to snapshot" left this as not done: `Storage.persist()` encoded every record with `_dumps`
+before changing anything, so a record that cannot be written changes nothing. For a snapshot
+record that encoding was thrown away; the checkpoint then encoded the whole state, which holds
+the record's snapshot, again. Both run on the event loop (the server hands only the disk's
+writes and syncs to its disk thread).
+
+- **The change:** a snapshot record is folded into a copy of the state (a new dict and a new
+  log list; `_fold` changes the log in place), the checkpoint is encoded from that copy, and
+  only then is the copy kept and the write counted. The rest of the record (its term and vote,
+  its log, any other key), which is small, is still encoded alone first: the fold drops what it
+  does not know, so without that a record with an unencodable key the fold drops was written.
+  `RaftNode._persist` never builds one, but the promise stays whole. Other records are encoded as
+  before.
+- **Also fixed:** a record that does not meet the stored log raised after `writes` was counted,
+  on both paths. It is now counted only once `_fold` has accepted it. Nothing outside
+  `storage.py` and its tests reads `writes`.
+- **Measured** (`persist()` of a snapshot record, the disk's work handed to a no-op through
+  `run_on`, so what is timed is the event loop's share: the fold, the encoding and the frame's
+  CRC; 5 snapshots a run, 7 runs, medians):
+
+  | keys of 50 characters | checkpoint | before | after |
+  | --- | --- | --- | --- |
+  | 1,000 | 62 KB | 0.32 ms | 0.17 ms |
+  | 10,000 | 629 KB | 4.08 ms | 1.89 ms |
+  | 100,000 | 6.4 MB | 45.75 ms | 19.85 ms |
+
+  The review's own benchmark, old and new alternating: 0.34 to 0.19, 3.69 to 1.73 and 40.05 to
+  20.05 ms; with the disk's writes done inline under `fsync`, 0.66 to 0.51, 4.29 to 2.43 and
+  41.0 to 21.9 ms. Not counted: the server's `_json_copy` of the snapshot before `persist()`.
+  Not measured: a running server's throughput or latency. Snapshots are rare, so what this
+  removes is a stall of the event loop once per snapshot, not a cost per write.
+- **Tests** (`StorageTest`):
+  - a snapshot record whose data holds a NaN, a lone surrogate or an object raises and changes
+    nothing: counts, the log a later record meets, and the term and vote a later checkpoint
+    writes out;
+  - one with an unencodable term and vote, log `from` or other key raises and changes nothing;
+  - a snapshot record with a term and log of its own is read back as the folded state;
+  - a second checkpoint, without reopening in between, is made from the state the first left;
+  - a log record that cannot be encoded or does not meet the log is not counted, adds nothing
+    to `log_bytes`, and is not in the state a later checkpoint writes out.
+  - Mutants (`tests/mutants.py`, this section), 9 of 9 caught by their listed tests: folded in
+    place; the log list shared with the stored state; counted before the encoding; the folded
+    state not kept; the checkpoint written from the record rather than the state (caught as a
+    crash on reopening, not on the comparison); the rest of the record unchecked; and on the log
+    path, counted before the fold, folded before the encoding, and its size added before the
+    fold. The last two, from the review, survived the first version's tests. Not caught, by
+    design: encoding the snapshot twice again, which only costs time.
+  - A first version also had a mutant sharing the state's dict but not its log. The review
+    showed it cut the stored log in place all the same, a duplicate of "folded in place", and
+    that no mutant needs the test's check of the term and vote a later checkpoint writes out. The
+    mutant was removed; the check stays, as a guard no planted bug has been found to need.
+- **Not covered, and older than this:** a log record with a float `from` and a term and vote
+  applies the term and vote in place before the `TypeError` from slicing; the node always gives
+  an `int`.
+- **Review** (an independent agent: a side-by-side fuzz of old and new, 1,000 trials of 30
+  records, comparing exceptions, counters, state and file bytes; its own mutants and benchmark):
+  identical for every valid record, down to the bytes on disk. It found the parts of a record
+  the fold drops no longer checked (fixed above), the two surviving log-path mutants, the
+  duplicate mutant, and that the snapshot path's counting changed too.
+  - 280 tests pass (1 skipped); mypy is clean; coverage 99.44%, `storage.py` 100%.
