@@ -22,7 +22,7 @@ from raft_kv.server import INBOX_MAX, NotLeader, OutcomeUnknown, ProposalLost, R
 from raft_kv.transport import Transport, encode
 from raft_kv.types import snapshot_text
 
-from .test_transport import free_ports, until
+from .test_transport import free_ports, until, until_moving
 
 logging.getLogger("raft_kv.server").setLevel(logging.CRITICAL)
 
@@ -1215,8 +1215,22 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
             assert s1.node is not None
             n = s1.node
             st = n.stats
-            await until(lambda: st.catch_up_promotions + st.catch_up_aborts > 0 or n._match_index.get(2, 0) > 0,
-                        timeout=10)
+            # It takes 1 to 2 s on an idle machine and took 10 to 12 s with 160 busy loops running,
+            # still taking pieces (a fixed 10 s failed there, 2 of 5 runs locally under other
+            # load): so wait while the pieces move. Progress is the furthest offset the leader has
+            # reached, so a transfer going round in circles (an offset falling back, or restarting
+            # on a newer snapshot) counts as stuck. Stuck at one piece, the node gives it up itself
+            # (about 11 s here), which the next line catches; stuck otherwise, this fails after 15 s
+            # with no new furthest piece.
+            furthest = [0]
+
+            def reached() -> int:
+                sent = n._snapshot_sent.get(2)
+                furthest[0] = max(furthest[0], sent["offset"] if sent is not None else 0)
+                return furthest[0]
+
+            await until_moving(lambda: st.catch_up_promotions + st.catch_up_aborts > 0 or n._match_index.get(2, 0) > 0,
+                               reached, stall=15.0, timeout=120.0)
             self.assertEqual(st.catch_up_aborts, 0)
             snap = s1.view().snapshot_index
             await until(lambda: s1.view().snapshot_index > snap)  # and it compacts again

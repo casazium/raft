@@ -55,6 +55,8 @@ _STAY = "tests.test_client.ConnTest.test_a_retry_that_names_no_other_server_stay
 _TIMING = "Coverage that varied by timing"
 _MOVE = "tests.test_client.ConnTest.test_an_answer_that_may_mean_a_lost_leader_moves_the_client_to_the_next_server"
 _MOVES = "Answers that move the client on"
+_UM = "tests.test_transport.UntilMovingTest"
+_PACED = "A catch-up test paced by the machine"
 _COV = "Measured coverage"
 _LCIP = "tests/local_ci.py"
 _LCI = "tests.test_local_ci."
@@ -611,4 +613,21 @@ MUTANTS: tuple[Mutant, ...] = (
            ("tests.test_client.ConnTest.test_two_calls_failing_at_one_server_move_the_client_on_once",), _MOVES),
     Mutant("malformed_address_followed", "raft_kv/client.py", (("isinstance(addr, list) and len(addr) == 2 and tuple(addr) != target", "isinstance(addr, list) and tuple(addr) != target"),),
            (_MOVE,), _MOVES),
+    # "A catch-up test paced by the machine"
+    Mutant("until_moving_never_stalls", "tests/test_transport.py", (("        elif now - last_change > stall:", "        elif False:"),),
+           (_UM + ".test_it_fails_when_progress_stops",), _PACED),
+    Mutant("until_moving_ignores_progress", "tests/test_transport.py", (("            last, last_change = p, now\n", "            last = p\n"),),
+           (_UM + ".test_it_returns_when_the_condition_holds_and_waits_past_the_stall_while_moving",), _PACED),
+    Mutant("until_moving_no_timeout", "tests/test_transport.py", (("        if now - start > timeout:", "        if False:"),),
+           (_UM + ".test_it_fails_at_the_timeout_even_while_progressing",), _PACED),
+    Mutant("until_moving_condition_ignored", "tests/test_transport.py", (("    while not cond():\n        now = loop.time()", "    while True:\n        now = loop.time()"),),
+           (_UM + ".test_it_returns_when_the_condition_holds_and_waits_past_the_stall_while_moving",), _PACED),
+    Mutant("until_moving_stall_window_never_restarts", "tests/test_transport.py", (("            last, last_change = p, now\n", "            last_change = now\n"),),
+           (_UM + ".test_it_fails_one_stall_window_after_progress_stops",), _PACED),
+    Mutant("snapshot_transfer_restarts_on_every_newer_snapshot", _N,
+           (('        if sent is None or (sent["snapshot"] is not current and sent["offset"] == 0):', '        if sent is None or sent["snapshot"] is not current:'),),
+           (_SYNC + ".test_a_learner_catches_up_while_the_leader_compacts_during_slow_syncs",), _PACED),
+    Mutant("snapshot_never_installs", _N,
+           (('            data = json.loads("".join(got["parts"]))', '            data = json.loads("".join(got["parts"]) + "x")'),),
+           (_SYNC + ".test_a_learner_catches_up_while_the_leader_compacts_during_slow_syncs",), _PACED),
 )

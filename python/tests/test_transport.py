@@ -27,6 +27,84 @@ async def until(cond: Any, timeout: float = 5.0) -> None:
         await asyncio.sleep(0.01)
 
 
+async def until_moving(cond: Any, progress: Any, stall: float, timeout: float) -> None:
+    """Wait for cond while progress() keeps changing: fail if it stays the same for stall seconds,
+    or if cond is not met within timeout. For work whose pace is the machine's (a snapshot sent a
+    piece at a time), where a fixed deadline fails on a busy machine but a stall is a real failure."""
+    loop = asyncio.get_running_loop()
+    start = last_change = loop.time()
+    last = progress()
+    while not cond():
+        now = loop.time()
+        p = progress()
+        if p != last:
+            last, last_change = p, now
+        elif now - last_change > stall:
+            raise AssertionError(f"no progress in {stall} s (stuck at {last!r})")
+        if now - start > timeout:
+            raise AssertionError(f"condition not met in {timeout} s, though still progressing")
+        await asyncio.sleep(0.01)
+
+
+class UntilMovingTest(unittest.IsolatedAsyncioTestCase):
+    async def test_it_returns_when_the_condition_holds_and_waits_past_the_stall_while_moving(self) -> None:
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        await until_moving(lambda: True, lambda: 0, stall=0.0, timeout=0.0)  # met at once: no wait
+        ticks = [0]
+
+        async def tick() -> None:
+            while True:
+                ticks[0] += 1
+                await asyncio.sleep(0.02)
+
+        t = asyncio.ensure_future(tick())
+        try:
+            await until_moving(lambda: loop.time() - start > 0.3, lambda: ticks[0], stall=0.1, timeout=5.0)
+        finally:
+            t.cancel()
+        self.assertGreater(loop.time() - start, 0.3)  # three stall windows, all moving
+
+    async def test_it_fails_when_progress_stops(self) -> None:
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        with self.assertRaisesRegex(AssertionError, r"no progress in 0.1 s \(stuck at 7\)"):
+            await until_moving(lambda: False, lambda: 7, stall=0.1, timeout=5.0)
+        self.assertLess(loop.time() - start, 1.0)
+
+    async def test_it_fails_one_stall_window_after_progress_stops(self) -> None:
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        n = [0]
+
+        def moving_then_stuck() -> int:
+            if loop.time() - start < 0.3:
+                n[0] += 1
+            return n[0]
+
+        with self.assertRaisesRegex(AssertionError, "no progress in 0.2 s"):
+            await asyncio.wait_for(until_moving(lambda: False, moving_then_stuck, stall=0.2, timeout=5.0), 3.0)
+        # Not before 0.3 s, while every look still finds it moving (the last change seen may be a
+        # look before 0.3 s, so the failure can come a little before 0.5 s).
+        self.assertGreater(loop.time() - start, 0.3)
+        self.assertLess(loop.time() - start, 1.5)
+
+    async def test_it_fails_at_the_timeout_even_while_progressing(self) -> None:
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        n = [0]
+
+        def moving() -> int:
+            n[0] += 1
+            return n[0]
+
+        with self.assertRaisesRegex(AssertionError, "not met in 0.2 s, though still progressing"):
+            # Bounded from outside, so that without its own timeout it fails rather than hangs.
+            await asyncio.wait_for(until_moving(lambda: False, moving, stall=0.1, timeout=0.2), 2.0)
+        self.assertGreater(loop.time() - start, 0.2)
+        self.assertLess(loop.time() - start, 0.6)
+
+
 def msg(n: int, frm: int) -> dict[str, Any]:
     """A well-formed message (raft_kv.wire), numbered by its term."""
     return {"type": "TimeoutNow", "term": n, "leaderId": frm}

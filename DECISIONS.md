@@ -3166,6 +3166,8 @@ load average at 29, and 0 of 6 with it at 14. Traced under load (28 busy loops),
   the promotion. All three mutants it was credited with (no pause; a pause never lifted; no
   commit record) still fail it, 2 of 2 or 3 of 3 runs each. It passed 10 of 10 under the same
   load.
+- (Since "A catch-up test paced by the machine", the fixed 10 s it was given to take the
+  snapshot is gone too: it waits while the pieces move.)
 
 ## A snapshot on a slow disk
 
@@ -4147,3 +4149,74 @@ did: `test_calls_and_queries_reach_the_leader_from_any_first_address`).
   the pause before a second redirect moved to the first, or dropped; the pause after a move-on or
   a connection error dropped. They change how fast a client retries, not where it
   goes.
+
+## A catch-up test paced by the machine
+
+`test_a_learner_catches_up_while_the_leader_compacts_during_slow_syncs` failed in `local_ci` on
+d095b6b (Python 3.11, the Mac's load average 20 to 28 when the run started), and 2 of 5 runs
+when rerun alone with the load at 36 to 98 from other work; the next `local_ci`, started with
+the load at 7.6, passed it in all four of its runs (3.11 and 3.15, from source and the wheel).
+The failure was the same as in "A learner test that needed a promotion": its wait for the
+learner to take a whole snapshot, 10 s, ran out.
+
+Traced in a copy under 160 busy loops (14 cores), the learner was slow, not stuck. In four traces
+the leader's offset into the snapshot (about 19,470 bytes) first left 0 at 1.6, 2.2, 4.3 and 4.4 s
+(before that, in the slowest two, the leader took a newer snapshot each time before the first
+piece was answered: the race "A learner test that needed a promotion" describes, here passing),
+then kept rising, to 8,700, 11,400, 14,600 and 15,500 by 9 to 10 s; and the leader never gave the
+catch-up up. With the limit raised to 120 s it took 10.4, 11.1 and
+12.1 s, all passing; with 10 s it failed 6 of the 7 runs that reached it. At 28 and 80 busy loops
+it took 1.2 to 2.2 s and 5.0 to 5.8 s. That the `local_ci` failure was this, and not something
+else, is inferred: its log shows only the timeout, and the load then was other processes'.
+
+- **The change, in the test only:** `until_moving` (in `tests/test_transport.py`) waits for a
+  condition while a progress value keeps changing; it fails if the value stays the same for
+  `stall` seconds, or at `timeout` even while moving. The test waits with stall 15 s and timeout
+  120 s, and progress the furthest offset the leader has reached into a snapshot for the
+  learner. A learner stuck at one piece is caught as before: the node gives the catch-up up after
+  ten checks with no progress, one per `election_timeout_min` (1 s here; the first check only
+  records where it is, so about 11 s), and the test then fails on `catch_up_aborts`. On a busy
+  machine those checks stretch, so the stall may fire first; either way the test fails.
+- **Furthest, not current:** the review found that the first version, which watched the current
+  offset (and matchIndex), counted any change as progress, and the offset can fall back (the
+  learner names where it is, lower or higher) or restart at 0 on a newer snapshot. A transfer
+  going round in circles then looked like progress to the test and, since every rise counts as
+  pieces taken, to the node too: two such mutants in `node.py` were caught only by the 120 s
+  timeout (122.6 s against 12.6 s with the fixed 10 s, the review's run). With the furthest
+  offset, a circle stops counting once it has gone round once: with each of those two mutants
+  the test now fails with "no progress in 15.0 s", after 37.9 and 17.8 s in all.
+- **Checked:** under 160 busy loops the test passed 5 of 5, in 14.6 to 16.7 s (its whole run,
+  including the 1 s of writes before the catch-up and the wait for another compaction after).
+  All five mutants that list it still fail it: the three it was written with (no compaction
+  pause; a pause never lifted; no commit record), and `every_message_held` and
+  `boot_redial_on_every_hello` (the review's runs, 2 of 2 each, 18 to 82 s for each mutant's two
+  runs and a clean one, so no slower than before).
+- **`until_moving`'s own tests:** it returns at once when the condition holds, and waits past
+  three stall windows while progress moves; it fails when progress never moves, naming the value
+  it stuck at; it fails when progress moves and then stops (0.3 s moving, a 0.2 s stall window:
+  failing after 0.3 s and before 1.5 s; a first bound of 0.5 s failed once in the full suite, at
+  0.491 s, since the last change seen can be a look before 0.3 s); and it fails at its timeout while progress still moves
+  (0.2 s, failing before 0.6 s).
+- **Mutants** (`tests/mutants.py`, this section), 7 of 7 caught. In `until_moving`: the stall
+  check removed; a change of progress not restarting the stall window; the stall window
+  restarted but the value not kept, so after the first change it never stalls (this survived
+  until the moves-then-stops test); the timeout removed (this first hung its test, which the
+  mutant runner counts as not caught, so that test is now bounded from outside); the condition
+  ignored. In `node.py`, the two circles: a transfer that restarts on every newer snapshot, and a
+  learner that never installs what it was sent.
+- 290 tests pass (1 skipped); mypy is clean; coverage 99.54% (`raft_kv` only, so the helper is
+  not counted).
+- **Review** (an independent agent, its own load runs, traces and mutants): the timings and run
+  counts above hold against the scratch traces; the test passed 5 of 5 and `until_moving`'s own
+  tests 20 of 20 under 160 busy loops. It found the circles above, the surviving
+  moves-then-stops mutant, that the node's patience is eleven checks rather than ten, that the
+  first version cited two traces of four and three mutants of five, and the loose bound on the
+  timeout test.
+- **Not done:** other tests with fixed deadlines. The review ran `BackgroundSyncTest` twice under
+  160 busy loops with the load average at 215 to 268, partly from other work, and five failed
+  waiting for a condition: `test_a_follower_sends_no_copy_in_a_term_not_on_its_disk`,
+  `test_a_follower_whose_disk_hung_keeps_no_leader_in_office` (2 of 2),
+  `test_a_leader_idle_past_the_limit_after_a_sync_keeps_its_term`,
+  `test_a_leader_whose_disk_hung_gives_way_to_another` and
+  `test_a_new_server_on_a_slow_disk_is_caught_up_not_given_up_on`. That load is far beyond any
+  seen in CI or `local_ci`, and none was traced, so they are candidates, not cases of this.
