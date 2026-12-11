@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { RaftNode, defaultTimings, type RaftConfig } from '../src/node.ts';
 import { Rng } from '../src/rng.ts';
+import { snapshotText } from '../src/types.ts';
 import type { AppendEntriesReply, Host, InstallSnapshot, Message, NodeId, PersistentState } from '../src/types.ts';
 
 interface Rig {
@@ -84,6 +85,110 @@ test('a transfer whose every piece arrived but did not take starts again from th
   assert.equal(again.length, 1);
   assert.equal(again[0]!.offset, 0); // from the start, not past the end
   assert.equal(again[0]!.data, first.data);
+});
+
+// A transfer kept through compaction (DECISIONS.md), the twin of python/tests/test_snapshot_pieces.py.
+const BIG = { kv: [['a', 'ünï😀'], ['b', 'x'.repeat(30)]], n: [1, 2.5, -3] };
+const NEWER = { kv: [['c', 'a newer snapshot, longer than one piece']] };
+
+/**
+ * Node 0 leading {0,1,2} in term 4 from a snapshot through index 4 (term 3), its no-op (index 6)
+ * committed, in pieces of 10, taking a snapshot (NEWER) every three entries applied.
+ */
+function compactingLeader(): { n: RaftNode; r: Rig } {
+  const r = rig();
+  r.host.snapshot = () => NEWER;
+  const persisted: PersistentState = {
+    currentTerm: 3, votedFor: null, log: [{ term: 3, command: 'e5' }],
+    snapshot: { lastIncludedIndex: 4, lastIncludedTerm: 3, config: [0, 1, 2], data: BIG },
+  };
+  const n = new RaftNode(0, [0, 1, 2], r.host,
+    { ...defaultTimings, random: () => 0.5, preVote: false, snapshotChunkSize: 10, snapshotThreshold: 3 }, persisted);
+  n.start();
+  n.onTimer('election');
+  n.onMessage(1, { type: 'RequestVoteReply', term: 4, voteGranted: true });
+  n.onMessage(1, { type: 'AppendEntriesReply', term: 4, success: true, matchIndex: 6, round: 0, prevLogIndex: 5 });
+  assert.equal(n.view().commitIndex, 6);
+  assert.equal(n.snapshotInfo()?.lastIncludedIndex, 4);
+  return { n, r };
+}
+
+/** Commit index 7 through server 1, which makes the leader take a snapshot there. */
+function compact(n: RaftNode): void {
+  n.propose('e7');
+  n.onMessage(1, { type: 'AppendEntriesReply', term: 4, success: true, matchIndex: 7, round: 0, prevLogIndex: 6 });
+  assert.equal(n.snapshotInfo()?.lastIncludedIndex, 7);
+  assert.deepEqual(n.snapshotInfo()?.data, NEWER);
+}
+
+const pieceReply = (n: RaftNode, offset: number, matchIndex = 0) =>
+  n.onMessage(2, { type: 'InstallSnapshotReply', term: 4, matchIndex, lastIncludedIndex: 4, offset, round: 0 });
+
+/** Each piece to server 2, naming its snapshot by index and last term: the old (4, 3), the newer (7, 4). */
+const to2 = (r: Rig) => (sentOf(r, 'InstallSnapshot', 2) as InstallSnapshot[])
+  .map((p) => [p.lastIncludedIndex, p.lastIncludedTerm, p.offset, p.data]);
+
+const behind = (n: RaftNode) =>
+  n.onMessage(2, { type: 'AppendEntriesReply', term: 4, success: false, matchIndex: 2, round: 0, prevLogIndex: 5 });
+
+test('a transfer under way keeps its snapshot when the leader compacts', () => {
+  // Restarting on every newer snapshot could keep a slow server from ever finishing.
+  const { n, r } = compactingLeader();
+  const old = snapshotText(BIG);
+  const fresh = snapshotText(NEWER);
+  behind(n);
+  assert.deepEqual(to2(r), [[4, 3, 0, old.slice(0, 10)]]);
+  pieceReply(n, 10);
+  compact(n);
+  r.sent.length = 0;
+  n.onTimer('heartbeat'); // at once: the first offset past 0 is already under way
+  assert.deepEqual(to2(r), [[4, 3, 10, old.slice(10, 20)]]);
+  r.sent.length = 0;
+  pieceReply(n, 20);
+  assert.deepEqual(to2(r), [[4, 3, 20, old.slice(20, 30)]]); // the old snapshot, from where it was
+  r.sent.length = 0;
+  pieceReply(n, old.length - 3);
+  assert.deepEqual(to2(r), [[4, 3, old.length - 3, old.slice(-3)]]);
+  r.sent.length = 0;
+  pieceReply(n, old.length, 4); // installed: the server now needs what comes after index 4
+  assert.deepEqual(to2(r), [[7, 4, 0, fresh.slice(0, 10)]]); // inside the newer snapshot, so that one, from 0
+});
+
+test('a transfer not yet under way takes the newest snapshot', () => {
+  // Only the first piece has gone, and no reply has moved it: nothing is lost by switching.
+  const { n, r } = compactingLeader();
+  behind(n);
+  assert.equal(n['snapshotSent'].get(2)?.offset, 0);
+  compact(n);
+  r.sent.length = 0;
+  n.onTimer('heartbeat');
+  assert.deepEqual(to2(r), [[7, 4, 0, snapshotText(NEWER).slice(0, 10)]]);
+});
+
+test('a late reply about the snapshot a transfer left behind moves nothing', () => {
+  // The transfer switched to the newer snapshot before any reply came; an answer about the old
+  // one's offset 10 must not be taken as progress through the newer one's text.
+  const { n, r } = compactingLeader();
+  behind(n);
+  compact(n);
+  n.onTimer('heartbeat'); // switches: the newest from 0
+  r.sent.length = 0;
+  pieceReply(n, 10); // lastIncludedIndex 4: the snapshot this transfer no longer sends
+  assert.deepEqual(to2(r), []);
+  assert.equal(n['snapshotSent'].get(2)?.offset, 0);
+  n.onTimer('heartbeat');
+  assert.deepEqual(to2(r), [[7, 4, 0, snapshotText(NEWER).slice(0, 10)]]);
+});
+
+test('a snapshot whose text is a whole number of pieces is done on its last piece', () => {
+  const data = { k: 'v'.repeat(12) };
+  assert.equal(snapshotText(data).length, 20);
+  const snapshot = { lastIncludedIndex: 5, lastIncludedTerm: 1, config: [0, 1, 2], data };
+  const { n, r } = leader([0, 1, 2], { snapshotChunkSize: 10 }, { currentTerm: 1, votedFor: null, log: [], snapshot });
+  n.onMessage(1, { type: 'AppendEntriesReply', term: 2, success: false, matchIndex: 0, round: 0, prevLogIndex: 5 });
+  n.onMessage(1, { type: 'InstallSnapshotReply', term: 2, lastIncludedIndex: 5, round: 0, offset: 10, matchIndex: 0 });
+  const pieces = sentOf(r, 'InstallSnapshot', 1) as InstallSnapshot[];
+  assert.deepEqual(pieces.map((p) => [p.offset, p.data.length, p.done]), [[0, 10, false], [10, 10, true]]);
 });
 
 test('answers for a round never sent grant no lease; the round that was sent does', () => {

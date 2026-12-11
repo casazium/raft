@@ -4341,14 +4341,69 @@ Mutants (`tests/mutants.py`, this section), each caught 5 of 5 (`--runs 5`):
 
 The review also ran mutants of its own on the transfer code. It reports that most are caught
 here or by older tests, and three are not (not rerun here):
-- The offset reset made strict (`>` for `>=`).
+- The offset reset made strict (`>` for `>=`). Rerun since, it is caught in both ports, by the
+  resend test ("The TypeScript twin", below).
 - The finished transfer never deleted, or deleted with `>` for `>=`. That one changes nothing
   anyone sees: the leftover entry resets to 0 and switches to the newest anyway.
 - The piece naming the newest config. That one is equivalent in this setup, where the config
   does not change.
 
 The TypeScript node has the same condition (`src/node.ts`) and no direct test of it. The replay
-fixtures, recorded from it, check the Python against it.
+fixtures, recorded from it, check the Python against it. (It has the two tests now: "The
+TypeScript twin", below.)
 
 Results: 301 tests pass (1 skipped), mypy is clean, coverage is unchanged at 99.83%, and
 `tests/mutants.py` holds 221 mutants.
+
+### The TypeScript twin
+
+The two tests now exist in `test/paths.test.ts` too, driving the TypeScript leader the same way:
+term 4, a snapshot through index 4 (last term 3), pieces of 10 characters, and a host whose
+snapshot is the newer state, taken when index 7 commits. They check the same pieces, by
+snapshot index, last term, offset and text.
+
+`test/mutants.ts` gains the five mutants of this section, written against `src/node.ts`, each
+caught by the first test or (the one that never switches) the second. It also gains
+`snapshot-reset-strict`, the reset made strict.
+
+The earlier review's "not caught" for that one did not hold up. Planted here, it is caught in both
+ports: in TypeScript by `a transfer whose every piece arrived but did not take starts again from
+the beginning`, and in Python by `SnapshotResendTest`'s twin of it, now listed as
+`snapshot_offset_reset_strict`. With every character acknowledged, the offset equals the text's
+length; kept there, the next piece is empty at that offset rather than the first piece again.
+Which tests the review ran it against is not recorded, so why it saw it survive is unknown.
+
+The review of this change planted 15 mutants of its own on the transfer code and ran them against
+all of `test/paths.test.ts` and `test/snapshots.test.ts`. Two changed behaviour, survived, and
+survived in Python's `tests.test_snapshot_pieces` too (the Python runs were not against the full
+suite). Both now have a test in each port, and a mutant in each list:
+
+- **A late reply about the old snapshot moving the newer transfer**
+  (`late-reply-moves-the-newer-transfer`, `late_reply_moves_the_newer_transfer`). The `moved`
+  check, without its comparison of `lastIncludedIndex`, lets a reply about the snapshot at
+  index 4 move the offset of a transfer that has already switched to index 7. That is this
+  section's own case. Test: the transfer switches before any reply comes; a reply about index
+  4's offset 10 sends nothing and leaves the offset at 0; the next heartbeat sends index 7 from 0.
+- **The last piece not marked done when the text is a whole number of pieces**
+  (`piece-done-strict`, `piece_done_strict`): `>` for `>=`. By reading the code, the follower
+  would then acknowledge every character, the leader would reset to 0, and the transfer would
+  never finish. Test: a 20-character text in pieces of 10 sends (0, 10, not done), then
+  (10, 10, done).
+
+Also from the review: the "not yet" twin now checks that the offset is still 0 before
+compacting, and `compact()` checks the newer snapshot's data, as the Python does.
+
+Still surviving in TypeScript, by the review's runs (not rerun here), and left:
+
+- The deletion of a finished transfer made strict, on either reply path, or removed from the
+  InstallSnapshot reply path. In these tests the leftover entry resets to 0 and switches anyway.
+- A piece naming the newest config. Equivalent while the config does not change.
+- A piece's text read from the leader's cached text of the newest snapshot rather than the
+  transfer's own. No test has two servers on different snapshots at once.
+- Three the review judged equivalent: switching on `!sent || sent.offset === 0`, switching
+  compared by `lastIncludedIndex`, and dropping the entry instead of resetting its offset.
+
+Results: TypeScript, 268 tests pass, coverage 100% lines and 98.43% branches, and
+`test/mutants.ts` holds 53 mutants (45 before). Python, 303 tests pass (1 skipped), mypy is
+clean, coverage is 99.83%, and `tests/mutants.py` holds 224 (221 before; the 221 above is
+that section's result).

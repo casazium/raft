@@ -267,6 +267,41 @@ class PiecesTest(unittest.TestCase):
         self.assertEqual([(m["lastIncludedIndex"], m["lastIncludedTerm"], m["offset"], m["data"]) for to, m in h.sent
                           if to == 2 and m["type"] == "InstallSnapshot"], [(7, 4, 0, new[:10])])
 
+    def test_a_late_reply_about_the_snapshot_a_transfer_left_behind_moves_nothing(self) -> None:
+        # The transfer switched to the newer snapshot before any reply came; an answer about the old
+        # one's offset 10 must not be taken as progress through the newer one's text.
+        h = Compacting()
+        n = compacting_leader(h)
+        n.on_message(2, {"type": "AppendEntriesReply", "term": 4, "success": False, "matchIndex": 2, "round": 0})
+        compact(n)
+        n.on_timer("heartbeat")  # switches: the newest from 0
+        h.sent.clear()
+        reply(n, 2, 10)  # lastIncludedIndex 4: the snapshot this transfer no longer sends
+
+        def to2() -> list[tuple[int, int, int, str]]:
+            return [(m["lastIncludedIndex"], m["lastIncludedTerm"], m["offset"], m["data"]) for to, m in h.sent
+                    if to == 2 and m["type"] == "InstallSnapshot"]
+
+        self.assertEqual(to2(), [])
+        self.assertEqual(n._snapshot_sent[2]["offset"], 0)
+        n.on_timer("heartbeat")
+        self.assertEqual(to2(), [(7, 4, 0, snapshot_text(NEWER)[:10])])
+
+    def test_a_snapshot_whose_text_is_a_whole_number_of_pieces_is_done_on_its_last_piece(self) -> None:
+        data = {"k": "v" * 12}
+        self.assertEqual(len(snapshot_text(data)), 20)
+        h = Recorder()
+        snap = {"lastIncludedIndex": 5, "lastIncludedTerm": 1, "config": [0, 1, 2], "data": data}
+        n = RaftNode(0, [0, 1, 2], h, config(snapshot_chunk_size=10), {"currentTerm": 1, "votedFor": None, "log": [], "snapshot": snap})
+        n.start()
+        n.on_timer("election")
+        n.on_message(1, {"type": "RequestVoteReply", "term": 2, "voteGranted": True})
+        h.sent.clear()
+        n.on_message(1, {"type": "AppendEntriesReply", "term": 2, "success": False, "matchIndex": 0, "round": 0, "prevLogIndex": 5})
+        n.on_message(1, {"type": "InstallSnapshotReply", "term": 2, "lastIncludedIndex": 5, "round": 0, "offset": 10, "matchIndex": 0})
+        self.assertEqual([(m["offset"], len(m["data"]), m["done"]) for to, m in h.sent
+                          if to == 1 and m["type"] == "InstallSnapshot"], [(0, 10, False), (10, 10, True)])
+
     def test_snapshot_chunk_size_must_be_a_positive_integer(self) -> None:
         for bad in (0, -1, 1.5, float("nan"), True, 2**53):
             with self.assertRaises(ValueError, msg=repr(bad)):

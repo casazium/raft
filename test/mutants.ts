@@ -40,6 +40,63 @@ const COVERAGE: Mutant[] = [
     tests: ["a transfer whose every piece arrived but did not take starts again from the beginning"],
   },
   {
+    name: "snapshot-reset-strict",
+    path: "src/node.ts",
+    edits: [["    if (sent && sent.offset >= sent.text.length) sent.offset = 0;", "    if (sent && sent.offset > sent.text.length) sent.offset = 0;"]],
+    file: "test/paths.test.ts",
+    tests: ["a transfer whose every piece arrived but did not take starts again from the beginning"],
+  },
+  {
+    // DECISIONS.md, "A transfer kept through compaction": the twins of python/tests/mutants.py's.
+    name: "transfer-restarts-on-every-newer-snapshot",
+    path: "src/node.ts",
+    edits: [["    if (!sent || (sent.snapshot !== current && sent.offset === 0)) {", "    if (!sent || sent.snapshot !== current) {"]],
+    file: "test/paths.test.ts",
+    tests: ["a transfer under way keeps its snapshot when the leader compacts"],
+  },
+  {
+    name: "transfer-never-takes-the-newest",
+    path: "src/node.ts",
+    edits: [["    if (!sent || (sent.snapshot !== current && sent.offset === 0)) {", "    if (!sent) {"]],
+    file: "test/paths.test.ts",
+    tests: ["a transfer not yet under way takes the newest snapshot"],
+  },
+  {
+    name: "transfer-resumes-from-the-start",
+    path: "src/node.ts",
+    edits: [["    const { snapshot: snap, text, offset } = sent;", "    const { snapshot: snap, text } = sent;\n    const offset = 0;"]],
+    file: "test/paths.test.ts",
+    tests: ["a transfer under way keeps its snapshot when the leader compacts"],
+  },
+  {
+    name: "piece-names-the-newest-term",
+    path: "src/node.ts",
+    edits: [["      lastIncludedTerm: snap.lastIncludedTerm,", "      lastIncludedTerm: current.lastIncludedTerm,"]],
+    file: "test/paths.test.ts",
+    tests: ["a transfer under way keeps its snapshot when the leader compacts"],
+  },
+  {
+    name: "transfer-switches-just-after-starting",
+    path: "src/node.ts",
+    edits: [["sent.offset === 0)) {", "sent.offset <= 10)) {"]],
+    file: "test/paths.test.ts",
+    tests: ["a transfer under way keeps its snapshot when the leader compacts"],
+  },
+  {
+    name: "late-reply-moves-the-newer-transfer",
+    path: "src/node.ts",
+    edits: [["sent !== undefined && sent.snapshot.lastIncludedIndex === m.lastIncludedIndex && m.offset !== sent.offset", "sent !== undefined && m.offset !== sent.offset"]],
+    file: "test/paths.test.ts",
+    tests: ["a late reply about the snapshot a transfer left behind moves nothing"],
+  },
+  {
+    name: "piece-done-strict",
+    path: "src/node.ts",
+    edits: [["      done: offset + size >= text.length,", "      done: offset + size > text.length,"]],
+    file: "test/paths.test.ts",
+    tests: ["a snapshot whose text is a whole number of pieces is done on its last piece"],
+  },
+  {
     // Equivalent in behavior: without the guard the expiry is NaN, and holdsLease() is false
     // either way. Caught only by the test's read of the private leaseExpiry(), which keeps the
     // expiry a number (DECISIONS.md, "TypeScript coverage", the review).
