@@ -389,6 +389,24 @@ class PipelineRefusalTest(unittest.TestCase):
         n.on_message(1, {"type": "AppendEntriesReply", "term": 2, "success": False, "matchIndex": 5, "round": 0, "prevLogIndex": 2})
         self.assertEqual([m["prevLogIndex"] for to, m in sent(h, "AppendEntries") if to == 1], [1])
 
+    def test_a_refusal_at_or_below_match_is_stale(self) -> None:
+        n, h = committed_leader([0, 1, 2])
+        for c in "abcd":
+            n.propose(c)
+        n.on_message(1, ack(2, 3))
+        self.assertEqual((n._match_index[1], n._next_index[1]), (3, 6))
+        h.sent.clear()
+        # A pipelining follower refuses only an entry it holds, so its hint (its last index) is at
+        # least the prevLogIndex it refuses. Refusals of sends at 2, and at 3 (exactly what has
+        # matched since), are both stale, each on its own.
+        for prev in (2, 3):
+            n.on_message(1, {"type": "AppendEntriesReply", "term": 2, "success": False, "matchIndex": prev + 1, "round": 0, "prevLogIndex": prev})
+            self.assertEqual(sent(h, "AppendEntries"), [], prev)
+        # Refusals of sends past the match: one step back from each, and resent.
+        for prev in (5, 4):
+            n.on_message(1, {"type": "AppendEntriesReply", "term": 2, "success": False, "matchIndex": 9, "round": 0, "prevLogIndex": prev})
+        self.assertEqual([m["prevLogIndex"] for to, m in sent(h, "AppendEntries") if to == 1], [4, 3])
+
 
 class SnapshotResendTest(unittest.TestCase):
     def test_a_transfer_whose_every_piece_arrived_but_did_not_take_starts_again(self) -> None:

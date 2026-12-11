@@ -767,4 +767,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant("read_answered_twice", _N, (('if f.id == m["id"] and f.index is None), None)', 'if f.id == m["id"]), None)'),), (_NP + "ReadIndexTest.test_a_refused_follower_read_is_dropped_and_others_wait",), _COV),
     Mutant("backoff_ignores_the_followers_last", _N, (('backed = max(match + 1, min(nxt - 1, m["matchIndex"] + 1))', 'backed = max(match + 1, nxt - 1)'),), (_NP + "PipelineOffTest.test_a_refusal_backs_off_to_the_followers_last_index",), _COV),
     Mutant("backoff_from_next", _N, (('backed = max(match + 1, min(nxt - 1, m["matchIndex"] + 1))', 'backed = max(match + 1, min(nxt, m["matchIndex"] + 1))'),), (_NP + "PipelineOffTest.test_a_refusal_backs_off_to_the_followers_last_index",), _COV),
+    Mutant("stale_refusal_at_match_rewinds", _N, (("            if prev <= match:\n", "            if prev < match:\n"),), (_NP + "PipelineRefusalTest.test_a_refusal_at_or_below_match_is_stale",), _COV),
+    Mutant("stale_refusal_rewinds", _N, (("            if prev <= match:\n                return self._serve_reads()\n", ""),), (_NP + "PipelineRefusalTest.test_a_refusal_at_or_below_match_is_stale",), _COV),
+    Mutant("pipelined_backoff_two_steps", _N, (('backed = max(match + 1, min(prev, m["matchIndex"] + 1))', 'backed = max(match + 1, min(prev - 1, m["matchIndex"] + 1))'),), (_NP + "PipelineRefusalTest.test_a_refusal_at_or_below_match_is_stale",), _COV),
 )

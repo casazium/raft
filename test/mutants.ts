@@ -405,6 +405,27 @@ const COVERAGE: Mutant[] = [
     tests: ["without pipelining a refusal backs off to the follower's last index, or one step"],
   },
   {
+    name: "stale-refusal-at-match-rewinds",
+    path: "src/node.ts",
+    edits: [["      if (prev <= match) return this.serveReads();", "      if (prev < match) return this.serveReads();"]],
+    file: "test/pipeline.test.ts",
+    tests: ["pipelining: a rejection backs off from the send it rejects, and a stale one is ignored"],
+  },
+  {
+    name: "stale-refusal-rewinds",
+    path: "src/node.ts",
+    edits: [["      if (prev <= match) return this.serveReads();\n", ""]],
+    file: "test/pipeline.test.ts",
+    tests: ["pipelining: a rejection backs off from the send it rejects, and a stale one is ignored"],
+  },
+  {
+    name: "pipelined-backoff-two-steps",
+    path: "src/node.ts",
+    edits: [["      const backed = Math.max(match + 1, Math.min(prev, m.matchIndex + 1));", "      const backed = Math.max(match + 1, Math.min(prev - 1, m.matchIndex + 1));"]],
+    file: "test/pipeline.test.ts",
+    tests: ["pipelining: a rejection backs off from the send it rejects, and a stale one is ignored"],
+  },
+  {
     // Equivalent in behavior: without the guard the expiry is NaN, and holdsLease() is false
     // either way. Caught only by the test's read of the private leaseExpiry(), which keeps the
     // expiry a number (DECISIONS.md, "TypeScript coverage", the review).

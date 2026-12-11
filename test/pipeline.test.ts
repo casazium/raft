@@ -74,6 +74,13 @@ test('pipelining: a rejection backs off from the send it rejects, and a stale on
   const before = appendsTo(r, 1).length;
   n.onMessage(1, reply(false, 1, 1)); // rejects prevLogIndex 1, but index 2 has matched since
   assert.equal(appendsTo(r, 1).length, before, 'stale rejection: nothing sent');
+  // Rejects prevLogIndex 2, exactly what has matched since. A pipelining follower refuses only an
+  // entry it holds, so its hint (its last index) is at least the prevLogIndex it refuses.
+  n.onMessage(1, reply(false, 3, 2));
+  assert.equal(appendsTo(r, 1).length, before, 'a rejection at matchIndex is stale too: nothing sent');
+  // Rejects the send at 4, two past the match: one step back from it, to prevLogIndex 3.
+  n.onMessage(1, reply(false, 4, 4));
+  assert.deepEqual(appendsTo(r, 1).at(-1)?.prevLogIndex, 3, 'one step back from the send at 4');
   // A follower holding a different entry at 3 rejects the send whose prevLogIndex is 3.
   n.onMessage(1, reply(false, 4, 3));
   assert.deepEqual(appendsTo(r, 1).at(-1)?.prevLogIndex, 2, 'one step back from the rejected send, not from nextIndex');

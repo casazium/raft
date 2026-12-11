@@ -4617,7 +4617,8 @@ The other two:
 - **`drain_never_clears`:** it slowed the full TypeScript suite past 9 minutes without failing
   it (the review killed the run). It is now ported with a direct test.
 - **A pipelined refusal at exactly matchIndex rewinding needlessly** (`prev <= match` made
-  `<`): survived. Left; it costs one resend.
+  `<`): survived. Left; it costs one resend. (Since caught in both ports: see "The stale
+  refusal, at its boundary".)
 
 The review judged two more equivalent, and they are not listed: `drainEarly` run without
 pipelining, and `holdEarly`'s `>` made `>=`.
@@ -4634,3 +4635,43 @@ Mutants: TypeScript gains 20, and the gap mutant now names its direct test. Pyth
 Results: TypeScript, 286 tests pass, coverage 100% lines and 98.44% branches, and
 `test/mutants.ts` holds 97 mutants. Python, 311 tests pass (1 skipped), mypy is clean, coverage
 is 99.83%, and `tests/mutants.py` holds 246.
+
+## The stale refusal, at its boundary
+
+With pipelining, a leader ignores a refusal of a send at or below the follower's matchIndex:
+a later send has matched past it already. Neither port had a mutant on that check, and
+making `<=` into `<` (a refusal exactly at matchIndex rewinds nextIndex and resends) survived
+the full suite in both. Each port's test now sends a refusal at exactly matchIndex and checks
+that nothing is sent: TypeScript in the pipeline test, Python in the new
+`test_a_refusal_at_or_below_match_is_stale`.
+
+The review found two more things, both now fixed:
+
+- **The refusals could not happen.** A pipelining follower holds a request whose prevLogIndex
+  is past its log rather than refusing it, so it refuses only an entry it holds, and its
+  refusal carries its last index (`src/node.ts`, the hold before the refusal, and
+  `replyAppend`). Its matchIndex is therefore at least the prevLogIndex refused. The first
+  drafts sent prevLogIndex - 1. That did not weaken them, because below or at the match the
+  hint is clamped away, but the tests now send possible values.
+- **"One step back" was not pinned.** Every refusal past the match was at match + 1, where the
+  `match + 1` floor gives the same answer whatever the step. Backing off two steps survived
+  both suites. Each test now refuses a send two or more past the match and checks the resend
+  is one step back from it.
+
+Removing the check altogether was already caught in TypeScript, by the test's earlier
+below-match step. In Python only a fixture-replay test caught it, so the new test is the first
+aimed at it. The review also reported, as its own reading of the code, that every mutant of
+this check costs resends or liveness rather than safety.
+
+Left, as the review found them, and not proved equivalent:
+
+- the `match + 1` floor dropped (its inference: with every server pipelining, a refusal's hint
+  never puts the floor in play);
+- the stale branch returning without serving reads.
+
+Mutants: TypeScript gains 3, Python 3: the boundary, the check removed, and the two-step
+back-off. All are caught.
+
+Results: TypeScript, 286 tests pass, coverage 100% lines and 98.44% branches, and
+`test/mutants.ts` holds 100 mutants. Python, 312 tests pass (1 skipped), mypy is clean,
+coverage is 99.83%, and `tests/mutants.py` holds 249.
