@@ -97,6 +97,55 @@ const COVERAGE: Mutant[] = [
     tests: ["a snapshot whose text is a whole number of pieces is done on its last piece"],
   },
   {
+    name: "piece-text-from-the-cache",
+    path: "src/node.ts",
+    edits: [["      data: text.slice(offset, offset + size),", "      data: this.snapshotTextCache!.text.slice(offset, offset + size),"]],
+    file: "test/paths.test.ts",
+    tests: ["two servers on different snapshots each get their own snapshot's text"],
+  },
+  {
+    name: "installed-transfer-kept",
+    path: "src/node.ts",
+    edits: [["    if (sent && match >= sent.snapshot.lastIncludedIndex) this.snapshotSent.delete(from);", ""]],
+    file: "test/paths.test.ts",
+    tests: ["an installed transfer is not resumed by a late reply once the leader compacts"],
+  },
+  {
+    name: "installed-transfer-dropped-strictly",
+    path: "src/node.ts",
+    edits: [["    if (sent && match >= sent.snapshot.lastIncludedIndex) this.snapshotSent.delete(from);", "    if (sent && match > sent.snapshot.lastIncludedIndex) this.snapshotSent.delete(from);"]],
+    file: "test/paths.test.ts",
+    tests: ["an installed transfer is not resumed by a late reply once the leader compacts"],
+  },
+  {
+    name: "caught-up-transfer-dropped-strictly",
+    path: "src/node.ts",
+    edits: [["      if (sent && newMatch >= sent.snapshot.lastIncludedIndex) this.snapshotSent.delete(from);", "      if (sent && newMatch > sent.snapshot.lastIncludedIndex) this.snapshotSent.delete(from);"]],
+    file: "test/paths.test.ts",
+    tests: ["a transfer is dropped once entries reach exactly its snapshot, and not before"],
+  },
+  {
+    name: "caught-up-transfer-dropped-early",
+    path: "src/node.ts",
+    edits: [["      if (sent && newMatch >= sent.snapshot.lastIncludedIndex) this.snapshotSent.delete(from);", "      if (sent && newMatch >= sent.snapshot.lastIncludedIndex - 1) this.snapshotSent.delete(from);"]],
+    file: "test/paths.test.ts",
+    tests: ["a transfer is dropped once entries reach exactly its snapshot, and not before"],
+  },
+  {
+    name: "piece-done-from-the-cache",
+    path: "src/node.ts",
+    edits: [["      done: offset + size >= text.length,", "      done: offset + size >= this.snapshotTextCache!.text.length,"]],
+    file: "test/paths.test.ts",
+    tests: ["two servers on different snapshots each get their own snapshot's text"],
+  },
+  {
+    name: "piece-reset-from-the-cache",
+    path: "src/node.ts",
+    edits: [["    if (sent && sent.offset >= sent.text.length) sent.offset = 0;", "    if (sent && sent.offset >= this.snapshotTextCache!.text.length) sent.offset = 0;"]],
+    file: "test/paths.test.ts",
+    tests: ["two servers on different snapshots each get their own snapshot's text"],
+  },
+  {
     // Equivalent in behavior: without the guard the expiry is NaN, and holdsLease() is false
     // either way. Caught only by the test's read of the private leaseExpiry(), which keeps the
     // expiry a number (DECISIONS.md, "TypeScript coverage", the review).

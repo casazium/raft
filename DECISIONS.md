@@ -4397,9 +4397,11 @@ Still surviving in TypeScript, by the review's runs (not rerun here), and left:
 
 - The deletion of a finished transfer made strict, on either reply path, or removed from the
   InstallSnapshot reply path. In these tests the leftover entry resets to 0 and switches anyway.
+  (Caught since, in both ports: "Finished transfers, and two servers on different snapshots".)
 - A piece naming the newest config. Equivalent while the config does not change.
 - A piece's text read from the leader's cached text of the newest snapshot rather than the
-  transfer's own. No test has two servers on different snapshots at once.
+  transfer's own. No test has two servers on different snapshots at once. (One does since, and
+  catches it: the same section.)
 - Three the review judged equivalent: switching on `!sent || sent.offset === 0`, switching
   compared by `lastIncludedIndex`, and dropping the entry instead of resetting its offset.
 
@@ -4407,3 +4409,40 @@ Results: TypeScript, 268 tests pass, coverage 100% lines and 98.43% branches, an
 `test/mutants.ts` holds 53 mutants (45 before). Python, 303 tests pass (1 skipped), mypy is
 clean, coverage is 99.83%, and `tests/mutants.py` holds 224 (221 before; the 221 above is
 that section's result).
+
+### Finished transfers, and two servers on different snapshots
+
+Three of the survivors above change what a leader sends, and now have tests in both ports
+(`test/paths.test.ts`, `tests/test_snapshot_pieces.py`), each checking the pieces on the wire:
+
+- **Two servers on different snapshots each get their own snapshot's text.** Server 2 is part
+  way through the snapshot at index 4 when the leader compacts to 7 and server 3, a spare being
+  added, is sent the newer one, so the leader's cached text is now the newer snapshot's. Server
+  2's pieces at offsets 20 and 60 are still the old text, and the one at 60 is not the last. The
+  newer text is 56 characters and the old 96, so at 60 a piece measured against the cache would
+  be marked done, or reset to 0.
+- **An installed transfer is not resumed by a late reply.** Server 2 installs the snapshot at 4
+  (`matchIndex` exactly 4), and then a late answer to its first piece arrives. That answer moves
+  the offset of a transfer kept past its install off 0. When the leader compacts to 7 and server
+  2 stalls, a kept transfer would send it the old snapshot again, from offset 10. A dropped one
+  sends the snapshot at 7 from 0.
+- **A transfer is dropped once entries reach exactly its snapshot, and not before.** A slow
+  server 2 is rewound into the snapshot at 7 and has taken 10 characters of it when its late
+  answers to the entries arrive. The answer for index 6 leaves the transfer going on from 10.
+  The answer for 7 ends it, so when the leader compacts to 10 and server 2 stalls, it is sent
+  the snapshot at 10 from 0.
+
+The first draft checked the count of transfers the leader holds instead, and the review of it
+found that the wrong observable. Dropping a transfer one index early leaves the count at 1,
+because the leader at once starts a fresh one from 0. Two of the draft's messages were also ones
+no follower sends: an InstallSnapshotReply's `matchIndex` is 0 or the snapshot's index
+(`replySnapshot`'s callers in `src/node.ts`), never 3. The tests above use only answers a slow
+or reordering network could deliver.
+
+Mutants, in both lists, each caught: the piece's text, its `done` and the offset reset each
+measured against the cache; the finished transfer kept, or dropped strictly, after an install;
+and the transfer dropped strictly, or one index early, on the entries path.
+
+Results: TypeScript, 271 tests pass, coverage 100% lines and 98.43% branches, and
+`test/mutants.ts` holds 60 mutants. Python, 306 tests pass (1 skipped), mypy is clean, coverage
+is 99.83%, and `tests/mutants.py` holds 231.

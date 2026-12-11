@@ -732,4 +732,13 @@ MUTANTS: tuple[Mutant, ...] = (
            (_PIECES + "test_a_late_reply_about_the_snapshot_a_transfer_left_behind_moves_nothing",), _KEPT),
     Mutant("piece_done_strict", _N, (('                "done": offset + size >= len(text),', '                "done": offset + size > len(text),'),),
            (_PIECES + "test_a_snapshot_whose_text_is_a_whole_number_of_pieces_is_done_on_its_last_piece",), _KEPT),
+    Mutant("piece_text_from_the_cache", _N,
+           (('                "data": text[offset : offset + size],', '                "data": self._snapshot_text_cache[1][offset : offset + size],'),),
+           (_PIECES + "test_two_servers_on_different_snapshots_each_get_their_own_snapshot_s_text",), _KEPT),
+    Mutant("installed_transfer_kept", _N, (('        if sent is not None and match >= sent["snapshot"]["lastIncludedIndex"]:\n            del self._snapshot_sent[frm]\n', ""),), (_PIECES + "test_an_installed_transfer_is_not_resumed_by_a_late_reply_once_the_leader_compacts",), _KEPT),
+    Mutant("installed_transfer_dropped_strictly", _N, (('        if sent is not None and match >= sent["snapshot"]["lastIncludedIndex"]:\n            del self._snapshot_sent[frm]\n', '        if sent is not None and match > sent["snapshot"]["lastIncludedIndex"]:\n            del self._snapshot_sent[frm]\n'),), (_PIECES + "test_an_installed_transfer_is_not_resumed_by_a_late_reply_once_the_leader_compacts",), _KEPT),
+    Mutant("caught_up_transfer_dropped_strictly", _N, (('            if sent is not None and new_match >= sent["snapshot"]["lastIncludedIndex"]:\n', '            if sent is not None and new_match > sent["snapshot"]["lastIncludedIndex"]:\n'),), (_PIECES + "test_a_transfer_is_dropped_once_entries_reach_exactly_its_snapshot_and_not_before",), _KEPT),
+    Mutant("caught_up_transfer_dropped_early", _N, (('            if sent is not None and new_match >= sent["snapshot"]["lastIncludedIndex"]:\n', '            if sent is not None and new_match >= sent["snapshot"]["lastIncludedIndex"] - 1:\n'),), (_PIECES + "test_a_transfer_is_dropped_once_entries_reach_exactly_its_snapshot_and_not_before",), _KEPT),
+    Mutant("piece_done_from_the_cache", _N, (('                "done": offset + size >= len(text),', '                "done": offset + size >= len(self._snapshot_text_cache[1]),'),), (_PIECES + "test_two_servers_on_different_snapshots_each_get_their_own_snapshot_s_text",), _KEPT),
+    Mutant("piece_reset_from_the_cache", _N, (('if sent is not None and sent["offset"] >= len(sent["text"]):', 'if sent is not None and sent["offset"] >= len(self._snapshot_text_cache[1]):'),), (_PIECES + "test_two_servers_on_different_snapshots_each_get_their_own_snapshot_s_text",), _KEPT),
 )
