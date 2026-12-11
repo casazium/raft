@@ -174,6 +174,27 @@ const COVERAGE: Mutant[] = [
     tests: ["a transfer installed after the leader compacts goes straight on to the newer snapshot"],
   },
   {
+    name: "piece-names-the-newest-config",
+    path: "src/node.ts",
+    edits: [["      config: snap.config,", "      config: current.config,"]],
+    file: "test/paths.test.ts",
+    tests: ["a piece names its own snapshot's configuration, not the newest one's"],
+  },
+  {
+    name: "piece-names-the-leader-voters",
+    path: "src/node.ts",
+    edits: [["      config: snap.config,", "      config: this.voters,"]],
+    file: "test/paths.test.ts",
+    tests: ["a piece names its own snapshot's configuration, not the newest one's"],
+  },
+  {
+    name: "piece-config-from-the-cache",
+    path: "src/node.ts",
+    edits: [["      config: snap.config,", "      config: this.snapshotTextCache!.snapshot.config,"]],
+    file: "test/paths.test.ts",
+    tests: ["a piece names its own snapshot's configuration, not the newest one's"],
+  },
+  {
     // Equivalent in behavior: without the guard the expiry is NaN, and holdsLease() is false
     // either way. Caught only by the test's read of the private leaseExpiry(), which keeps the
     // expiry a number (DECISIONS.md, "TypeScript coverage", the review).

@@ -383,6 +383,51 @@ class PiecesTest(unittest.TestCase):
         n.on_message(2, {"type": "InstallSnapshotReply", "term": 4, "matchIndex": 0, "lastIncludedIndex": 7, "offset": 10, "round": 0})
         self.assertEqual(to2(h), [(7, 4, 10, fresh[10:20])])  # the next piece goes at once
 
+    def test_a_piece_names_its_own_snapshot_s_configuration_not_the_newest_one_s(self) -> None:
+        # A snapshot through 4 whose configuration is {0,1,2,3}, of five servers. Server 2 is part way
+        # through it when the leader removes server 3 (index 7) and compacts there, with {0,1,2}; then
+        # server 4, a spare being added, starts on that newer snapshot, so the leader's cached text is
+        # now the newer one's. Every piece of the old text still names the old configuration. Named
+        # the newest, that would only put a committed configuration on server 2 early, with the wrong
+        # index; named from the leader's voters, which take a change as soon as it is appended, it
+        # could put one there that never commits (DECISIONS.md, "The configuration a piece names").
+        h = Compacting()
+        stored = {
+            "currentTerm": 3, "votedFor": None, "log": [{"term": 3, "command": "e5"}],
+            "snapshot": {"lastIncludedIndex": 4, "lastIncludedTerm": 3, "config": [0, 1, 2, 3], "data": BIG},
+        }
+        n = RaftNode(0, [0, 1, 2, 3, 4], h, config(snapshot_chunk_size=10, snapshot_threshold=3), stored)
+        n.start()
+        n.on_timer("election")
+        n.on_message(1, {"type": "RequestVoteReply", "term": 4, "voteGranted": True})
+        n.on_message(3, {"type": "RequestVoteReply", "term": 4, "voteGranted": True})
+        for p in (1, 3):
+            n.on_message(p, {"type": "AppendEntriesReply", "term": 4, "success": True, "matchIndex": 6, "round": 0, "prevLogIndex": 5})
+        self.assertEqual(n.view().commit_index, 6)
+        old = snapshot_text(BIG)
+
+        def pieces(to_: int) -> list[tuple[int, int, list[int]]]:
+            return [(m["lastIncludedIndex"], m["offset"], list(m["config"])) for to, m in h.sent
+                    if to == to_ and m["type"] == "InstallSnapshot"]
+
+        n.on_message(2, {"type": "AppendEntriesReply", "term": 4, "success": False, "matchIndex": 2, "round": 0, "prevLogIndex": 5})
+        reply(n, 2, 10)
+        self.assertIsNotNone(n.change_config([0, 1, 2]))
+        n.on_message(1, {"type": "AppendEntriesReply", "term": 4, "success": True, "matchIndex": 7, "round": 0, "prevLogIndex": 6})
+        snap = n.snapshot_info()
+        assert snap is not None
+        self.assertEqual((snap["lastIncludedIndex"], list(snap["config"])), (7, [0, 1, 2]))
+        self.assertTrue(n.add_server(4))
+        n.on_message(4, {"type": "AppendEntriesReply", "term": 4, "success": False, "matchIndex": 0, "round": 0, "prevLogIndex": 7})
+        self.assertEqual(pieces(4), [(7, 0, [0, 1, 2])])
+        for offset in range(20, len(old), 10):
+            h.sent.clear()
+            reply(n, 2, offset)
+            self.assertEqual(pieces(2), [(4, offset, [0, 1, 2, 3])], f"the piece at {offset}")
+        h.sent.clear()
+        reply(n, 2, len(old), match=4)  # installed: the newer snapshot, with its own configuration
+        self.assertEqual(pieces(2), [(7, 0, [0, 1, 2])])
+
     def test_a_late_reply_about_the_snapshot_a_transfer_left_behind_moves_nothing(self) -> None:
         # The transfer switched to the newer snapshot before any reply came; an answer about the old
         # one's offset 10 must not be taken as progress through the newer one's text.

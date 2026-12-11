@@ -288,6 +288,48 @@ test('a transfer installed after the leader compacts goes straight on to the new
   assert.deepEqual(to2(r), [[7, 4, 10, fresh.slice(10, 20)]]); // the next piece goes at once
 });
 
+test('a piece names its own snapshot\'s configuration, not the newest one\'s', () => {
+  // A snapshot through 4 whose configuration is {0,1,2,3}, of five servers. Server 2 is part way
+  // through it when the leader removes server 3 (index 7) and compacts there, with {0,1,2}; then
+  // server 4, a spare being added, starts on that newer snapshot, so the leader's cached text is
+  // now the newer one's. Every piece of the old text still names the old configuration. Named the
+  // newest, that would only put a committed configuration on server 2 early, with the wrong index;
+  // named from the leader's voters, which take a change as soon as it is appended, it could put
+  // one there that never commits (DECISIONS.md, "The configuration a piece names").
+  const r = rig();
+  r.host.snapshot = () => NEWER;
+  const persisted: PersistentState = {
+    currentTerm: 3, votedFor: null, log: [{ term: 3, command: 'e5' }],
+    snapshot: { lastIncludedIndex: 4, lastIncludedTerm: 3, config: [0, 1, 2, 3], data: BIG },
+  };
+  const n = new RaftNode(0, [0, 1, 2, 3, 4], r.host,
+    { ...defaultTimings, random: () => 0.5, preVote: false, snapshotChunkSize: 10, snapshotThreshold: 3 }, persisted);
+  n.start();
+  n.onTimer('election');
+  n.onMessage(1, { type: 'RequestVoteReply', term: 4, voteGranted: true });
+  n.onMessage(3, { type: 'RequestVoteReply', term: 4, voteGranted: true });
+  for (const p of [1, 3]) n.onMessage(p, { type: 'AppendEntriesReply', term: 4, success: true, matchIndex: 6, round: 0, prevLogIndex: 5 });
+  assert.equal(n.view().commitIndex, 6);
+  const old = snapshotText(BIG);
+  const pieces = (to: NodeId) => (sentOf(r, 'InstallSnapshot', to) as InstallSnapshot[]).map((p) => [p.lastIncludedIndex, p.offset, p.config]);
+  behind(n);
+  pieceReply(n, 10);
+  assert.notEqual(n.changeConfig([0, 1, 2]), null);
+  n.onMessage(1, { type: 'AppendEntriesReply', term: 4, success: true, matchIndex: 7, round: 0, prevLogIndex: 6 });
+  assert.deepEqual([n.snapshotInfo()?.lastIncludedIndex, n.snapshotInfo()?.config], [7, [0, 1, 2]]);
+  assert.equal(n.addServer(4), true);
+  n.onMessage(4, { type: 'AppendEntriesReply', term: 4, success: false, matchIndex: 0, round: 0, prevLogIndex: 7 });
+  assert.deepEqual(pieces(4), [[7, 0, [0, 1, 2]]]);
+  for (let offset = 20; offset < old.length; offset += 10) {
+    r.sent.length = 0;
+    pieceReply(n, offset);
+    assert.deepEqual(pieces(2), [[4, offset, [0, 1, 2, 3]]], `the piece at ${offset}`);
+  }
+  r.sent.length = 0;
+  pieceReply(n, old.length, 4); // installed: the newer snapshot, with its own configuration
+  assert.deepEqual(pieces(2), [[7, 0, [0, 1, 2]]]);
+});
+
 test('a late reply about the snapshot a transfer left behind moves nothing', () => {
   // The transfer switched to the newer snapshot before any reply came; an answer about the old
   // one's offset 10 must not be taken as progress through the newer one's text.

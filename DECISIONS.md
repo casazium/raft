@@ -4346,7 +4346,7 @@ here or by older tests, and three are not (not rerun here):
 - The finished transfer never deleted, or deleted with `>` for `>=`. That one changes nothing
   anyone sees: the leftover entry resets to 0 and switches to the newest anyway.
 - The piece naming the newest config. That one is equivalent in this setup, where the config
-  does not change.
+  does not change. (Caught since: "The configuration a piece names".)
 
 The TypeScript node has the same condition (`src/node.ts`) and no direct test of it. The replay
 fixtures, recorded from it, check the Python against it. (It has the two tests now: "The
@@ -4398,7 +4398,8 @@ Still surviving in TypeScript, by the review's runs (not rerun here), and left:
 - The deletion of a finished transfer made strict, on either reply path, or removed from the
   InstallSnapshot reply path. In these tests the leftover entry resets to 0 and switches anyway.
   (Caught since, in both ports: "Finished transfers, and two servers on different snapshots".)
-- A piece naming the newest config. Equivalent while the config does not change.
+- A piece naming the newest config. Equivalent while the config does not change. (A test
+  changes it since, and catches it: "The configuration a piece names".)
 - A piece's text read from the leader's cached text of the newest snapshot rather than the
   transfer's own. No test has two servers on different snapshots at once. (One does since, and
   catches it: the same section.)
@@ -4485,3 +4486,41 @@ not in the lists.
 Results: TypeScript, 274 tests pass, coverage 100% lines and 98.43% branches, and
 `test/mutants.ts` holds 64 mutants. Python, 309 tests pass (1 skipped), mypy is clean, coverage
 is 99.83%, and `tests/mutants.py` holds 235.
+
+### The configuration a piece names
+
+Each InstallSnapshot piece carries a configuration, and it must be the configuration of the
+snapshot whose text it carries. A new test in both ports, `a piece names its own snapshot's
+configuration, not the newest one's`, sets this up as follows:
+
+- Five servers, with a snapshot through 4 whose configuration is {0,1,2,3}.
+- Server 2 is part way through that snapshot when the leader removes server 3 (index 7) and
+  compacts there, with {0,1,2}.
+- Server 4, a spare being added, then starts on the newer snapshot. So the leader's cached text
+  is the newer one's.
+
+Every piece server 2 is sent from there to the end of the old text names {0,1,2,3}. Its next
+snapshot, once it has installed the old one, names {0,1,2}. Three mutants, in both lists, are
+caught by it:
+
+- **The newest snapshot's configuration.** The review read the follower's install code in both
+  ports for what server 2 would do with it. It would take voters {0,1,2} and a configuration
+  index of 4, where index 7 brings them. The newest snapshot covers only applied entries, so its
+  configuration is committed, and the configuration index is read only on a leader's paths. By
+  the review's reading, this is a wrong value until index 7 or a later snapshot arrives, not a
+  safety problem. That is not checked here beyond the code it cites.
+- **The leader's voters.** This one is the hazard. `changeConfig` takes a change into the
+  leader's voters as soon as it is appended (`src/node.ts`, `changeConfig`, checked here). A
+  piece naming them could put on server 2, as committed state, a configuration that never
+  commits. By the review's runs, in TypeScript only this test catches it, and in Python the replay fixtures do too.
+- **The cached snapshot's configuration (from the review).** This one survived both full suites
+  against the first draft, which had no second transfer. The cache changes only when a transfer
+  starts, so it held the old snapshot. Server 4's catch-up is in the test for this mutant.
+
+The review also found that the first draft skipped from the piece at offset 20 to the install's
+answer, so the pieces between were never checked. The test now walks every piece. A real server
+answers the end of the text only after the piece at 90.
+
+Results: TypeScript, 275 tests pass, coverage 100% lines and 98.43% branches, and
+`test/mutants.ts` holds 67 mutants. Python, 310 tests pass (1 skipped), mypy is clean, coverage
+is 99.83%, and `tests/mutants.py` holds 238.
