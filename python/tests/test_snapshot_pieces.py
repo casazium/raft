@@ -322,6 +322,9 @@ class PiecesTest(unittest.TestCase):
         # Its answer for the no-op (index 6) is short of the snapshot: the transfer goes on from 10.
         n.on_message(2, {"type": "AppendEntriesReply", "term": 4, "success": True, "matchIndex": 6, "round": 0, "prevLogIndex": 5})
         self.assertEqual(to2(h), [(7, 4, 10, fresh[10:20])])
+        h.sent.clear()
+        n.on_message(2, {"type": "InstallSnapshotReply", "term": 4, "matchIndex": 0, "lastIncludedIndex": 7, "offset": 20, "round": 0})
+        self.assertEqual(to2(h), [(7, 4, 20, fresh[20:30])])  # and a piece's answer, with match 6, keeps it too
         # Its answer for index 7 is exactly the snapshot: the transfer is done with.
         n.on_message(2, {"type": "AppendEntriesReply", "term": 4, "success": True, "matchIndex": 7, "round": 0, "prevLogIndex": 6})
         commit_through(n, 10)
@@ -329,6 +332,56 @@ class PiecesTest(unittest.TestCase):
         n.on_timer("heartbeat")
         n.on_timer("heartbeat")  # stalled at 7: back to 8, inside the snapshot through 10, sent from 0
         self.assertEqual(to2(h), [(10, 4, 0, fresh[:10])])
+
+    def test_a_transfer_finished_by_entries_is_dropped_even_after_the_leader_compacts_past_it(self) -> None:
+        # The transfer is measured against its own snapshot (7), not the leader's newest (10).
+        h = Compacting()
+        n = compacting_leader(h)
+        fresh = snapshot_text(NEWER)
+        compact(n)
+        n.on_timer("heartbeat")
+        n.on_timer("heartbeat")  # no answer from server 2: rewound to 1, so the snapshot through 7
+        n.on_message(2, {"type": "InstallSnapshotReply", "term": 4, "matchIndex": 0, "lastIncludedIndex": 7, "offset": 10, "round": 0})
+        commit_through(n, 10)
+        h.sent.clear()
+        # Server 2's late answer for index 7 ends the transfer; it next needs index 8, inside the
+        # snapshot through 10, which it is sent from 0.
+        n.on_message(2, {"type": "AppendEntriesReply", "term": 4, "success": True, "matchIndex": 7, "round": 0, "prevLogIndex": 6})
+        self.assertEqual(to2(h), [(10, 4, 0, fresh[:10])])
+
+    def test_a_late_answer_about_an_older_snapshot_from_a_server_that_held_it_already_keeps_the_newer_transfer(self) -> None:
+        # Server 2 had committed index 4 when the leader rewound it and sent that snapshot's first
+        # piece, so it answered with matchIndex 4 at once; that answer is delayed. The transfer has
+        # meanwhile switched to the snapshot through 7, and the answer must not end it: 4 is not its snapshot.
+        h = Compacting()
+        n = compacting_leader(h)
+        fresh = snapshot_text(NEWER)
+        n.on_timer("heartbeat")
+        n.on_timer("heartbeat")  # no answer from server 2: rewound to 1, so the snapshot through 4
+        self.assertEqual(to2(h)[-1][:3], (4, 3, 0))
+        compact(n)
+        n.on_timer("heartbeat")  # still at offset 0, so it switches to the snapshot through 7
+        self.assertEqual(to2(h)[-1], (7, 4, 0, fresh[:10]))
+        n.on_message(2, {"type": "InstallSnapshotReply", "term": 4, "matchIndex": 0, "lastIncludedIndex": 7, "offset": 10, "round": 0})
+        h.sent.clear()
+        reply(n, 2, 0, match=4)  # the delayed answer about the snapshot through 4
+        self.assertEqual(to2(h), [(7, 4, 10, fresh[10:20])])
+
+    def test_a_transfer_installed_after_the_leader_compacts_goes_straight_on_to_the_newer_snapshot(self) -> None:
+        # The install's answer ends the old transfer before the next is started, not after: ended
+        # after, the new transfer would be the one dropped, and its next piece would wait for a heartbeat.
+        h = Compacting()
+        n = compacting_leader(h)
+        old, fresh = snapshot_text(BIG), snapshot_text(NEWER)
+        n.on_message(2, {"type": "AppendEntriesReply", "term": 4, "success": False, "matchIndex": 2, "round": 0})
+        reply(n, 2, 10)
+        compact(n)
+        h.sent.clear()
+        reply(n, 2, len(old), match=4)  # installed: what comes next is inside the snapshot through 7
+        self.assertEqual(to2(h), [(7, 4, 0, fresh[:10])])
+        h.sent.clear()
+        n.on_message(2, {"type": "InstallSnapshotReply", "term": 4, "matchIndex": 0, "lastIncludedIndex": 7, "offset": 10, "round": 0})
+        self.assertEqual(to2(h), [(7, 4, 10, fresh[10:20])])  # the next piece goes at once
 
     def test_a_late_reply_about_the_snapshot_a_transfer_left_behind_moves_nothing(self) -> None:
         # The transfer switched to the newer snapshot before any reply came; an answer about the old

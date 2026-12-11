@@ -4446,3 +4446,42 @@ and the transfer dropped strictly, or one index early, on the entries path.
 Results: TypeScript, 271 tests pass, coverage 100% lines and 98.43% branches, and
 `test/mutants.ts` holds 60 mutants. Python, 306 tests pass (1 skipped), mypy is clean, coverage
 is 99.83%, and `tests/mutants.py` holds 231.
+
+### Which snapshot a finished transfer is measured against
+
+A transfer ends when the server's match reaches the index of the transfer's own snapshot. That
+is not the leader's newest snapshot, and not the one a reply names. Four mutants that measured
+it some other way survived the tests above. Each changes what a server is sent, and each now has
+a test in both ports:
+
+- **One index early, on a piece's answer:** `a transfer is dropped once entries reach exactly
+  its snapshot` gains a step. After the late answer for index 6, a piece's answer (match 6,
+  offset 20) must send the piece at 20. Ended early, the transfer restarts from 0.
+- **Against the leader's newest snapshot, on the entries path:** in `a transfer finished by
+  entries is dropped even after the leader compacts past it`, server 2 is part way through the
+  snapshot at 7 when the leader compacts to 10. Then its late answer for index 7 arrives. That
+  ends the transfer, and server 2 is sent the snapshot at 10 from 0. Measured against 10, the
+  transfer would be kept, and the old snapshot resumed from 10.
+- **Against the snapshot the reply names (from the review):** in `a late answer about an older
+  snapshot, from a server that held it already, keeps the newer transfer`, server 2 had
+  committed index 4. So its answer to the first piece of the snapshot at 4 is `matchIndex` 4,
+  from the follower's `index <= commitIndex` branch, and that answer is delayed. By the time it
+  arrives, the transfer has switched to the snapshot at 7 and moved to offset 10. It must go on
+  from 10, not restart.
+- **Dropped after the next send, not before (from the review):** in `a transfer installed after
+  the leader compacts goes straight on to the newer snapshot`, the install's answer, coming
+  after a compaction, starts the snapshot at 7. Ended after that send, the new transfer is the
+  one deleted, and server 2's answer to its first piece sends nothing until a heartbeat.
+
+The review traced each test's messages to requests the leader had sent, delivered late, lost or
+out of order. The review also found six variants it judged to change nothing: the install path
+measured against the leader's newest snapshot, against the reply's own `matchIndex`, against the
+match before the reply, or with `===`; and the entries path measured against the reply's
+`matchIndex` or against the smaller of the two snapshots. Its reasoning, not checked here: once a match reaches a
+transfer's snapshot, every path that raised it has already dropped the transfer. And a transfer measured
+against a later snapshot switches to the newest anyway once its offset is back at 0. These are
+not in the lists.
+
+Results: TypeScript, 274 tests pass, coverage 100% lines and 98.43% branches, and
+`test/mutants.ts` holds 64 mutants. Python, 309 tests pass (1 skipped), mypy is clean, coverage
+is 99.83%, and `tests/mutants.py` holds 235.

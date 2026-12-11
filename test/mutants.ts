@@ -146,6 +146,34 @@ const COVERAGE: Mutant[] = [
     tests: ["two servers on different snapshots each get their own snapshot's text"],
   },
   {
+    name: "installed-transfer-dropped-early",
+    path: "src/node.ts",
+    edits: [["    if (sent && match >= sent.snapshot.lastIncludedIndex) this.snapshotSent.delete(from);", "    if (sent && match >= sent.snapshot.lastIncludedIndex - 1) this.snapshotSent.delete(from);"]],
+    file: "test/paths.test.ts",
+    tests: ["a transfer is dropped once entries reach exactly its snapshot, and not before"],
+  },
+  {
+    name: "caught-up-transfer-measured-by-the-newest",
+    path: "src/node.ts",
+    edits: [["      if (sent && newMatch >= sent.snapshot.lastIncludedIndex) this.snapshotSent.delete(from);", "      if (sent && newMatch >= this.snapIndex) this.snapshotSent.delete(from);"]],
+    file: "test/paths.test.ts",
+    tests: ["a transfer finished by entries is dropped even after the leader compacts past it"],
+  },
+  {
+    name: "installed-transfer-measured-by-the-reply",
+    path: "src/node.ts",
+    edits: [["    if (sent && match >= sent.snapshot.lastIncludedIndex) this.snapshotSent.delete(from);\n", "    if (sent && match >= m.lastIncludedIndex) this.snapshotSent.delete(from);\n"]],
+    file: "test/paths.test.ts",
+    tests: ["a late answer about an older snapshot, from a server that held it already, keeps the newer transfer"],
+  },
+  {
+    name: "installed-transfer-dropped-after-the-send",
+    path: "src/node.ts",
+    edits: [["    if (sent && match >= sent.snapshot.lastIncludedIndex) this.snapshotSent.delete(from);\n    this.advanceCommitIndex();\n    const next = this.nextIndex.get(from) ?? 1;\n    if (next <= this.lastLogIndex() && (next > this.snapIndex || moved || match > before)) this.sendAppendEntries(from);\n", "    this.advanceCommitIndex();\n    const next = this.nextIndex.get(from) ?? 1;\n    if (next <= this.lastLogIndex() && (next > this.snapIndex || moved || match > before)) this.sendAppendEntries(from);\n    if (sent && match >= sent.snapshot.lastIncludedIndex) this.snapshotSent.delete(from);\n"]],
+    file: "test/paths.test.ts",
+    tests: ["a transfer installed after the leader compacts goes straight on to the newer snapshot"],
+  },
+  {
     // Equivalent in behavior: without the guard the expiry is NaN, and holdsLease() is false
     // either way. Caught only by the test's read of the private leaseExpiry(), which keeps the
     // expiry a number (DECISIONS.md, "TypeScript coverage", the review).

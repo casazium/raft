@@ -225,6 +225,9 @@ test('a transfer is dropped once entries reach exactly its snapshot, and not bef
   // Its answer for the no-op (index 6) is short of the snapshot: the transfer goes on from 10.
   n.onMessage(2, { type: 'AppendEntriesReply', term: 4, success: true, matchIndex: 6, round: 0, prevLogIndex: 5 });
   assert.deepEqual(to2(r), [[7, 4, 10, fresh.slice(10, 20)]]);
+  r.sent.length = 0;
+  n.onMessage(2, { type: 'InstallSnapshotReply', term: 4, matchIndex: 0, lastIncludedIndex: 7, offset: 20, round: 0 });
+  assert.deepEqual(to2(r), [[7, 4, 20, fresh.slice(20, 30)]]); // and a piece's answer, with match 6, keeps it too
   // Its answer for index 7 is exactly the snapshot: the transfer is done with.
   n.onMessage(2, { type: 'AppendEntriesReply', term: 4, success: true, matchIndex: 7, round: 0, prevLogIndex: 6 });
   commitThrough(n, 10);
@@ -232,6 +235,57 @@ test('a transfer is dropped once entries reach exactly its snapshot, and not bef
   n.onTimer('heartbeat');
   n.onTimer('heartbeat'); // stalled at 7: back to 8, inside the snapshot through 10, sent from 0
   assert.deepEqual(to2(r), [[10, 4, 0, fresh.slice(0, 10)]]);
+});
+
+test('a transfer finished by entries is dropped even after the leader compacts past it', () => {
+  // The transfer is measured against its own snapshot (7), not the leader's newest (10).
+  const { n, r } = compactingLeader();
+  const fresh = snapshotText(NEWER);
+  compact(n);
+  n.onTimer('heartbeat');
+  n.onTimer('heartbeat'); // no answer from server 2: rewound to 1, so the snapshot through 7
+  n.onMessage(2, { type: 'InstallSnapshotReply', term: 4, matchIndex: 0, lastIncludedIndex: 7, offset: 10, round: 0 });
+  commitThrough(n, 10);
+  r.sent.length = 0;
+  // Server 2's late answer for index 7 ends the transfer; it next needs index 8, inside the
+  // snapshot through 10, which it is sent from 0.
+  n.onMessage(2, { type: 'AppendEntriesReply', term: 4, success: true, matchIndex: 7, round: 0, prevLogIndex: 6 });
+  assert.deepEqual(to2(r), [[10, 4, 0, fresh.slice(0, 10)]]);
+});
+
+test('a late answer about an older snapshot, from a server that held it already, keeps the newer transfer', () => {
+  // Server 2 had committed index 4 when the leader rewound it and sent that snapshot's first piece,
+  // so it answered with matchIndex 4 at once; that answer is delayed. The transfer has meanwhile
+  // switched to the snapshot through 7, and the answer must not end it: 4 is not its snapshot.
+  const { n, r } = compactingLeader();
+  const fresh = snapshotText(NEWER);
+  n.onTimer('heartbeat');
+  n.onTimer('heartbeat'); // no answer from server 2: rewound to 1, so the snapshot through 4
+  assert.deepEqual(to2(r).at(-1)?.slice(0, 3), [4, 3, 0]);
+  compact(n);
+  n.onTimer('heartbeat'); // still at offset 0, so it switches to the snapshot through 7
+  assert.deepEqual(to2(r).at(-1), [7, 4, 0, fresh.slice(0, 10)]);
+  n.onMessage(2, { type: 'InstallSnapshotReply', term: 4, matchIndex: 0, lastIncludedIndex: 7, offset: 10, round: 0 });
+  r.sent.length = 0;
+  pieceReply(n, 0, 4); // the delayed answer about the snapshot through 4
+  assert.deepEqual(to2(r), [[7, 4, 10, fresh.slice(10, 20)]]);
+});
+
+test('a transfer installed after the leader compacts goes straight on to the newer snapshot', () => {
+  // The install's answer ends the old transfer before the next is started, not after: ended after,
+  // the new transfer would be the one dropped, and its next piece would wait for a heartbeat.
+  const { n, r } = compactingLeader();
+  const old = snapshotText(BIG);
+  const fresh = snapshotText(NEWER);
+  behind(n);
+  pieceReply(n, 10);
+  compact(n);
+  r.sent.length = 0;
+  pieceReply(n, old.length, 4); // installed: what comes next is inside the snapshot through 7
+  assert.deepEqual(to2(r), [[7, 4, 0, fresh.slice(0, 10)]]);
+  r.sent.length = 0;
+  n.onMessage(2, { type: 'InstallSnapshotReply', term: 4, matchIndex: 0, lastIncludedIndex: 7, offset: 10, round: 0 });
+  assert.deepEqual(to2(r), [[7, 4, 10, fresh.slice(10, 20)]]); // the next piece goes at once
 });
 
 test('a late reply about the snapshot a transfer left behind moves nothing', () => {
