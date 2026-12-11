@@ -4571,3 +4571,66 @@ test. All are caught, each by the test named for it.
 Results: TypeScript, 276 tests pass, coverage 100% lines and 98.43% branches, and
 `test/mutants.ts` holds 77 mutants. Python, 311 tests pass (1 skipped), mypy is clean, coverage
 is 99.83%, and `tests/mutants.py` holds 241.
+
+## The node mutants, ported
+
+`tests/mutants.py` held 24 mutants on the Python node under "Measured coverage". Eight had a
+TypeScript twin. Of the other 16, two have no TypeScript counterpart: `base36_zero_empty` (the
+TypeScript uses the built-in `toString(36)`) and, as first thought, `drain_never_clears`. The
+review found that one does exist, in `drainLogChanges()`. All 15 portable mutants are now in
+`test/mutants.ts`. Each edit is the same change on the same guard in `src/node.ts` as its twin
+makes in `raft_kv/node.py`; the review compared them line by line.
+
+Eight were already caught by TypeScript tests (`--find` over nine test files). Six survived
+every one of those files:
+
+- TimeoutNow to a server that is not a voter
+- an empty configuration
+- a back-off below match + 1
+- an unbounded early buffer
+- a refusal that resends without backing off
+- a catch-up whose round end never moves
+
+Their Python tests are ported into `test/paths.test.ts`, which mirrors `test_node_paths.py`. The
+catch-up's end is checked in the given-up test in `catchup.test.ts`.
+
+The review found more Python node tests with no TypeScript twin, and seven more survivors.
+Five of those survivors now have tests in both ports:
+
+- **TimeoutNow to a leader:** survived every TypeScript test. Ported
+  `test_timeout_now_from_an_old_term_or_to_a_leader_is_ignored`, which also checks that a voter
+  in its own term campaigns.
+- **A ReadIndexReply from an older term taken:** survived every TypeScript test. Ported
+  `test_a_refused_follower_read_is_dropped_and_others_wait`.
+- **A second answer to an answered read taken:** survived every TypeScript test, and Python's
+  test had no step for it either (not run as a mutant against the old one). Both tests now grant a
+  read at index 4, then send a second answer naming 0. The read must not be served. No
+  mechanism that sends such a second answer is claimed here; the test pins the guard.
+- **The unpipelined back-off ignoring the follower's last index, or starting from `next`:**
+  survived every TypeScript test. Ported `test_a_refusal_backs_off_to_the_followers_last_index`.
+- **A gap held without pipelining:** this was caught only by a test that exists for another
+  reason (the round a follower echoes). Ported `test_a_follower_refuses_a_gap_instead_of_holding_it`
+  as its direct test.
+
+The other two:
+
+- **`drain_never_clears`:** it slowed the full TypeScript suite past 9 minutes without failing
+  it (the review killed the run). It is now ported with a direct test.
+- **A pipelined refusal at exactly matchIndex rewinding needlessly** (`prev <= match` made
+  `<`): survived. Left; it costs one resend.
+
+The review judged two more equivalent, and they are not listed: `drainEarly` run without
+pipelining, and `holdEarly`'s `>` made `>=`.
+
+Several of these tests read private state (`nextIndex`, `early`, `followerReads`, the
+catch-up's `end`), as their Python twins do. The review named a public observable for some:
+the resent `prevLogIndex`; an early buffer filled and then drained, measured by
+`lastLogIndex`; and the round a catch-up is in after an answer below the new end. Not done
+here: the ports are at parity, not stronger.
+
+Mutants: TypeScript gains 20, and the gap mutant now names its direct test. Python gains 5
+(the twins of the review's survivors). All are caught, each by the test named for it.
+
+Results: TypeScript, 286 tests pass, coverage 100% lines and 98.44% branches, and
+`test/mutants.ts` holds 97 mutants. Python, 311 tests pass (1 skipped), mypy is clean, coverage
+is 99.83%, and `tests/mutants.py` holds 246.

@@ -133,19 +133,25 @@ class ReadIndexTest(unittest.TestCase):
         n, h = follower([0, 1, 2], follower_reads=True)
         self.assertTrue(n.read(5))
         self.assertTrue(n.read(6))
+        self.assertTrue(n.read(7))
         ids = [m["id"] for _, m in sent(h, "ReadIndex")]
-        self.assertEqual(len(ids), 2)
+        self.assertEqual(len(ids), 3)
         # A reply from an older term, or for an id it never asked, is ignored.
         n.on_message(0, {"type": "ReadIndexReply", "term": 1, "id": ids[0], "index": None})
         n.on_message(0, {"type": "ReadIndexReply", "term": 2, "id": "nobody.1", "index": 0})
-        self.assertEqual(len(n._follower_reads), 2)
-        # Refused: that read is gone, never served; the other still waits.
+        self.assertEqual(len(n._follower_reads), 3)
+        # Refused: that read is gone, never served; the others still wait.
         n.on_message(0, {"type": "ReadIndexReply", "term": 2, "id": ids[0], "index": None})
-        self.assertEqual([r.token for r in n._follower_reads], [6])
+        self.assertEqual([r.token for r in n._follower_reads], [6, 7])
         self.assertEqual(h.ready, [])
         # A second answer for the refused id finds nothing to change.
         n.on_message(0, {"type": "ReadIndexReply", "term": 2, "id": ids[0], "index": 0})
-        self.assertEqual([r.token for r in n._follower_reads], [6])
+        self.assertEqual([r.token for r in n._follower_reads], [6, 7])
+        # Granted at index 4, which this follower has not reached: it waits there. A second answer
+        # for it, naming a lower index, is not taken: only a read not yet answered is matched.
+        n.on_message(0, {"type": "ReadIndexReply", "term": 2, "id": ids[2], "index": 4})
+        n.on_message(0, {"type": "ReadIndexReply", "term": 2, "id": ids[2], "index": 0})
+        self.assertEqual(h.ready, [])
         # Granted at index 0, which this follower has applied: served.
         n.on_message(0, {"type": "ReadIndexReply", "term": 2, "id": ids[1], "index": 0})
         self.assertEqual(h.ready, [6])

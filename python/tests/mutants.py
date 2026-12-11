@@ -759,4 +759,12 @@ MUTANTS: tuple[Mutant, ...] = (
            (('            self._maybe_send_timeout_now()\n            self._catch_up_progress(frm)\n            return\n',
              '            self._maybe_send_timeout_now()\n            if self._catch_up is not None and self._catch_up.id == frm:\n                self._catch_up.pieces = True\n            self._catch_up_progress(frm)\n            return\n'),),
            (_PATIENT,), _NEW_SLOW),
+    # Twins of TypeScript mutants found by its review (DECISIONS.md, "The node mutants, ported").
+    Mutant("timeout_now_to_a_leader", _N, (('if m["term"] != self._current_term or self._role == "leader" or not self._is_voter(self.id):',
+                                             'if m["term"] != self._current_term or not self._is_voter(self.id):'),), (_NP + "MisdirectedMessageTest.test_timeout_now_from_an_old_term_or_to_a_leader_is_ignored",), _COV),
+    Mutant("read_reply_from_an_older_term", _N, (("        if m[\"term\"] != self._current_term:\n            return\n        r = next(",
+                                                   "        r = next("),), (_NP + "ReadIndexTest.test_a_refused_follower_read_is_dropped_and_others_wait",), _COV),
+    Mutant("read_answered_twice", _N, (('if f.id == m["id"] and f.index is None), None)', 'if f.id == m["id"]), None)'),), (_NP + "ReadIndexTest.test_a_refused_follower_read_is_dropped_and_others_wait",), _COV),
+    Mutant("backoff_ignores_the_followers_last", _N, (('backed = max(match + 1, min(nxt - 1, m["matchIndex"] + 1))', 'backed = max(match + 1, nxt - 1)'),), (_NP + "PipelineOffTest.test_a_refusal_backs_off_to_the_followers_last_index",), _COV),
+    Mutant("backoff_from_next", _N, (('backed = max(match + 1, min(nxt - 1, m["matchIndex"] + 1))', 'backed = max(match + 1, min(nxt, m["matchIndex"] + 1))'),), (_NP + "PipelineOffTest.test_a_refusal_backs_off_to_the_followers_last_index",), _COV),
 )

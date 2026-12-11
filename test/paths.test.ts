@@ -356,6 +356,179 @@ test('a snapshot whose text is a whole number of pieces is done on its last piec
   assert.deepEqual(pieces.map((p) => [p.offset, p.data.length, p.done]), [[0, 10, false], [10, 10, true]]);
 });
 
+// Twins of python/tests/test_node_paths.py, ported with their mutants (DECISIONS.md, "The node
+// mutants, ported").
+
+test('drainLogChanges reports the lowest changed index once', () => {
+  const n = new RaftNode(0, [0], rig().host, { ...defaultTimings, random: () => 0.5, preVote: false }, empty);
+  n.start();
+  n.onTimer('election');
+  assert.equal(n.drainLogChanges(), 1); // the election no-op
+  assert.equal(n.drainLogChanges(), null); // nothing since
+  n.propose('x');
+  n.propose('y'); // a later index leaves the lowest where it was
+  assert.equal(n.drainLogChanges(), 2);
+  assert.equal(n.drainLogChanges(), null);
+});
+
+test('TimeoutNow from an old term, or to a leader, is ignored; in its own term a voter campaigns', () => {
+  const { n, r } = follower([0, 1, 2]);
+  n.onMessage(0, { type: 'TimeoutNow', term: 1, leaderId: 0 });
+  assert.deepEqual([n.view().role, n.view().term], ['follower', 2]);
+  assert.deepEqual(sentOf(r, 'RequestVote'), []);
+  const { n: ldr, r: lr } = leader([0, 1, 2]);
+  ldr.onMessage(1, { type: 'TimeoutNow', term: 2, leaderId: 1 });
+  assert.deepEqual([ldr.view().role, ldr.view().term], ['leader', 2]);
+  assert.deepEqual(lr.sent, []);
+  n.onMessage(0, { type: 'TimeoutNow', term: 2, leaderId: 0 });
+  assert.deepEqual([n.view().role, n.view().term], ['candidate', 3]);
+  assert.deepEqual(r.sent.filter((s) => s.msg.type === 'RequestVote').map((s) => s.to).sort(), [0, 2]);
+});
+
+test('a refused follower read is dropped, and the others wait', () => {
+  const { n, r } = follower([0, 1, 2], { followerReads: true });
+  const ready: number[] = [];
+  r.host.readReady = (token) => ready.push(token);
+  assert.equal(n.read(5), true);
+  assert.equal(n.read(6), true);
+  assert.equal(n.read(7), true);
+  const ids = (sentOf(r, 'ReadIndex') as { id: string }[]).map((m) => m.id);
+  assert.equal(ids.length, 3);
+  const waiting = () => n['followerReads'].map((f) => f.token);
+  // A reply from an older term, or for an id it never asked, is ignored.
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: ids[0]!, index: null });
+  n.onMessage(0, { type: 'ReadIndexReply', term: 2, id: 'nobody.1', index: 0 });
+  assert.deepEqual(waiting(), [5, 6, 7]);
+  // Refused: that read is gone, never served; the others still wait.
+  n.onMessage(0, { type: 'ReadIndexReply', term: 2, id: ids[0]!, index: null });
+  assert.deepEqual(waiting(), [6, 7]);
+  assert.deepEqual(ready, []);
+  // A second answer for the refused id finds nothing to change.
+  n.onMessage(0, { type: 'ReadIndexReply', term: 2, id: ids[0]!, index: 0 });
+  assert.deepEqual(waiting(), [6, 7]);
+  // Granted at index 4, which this follower has not reached: it waits there. A second answer for
+  // it, naming a lower index, is not taken: only a read not yet answered is matched.
+  n.onMessage(0, { type: 'ReadIndexReply', term: 2, id: ids[2]!, index: 4 });
+  n.onMessage(0, { type: 'ReadIndexReply', term: 2, id: ids[2]!, index: 0 });
+  assert.deepEqual(ready, []);
+  // Granted at index 0, which this follower has applied: served.
+  n.onMessage(0, { type: 'ReadIndexReply', term: 2, id: ids[1]!, index: 0 });
+  assert.deepEqual(ready, [6]);
+});
+
+test('without pipelining a follower refuses a gap instead of holding it', () => {
+  const { n, r } = follower([0, 1, 2], { pipeline: false });
+  n.onMessage(0, {
+    type: 'AppendEntries', term: 2, leaderId: 0, prevLogIndex: 3, prevLogTerm: 2,
+    entries: [{ term: 2, command: 'd' }], leaderCommit: 0, round: 0,
+  });
+  assert.equal(n['early'].size, 0);
+  const replies = r.sent.filter((s) => s.msg.type === 'AppendEntriesReply');
+  assert.deepEqual(replies.map((s) => [s.to, (s.msg as AppendEntriesReply).success, (s.msg as AppendEntriesReply).matchIndex]), [[0, false, 0]]);
+  // Filled in order, it drains nothing afterwards: there is nothing held.
+  n.onMessage(0, {
+    type: 'AppendEntries', term: 2, leaderId: 0, prevLogIndex: 0, prevLogTerm: 0,
+    entries: [{ term: 2, command: 'a' }], leaderCommit: 0, round: 0,
+  });
+  assert.equal(n.view().lastLogIndex, 1);
+});
+
+test('without pipelining a refusal backs off to the follower\'s last index, or one step', () => {
+  const { n, r } = leader([0, 1, 2], { pipeline: false });
+  for (const c of ['a', 'b', 'c', 'd']) n.propose(c);
+  n['nextIndex'].set(1, 6); // as though entries up to 5 had been sent and were in doubt
+  r.sent.length = 0;
+  n.onMessage(1, { type: 'AppendEntriesReply', term: 2, success: false, matchIndex: 2, round: 0, prevLogIndex: 5 });
+  assert.equal(n['nextIndex'].get(1), 3); // its log ends at 2, so 3 is next
+  assert.deepEqual((sentOf(r, 'AppendEntries', 1) as { prevLogIndex: number }[]).map((m) => m.prevLogIndex), [2]);
+  n.onMessage(1, { type: 'AppendEntriesReply', term: 2, success: false, matchIndex: 9, round: 0, prevLogIndex: 2 });
+  assert.equal(n['nextIndex'].get(1), 2); // one step back from 3, as it claims more than it has
+});
+
+/** Server 1 of `ids`, a follower that has heard from leader 0 in term 2, with an empty log. */
+function follower(ids: NodeId[], extra: Partial<RaftConfig> = {}): { n: RaftNode; r: Rig } {
+  const r = rig();
+  const n = new RaftNode(1, ids, r.host, { ...defaultTimings, random: () => 0.5, preVote: false, ...extra }, empty);
+  n.start();
+  n.onMessage(0, { type: 'AppendEntries', term: 2, leaderId: 0, prevLogIndex: 0, prevLogTerm: 0, entries: [], leaderCommit: 0, round: 0 });
+  assert.deepEqual([n.view().role, n.view().term], ['follower', 2]);
+  r.sent.length = 0;
+  return { n, r };
+}
+
+test('TimeoutNow to a server that is not a voter is ignored', () => {
+  const { n, r } = follower([0, 1, 2], { initialVoters: [0, 2] });
+  n.onMessage(0, { type: 'TimeoutNow', term: 2, leaderId: 0 });
+  assert.deepEqual([n.view().role, n.view().term], ['follower', 2]);
+  assert.deepEqual(sentOf(r, 'RequestVote'), []);
+});
+
+test('changeConfig refusals, each made by one check alone', () => {
+  // Each asks for a single change, so only the check named refuses it.
+  const one = new RaftNode(0, [0], rig().host, { ...defaultTimings, random: () => 0.5, preVote: false }, empty);
+  one.start();
+  one.onTimer('election');
+  assert.equal(one.view().role, 'leader');
+  assert.equal(one.changeConfig([]), null); // no voters at all: its one server removed
+  const { n } = leader([0, 1, 2]);
+  assert.equal(n.changeConfig([0, 1, 2, 9]), null); // one added, but 9 is not in the cluster
+  assert.equal(n.changeConfig([0, 1, 2]), null); // no change
+  assert.equal(n.changeConfig([0]), null); // two at once
+  assert.equal(n.transferLeadership(1), true);
+  assert.equal(n.changeConfig([0, 1]), null); // during a transfer
+  const { n: m } = leader([0, 1, 2]);
+  assert.deepEqual(m.changeConfig([1, 0, 0]), { index: 2, term: 2 }); // order and repeats ignored
+  assert.equal(m.changeConfig([0]), null); // the first is not committed yet
+  assert.deepEqual(m.view().voters, [0, 1]);
+});
+
+test('without pipelining a leader waits for each answer, and backs off one step, never below match + 1', () => {
+  const { n, r } = leader([0, 1, 2], { pipeline: false });
+  for (const c of ['a', 'b', 'c']) n.propose(c);
+  // nextIndex for 1 did not move past what was sent: each send starts from the same place.
+  assert.deepEqual([...new Set((sentOf(r, 'AppendEntries', 1) as { prevLogIndex: number }[]).map((m) => m.prevLogIndex))], [1]);
+  assert.equal(n['nextIndex'].get(1), 2);
+  r.sent.length = 0;
+  // Refused at prevLogIndex 1 by a follower that says its log ends at 4: back off to
+  // min(next - 1, its last + 1) = 1, but match is 1, so match + 1 = 2 is the floor.
+  n.onMessage(1, { type: 'AppendEntriesReply', term: 2, success: false, matchIndex: 4, round: 0, prevLogIndex: 1 });
+  assert.equal(n['nextIndex'].get(1), 2);
+  assert.deepEqual((sentOf(r, 'AppendEntries', 1) as { prevLogIndex: number }[]).map((m) => m.prevLogIndex), [1]);
+  // A heartbeat does not rewind a stalled peer without the pipeline.
+  n['nextIndex'].set(2, 4);
+  n['matchAtHeartbeat'].set(2, 0);
+  n.onTimer('heartbeat');
+  assert.equal(n['nextIndex'].get(2), 4);
+});
+
+test('at most maxEntriesPerMessage early AppendEntries are held', () => {
+  const { n, r } = follower([0, 1, 2], { maxEntriesPerMessage: 2 });
+  for (const prev of [3, 5, 7]) {
+    n.onMessage(0, {
+      type: 'AppendEntries', term: 2, leaderId: 0, prevLogIndex: prev, prevLogTerm: 2,
+      entries: [{ term: 2, command: `x${prev}` }], leaderCommit: 0, round: 0,
+    });
+  }
+  assert.deepEqual([...n['early'].keys()].sort((a, b) => a - b), [3, 5]); // the third found it full
+  assert.deepEqual(sentOf(r, 'AppendEntriesReply'), []); // held, not refused
+});
+
+test('a refusal that would not move nextIndex back sends nothing', () => {
+  const { n, r } = leader([0, 1, 2]);
+  assert.deepEqual([n['matchIndex'].get(1), n['nextIndex'].get(1)], [1, 2]);
+  // Refused at 2 by a follower claiming more: backed = max(match + 1, min(2, 6)) = 2 = next.
+  const refusal: AppendEntriesReply = { type: 'AppendEntriesReply', term: 2, success: false, matchIndex: 5, round: 0, prevLogIndex: 2 };
+  n.onMessage(1, refusal);
+  assert.equal(n['nextIndex'].get(1), 2);
+  assert.deepEqual(sentOf(r, 'AppendEntries'), []);
+  // With entries in flight past it, the same refusal backs nextIndex off to 2 and resends.
+  for (const c of ['a', 'b', 'c']) n.propose(c);
+  assert.equal(n['nextIndex'].get(1), 5);
+  r.sent.length = 0;
+  n.onMessage(1, refusal);
+  assert.deepEqual((sentOf(r, 'AppendEntries', 1) as { prevLogIndex: number }[]).map((m) => m.prevLogIndex), [1]);
+});
+
 test('answers for a round never sent grant no lease; the round that was sent does', () => {
   const { n } = leader([0, 1, 2], { leaseReads: true });
   n.onTimer('heartbeat'); // round 1, sent at time 0

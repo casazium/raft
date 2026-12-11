@@ -113,6 +113,11 @@ test('given up after 10 long rounds, or CATCH_UP_PATIENCE checks in a row with n
     r.clock.t += 200;
     n.propose(`x${i}`);
     n.onMessage(3, ack(n.view().lastLogIndex - 1));
+    if (i < 10) {
+      // Each new round is to reach the log's end as it is now, not where the first round ended.
+      assert.deepEqual(n.view().catchUp, { id: 3, round: i + 1 }, `round ${i}`);
+      assert.equal(n['catchUp']?.end, n.view().lastLogIndex, `round ${i}`);
+    }
   }
   assert.equal(n.view().catchUp, null);
   assert.equal(n.stats.catchUpAborts, 1);
