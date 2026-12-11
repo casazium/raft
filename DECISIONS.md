@@ -3466,7 +3466,8 @@ none.
     fails with a patience of 1, which is the old rule (2 of 2 runs, as a mutant), and passed 20 of
     20 with 14 processes spinning (load average 36.5).
   - Mutants, in `tests/mutants.py`: patience 1 (the server test and the replay; the unit tests
-    count to `CATCH_UP_PATIENCE`, whatever it is, so they cannot catch it); the count never
+    count to `CATCH_UP_PATIENCE`, whatever it is, so they cannot catch it) (since "The catch-up limit, on the clock",
+    the unit test runs a silent server on its own clock and catches 1, 9 and 11); the count never
     restarted; pieces not progress; an unmoved matchIndex counted as progress; never given up;
     patience 9 and 11 (the replay of seed 20). 7 of 7 caught.
   - 176 tests pass (1 skipped); mypy is clean for macOS and Linux.
@@ -4524,3 +4525,49 @@ answers the end of the text only after the piece at 90.
 Results: TypeScript, 275 tests pass, coverage 100% lines and 98.43% branches, and
 `test/mutants.ts` holds 67 mutants. Python, 310 tests pass (1 skipped), mypy is clean, coverage
 is 99.83%, and `tests/mutants.py` holds 238.
+
+## The catch-up limit, on the clock
+
+The Python node had ten mutants on catching up a new server ("A new server's first answers on a
+slow disk", "Catch-ups dropped by a leader leaving office"). TypeScript listed only the three
+about drops. The other seven are now in `test/mutants.ts` too. One of them, a limit of 1,
+survived there. The given-up test counted its checks with `CATCH_UP_PATIENCE` itself, so a
+changed limit moved the test along with it. The Python unit test did the same; only the server
+test and the replay fixtures caught a changed limit there.
+
+The first fix wrote the count out as 10. The review called that a pin on the constant, not on
+what the number is for: a server that never answers is given up on about 1.65 s in, at the
+default 150 ms. It also found that neither unit test would see a check timer never set again,
+because both fired the timer by hand. By the review's runs, in TypeScript that survived every
+test, and Python's replay and server test caught it.
+
+So the silent server in each port's given-up test now runs on the test's clock, with each timer
+firing when due. It is still held at 1,649 ms and given up on at 1,650 ms, eleven checks 150 ms
+apart. Limits of 1, 9 and 11 and a timer never re-armed all fail it in both ports. A refactor
+that keeps 1.65 s, by another interval and count, would pass.
+
+The review also found, in both ports:
+
+- **Another server's snapshot pieces counted as progress.** If the guard naming the server being
+  caught up is dropped, a dead new server is held, and every `addServer` refused, for as long as
+  a lagging voter is taking a snapshot. This survived every test in both ports. Test, `another
+  server's snapshot pieces are not progress for the server being caught up`: server 3 never
+  answers, while server 2 answers one piece between each check, the last its install. Server 3
+  is given up on at the same check as with no pieces at all.
+- **A copy of a held answer counted as progress.** Python's given-up test checks this, and
+  TypeScript's did not. It does now, together with the voters after a give-up. TypeScript's
+  mutant once named for copies (`>=` for `>` on the match) is renamed
+  `catch-up-unmoved-match-is-progress`, which is what it plants: it is caught by silence, not
+  by copies. The new `catch-up-answer-is-progress` marks progress on any answer from the server,
+  and is caught by the copy.
+
+Left: a piece answer whose offset goes backwards, counted as progress, survives both ports.
+Only a follower's offset moving back would show it, and no test makes one.
+
+Mutants: TypeScript gains ten (the seven twins, the timer, other servers' pieces, any answer as
+progress). Python gains three (the same last three), and its patience mutants now name the unit
+test. All are caught, each by the test named for it.
+
+Results: TypeScript, 276 tests pass, coverage 100% lines and 98.43% branches, and
+`test/mutants.ts` holds 77 mutants. Python, 311 tests pass (1 skipped), mypy is clean, coverage
+is 99.83%, and `tests/mutants.py` holds 241.

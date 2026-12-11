@@ -291,10 +291,11 @@ MUTANTS: tuple[Mutant, ...] = (
              "            if True:\n                peer.snap_sent = (key, now, peer.connects)"),),
            (_RESEND,), "A snapshot repeated without its text"),
     # "A new server's first answers on a slow disk"
+    # The given-up unit test runs a silent server on its own clock (DECISIONS.md, "The catch-up limit, on the clock").
     Mutant("patience_one", _N, (("CATCH_UP_PATIENCE = 10", "CATCH_UP_PATIENCE = 1"),),
-           (_SLOW_NEW, _REPLAY), _NEW_SLOW),  # the unit tests count to CATCH_UP_PATIENCE, whatever it is
-    Mutant("patience_nine", _N, (("CATCH_UP_PATIENCE = 10", "CATCH_UP_PATIENCE = 9"),), (_REPLAY,), _NEW_SLOW),
-    Mutant("patience_eleven", _N, (("CATCH_UP_PATIENCE = 10", "CATCH_UP_PATIENCE = 11"),), (_REPLAY,), _NEW_SLOW),
+           (_PATIENT, _SLOW_NEW, _REPLAY), _NEW_SLOW),
+    Mutant("patience_nine", _N, (("CATCH_UP_PATIENCE = 10", "CATCH_UP_PATIENCE = 9"),), (_PATIENT, _REPLAY), _NEW_SLOW),
+    Mutant("patience_eleven", _N, (("CATCH_UP_PATIENCE = 10", "CATCH_UP_PATIENCE = 11"),), (_PATIENT, _REPLAY), _NEW_SLOW),
     Mutant("stalls_never_reset", _N, (("            c.stalls = 0\n        else:", "            pass\n        else:"),),
            (_PATIENT, _IN_PIECES), _NEW_SLOW),
     Mutant("pieces_not_progress", _N, (("if match > c.checked or c.pieces:", "if match > c.checked:"),),
@@ -749,4 +750,13 @@ MUTANTS: tuple[Mutant, ...] = (
            (_PIECES + "test_a_piece_names_its_own_snapshot_s_configuration_not_the_newest_one_s",), _KEPT),
     Mutant("piece_names_the_leader_voters", _N, (('                "config": snap["config"],', '                "config": list(self._voters),'),), (_PIECES + "test_a_piece_names_its_own_snapshot_s_configuration_not_the_newest_one_s",), _KEPT),
     Mutant("piece_config_from_the_cache", _N, (('                "config": snap["config"],', '                "config": self._snapshot_text_cache[0]["config"],'),), (_PIECES + "test_a_piece_names_its_own_snapshot_s_configuration_not_the_newest_one_s",), _KEPT),
+    Mutant("catch_up_timer_not_rearmed", _N, (('        c.pieces = False\n        self._host.set_timer("catchUp", self._config.election_timeout_min_ms)\n', '        c.pieces = False\n'),),
+           (_PATIENT,), _NEW_SLOW),
+    Mutant("catch_up_other_servers_pieces", _N,
+           (('if m["offset"] > sent["offset"] and self._catch_up is not None and self._catch_up.id == frm:',
+             'if m["offset"] > sent["offset"] and self._catch_up is not None:'),), (_PIECES + "test_another_server_s_snapshot_pieces_are_not_progress_for_the_server_being_caught_up",), _NEW_SLOW),
+    Mutant("catch_up_answer_is_progress", _N,
+           (('            self._maybe_send_timeout_now()\n            self._catch_up_progress(frm)\n            return\n',
+             '            self._maybe_send_timeout_now()\n            if self._catch_up is not None and self._catch_up.id == frm:\n                self._catch_up.pieces = True\n            self._catch_up_progress(frm)\n            return\n'),),
+           (_PATIENT,), _NEW_SLOW),
 )

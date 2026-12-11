@@ -119,17 +119,29 @@ test('given up after 10 long rounds, or CATCH_UP_PATIENCE checks in a row with n
   assert.deepEqual(n.view().voters, [0, 1, 2]);
   assert.notEqual(n.propose('after'), null, 'writes go on');
 
+  // A server that never answers, on the test's clock with each timer honoured: given up on at
+  // 1.65 s, eleven checks 150 ms apart (the first only records where it stands), which a server
+  // whose first progress waits on two syncs of up to about 0.8 s outlasts (DECISIONS.md, "A new
+  // server's first answers on a slow disk"). Fired by hand, a timer never set again would go unseen.
   const r2 = rig();
   const m = leader(r2);
+  const due = new Map<TimerKind, number>();
+  r2.host.setTimer = (kind, ms) => due.set(kind, r2.clock.t + ms);
+  const runTo = (t: number) => {
+    for (let at = due.get('catchUp'); at !== undefined && at <= t; at = due.get('catchUp')) {
+      due.delete('catchUp');
+      r2.clock.t = at;
+      m.onTimer('catchUp');
+    }
+    r2.clock.t = t;
+  };
   m.addServer(3);
-  m.onTimer('catchUp'); // nothing yet: the first check only records the starting point
-  for (let i = 1; i < CATCH_UP_PATIENCE; i++) {
-    m.onTimer('catchUp');
-    assert.notEqual(m.view().catchUp, null, `${i} checks with nothing taken`);
-  }
-  m.onTimer('catchUp');
-  assert.equal(m.view().catchUp, null, 'still nothing: given up');
+  runTo(1649);
+  assert.notEqual(m.view().catchUp, null, 'held until 1.65 s');
+  runTo(1650);
+  assert.equal(m.view().catchUp, null, 'still nothing at 1.65 s: given up');
   assert.equal(m.stats.catchUpAborts, 1);
+  assert.deepEqual(m.view().voters, [0, 1, 2]);
 
   // Progress starts the count again: a server whose answers each wait out a long sync is kept.
   const r3 = rig();
@@ -142,9 +154,12 @@ test('given up after 10 long rounds, or CATCH_UP_PATIENCE checks in a row with n
   k.onTimer('catchUp'); // the check that finds it
   for (let i = 1; i < CATCH_UP_PATIENCE; i++) k.onTimer('catchUp');
   assert.notEqual(k.view().catchUp, null, 'an answer, then one check short of the limit');
+  // A copy of a held answer claims no more than before: not progress.
+  k.onMessage(3, ack(2));
   k.onTimer('catchUp');
   assert.equal(k.view().catchUp, null);
   assert.equal(k.stats.catchUpAborts, 1);
+  assert.deepEqual(k.view().voters, [0, 1, 2]);
 });
 
 test('a catch-up ended by the leader leaving office is counted as dropped, and only then', () => {

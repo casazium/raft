@@ -203,6 +203,20 @@ class PiecesTest(unittest.TestCase):
     def test_a_server_being_caught_up_is_given_up_on_after_patience_checks_without_progress(self) -> None:
         # One check without progress was enough before, and a new server's first answers wait for
         # two syncs: with syncs over about 150 ms it was given up on before it answered.
+        # A server that never answers, on the test's clock with each timer honoured: given up on at
+        # 1.65 s, eleven checks 150 ms apart (the first only records where it stands), which a server
+        # whose first progress waits on two syncs of up to about 0.8 s outlasts (DECISIONS.md, "A new
+        # server's first answers on a slow disk"). Fired by hand, a timer never set again would go unseen.
+        h = Clocked()
+        m = snapshot_leader(h, [0, 1, 2, 3])
+        self.assertTrue(m.add_server(3))
+        h.run_to(m, 1649)
+        self.assertIsNotNone(m.view().catch_up, "held until 1.65 s")
+        h.run_to(m, 1650)
+        self.assertIsNone(m.view().catch_up, "still nothing at 1.65 s: given up")
+        self.assertEqual(m.stats.catch_up_aborts, 1)
+        self.assertEqual(m.view().voters, (0, 1, 2))
+
         n = snapshot_leader(Recorder(), [0, 1, 2, 3])
         self.assertTrue(n.add_server(3))  # the round ends at index 6
         n.on_timer("catchUp")  # the first check records the starting point
@@ -221,6 +235,25 @@ class PiecesTest(unittest.TestCase):
         self.assertIsNone(n.view().catch_up)
         self.assertEqual(n.stats.catch_up_aborts, 1)
         self.assertEqual(n.view().voters, (0, 1, 2))
+
+    def test_another_server_s_snapshot_pieces_are_not_progress_for_the_server_being_caught_up(self) -> None:
+        # Server 3, being added, never answers, while server 2, a voter behind, takes the snapshot
+        # piece by piece, one between each check. Counted for server 3, they would keep a dead server
+        # held (and every add_server refused) for as long as anyone else took a snapshot.
+        n = snapshot_leader(Recorder(), [0, 1, 2, 3])
+        self.assertTrue(n.add_server(3))
+        n.on_message(2, {"type": "AppendEntriesReply", "term": 4, "success": False, "matchIndex": 2, "round": 0})
+        length = len(snapshot_text(BIG))
+        answers = [(offset, 0) for offset in range(10, length, 10)] + [(length, 4)]  # the last: installed
+        self.assertEqual(len(answers), CATCH_UP_PATIENCE)
+        n.on_timer("catchUp")  # the first check records where server 3 stands
+        for offset, match in answers:
+            n.on_message(2, {"type": "InstallSnapshotReply", "term": 4, "matchIndex": match, "lastIncludedIndex": 4,
+                             "offset": offset, "round": 0})
+            self.assertIsNotNone(n.view().catch_up)
+            n.on_timer("catchUp")
+        self.assertIsNone(n.view().catch_up, "ten checks, nothing from server 3: given up")
+        self.assertEqual(n.stats.catch_up_aborts, 1)
 
     def test_a_transfer_under_way_keeps_its_snapshot_when_the_leader_compacts(self) -> None:
         # The leader takes a newer snapshot while server 2 is part way through the old one. The
@@ -467,6 +500,29 @@ class PiecesTest(unittest.TestCase):
         for bad in (0, -1, 1.5, float("nan"), True, 2**53):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 RaftNode(0, [0], Recorder(), config(snapshot_chunk_size=bad))
+
+
+class Clocked(Recorder):
+    """A host with a clock, in milliseconds, whose timers fire when due (run_to)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.t = 0.0
+        self.due: dict[str, float] = {}
+
+    def now(self) -> float:
+        return self.t
+
+    def set_timer(self, kind: str, ms: int) -> None:
+        super().set_timer(kind, ms)
+        self.due[kind] = self.t + ms
+
+    def run_to(self, n: RaftNode, t: float) -> None:
+        """Fire the catch-up timer each time it falls due, up to time t."""
+        while self.due.get("catchUp", float("inf")) <= t:
+            self.t = self.due.pop("catchUp")
+            n.on_timer("catchUp")
+        self.t = t
 
 
 def snapshot_leader(h: Recorder, cluster: Optional[list[int]] = None) -> RaftNode:

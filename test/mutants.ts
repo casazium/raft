@@ -195,6 +195,76 @@ const COVERAGE: Mutant[] = [
     tests: ["a piece names its own snapshot's configuration, not the newest one's"],
   },
   {
+    name: "catch-up-patience-one",
+    path: "src/node.ts",
+    edits: [["export const CATCH_UP_PATIENCE = 10;", "export const CATCH_UP_PATIENCE = 1;"]],
+    file: "test/catchup.test.ts",
+    tests: ["given up after 10 long rounds, or CATCH_UP_PATIENCE checks in a row with no progress"],
+  },
+  {
+    name: "catch-up-patience-nine",
+    path: "src/node.ts",
+    edits: [["export const CATCH_UP_PATIENCE = 10;", "export const CATCH_UP_PATIENCE = 9;"]],
+    file: "test/catchup.test.ts",
+    tests: ["given up after 10 long rounds, or CATCH_UP_PATIENCE checks in a row with no progress"],
+  },
+  {
+    name: "catch-up-patience-eleven",
+    path: "src/node.ts",
+    edits: [["export const CATCH_UP_PATIENCE = 10;", "export const CATCH_UP_PATIENCE = 11;"]],
+    file: "test/catchup.test.ts",
+    tests: ["given up after 10 long rounds, or CATCH_UP_PATIENCE checks in a row with no progress"],
+  },
+  {
+    name: "catch-up-stalls-never-reset",
+    path: "src/node.ts",
+    edits: [["    if (match > c.checked || c.pieces) c.stalls = 0;\n", "    if (match > c.checked || c.pieces) {}\n"]],
+    file: "test/snapshots.test.ts",
+    tests: ["a server being caught up by a snapshot in pieces is not given up on while pieces arrive"],
+  },
+  {
+    name: "catch-up-pieces-not-progress",
+    path: "src/node.ts",
+    edits: [["    if (match > c.checked || c.pieces) c.stalls = 0;\n", "    if (match > c.checked) c.stalls = 0;\n"]],
+    file: "test/snapshots.test.ts",
+    tests: ["a server being caught up by a snapshot in pieces is not given up on while pieces arrive"],
+  },
+  {
+    name: "catch-up-unmoved-match-is-progress",
+    path: "src/node.ts",
+    edits: [["    if (match > c.checked || c.pieces) c.stalls = 0;\n", "    if (match >= c.checked || c.pieces) c.stalls = 0;\n"]],
+    file: "test/catchup.test.ts",
+    tests: ["given up after 10 long rounds, or CATCH_UP_PATIENCE checks in a row with no progress"],
+  },
+  {
+    name: "catch-up-never-given-up",
+    path: "src/node.ts",
+    edits: [["    else if (++c.stalls >= CATCH_UP_PATIENCE) return this.abortCatchUp();", "    else if (++c.stalls >= CATCH_UP_PATIENCE) {}"]],
+    file: "test/catchup.test.ts",
+    tests: ["given up after 10 long rounds, or CATCH_UP_PATIENCE checks in a row with no progress"],
+  },
+  {
+    name: "catch-up-timer-not-rearmed",
+    path: "src/node.ts",
+    edits: [["    c.pieces = false;\n    this.host.setTimer('catchUp', this.config.electionTimeoutMinMs);\n", "    c.pieces = false;\n"]],
+    file: "test/catchup.test.ts",
+    tests: ["given up after 10 long rounds, or CATCH_UP_PATIENCE checks in a row with no progress"],
+  },
+  {
+    name: "catch-up-other-servers-pieces",
+    path: "src/node.ts",
+    edits: [["if (m.offset > sent.offset && this.catchUp?.id === from) this.catchUp.pieces = true;", "if (m.offset > sent.offset && this.catchUp !== null) this.catchUp.pieces = true;"]],
+    file: "test/snapshots.test.ts",
+    tests: ["another server's snapshot pieces are not progress for the server being caught up"],
+  },
+  {
+    name: "catch-up-answer-is-progress",
+    path: "src/node.ts",
+    edits: [["      this.maybeSendTimeoutNow();\n      this.catchUpProgress(from);\n      return;", "      this.maybeSendTimeoutNow();\n      if (this.catchUp?.id === from) this.catchUp.pieces = true;\n      this.catchUpProgress(from);\n      return;"]],
+    file: "test/catchup.test.ts",
+    tests: ["given up after 10 long rounds, or CATCH_UP_PATIENCE checks in a row with no progress"],
+  },
+  {
     // Equivalent in behavior: without the guard the expiry is NaN, and holdsLease() is false
     // either way. Caught only by the test's read of the private leaseExpiry(), which keeps the
     // expiry a number (DECISIONS.md, "TypeScript coverage", the review).

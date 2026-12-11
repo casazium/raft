@@ -471,6 +471,29 @@ test('a server being caught up by a snapshot in pieces is not given up on while 
   assert.equal(n.stats.catchUpAborts, 1);
 });
 
+test('another server\'s snapshot pieces are not progress for the server being caught up', () => {
+  // Server 3, being added, never answers, while server 2, a voter behind, takes the snapshot piece
+  // by piece, one between each check. Counted for server 3, they would keep a dead server held
+  // (and every addServer refused) for as long as anyone else took a snapshot.
+  const r = recorder();
+  const n = snapshotLeader(r, [0, 1, 2, 3]);
+  assert.equal(n.addServer(3), true);
+  n.onMessage(2, { type: 'AppendEntriesReply', term: 4, success: false, matchIndex: 2, round: 0 });
+  const length = snapshotText(big).length;
+  const answers: [number, number][] = [];
+  for (let offset = 10; offset < length; offset += 10) answers.push([offset, 0]);
+  answers.push([length, 4]); // the last: installed
+  assert.equal(answers.length, CATCH_UP_PATIENCE);
+  n.onTimer('catchUp'); // the first check records where server 3 stands
+  for (const [offset, matchIndex] of answers) {
+    n.onMessage(2, { type: 'InstallSnapshotReply', term: 4, matchIndex, lastIncludedIndex: 4, offset, round: 0 });
+    assert.notEqual(n.view().catchUp, null);
+    n.onTimer('catchUp');
+  }
+  assert.equal(n.view().catchUp, null, 'ten checks, nothing from server 3: given up');
+  assert.equal(n.stats.catchUpAborts, 1);
+});
+
 test('snapshotChunkSize must be a positive integer', () => {
   for (const bad of [0, -1, 1.5, NaN, Infinity]) {
     assert.throws(() => new RaftNode(0, [0], recorder().host, { ...defaultTimings, random: () => 0.5, snapshotChunkSize: bad }), RangeError, String(bad));
