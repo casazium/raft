@@ -494,11 +494,13 @@ test('without pipelining a leader waits for each answer, and backs off one step,
   n.onMessage(1, { type: 'AppendEntriesReply', term: 2, success: false, matchIndex: 4, round: 0, prevLogIndex: 1 });
   assert.equal(n['nextIndex'].get(1), 2);
   assert.deepEqual((sentOf(r, 'AppendEntries', 1) as { prevLogIndex: number }[]).map((m) => m.prevLogIndex), [1]);
-  // A heartbeat does not rewind a stalled peer without the pipeline.
+  // A heartbeat rewinds a stalled peer without the pipeline too, and sends from there.
   n['nextIndex'].set(2, 4);
   n['matchAtHeartbeat'].set(2, 0);
+  r.sent.length = 0;
   n.onTimer('heartbeat');
-  assert.equal(n['nextIndex'].get(2), 4);
+  assert.equal(n['nextIndex'].get(2), 1);
+  assert.deepEqual((sentOf(r, 'AppendEntries', 2) as { prevLogIndex: number }[]).map((m) => m.prevLogIndex), [0]);
 });
 
 test('at most maxEntriesPerMessage early AppendEntries are held', () => {

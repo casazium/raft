@@ -826,6 +826,8 @@ Settled with the owner on 2026-11-28, before any code was written.
   holds an AppendEntries whose `prevLogIndex` is past the end of its log (up to
   `maxEntriesPerMessage` of them, from the current term), sends no reply, and handles it once the
   log reaches it. If the missing entries never come, the leader's no-progress rewind resends them.
+  (That rewind was then made only when the leader pipelines, so a leader that did not, with a
+  follower that did, could stall it for good; it now rewinds either way. See "Mixed pipelining".)
   - One bug on the way: a heartbeat and the entries sent after it share a `prevLogIndex`, and a held
     heartbeat replaced the held entries, stalling the follower until the rewind. The held request
     with more entries now wins; the follower unit test fails with the old rule.
@@ -4717,3 +4719,79 @@ before these tests. It is now a mutant in both ports.
 Results: TypeScript, 288 tests pass, coverage 100% lines and 98.44% branches, and
 `test/mutants.ts` holds 104 mutants. Python, 315 tests pass (1 skipped), mypy is clean,
 coverage is 99.83%, and `tests/mutants.py` holds 253.
+
+## Mixed pipelining
+
+`RaftConfig.pipeline` belongs to each server, but the simulator gave every server the same
+value, so a cluster mixing the two never ran. Many unit tests inject a refusal whose hint (the
+follower's last index) is below the `prevLogIndex` it refuses. A pipelining follower almost
+never sends one: it holds a request past its log instead of refusing it (`src/node.ts`, the
+hold before the refusal). A server that does not pipeline does send one. So those tests
+describe a mixed cluster, or rarely a refusal for an older term (below).
+
+The simulator now takes `pipeline: 'mixed'`, where odd-numbered servers do not pipeline. On the
+node as it was, mixed seeds 1-50 of the follower and default profiles left 12 of 100 runs
+unsettled, with no safety violation. Seed 1 of the follower profile, at the end:
+
+- Leader 3 did not pipeline. Its nextIndex for servers 0 and 6 was 308, and its matchIndex for
+  them was 0.
+- Both of those servers pipeline, and their logs ended at 305 and 0. Each held the request at 307
+  and never answered.
+- The leader rewound a stalled peer only when it pipelined itself, so it resent the same request
+  forever. (The review counted 40 sends to each over a further 2 s, with no replies.)
+
+**Fix:** the leader rewinds a peer whose match has not moved over a heartbeat interval,
+pipelining or not. A follower that holds a request already counted on this ("if they never
+come, the leader sees no progress and sends again"). With it, the same 100 runs all settle. The
+review ran, with no unsettled run and no violation:
+
+- every profile, seeds 1-200;
+- the default, sparse and follower profiles, seeds 201-600;
+- every profile with even-numbered servers not pipelining instead, seeds 1-200.
+
+**What it costs**, from the review's measurements:
+
+- **Clusters that pipeline:** nothing. Their soak output is byte-identical, old and new, for the
+  default and follower profiles, seeds 1-50.
+- **Clusters with pipelining off:** with nothing outstanding, a peer that has answered has
+  nextIndex at match + 1, so the rewind fires only before a peer's first success in a term. Such
+  a peer is down or cut off. There the rewind jumps nextIndex to 1, which below a snapshot means
+  sending one.
+  - Over seeds 1-200, snapshot pieces sent rose 12-19% on four profiles, and 131% on sparse.
+  - Snapshots installed rose 0.4-8%.
+  - Total messages changed by under 0.5%, and messages per committed write did not change.
+  - A follower that has matched is not rewound, and a transfer under way keeps its offset.
+
+**Alternatives the review weighed:**
+
+- **A follower that refuses a request repeating one it holds.** It also settled every mixed run,
+  but it changed clusters that pipeline: 2.6% more messages by default.
+- **Forbidding mixed clusters.** A leader cannot see its peers' settings without a new message
+  field, and changing the setting server by server is mixed by nature.
+
+So the fix is on the leader, and the snapshot cost with pipelining off is recorded here.
+
+**The seed test** (`test/pipeline.test.ts`) runs mixed seeds 1-10 of the follower profile and
+checks three things:
+
+- the odd-numbered servers are the ones not pipelining;
+- every run is safe and settles;
+- a pipelining leader hears short refusals from servers that do not pipeline.
+
+The first draft counted every short refusal. The review found that with every server
+pipelining, seeds 5 and 9 each produce one, from a pipelining server: a refusal for an older
+term, with round 0, reaching a leader re-elected in the follower's term. That count also passed
+with `'mixed'` made to do nothing. It now counts only refusals from servers whose own config
+does not pipeline.
+
+The new mutants:
+
+- the old rewind rule, in both ports: caught by the unit test, and in TypeScript also by the
+  seed test;
+- `'mixed'` made to do nothing, in TypeScript.
+
+Python has no simulator, so its fix is covered only by the unit test.
+
+Results: TypeScript, 289 tests pass, coverage 100% lines and 98.44% branches, and
+`test/mutants.ts` holds 106 mutants. Python, 315 tests pass (1 skipped), mypy is clean,
+coverage is 99.83%, and `tests/mutants.py` holds 254.

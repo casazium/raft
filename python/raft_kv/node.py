@@ -468,8 +468,11 @@ class RaftNode:
         if self._role == "leader":
             if self._config.lease_reads or self._reads_await_round():
                 self._start_round()
-            if self._config.pipeline is not False:
-                self._rewind_stalled()
+            # Rewind a peer that made no progress over a whole interval, pipelining or not: a
+            # follower that pipelines holds a request past its log without answering, so a leader
+            # that does not pipeline would otherwise resend the same request to it forever
+            # (DECISIONS.md, "Mixed pipelining").
+            self._rewind_stalled()
             for p in self._replica_targets():
                 self._send_append_entries(p)
             self._host.set_timer("heartbeat", self._config.heartbeat_interval_ms)

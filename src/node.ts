@@ -263,7 +263,7 @@ export class RaftNode {
   // Volatile state on leaders, reinitialized after election.
   private nextIndex = new Map<NodeId, number>();
   private matchIndex = new Map<NodeId, number>();
-  /** Pipelining: each server's matchIndex at the previous heartbeat, to tell when it has stalled. */
+  /** Each server's matchIndex at the previous heartbeat, to tell when it has stalled. */
   private matchAtHeartbeat = new Map<NodeId, number>();
   /**
    * Figure 13: for each server being sent a snapshot, which one, its text, and where its next piece
@@ -589,7 +589,11 @@ export class RaftNode {
     if (this.role === 'leader') {
       // With leases, every heartbeat is a round, so the lease is renewed continuously.
       if (this.config.leaseReads || this.readsAwaitRound()) this.startRound();
-      if (this.config.pipeline !== false) this.rewindStalled();
+      // Rewind a peer that made no progress over a whole interval, pipelining or not: a follower
+      // that pipelines holds a request past its log without answering, so a leader that does not
+      // pipeline would otherwise resend the same request to it forever (DECISIONS.md, "Mixed
+      // pipelining").
+      this.rewindStalled();
       for (const p of this.replicaTargets()) this.sendAppendEntries(p);
       this.host.setTimer('heartbeat', this.config.heartbeatIntervalMs);
     }
@@ -863,8 +867,9 @@ export class RaftNode {
   }
 
   /**
-   * Pipelining: a server whose matchIndex has not moved for a heartbeat interval while entries are
-   * outstanding lost some of them, or is slow; send again from just past what it is known to hold.
+   * A server whose matchIndex has not moved for a heartbeat interval while entries are outstanding
+   * lost some of them, is slow, or holds a request past its log without answering (it pipelines;
+   * this leader may not). Send again from just past what it is known to hold.
    */
   private rewindStalled(): void {
     for (const p of this.replicaTargets()) {

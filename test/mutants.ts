@@ -454,6 +454,20 @@ const COVERAGE: Mutant[] = [
     tests: ["a refusal that completes a read's round serves the read at once, on every refusal path"],
   },
   {
+    name: "rewind-only-when-pipelining",
+    path: "src/node.ts",
+    edits: [["      this.rewindStalled();\n      for (const p of this.replicaTargets()) this.sendAppendEntries(p);", "      if (this.config.pipeline !== false) this.rewindStalled();\n      for (const p of this.replicaTargets()) this.sendAppendEntries(p);"]],
+    file: "test/paths.test.ts",
+    tests: ["without pipelining a leader waits for each answer, and backs off one step, never below match + 1"],
+  },
+  {
+    name: "mixed-pipelining-ignored",
+    path: "sim/simulator.ts",
+    edits: [["(opts.pipeline === 'mixed' && id % 2 === 1)", "(opts.pipeline === 'mixed' && id < 0)"]],
+    file: "test/pipeline.test.ts",
+    tests: ["with pipelining mixed, seeds 1-10 of the follower profile are safe and settled, and short refusals reach pipelining leaders"],
+  },
+  {
     // Equivalent in behavior: without the guard the expiry is NaN, and holdsLease() is false
     // either way. Caught only by the test's read of the private leaseExpiry(), which keeps the
     // expiry a number (DECISIONS.md, "TypeScript coverage", the review).

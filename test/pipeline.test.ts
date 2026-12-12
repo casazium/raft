@@ -130,6 +130,35 @@ test('pipelining under back-to-back clients: few messages per entry, and far mor
   assert.ok(piped > 5 * unpiped, `${piped} writes pipelined against ${unpiped}`);
 });
 
+test('with pipelining mixed, seeds 1-10 of the follower profile are safe and settled, and short refusals reach pipelining leaders', () => {
+  // A server that does not pipeline refuses a request past its log, naming its last index, where a
+  // pipelining one holds it. So in a mixed cluster a pipelining leader hears refusals whose hint is
+  // below the prevLogIndex refused, from servers that do not pipeline: the shape of many unit
+  // tests' injected refusals. (A pipelining server sends one too, rarely: a refusal for an older
+  // term reaching a leader re-elected in the follower's term. Those are not counted.)
+  const original = RaftNode.prototype.onMessage;
+  let sim: Simulator | null = null;
+  let short = 0;
+  const pipelines = (id: NodeId) => (sim as Simulator)['configs'][id]!.pipeline !== false;
+  RaftNode.prototype.onMessage = function (this: RaftNode, from: NodeId, m: Message) {
+    const v = this.view();
+    if (m.type === 'AppendEntriesReply' && !m.success && m.term === v.term && v.role === 'leader' &&
+        pipelines(this.id) && !pipelines(from) && m.matchIndex < (m.prevLogIndex ?? -1)) short++;
+    return original.call(this, from, m);
+  };
+  try {
+    for (let seed = 1; seed <= 10; seed++) {
+      const r = soak(seed, { ...profiles.follower, pipeline: 'mixed' }, (s) => { sim = s; });
+      assert.deepEqual((sim as unknown as Simulator).ids.map(pipelines), [true, false, true, false, true, false, true], 'odd servers do not pipeline');
+      assert.equal(r.violation, null, `seed ${seed}`);
+      assert.ok(r.settled, `seed ${seed} settled`);
+    }
+  } finally {
+    RaftNode.prototype.onMessage = original;
+  }
+  assert.ok(short > 0, 'a pipelining leader heard a short refusal from a server that does not pipeline');
+});
+
 test('with pipelining off, seeds 1-10 of the follower profile are still safe and settled', () => {
   for (let seed = 1; seed <= 10; seed++) {
     const r = soak(seed, { ...profiles.follower, pipeline: false });

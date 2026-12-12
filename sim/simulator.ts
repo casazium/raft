@@ -117,8 +117,11 @@ export interface SimOptions {
    * rather than the one they believe leads. Default false.
    */
   followerReads?: boolean;
-  /** RaftConfig.pipeline (dissertation 10.2.2). Default true. */
-  pipeline?: boolean;
+  /**
+   * RaftConfig.pipeline (dissertation 10.2.2). Default true. 'mixed': odd-numbered servers do not
+   * pipeline, so a pipelining leader also hears refusals from servers whose logs are too short.
+   */
+  pipeline?: boolean | 'mixed';
   /** RaftConfig.shareReadRounds (dissertation 6.4). Default true. */
   shareReadRounds?: boolean;
   /**
@@ -381,7 +384,7 @@ export class Simulator implements FaultTarget {
     this.nemesis = opts.nemesis === false ? null : new Nemesis(nemesisRng, { ...defaultNemesis, ...opts.nemesis });
     this.nemesisActive = this.nemesis !== null;
 
-    this.configs = this.ids.map(() => {
+    this.configs = this.ids.map((id) => {
       const rng = root.fork();
       return {
         ...defaultTimings,
@@ -392,7 +395,7 @@ export class Simulator implements FaultTarget {
         ...(opts.checkQuorum === false ? { checkQuorum: false } : {}),
         ...(opts.reads === 'lease' ? { leaseReads: true } : {}),
         ...(opts.followerReads ? { followerReads: true } : {}),
-        ...(opts.pipeline === false ? { pipeline: false } : {}),
+        ...(opts.pipeline === false || (opts.pipeline === 'mixed' && id % 2 === 1) ? { pipeline: false } : {}),
         ...(opts.shareReadRounds === false ? { shareReadRounds: false } : {}),
         ...(opts.batch !== false ? { batch: true } : {}),
         ...(opts.clockDrift ? { maxClockDrift: opts.clockDrift } : {}),

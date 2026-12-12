@@ -339,11 +339,13 @@ class PipelineOffTest(unittest.TestCase):
         n.on_message(1, {"type": "AppendEntriesReply", "term": 2, "success": False, "matchIndex": 4, "round": 0, "prevLogIndex": 1})
         self.assertEqual(n._next_index[1], 2)  # match is 1, so match + 1 = 2 is the floor
         self.assertEqual([m["prevLogIndex"] for to, m in sent(h, "AppendEntries") if to == 1], [1])
-        # A heartbeat does not rewind a stalled peer without the pipeline.
+        # A heartbeat rewinds a stalled peer without the pipeline too, and sends from there.
         n._next_index[2] = 4
         n._match_at_heartbeat[2] = 0
+        h.sent.clear()
         n.on_timer("heartbeat")
-        self.assertEqual(n._next_index[2], 4)
+        self.assertEqual(n._next_index[2], 1)
+        self.assertEqual([m["prevLogIndex"] for to, m in sent(h, "AppendEntries") if to == 2], [0])
 
     def test_a_refusal_backs_off_to_the_followers_last_index(self) -> None:
         n, h = leader([0, 1, 2], pipeline=False)
