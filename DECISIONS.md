@@ -4667,7 +4667,8 @@ Left, as the review found them, and not proved equivalent:
 
 - the `match + 1` floor dropped (its inference: with every server pipelining, a refusal's hint
   never puts the floor in play);
-- the stale branch returning without serving reads.
+- the stale branch returning without serving reads. (Since caught in both ports: see "A refusal
+  can complete a read".)
 
 Mutants: TypeScript gains 3, Python 3: the boundary, the check removed, and the two-step
 back-off. All are caught.
@@ -4675,3 +4676,44 @@ back-off. All are caught.
 Results: TypeScript, 286 tests pass, coverage 100% lines and 98.44% branches, and
 `test/mutants.ts` holds 100 mutants. Python, 312 tests pass (1 skipped), mypy is clean,
 coverage is 99.83%, and `tests/mutants.py` holds 249.
+
+## A refusal can complete a read
+
+A refusal in the leader's term still says the follower accepts it as leader: the reply is
+sent only in that term, and it echoes the round of the send it refuses. So a refusal can be
+the answer that completes a read's quorum, and the leader records the round before it looks at
+success. The review's argument that this is linearizable: a majority answered in the leader's
+term after the read arrived, so no later leader can have been elected before the read. Each of
+the three refusal paths serves reads afterwards. Removing that serve from each:
+
+| Path | TypeScript, old suite | Python, old suite |
+|---|---|---|
+| pipelined, stale (prevLogIndex at or below the match) | survived | survived |
+| pipelined, backing off would not move nextIndex | caught by one test | survived |
+| unpipelined | survived | survived |
+
+Each port now has a test for each path, and a mutant for each.
+
+The review found the first drafts' refusals were not ones a follower could send in the test's
+state, and that one path was wrongly thought unreachable:
+
+- **Backing off that moves nothing is reachable.** The draft treated it as possibly
+  unreachable, since a pipelined send moves nextIndex past every send in flight, and reused an
+  existing test's impossible shape (a refusal at 2 from a leader whose log ends at 1). The review
+  traced it with three real nodes in order. A refusal backs nextIndex off and resends a full
+  batch, and that batch ends exactly at the read's round send. When that send is refused in
+  turn, backing off lands on nextIndex. The test is now that trace, in both ports, with every
+  refusal produced by a follower's own code.
+- **The unpipelined refusal** came from server 1, which had already accepted the send it
+  refused. It now comes from server 2, which has an empty log and does refuse.
+- **The stale refusal** needs reordering, and the test injects its end state. Server 1 began
+  with a different entry at 1, and the read's round reached it before the earlier send that
+  repaired its log. The two answers then crossed on the way back. The match came from an older
+  round, so the refusal confirms a round nothing else has. The comment now says so.
+
+The review also found that recording rounds only on success was caught in Python by nothing
+before these tests. It is now a mutant in both ports.
+
+Results: TypeScript, 288 tests pass, coverage 100% lines and 98.44% branches, and
+`test/mutants.ts` holds 104 mutants. Python, 315 tests pass (1 skipped), mypy is clean,
+coverage is 99.83%, and `tests/mutants.py` holds 253.

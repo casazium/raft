@@ -426,6 +426,34 @@ const COVERAGE: Mutant[] = [
     tests: ["pipelining: a rejection backs off from the send it rejects, and a stale one is ignored"],
   },
   {
+    name: "stale-refusal-serves-no-read",
+    path: "src/node.ts",
+    edits: [["      if (prev <= match) return this.serveReads();", "      if (prev <= match) return;"]],
+    file: "test/paths.test.ts",
+    tests: ["a refusal that completes a read's round serves the read at once, on every refusal path"],
+  },
+  {
+    name: "idle-refusal-serves-no-read",
+    path: "src/node.ts",
+    edits: [["      return this.serveReads();\n    }\n    // Back off: step back one", "      return;\n    }\n    // Back off: step back one"]],
+    file: "test/paths.test.ts",
+    tests: ["a refusal that moves nothing still serves the read it completes, with real followers"],
+  },
+  {
+    name: "unpipelined-refusal-serves-no-read",
+    path: "src/node.ts",
+    edits: [["    this.sendAppendEntries(from);\n    this.serveReads();\n  }\n\n  // --- Reads", "    this.sendAppendEntries(from);\n  }\n\n  // --- Reads"]],
+    file: "test/paths.test.ts",
+    tests: ["a refusal that completes a read's round serves the read at once, on every refusal path"],
+  },
+  {
+    name: "refusal-acks-no-round",
+    path: "src/node.ts",
+    edits: [["    this.ackRound(from, m.round);\n    const match = this.matchIndex.get(from) ?? 0;", "    if (m.success) this.ackRound(from, m.round);\n    const match = this.matchIndex.get(from) ?? 0;"]],
+    file: "test/paths.test.ts",
+    tests: ["a refusal that completes a read's round serves the read at once, on every refusal path"],
+  },
+  {
     // Equivalent in behavior: without the guard the expiry is NaN, and holdsLease() is false
     // either way. Caught only by the test's read of the private leaseExpiry(), which keeps the
     // expiry a number (DECISIONS.md, "TypeScript coverage", the review).

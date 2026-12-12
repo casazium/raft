@@ -529,6 +529,87 @@ test('a refusal that would not move nextIndex back sends nothing', () => {
   assert.deepEqual((sentOf(r, 'AppendEntries', 1) as { prevLogIndex: number }[]).map((m) => m.prevLogIndex), [1]);
 });
 
+test('a refusal that completes a read\'s round serves the read at once, on every refusal path', () => {
+  // A refusal in the leader's term still says the follower accepts it as leader, so it can be the
+  // answer that completes a read's quorum. Each path a refusal takes must then serve the read.
+  const reading = (extra: Partial<RaftConfig>) => {
+    const { n, r } = leader([0, 1, 2], extra);
+    const ready: number[] = [];
+    r.host.readReady = (token) => ready.push(token);
+    assert.equal(n.read(7), true);
+    const round = (sentOf(r, 'AppendEntries', 1) as { round: number }[]).at(-1)!.round;
+    return { n, r, ready, round };
+  };
+  const refusal = (prevLogIndex: number, matchIndex: number, round: number): AppendEntriesReply =>
+    ({ type: 'AppendEntriesReply', term: 2, success: false, matchIndex, round, prevLogIndex });
+
+  // Pipelined, stale: a refusal of the send at 1, which server 1 has matched (it acked the no-op).
+  // Reachable only out of order: server 1 began with a different entry at 1, the read's round
+  // reached it before the earlier send that repaired its log, and the two answers crossed back.
+  const a = reading({});
+  a.n.onMessage(1, refusal(1, 1, a.round));
+  assert.deepEqual(a.ready, [7], 'stale refusal');
+
+  // Pipelined with nothing to resend: see the next test, which has real followers produce it.
+
+  // Without pipelining, every refusal backs off and resends. Server 2 has an empty log and has
+  // never answered, so it does refuse the round's send at 1, naming its last index, 0.
+  const c = reading({ pipeline: false });
+  c.n.onMessage(2, refusal(1, 0, c.round));
+  assert.deepEqual(c.ready, [7], 'unpipelined refusal');
+});
+
+test('a refusal that moves nothing still serves the read it completes, with real followers', () => {
+  // Every refusal here comes from a follower's own code. Server 1 conflicts with the leader from
+  // index 4; at most two entries go per message. A refusal backs nextIndex off and resends a batch
+  // that ends exactly at the read's round send, so when that send is refused in turn, backing off
+  // would not move nextIndex and nothing is resent. The refusal must still serve the read.
+  const queue: { from: NodeId; to: NodeId; msg: Message }[] = [];
+  const ready: number[] = [];
+  const host = (id: NodeId): Host => ({
+    ...rig().host,
+    send: (to, msg) => queue.push({ from: id, to, msg }),
+    readReady: (t) => ready.push(t),
+  });
+  const e = (term: number) => ({ term, command: null });
+  const log = (n: number, term: number) => [e(1), e(1), e(1), ...Array.from({ length: n }, () => e(term))];
+  const cfg = { ...defaultTimings, random: () => 0.5, preVote: false, maxEntriesPerMessage: 2 };
+  const ps = (l: { term: number; command: null }[]): PersistentState => ({ currentTerm: 3, votedFor: null, log: l, snapshot: null });
+  const leaderLog = log(7, 3); // 1..10, terms 1 then 3
+  const ns = [new RaftNode(0, [0, 1, 2], host(0), cfg, ps(leaderLog)), new RaftNode(1, [0, 1, 2], host(1), cfg, ps(log(9, 2))), new RaftNode(2, [0, 1, 2], host(2), cfg, ps(leaderLog))];
+  for (const x of ns) x.start();
+  const take = (pred: (q: (typeof queue)[number]) => boolean) => {
+    const i = queue.findIndex(pred);
+    assert.notEqual(i, -1, 'a message to deliver');
+    return queue.splice(i, 1)[0]!;
+  };
+  const deliver = (q: (typeof queue)[number]) => ns[q.to]!.onMessage(q.from, q.msg);
+  const n = ns[0]!;
+  n.onTimer('election');
+  deliver(take((q) => q.to === 1 && q.msg.type === 'RequestVote'));
+  deliver(take((q) => q.from === 1));
+  assert.equal(n.view().role, 'leader');
+  queue.splice(0, queue.length, ...queue.filter((q) => q.msg.type !== 'RequestVote'));
+  while (queue.some((q) => q.to === 2 || q.from === 2)) deliver(take((q) => q.to === 2 || q.from === 2));
+  assert.equal(n.view().commitIndex, 11); // server 2 has committed the new term's no-op
+  deliver(take((q) => q.to === 1)); // the send at 10: refused
+  deliver(take((q) => q.from === 1)); // backed off to 10, and A (prevLogIndex 9) sent
+  assert.equal(n.read(7), true); // the read's round: B, prevLogIndex 11
+  const round = (queue.filter((q) => q.to === 1).at(-1)!.msg as { round: number }).round;
+  queue.splice(0, queue.length, ...queue.filter((q) => q.to !== 2)); // server 2 stays silent for it
+  assert.deepEqual(queue.filter((q) => q.to === 1).map((q) => (q.msg as { prevLogIndex: number }).prevLogIndex), [9, 11]);
+  deliver(take((q) => q.to === 1)); // A
+  deliver(take((q) => q.from === 1)); // A refused: back to 9, a batch at 8 resent, nextIndex 11
+  assert.deepEqual(ready, []);
+  deliver(take((q) => q.to === 1 && (q.msg as { round: number }).round === round)); // B
+  const refusal = queue.find((q) => q.from === 1)!.msg as AppendEntriesReply;
+  assert.deepEqual([refusal.success, refusal.prevLogIndex, refusal.matchIndex, refusal.round], [false, 11, 12, round]);
+  const sends = queue.filter((q) => q.from === 0).length;
+  deliver(take((q) => q.from === 1)); // B refused: backed = max(1, min(11, 13)) = 11, nextIndex 11
+  assert.equal(queue.filter((q) => q.from === 0).length, sends, 'nothing resent');
+  assert.deepEqual(ready, [7]);
+});
+
 test('answers for a round never sent grant no lease; the round that was sent does', () => {
   const { n } = leader([0, 1, 2], { leaseReads: true });
   n.onTimer('heartbeat'); // round 1, sent at time 0

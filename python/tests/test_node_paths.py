@@ -214,6 +214,100 @@ class RefusalTest(unittest.TestCase):
 
 
 
+class ReadOnRefusalTest(unittest.TestCase):
+    """A refusal in the leader's term still says the follower accepts it as leader, so it can be the
+    answer that completes a read's quorum. Each path a refusal takes must then serve the read."""
+
+    def reading(self, **kw: Any) -> tuple[RaftNode, Host, int]:
+        n, h = committed_leader([0, 1, 2], **kw)
+        self.assertTrue(n.read(7))
+        return n, h, [m for to, m in sent(h, "AppendEntries") if to == 1][-1]["round"]
+
+    @staticmethod
+    def refusal(prev: int, match: int, round: int) -> dict[str, Any]:
+        return {"type": "AppendEntriesReply", "term": 2, "success": False, "matchIndex": match, "round": round, "prevLogIndex": prev}
+
+    def test_a_stale_refusal_serves_the_read(self) -> None:
+        # Pipelined, a refusal of the send at 1, which server 1 has matched (it acked the no-op).
+        # Reachable only out of order: server 1 began with a different entry at 1, the read's round
+        # reached it before the earlier send that repaired its log, and the two answers crossed back.
+        n, h, round = self.reading()
+        n.on_message(1, self.refusal(1, 1, round))
+        self.assertEqual(h.ready, [7])
+
+    def test_a_refusal_that_moves_nothing_serves_the_read_with_real_followers(self) -> None:
+        # Every refusal here comes from a follower's own code. Server 1 conflicts with the leader
+        # from index 4; at most two entries go per message. A refusal backs next_index off and
+        # resends a batch that ends exactly at the read's round send, so when that send is refused
+        # in turn, backing off would not move next_index and nothing is resent. The refusal must
+        # still serve the read.
+        queue: list[tuple[int, int, dict[str, Any]]] = []
+
+        class Routed(Host):
+            def __init__(self, me: int) -> None:
+                super().__init__()
+                self.me = me
+
+            def send(self, to: int, msg: dict[str, Any]) -> None:
+                queue.append((self.me, to, msg))
+
+        def log(n: int, term: int) -> list[dict[str, Any]]:
+            return [{"term": 1, "command": None}] * 3 + [{"term": term, "command": None}] * n
+
+        def ps(entries: list[dict[str, Any]]) -> dict[str, Any]:
+            return {"currentTerm": 3, "votedFor": None, "log": list(entries), "snapshot": None}
+
+        hosts = [Routed(i) for i in range(3)]
+        ns = [RaftNode(i, [0, 1, 2], hosts[i], config(max_entries_per_message=2), ps(log(9, 2) if i == 1 else log(7, 3)))
+              for i in range(3)]
+        for x in ns:
+            x.start()
+
+        def take(pred: Any) -> tuple[int, int, dict[str, Any]]:
+            i = next(i for i, q in enumerate(queue) if pred(q))
+            return queue.pop(i)
+
+        def deliver(q: tuple[int, int, dict[str, Any]]) -> None:
+            ns[q[1]].on_message(q[0], q[2])
+            for x in ns:
+                x.end_batch()
+
+        n = ns[0]
+        n.on_timer("election")
+        n.end_batch()
+        deliver(take(lambda q: q[1] == 1 and q[2]["type"] == "RequestVote"))
+        deliver(take(lambda q: q[0] == 1))
+        self.assertEqual(n.view().role, "leader")
+        queue[:] = [q for q in queue if q[2]["type"] != "RequestVote"]
+        while any(2 in q[:2] for q in queue):
+            deliver(take(lambda q: 2 in q[:2]))
+        self.assertEqual(n.view().commit_index, 11)  # server 2 has committed the new term's no-op
+        deliver(take(lambda q: q[1] == 1))  # the send at 10: refused
+        deliver(take(lambda q: q[0] == 1))  # backed off to 10, and A (prevLogIndex 9) sent
+        self.assertTrue(n.read(7))  # the read's round: B, prevLogIndex 11
+        n.end_batch()
+        rnd = [q for q in queue if q[1] == 1][-1][2]["round"]
+        queue[:] = [q for q in queue if q[1] != 2]  # server 2 stays silent for it
+        self.assertEqual([q[2]["prevLogIndex"] for q in queue if q[1] == 1], [9, 11])
+        deliver(take(lambda q: q[1] == 1))  # A
+        deliver(take(lambda q: q[0] == 1))  # A refused: back to 9, a batch at 8 resent, next 11
+        self.assertEqual(hosts[0].ready, [])
+        deliver(take(lambda q: q[1] == 1 and q[2]["round"] == rnd))  # B
+        r = next(q[2] for q in queue if q[0] == 1)
+        self.assertEqual((r["success"], r["prevLogIndex"], r["matchIndex"], r["round"]), (False, 11, 12, rnd))
+        sends = sum(1 for q in queue if q[0] == 0)
+        deliver(take(lambda q: q[0] == 1))  # B refused: backed = max(1, min(11, 13)) = 11 = next
+        self.assertEqual(sum(1 for q in queue if q[0] == 0), sends)  # nothing resent
+        self.assertEqual(hosts[0].ready, [7])
+
+    def test_an_unpipelined_refusal_serves_the_read(self) -> None:
+        # Server 2 has an empty log and has never answered, so it does refuse the round's send at
+        # 1, naming its last index, 0.
+        n, h, round = self.reading(pipeline=False)
+        n.on_message(2, self.refusal(1, 0, round))
+        self.assertEqual(h.ready, [7])
+
+
 class ClockHost(Host):
     def __init__(self) -> None:
         super().__init__()
