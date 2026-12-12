@@ -94,6 +94,7 @@ export interface PlantedBugs {
 export interface RaftConfig {
   electionTimeoutMinMs: number;
   electionTimeoutMaxMs: number;
+  /** Must be less than electionTimeoutMinMs; slow links need more room than that. */
   heartbeatIntervalMs: number;
   /** Most entries carried by one AppendEntries. */
   maxEntriesPerMessage: number;
@@ -131,7 +132,7 @@ export interface RaftConfig {
    * for a read index, and serves once it has applied that far. Default false: only leaders do.
    */
   followerReads?: boolean;
-  /** Most any clock's rate may differ from real time, as a fraction (0.01: 1%). Sizes the lease. */
+  /** Most any clock's rate may differ from real time, as a fraction from 0 (0.01: 1%). Sizes the lease. */
   maxClockDrift?: number;
   /**
    * Pipelining (dissertation 10.2.2): a leader advances a follower's nextIndex as soon as it sends
@@ -188,6 +189,39 @@ export const defaultTimings = {
   snapshotThreshold: 32,
 } as const;
 
+/**
+ * Refuse a configuration that cannot work or is not safe, saying which setting (DECISIONS.md,
+ * "Settings that cannot work"). Settings that must agree between servers are not compared: one
+ * server sees only its own. Throws a RangeError.
+ */
+export function checkConfig(config: RaftConfig, cluster: readonly NodeId[]): void {
+  const shown = (v: unknown): string => (Array.isArray(v) ? `[${v.map(shown)}]` : typeof v === 'string' ? JSON.stringify(v) : String(v));
+  const need = (ok: boolean, name: string, rule: string, value: unknown): void => {
+    if (!ok) throw new RangeError(`${name} must be ${rule}, not ${shown(value)}`);
+  };
+  const positive = (v: unknown): boolean => typeof v === 'number' && v > 0 && v <= Number.MAX_SAFE_INTEGER;
+  const { electionTimeoutMinMs: min, electionTimeoutMaxMs: max, heartbeatIntervalMs: beat } = config;
+  need(positive(min), 'electionTimeoutMinMs', 'positive and finite', min);
+  need(positive(max) && max >= min, 'electionTimeoutMaxMs', `finite and at least electionTimeoutMinMs, ${min}`, max);
+  // Any slower, and followers stand for election, and CheckQuorum deposes the leader, between beats.
+  // A server with no others sends none.
+  need(positive(beat) && (beat < min || cluster.length === 1), 'heartbeatIntervalMs', `positive and less than electionTimeoutMinMs, ${min}`, beat);
+  // 0 would send no entries, so nothing would ever commit.
+  const most = config.maxEntriesPerMessage;
+  need(positive(most) && Number.isInteger(most), 'maxEntriesPerMessage', 'a positive integer', most);
+  const threshold = config.snapshotThreshold;
+  need(typeof threshold === 'number' && !Number.isNaN(threshold), 'snapshotThreshold', 'a number (0: no snapshots)', threshold);
+  // Below 0 a lease would outlast the promises it counts on, and two leaders could serve reads.
+  const drift = config.maxClockDrift ?? 0;
+  need(typeof drift === 'number' && drift >= 0 && drift < 1, 'maxClockDrift', 'a fraction from 0 up to, not including, 1', drift);
+  const chunk = config.snapshotChunkSize ?? DEFAULT_SNAPSHOT_CHUNK;
+  need(positive(chunk) && Number.isInteger(chunk), 'snapshotChunkSize', 'a positive integer', chunk);
+  // A repeated voter votes once, but what it acknowledges would count once per copy, so too few
+  // servers could commit an entry, and a later leader could lack it. With none, no server leads.
+  const voters = config.initialVoters ?? cluster;
+  need(voters.length > 0 && new Set(voters).size === voters.length, 'initialVoters', 'distinct servers, at least one', voters);
+}
+
 /** RaftNode.stats: counts for metrics. */
 export interface NodeStats {
   /** ReadIndex requests this node answered for followers. */
@@ -214,7 +248,8 @@ export interface NodeStats {
  * - 1] holds index i.
  *
  * The library API:
- * - Construct with the state read back from storage (folded with applyRecord), then start().
+ * - Construct with the state read back from storage (folded with applyRecord), then start(). The
+ *   constructor throws on a configuration that cannot work (checkConfig).
  * - Inputs: onMessage(), onTimer(), and the client and operator calls propose(), read(),
  *   changeConfig(), addServer(), transferLeadership().
  * - Outputs: calls on the Host. With config.batch, also endBatch() after each batch of inputs.
@@ -382,16 +417,19 @@ export class RaftNode {
     config: RaftConfig,
     persisted?: PersistentState | null,
   ) {
+    checkConfig(config, cluster);
     this.id = id;
     this.cluster = cluster.slice();
     this.initialVoters = (config.initialVoters ?? cluster).slice();
+    // Checked only where it is the configuration in use and this server may lead by it: later, or on
+    // a server added since, it may name servers that have been removed and are no longer known.
+    const unknown = this.initialVoters.filter((v) => !cluster.includes(v));
+    if (!persisted && this.initialVoters.includes(id) && unknown.length > 0) {
+      throw new RangeError(`initialVoters names servers outside the cluster: ${unknown}`);
+    }
     this.host = host;
     this.config = config;
     this.bugs = config.plantedBugs ?? {};
-    const chunk = config.snapshotChunkSize;
-    if (chunk !== undefined && !(Number.isSafeInteger(chunk) && chunk > 0)) {
-      throw new RangeError(`snapshotChunkSize must be a positive integer, not ${chunk}`);
-    }
     if (persisted) {
       this.currentTerm = persisted.currentTerm;
       this.votedFor = persisted.votedFor;

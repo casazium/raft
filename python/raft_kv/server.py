@@ -53,7 +53,7 @@ from .errors import (
     BY_KIND, BadRequest, BadResult, CommandFailed, NotLeader, OutcomeUnknown, ProposalLost, QueryFailed, RaftError,
     ReadAborted, ServerStopped, SessionExpired, SessionLimit, StaleCommand,
 )
-from .node import NodeView, RaftConfig, RaftNode
+from .node import NodeView, RaftConfig, RaftNode, check_config
 from .session import MAX_MS, Outcome, Sessions, StateMachine, message, valid_client_id
 from .wire import MAX_DEPTH, within_depth
 from .storage import Storage
@@ -147,6 +147,7 @@ class Server:
         cfg = dataclasses.replace(config) if config is not None else RaftConfig(random=_random.random, batch=True)
         if cfg.planted_bugs:
             raise ValueError("planted bugs are for the simulator's checkers, not a server")
+        check_config(cfg, list(self.addresses))  # before anything is read from the disk or sized by it
         self.config = cfg
         if snapshot_expansion is not None and not (type(snapshot_expansion) in (int, float)
                                                    and math.isfinite(snapshot_expansion) and snapshot_expansion > 0):
@@ -187,10 +188,13 @@ class Server:
                 f"snapshot_chunk_size {cfg.snapshot_chunk_size} does not fit max_frame {max_frame}: "
                 f"2 x size + {SNAPSHOT_PIECE_SLACK} must"
             )
-        self.storage = Storage(data_dir, id, sync_mode)
         #: The largest command, encoded. A full AppendEntries (max_entries_per_message of them) then
         #: stays under half the transport's frame limit, so it is never dropped as too large.
         self.max_command_bytes = max_frame // (2 * cfg.max_entries_per_message)
+        if self.max_command_bytes < 1:
+            raise ValueError(f"max_entries_per_message {cfg.max_entries_per_message} leaves no room for a "
+                             f"command in max_frame {max_frame}: 2 x it must fit")
+        self.storage = Storage(data_dir, id, sync_mode)
         # A peer that answers nothing for twice the longest election timeout (at least 1 s) is
         # dialed again (Transport._watch), well past a live one's usual wait to answer.
         silence = max(1.0, 2 * cfg.election_timeout_max_ms / 1000)

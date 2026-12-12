@@ -61,6 +61,8 @@ _RACE = "Race paths, reached directly"
 _KEPT = "A transfer kept through compaction"
 _LC = "tests.test_server_paths.LoopClosedTest."
 _COV = "Measured coverage"
+_SET = "Settings that cannot work"
+_CFG = "tests.test_config.CheckConfigTest."
 _LCIP = "tests/local_ci.py"
 _LCI = "tests.test_local_ci."
 _LCS = "Local CI runs"
@@ -795,4 +797,31 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant("refusal_past_resend_serves_no_read", _N, (('            if prev > self._backed_to.get(frm, prev):\n                return self._serve_reads()\n', '            if prev > self._backed_to.get(frm, prev):\n                return\n'),), (_NP + "ReadOnRefusalTest.test_a_refusal_past_the_last_resend_serves_the_read",), _COV),
     Mutant("any_success_forgets_last_resend", _N, (('            if new_match > match:\n                self._backed_to.pop(frm, None)\n', '            self._backed_to.pop(frm, None)\n'),), (_NP + "OneResendTest.test_refusals_count_again_once_the_match_moves_and_in_a_new_term_of_office",), _COV),
     Mutant("any_snapshot_reply_forgets_last_resend", _N, (('        if match > before:\n            self._backed_to.pop(frm, None)\n', '        self._backed_to.pop(frm, None)\n'),), (_NP + "OneResendTest.test_refusals_count_again_once_the_match_moves_and_in_a_new_term_of_office",), _COV),
+    Mutant("config_unchecked", _N, (('        check_config(config, cluster)\n', ''),), (_CFG + "test_a_node_refuses_each_setting_that_cannot_work_naming_it_and_its_value",), _SET),
+    Mutant("config_bools_pass", _N, (('        return type(v) in (int, float) and 0 < v', '        return isinstance(v, (int, float)) and 0 < v'),), (_CFG + "test_a_node_refuses_each_setting_that_cannot_work_naming_it_and_its_value",), _SET),
+    Mutant("config_zero_passes", _N, (('and 0 < v <= 2**53 - 1', 'and 0 <= v <= 2**53 - 1'),), (_CFG + "test_a_node_refuses_each_setting_that_cannot_work_naming_it_and_its_value",), _SET),
+    Mutant("config_no_upper_limit", _N, (('and 0 < v <= 2**53 - 1', 'and 0 < v'),), (_CFG + "test_a_node_refuses_each_setting_that_cannot_work_naming_it_and_its_value",), _SET),
+    Mutant("config_max_below_min", _N, (('positive(hi) and hi >= lo', 'positive(hi)'),), (_CFG + "test_a_node_refuses_each_setting_that_cannot_work_naming_it_and_its_value",), _SET),
+    Mutant("config_max_must_exceed_min", _N, (('hi >= lo', 'hi > lo'),), (_CFG + "test_a_node_takes_each_setting_up_to_its_limits_and_the_defaults",), _SET),
+    Mutant("config_heartbeat_at_the_timeout", _N, (('positive(beat) and (beat < lo or', 'positive(beat) and (beat <= lo or'),), (_CFG + "test_a_node_refuses_each_setting_that_cannot_work_naming_it_and_its_value",), _SET),
+    Mutant("config_heartbeat_needs_half_the_timeout", _N, (('positive(beat) and (beat < lo or', 'positive(beat) and (beat < lo / 2 or'),), (_CFG + "test_a_node_takes_each_setting_up_to_its_limits_and_the_defaults",), _SET),
+    Mutant("config_fractional_entries", _N, (('positive(most) and type(most) is int', 'positive(most)'),), (_CFG + "test_a_node_refuses_each_setting_that_cannot_work_naming_it_and_its_value",), _SET),
+    Mutant("config_threshold_nan", _N, ((' and threshold == threshold', ''),), (_CFG + "test_a_node_refuses_each_setting_that_cannot_work_naming_it_and_its_value",), _SET),
+    Mutant("config_threshold_must_be_positive", _N, (('threshold == threshold', 'threshold > 0'),), (_CFG + "test_a_node_takes_each_setting_up_to_its_limits_and_the_defaults",), _SET),
+    Mutant("config_negative_drift", _N, (('0 <= drift < 1', 'drift < 1'),), (_CFG + "test_a_node_refuses_each_setting_that_cannot_work_naming_it_and_its_value",), _SET),
+    Mutant("config_whole_drift", _N, (('0 <= drift < 1', '0 <= drift <= 1'),), (_CFG + "test_a_node_refuses_each_setting_that_cannot_work_naming_it_and_its_value",), _SET),
+    Mutant("config_drift_required", _N, (('0 <= drift < 1', '0 < drift < 1'),), (_CFG + "test_a_node_takes_each_setting_up_to_its_limits_and_the_defaults",), _SET),
+    Mutant("config_fractional_chunk", _N, (('positive(chunk) and type(chunk) is int', 'positive(chunk)'),), (_CFG + "test_a_node_refuses_each_setting_that_cannot_work_naming_it_and_its_value",), _SET),
+    Mutant("config_no_voters", _N, (('len(voters) > 0 and all(v not in', 'all(v not in'),), (_CFG + "test_a_node_refuses_each_setting_that_cannot_work_naming_it_and_its_value",), _SET),
+    Mutant("config_repeated_voter", _N, (('len(voters) > 0 and all(v not in voters[:i] for i, v in enumerate(voters))', 'len(voters) > 0'),), (_CFG + "test_a_node_refuses_each_setting_that_cannot_work_naming_it_and_its_value",), _SET),
+    Mutant("config_cluster_unchecked", _N, (('\n    voters = list(config.initial_voters if config.initial_voters is not None else cluster)', '\n    voters = list(config.initial_voters if config.initial_voters is not None else list(cluster)[:1])'),), (_CFG + "test_with_no_initial_voters_given_the_cluster_must_be_distinct_servers",), _SET),
+    Mutant("server_config_unchecked", _S, (('        check_config(cfg, list(self.addresses))  # before anything is read from the disk or sized by it\n', ""),), (_CFG + "test_a_server_refuses_them_when_made_before_it_touches_its_directory",), _SET),
+    Mutant("config_heartbeat_alone", _N, ((' or len(cluster) == 1)', ')'),), (_CFG + "test_a_server_with_no_others_may_have_any_heartbeat_interval",), _SET),
+    Mutant("config_heartbeat_alone_unchecked", _N, (('need(positive(beat) and (beat < lo or', 'need((positive(beat) and beat < lo) or ('),), (_CFG + "test_a_server_with_no_others_may_have_any_heartbeat_interval",), _SET),
+    Mutant("config_unknown_voter", _N, (('        if persisted is None and id in self._initial_voters and unknown:', '        if False:'),), (_CFG + "test_a_first_voter_outside_the_cluster_is_refused_only_where_this_server_may_lead_by_that_list",), _SET),
+    Mutant("config_unknown_voter_restarted", _N, (('if persisted is None and id in', 'if id in'),), (_CFG + "test_a_first_voter_outside_the_cluster_is_refused_only_where_this_server_may_lead_by_that_list",), _SET),
+    Mutant("config_unknown_voter_joining", _N, (('persisted is None and id in self._initial_voters and', 'persisted is None and'),), (_CFG + "test_a_first_voter_outside_the_cluster_is_refused_only_where_this_server_may_lead_by_that_list",), _SET),
+    Mutant("config_voters_not_copied", _N, (('            self.initial_voters = list(self.initial_voters)\n', '            pass\n'),), (_CFG + "test_initial_voters_may_be_any_iterable_and_is_copied",), _SET),
+    Mutant("no_room_for_a_command", _S, (('        if self.max_command_bytes < 1:\n', '        if False:\n'),), (_CFG + "test_a_server_whose_frames_hold_no_command_is_refused",), _SET),
+    Mutant("room_for_one_byte_refused", _S, (('if self.max_command_bytes < 1:', 'if self.max_command_bytes <= 1:'),), (_CFG + "test_a_server_whose_frames_hold_no_command_is_refused",), _SET),
 )

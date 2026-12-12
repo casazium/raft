@@ -4891,3 +4891,77 @@ reaches them directly.
 Results: TypeScript, 299 tests pass, coverage 100% lines and 98.45% branches, and
 `test/mutants.ts` holds 130 mutants, all caught. Python, 323 tests pass (1 skipped), mypy is
 clean, coverage is 99.83%, and `tests/mutants.py` holds 274, all caught.
+
+## Settings that cannot work
+
+The election bug of the last section came from how the timers relate, and the node checked only
+one of its settings, `snapshotChunkSize`. Each bad value below was given to the node as it was:
+
+| Setting | What happened |
+| --- | --- |
+| `maxClockDrift` below 0 | Unsafe. A lease outlasts the promises it counts on: with -0.2 where clocks really drift 20%, 7 of 200 `lease` runs had a lease held while another server led (-0.5: 10). |
+| a server repeated in `initialVoters` | Unsafe. It votes once, but what it acknowledges counted once per copy. See below. |
+| `maxEntriesPerMessage` 0 | Nothing ever commits: 30 of 30 runs, no writes. |
+| `heartbeatIntervalMs` too long | Idle cluster, no faults, 150 ms minimum timeout: at most 0.45 new terms per 10 s up to 151 ms, 2.95 at 160 and 23.5 at 200. With faults and writes, 300 ms left 24 of 30 runs unsettled. |
+| `initialVoters` empty | No server ever leads. |
+| a first voter outside the cluster | The simulator threw on the first message to it. |
+
+**The change.** `checkConfig` (Python: `check_config`) runs in the node's constructor, and throws
+naming the setting, the rule and the value. The Python `Server` calls it before touching its
+directory. The rules:
+
+- timeouts positive and finite, the maximum at least the minimum;
+- the heartbeat positive and shorter than the minimum timeout, unless the server is the whole
+  cluster, when it sends none;
+- `maxEntriesPerMessage` and `snapshotChunkSize` positive integers;
+- `snapshotThreshold` a number (0 or less: no snapshots);
+- `maxClockDrift` from 0 up to, not including, 1;
+- `initialVoters` distinct and not empty. They must be in the cluster too, but only on a server
+  that has stored nothing and is one of them. Later, or on a server added since, the list may name
+  servers already removed.
+
+The Python `Server` also refuses a `max_entries_per_message` so large that its frames hold no
+command, which it would otherwise refuse one by one. `RaftConfig` copies `initial_voters` into a
+list, so a generator still works now that it is read twice.
+
+**The repeated voter.** It was first taken for a cost only: a larger majority. The review found it
+loses committed writes, and its schedule was re-run here on the old node. Servers 0 to 4, first
+voters 0, 1, 2, 3, 3:
+
+1. Leader 0 places the change that adds server 4, and is cut off before anyone has it.
+2. Servers 1, 2 and 3 elect server 2. It commits a write that only 2 and 3 hold, since 3 counts
+   twice.
+3. Servers 0, 1 and 4 elect server 0 under the new configuration. It commits other entries at the
+   same indexes.
+
+With voters 0, 1, 2, 3 the same schedule does not commit the write. Random runs did not find
+this: 600 here, and 2,400 by the review, had no violation.
+
+**What the heartbeat rule does not promise.** It refuses what cannot work, not what works badly.
+The review measured 2.4 new terms per 10 s at 149 ms on links of 1-120 ms. Slow links need a longer
+election timeout.
+
+**What the first version got wrong**, from the review. It refused:
+
+- a single server with a long heartbeat;
+- a cluster restarted without the address of a server it had removed;
+- `bench_cluster --election` with a minimum of 50 or less. The benchmark now sets a heartbeat of a
+  third of it, and its servers take one.
+
+**Not checked:**
+
+- settings that must agree between servers (`leaseReads`, `electionTimeoutMinMs` with leases, the
+  first voters): a server sees only its own;
+- on/off settings: the string `'false'` counts as on;
+- very long timeouts, which only make elections slow;
+- a snapshot stored by an older version that already holds a repeated voter.
+
+The two ports differ where the languages do. TypeScript takes `null` as "use the default" for the
+settings that have one in the node. Python refuses subclasses of `int` and `float`.
+
+The fixes for the review's findings came after it and were not reviewed.
+
+Results: TypeScript, 305 tests pass, coverage 100% lines and 98.47% branches, and
+`test/mutants.ts` holds 155 mutants, all caught. Python, 331 tests pass (1 skipped), mypy is
+clean, coverage is 99.83%, and `tests/mutants.py` holds 301, all caught. No valid configuration
+behaves differently, so no seed moved and the recordings stand.

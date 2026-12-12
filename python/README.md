@@ -147,6 +147,10 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
 - No authentication or encryption, between servers or from clients: run them on a network only
   they and trusted clients can reach. A client cannot evict a session that is in use, but it can
   fill the session table and keep it full, and then nobody else can open one (`SessionLimit`).
+- A `RaftConfig` that cannot work, or is not safe, raises `ValueError` when the `Server` is made, or
+  when it starts if a first voter has no address. The heartbeat must be shorter than the minimum
+  election timeout; on slow links leave more room than that. Settings that must be the same on
+  every server (`lease_reads`, the election timeouts, `initial_voters`) are not compared.
 - Snapshots go in pieces of `RaftConfig.snapshot_chunk_size` characters (1 MiB by default; figure
   13), one in flight per follower, so a snapshot of any size reaches a lagging follower; `Server`
   refuses a piece size whose message could exceed `max_frame`. The state machine's snapshot must be

@@ -223,7 +223,7 @@ def main() -> None:
     p.add_argument("--warmup", type=float, default=1.0)
     p.add_argument("--profile", help="directory for each server's cProfile output (slows the servers)")
     p.add_argument("--trace", help="directory for each server's timing trace (kv_server trace_to)")
-    p.add_argument("--election", help="election timeout range in ms, MIN,MAX (default: RaftConfig's)")
+    p.add_argument("--election", help="election timeout range in ms, MIN,MAX (default: RaftConfig's); with MIN up to 50, heartbeats go every MIN / 3")
     p.add_argument("--snapshot-threshold", type=int, help="entries between snapshots (default: RaftConfig's)")
     p.add_argument("--snapshot-expansion", help="Server's snapshot_expansion, or none for a fixed threshold (default: Server's)")
     p.add_argument("--inline-io", action="store_true", help="Server's disk_thread off: write and sync on the event loop")
@@ -234,6 +234,8 @@ def main() -> None:
     if a.election:
         lo, hi = (int(x) for x in a.election.split(","))
         tuning.update(election_timeout_min_ms=lo, election_timeout_max_ms=hi)
+        if lo <= 50:  # the default heartbeat must be shorter than the timeout
+            tuning["heartbeat_interval_ms"] = lo / 3
     if a.snapshot_threshold is not None:
         tuning["snapshot_threshold"] = a.snapshot_threshold
     if a.snapshot_expansion is not None:

@@ -72,6 +72,7 @@ class RaftConfig:
     random: Callable[[], float]
     election_timeout_min_ms: int = 150
     election_timeout_max_ms: int = 300
+    #: Must be less than election_timeout_min_ms; slow links need more room than that.
     heartbeat_interval_ms: int = 50
     max_entries_per_message: int = 64
     snapshot_threshold: int = 32
@@ -89,6 +90,11 @@ class RaftConfig:
     snapshot_chunk_size: int = DEFAULT_SNAPSHOT_CHUNK
     planted_bugs: dict[str, bool] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        # Read more than once, so a generator would be empty the second time.
+        if self.initial_voters is not None:
+            self.initial_voters = list(self.initial_voters)
+
     @classmethod
     def from_json(cls, d: dict[str, Any], random: Callable[[], float]) -> "RaftConfig":
         """From the TypeScript form (camelCase keys, as in a recording's header)."""
@@ -103,6 +109,41 @@ class RaftConfig:
             if b not in PLANTED_BUGS:
                 raise ValueError(f"unknown planted bug {b}")
         return cls(random=random, **kw)
+
+
+def check_config(config: RaftConfig, cluster: Sequence[NodeId]) -> None:
+    """Refuse a configuration that cannot work or is not safe, saying which setting (src/node.ts
+    checkConfig; DECISIONS.md, "Settings that cannot work"). Settings that must agree between
+    servers are not compared: one server sees only its own."""
+
+    def need(ok: bool, name: str, rule: str, value: Any) -> None:
+        if not ok:
+            raise ValueError(f"{name} must be {rule}, not {value!r}")
+
+    def positive(v: Any) -> bool:
+        return type(v) in (int, float) and 0 < v <= 2**53 - 1
+
+    lo, hi, beat = config.election_timeout_min_ms, config.election_timeout_max_ms, config.heartbeat_interval_ms
+    need(positive(lo), "election_timeout_min_ms", "positive and finite", lo)
+    need(positive(hi) and hi >= lo, "election_timeout_max_ms", f"finite and at least election_timeout_min_ms, {lo}", hi)
+    # Any slower, and followers stand for election, and CheckQuorum deposes the leader, between beats.
+    # A server with no others sends none.
+    need(positive(beat) and (beat < lo or len(cluster) == 1), "heartbeat_interval_ms", f"positive and less than election_timeout_min_ms, {lo}", beat)
+    # 0 would send no entries, so nothing would ever commit.
+    most = config.max_entries_per_message
+    need(positive(most) and type(most) is int, "max_entries_per_message", "a positive integer", most)
+    threshold = config.snapshot_threshold
+    need(type(threshold) in (int, float) and threshold == threshold, "snapshot_threshold", "a number (0: no snapshots)", threshold)
+    # Below 0 a lease would outlast the promises it counts on, and two leaders could serve reads.
+    drift = config.max_clock_drift
+    need(type(drift) in (int, float) and 0 <= drift < 1, "max_clock_drift", "a fraction from 0 up to, not including, 1", drift)
+    chunk = config.snapshot_chunk_size
+    need(positive(chunk) and type(chunk) is int, "snapshot_chunk_size", "a positive integer", chunk)
+    # A repeated voter votes once, but what it acknowledges would count once per copy, so too few
+    # servers could commit an entry, and a later leader could lack it. With none, no server leads.
+    voters = list(config.initial_voters if config.initial_voters is not None else cluster)
+    need(len(voters) > 0 and all(v not in voters[:i] for i, v in enumerate(voters)), "initial_voters",
+         "distinct servers, at least one", voters)
 
 
 @dataclass
@@ -192,7 +233,8 @@ class RaftNode:
     """One Raft server (src/node.ts RaftNode).
 
     The library API:
-    - Construct with the state read back from storage (folded with apply_record), then start().
+    - Construct with the state read back from storage (folded with apply_record), then start(). The
+      constructor raises ValueError on a configuration that cannot work (check_config).
     - Inputs: on_message(), on_timer(), and the client and operator calls propose(), read(),
       change_config(), add_server(), transfer_leadership().
     - Outputs: calls on the Host. With config.batch, also end_batch() after each batch of inputs.
@@ -210,15 +252,18 @@ class RaftNode:
         config: RaftConfig,
         persisted: Optional[PersistentState] = None,
     ) -> None:
+        check_config(config, cluster)
         self.id = id
         self._cluster = list(cluster)
         self._initial_voters = list(config.initial_voters if config.initial_voters is not None else cluster)
+        # Checked only where it is the configuration in use and this server may lead by it: later, or
+        # on a server added since, it may name servers that have been removed and are no longer known.
+        unknown = [v for v in self._initial_voters if v not in cluster]
+        if persisted is None and id in self._initial_voters and unknown:
+            raise ValueError(f"initial_voters names servers outside the cluster: {unknown}")
         self._host = host
         self._config = config
         self._bugs = config.planted_bugs or {}
-        chunk = config.snapshot_chunk_size
-        if type(chunk) is not int or chunk <= 0 or chunk > 2**53 - 1:
-            raise ValueError(f"snapshot_chunk_size must be a positive integer, not {chunk!r}")
 
         self._current_term = 0
         self._voted_for: Optional[NodeId] = None

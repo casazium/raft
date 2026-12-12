@@ -35,7 +35,7 @@ class ServerPathsTest(unittest.IsolatedAsyncioTestCase):
 
     def server(self, i: int = 1, addrs: Any = None, **kw: Any) -> Server:
         addrs = addrs or {1: ("127.0.0.1", free_ports(1)[0])}
-        cfg = kw.pop("config", None) or RaftConfig(random=random.random, batch=True, election_timeout_min_ms=50, election_timeout_max_ms=100)
+        cfg = kw.pop("config", None) or RaftConfig(random=random.random, batch=True, election_timeout_min_ms=50, election_timeout_max_ms=100, heartbeat_interval_ms=20)
         s = Server(i, addrs, os.path.join(self.root, f"{i}-{len(self.servers)}" if kw.pop("fresh", False) else str(i)),
                    KV(), cfg, sync_mode="fsync", **kw)
         self.servers.append(s)
@@ -128,7 +128,7 @@ class ServerPathsTest(unittest.IsolatedAsyncioTestCase):
     async def two_addresses_one_voter(self) -> Server:
         addrs = {i: ("127.0.0.1", p) for i, p in zip((1, 2), free_ports(2))}
         s = self.server(addrs=addrs, fresh=True, config=RaftConfig(random=random.random, batch=True, initial_voters=[1],
-                                                                   election_timeout_min_ms=50, election_timeout_max_ms=100))
+                                                                   election_timeout_min_ms=50, election_timeout_max_ms=100, heartbeat_interval_ms=20))
         await s.start()
         await until(lambda: s.view().role == "leader")
         return s

@@ -192,7 +192,7 @@ def skewed_clock(offset: float, drift: float, epoch: float, now: Callable[[], fl
 
 async def main(spec: dict[str, Any]) -> None:
     addresses = {int(i): (a[0], a[1]) for i, a in spec["addresses"].items()}
-    tuning = {k: spec[k] for k in ("election_timeout_min_ms", "election_timeout_max_ms", "snapshot_threshold")
+    tuning = {k: spec[k] for k in ("election_timeout_min_ms", "election_timeout_max_ms", "heartbeat_interval_ms", "snapshot_threshold")
               if spec.get(k) is not None}
     config = RaftConfig(random=random.random, batch=True, **tuning)
     limits = {k: spec[k] for k in ("max_sessions", "session_idle") if spec.get(k) is not None}
