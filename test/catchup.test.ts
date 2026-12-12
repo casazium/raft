@@ -63,6 +63,20 @@ test('addServer: refused for a voter, an unknown server, a non-leader, or while 
   assert.equal(f.addServer(3), false);
 });
 
+test('addServer: refused before the term commits an entry, and while an earlier change is uncommitted', () => {
+  const n = new RaftNode(0, [0, 1, 2, 3], rig().host, cfg());
+  n.start();
+  n.onTimer('election');
+  n.onMessage(1, { type: 'RequestVoteReply', term: 1, voteGranted: true });
+  assert.equal(n.addServer(3), false, 'the no-op is not committed');
+  n.onMessage(1, ack(1));
+  assert.notEqual(n.changeConfig([0, 1]), null);
+  assert.equal(n.addServer(3), false, 'the removal of server 2 is not committed');
+  n.onMessage(1, ack(2));
+  assert.equal(n.view().commitIndex, 2);
+  assert.equal(n.addServer(3), true);
+});
+
 test('a server being caught up gets entries and heartbeats but is not a voter', () => {
   const r = rig();
   const n = leader(r);
@@ -223,7 +237,7 @@ test('planted promoteBeforeCaughtUp places the change at once', () => {
 
 /**
  * Voters {0,1,2} and a spare, 3; no snapshots, so the spare must take the whole log as entries.
- * Write 2,000 entries, crash one follower (and, if `spareDown`, the spare), then add the spare,
+ * Write 5,000 entries, crash one follower (and, if `spareDown`, the spare), then add the spare,
  * directly or through addServer. Then a write every 10 ms for 3 s. Returns the longest any write
  * waited to commit, how many committed, and the voters at the end.
  */
@@ -251,7 +265,7 @@ function addDuringFailure(
   const l = leaderId;
   let k = 0;
   const put = (): { index: number } | null => sim.propose(l, { id: `w${k++}`, op: 'put', key: 'k', value: String(k) });
-  for (let i = 0; i < 2_000; i++) {
+  for (let i = 0; i < 5_000; i++) {
     put();
     if (i % 50 === 0) sim.runFor(5);
   }
@@ -359,12 +373,13 @@ test('planted countLearnerAcks: the leader and the server it is catching up comm
   assert.ok(caught >= 8, `caught ${caught} of 10`);
 });
 
-test('planted countLearnerAcks is found by random faults: catchup seed 66', () => {
+test('planted countLearnerAcks is found by random faults: catchup seed 257', () => {
   // 10 of 10,000 catchup seeds (66, 81, 257, 668, 1314, 3984, 4026, 4803, 5186, 8188) since a
   // catch-up is given up only after CATCH_UP_PATIENCE checks without progress: it lasts longer, so a
   // cut has longer to land in it. Before, 1 in 10,000 (1314), and with in-flight messages crossing
   // cuts 2 (2933, 5327; earlier 3494, and 5366 and 8215). With crossing now, 10 of 10,000 as well
-  // (66, 257, 1145, 2933, 3984, 4026, 5186, 8188, 9443, 9684).
-  assert.match(soak(66, { ...profiles.catchup, plantedBugs: { countLearnerAcks: true } }).violation ?? '', /leader completeness/);
-  assert.equal(soak(66, profiles.catchup).violation, null);
+  // (66, 257, 1145, 2933, 3984, 4026, 5186, 8188, 9443, 9684). Since a gap is held only from a
+  // leader already matched, 5 of 10,000 without crossing (257, 286, 3984, 5186, 7833).
+  assert.match(soak(257, { ...profiles.catchup, plantedBugs: { countLearnerAcks: true } }).violation ?? '', /leader completeness/);
+  assert.equal(soak(257, profiles.catchup).violation, null);
 });

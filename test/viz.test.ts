@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { profiles, soak } from '../sim/scenario.ts';
+import { profiles, soak, type SoakOptions } from '../sim/scenario.ts';
 import { SimHalt, type Simulator } from '../sim/simulator.ts';
 
 function haltAt(seed: number, k: number): Simulator {
@@ -28,12 +28,40 @@ test('halting at event k is exact and repeatable', () => {
 
 test('the full run passes through every halted state', () => {
   // A violation found at event k must be what the viewer shows when it halts at k.
-  const r = soak(91008, { ...profiles.sparse, plantedBugs: { commitOldTermEntries: true }, reads: 'log', noopOnElection: false });
+  const r = soak(38667, { ...profiles.sparse, plantedBugs: { commitOldTermEntries: true }, reads: 'log', noopOnElection: false });
   assert.ok(r.violationStep !== null);
   let sim: Simulator | null = null;
-  const again = soak(91008, { ...profiles.sparse, plantedBugs: { commitOldTermEntries: true }, reads: 'log', noopOnElection: false, haltAtStep: r.violationStep }, (s) => (sim = s));
+  const again = soak(38667, { ...profiles.sparse, plantedBugs: { commitOldTermEntries: true }, reads: 'log', noopOnElection: false, haltAtStep: r.violationStep }, (s) => (sim = s));
   assert.equal(again.violation, r.violation, 'the violation fires before the halt at the same event');
   assert.equal((sim as unknown as Simulator).steps, r.violationStep);
+});
+
+test('every example shows what its label says: its bug caught, or a clean run that settles', () => {
+  // The page's own list and options, read from its source: its seeds move whenever runs do.
+  const app = readFileSync(new URL('../viz/app.js', import.meta.url), 'utf8');
+  const part = (re: RegExp) => {
+    const found = app.match(re);
+    assert.ok(found, `viz/app.js has ${re}`);
+    return found[0];
+  };
+  const source = [part(/const SERVICE_BUGS = .*?;\n/s), part(/const EXAMPLES = \[.*?\n\];/s), part(/function optionsFor\(.*?\n\}/s)].join('\n');
+  const { EXAMPLES, optionsFor } = new Function('profiles', `${source}\nreturn { EXAMPLES, optionsFor };`)(profiles) as {
+    EXAMPLES: { label: string; seed: number; profile: string; bug: string; reads: string }[];
+    optionsFor: (cfg: object) => SoakOptions;
+  };
+  assert.ok(EXAMPLES.length >= 20, `${EXAMPLES.length} examples`);
+  const shows = (e: { seed: number }) => {
+    const r = soak(e.seed, optionsFor(e));
+    return r.violation !== null || !r.settled;
+  };
+  for (const e of EXAMPLES) {
+    assert.equal(shows(e), e.bug !== '', `${e.label}, seed ${e.seed}`);
+    if (e.bug) assert.equal(shows({ ...e, bug: '' } as typeof e), false, `${e.label}, seed ${e.seed}, without its bug`);
+  }
+  // The link the README gives as an example.
+  const link = readFileSync(new URL('../README.md', import.meta.url), 'utf8').match(/#seed=(\d+)&profile=(\w+)&bug=(\w+)/);
+  assert.ok(link, 'the README has an example link');
+  assert.equal(shows({ seed: Number(link[1]), profile: link[2], bug: link[3], reads: 'readIndex' } as typeof EXAMPLES[number]), true, link[0]);
 });
 
 test('the visualizer builds into one self-contained page', () => {

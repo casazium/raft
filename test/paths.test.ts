@@ -552,7 +552,19 @@ test('a refusal that completes a read\'s round serves the read at once, on every
   a.n.onMessage(1, refusal(1, 1, a.round));
   assert.deepEqual(a.ready, [7], 'stale refusal');
 
-  // Pipelined with nothing to resend: see the next test, which has real followers produce it.
+  // Pipelined, past the last resend: server 2 has an empty log. It refuses the send at 1, which
+  // brings a resend from 0, and then the read's round at 2, which adds nothing.
+  const p = leader([0, 1, 2]);
+  const ready: number[] = [];
+  p.r.host.readReady = (token) => ready.push(token);
+  p.n.propose('x');
+  assert.equal(p.n.read(7), true);
+  const round = (sentOf(p.r, 'AppendEntries', 2) as { round: number }[]).at(-1)!.round;
+  p.n.onMessage(2, refusal(1, 0, 0));
+  const sends = sentOf(p.r, 'AppendEntries', 2).length;
+  assert.deepEqual(ready, []);
+  p.n.onMessage(2, refusal(2, 0, round));
+  assert.deepEqual([ready, sentOf(p.r, 'AppendEntries', 2).length], [[7], sends], 'refusal past the last resend');
 
   // Without pipelining, every refusal backs off and resends. Server 2 has an empty log and has
   // never answered, so it does refuse the round's send at 1, naming its last index, 0.
@@ -563,9 +575,10 @@ test('a refusal that completes a read\'s round serves the read at once, on every
 
 test('a refusal that moves nothing still serves the read it completes, with real followers', () => {
   // Every refusal here comes from a follower's own code. Server 1 conflicts with the leader from
-  // index 4; at most two entries go per message. A refusal backs nextIndex off and resends a batch
-  // that ends exactly at the read's round send, so when that send is refused in turn, backing off
-  // would not move nextIndex and nothing is resent. The refusal must still serve the read.
+  // index 4; at most two entries go per message. The read's round send is on its way when two
+  // heartbeats without progress rewind nextIndex to the start, below that send. So when the send is
+  // refused, backing off would not move nextIndex and nothing is resent. The refusal must still
+  // serve the read.
   const queue: { from: NodeId; to: NodeId; msg: Message }[] = [];
   const ready: number[] = [];
   const host = (id: NodeId): Host => ({
@@ -602,12 +615,15 @@ test('a refusal that moves nothing still serves the read it completes, with real
   assert.deepEqual(queue.filter((q) => q.to === 1).map((q) => (q.msg as { prevLogIndex: number }).prevLogIndex), [9, 11]);
   deliver(take((q) => q.to === 1)); // A
   deliver(take((q) => q.from === 1)); // A refused: back to 9, a batch at 8 resent, nextIndex 11
+  n.onTimer('heartbeat');
+  n.onTimer('heartbeat'); // no progress since the last: nextIndex 1, and two entries sent from 0
+  assert.equal((queue.filter((q) => q.to === 1).at(-1)!.msg as { prevLogIndex: number }).prevLogIndex, 0);
   assert.deepEqual(ready, []);
   deliver(take((q) => q.to === 1 && (q.msg as { round: number }).round === round)); // B
   const refusal = queue.find((q) => q.from === 1)!.msg as AppendEntriesReply;
   assert.deepEqual([refusal.success, refusal.prevLogIndex, refusal.matchIndex, refusal.round], [false, 11, 12, round]);
   const sends = queue.filter((q) => q.from === 0).length;
-  deliver(take((q) => q.from === 1)); // B refused: backed = max(1, min(11, 13)) = 11, nextIndex 11
+  deliver(take((q) => q.from === 1)); // B refused: backed = max(1, min(11, 13)) = 11, nextIndex 3
   assert.equal(queue.filter((q) => q.from === 0).length, sends, 'nothing resent');
   assert.deepEqual(ready, [7]);
 });

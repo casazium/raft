@@ -245,11 +245,17 @@ class RaftNode:
         self._next_index: dict[NodeId, int] = {}
         self._match_index: dict[NodeId, int] = {}
         self._match_at_heartbeat: dict[NodeId, int] = {}
+        # Pipelining: the prevLogIndex of the resend a server's last refusal brought about; refusals
+        # of later sends add nothing, and a resend for each would repeat the backlog.
+        self._backed_to: dict[NodeId, int] = {}
         # Figure 13: for each server being sent a snapshot, which one, its text, and where its next
         # piece starts. A transfer under way keeps its snapshot when a newer one is taken.
         self._snapshot_sent: dict[NodeId, dict[str, Any]] = {}
         self._early: dict[int, Message] = {}
         self._early_term = 0
+        # The last term whose leader this server has answered with a success: only its requests are
+        # held (DECISIONS.md, "A new leader's first requests").
+        self._matched_term = 0
         self._draining = False
         self._round = 0
         self._acked_round: dict[NodeId, int] = {}
@@ -471,7 +477,8 @@ class RaftNode:
             # Rewind a peer that made no progress over a whole interval, pipelining or not: a
             # follower that pipelines holds a request past its log without answering, so a leader
             # that does not pipeline would otherwise resend the same request to it forever
-            # (DECISIONS.md, "Mixed pipelining").
+            # (DECISIONS.md, "Mixed pipelining"). Since a follower holds one only from a leader it
+            # has matched, this is a backstop there.
             self._rewind_stalled()
             for p in self._replica_targets():
                 self._send_append_entries(p)
@@ -641,6 +648,7 @@ class RaftNode:
         self._next_index.clear()
         self._match_index.clear()
         self._match_at_heartbeat.clear()
+        self._backed_to.clear()
         self._snapshot_sent.clear()
         self._acked_round.clear()
         self._track_peers()
@@ -690,6 +698,7 @@ class RaftNode:
             nxt = self._next_index.get(p)
             if nxt is not None and nxt > match + 1 and self._match_at_heartbeat.get(p) == match:
                 self._next_index[p] = match + 1
+                self._backed_to.pop(p, None)
             self._match_at_heartbeat[p] = match
 
     def _follow_leader(self, leader_id: NodeId) -> None:
@@ -721,7 +730,11 @@ class RaftNode:
             prev_log_term = self._snap_term
 
         if not self._bugs.get("skipPrevLogCheck"):
-            if self._config.pipeline is not False and prev_log_index > self._last_log_index():
+            if (
+                self._config.pipeline is not False
+                and prev_log_index > self._last_log_index()
+                and self._matched_term == m["term"]
+            ):
                 return self._hold_early(m)
             if prev_log_index > self._last_log_index() or self._term_at(prev_log_index) != prev_log_term:
                 return self._reply_append(m, False)
@@ -781,6 +794,8 @@ class RaftNode:
         self._draining = False
 
     def _reply_append(self, req: Message, success: bool, match_index: int = 0) -> None:
+        if success:
+            self._matched_term = req["term"]
         self._send(
             req["leaderId"],
             {
@@ -882,6 +897,8 @@ class RaftNode:
         self._serve_reads()
 
     def _reply_snapshot(self, req: Message, match_index: int, offset: int) -> None:
+        if match_index > 0:
+            self._matched_term = req["term"]
         self._send(
             req["leaderId"],
             {
@@ -909,6 +926,8 @@ class RaftNode:
         before = self._match_index.get(frm, 0)
         match = max(before, m["matchIndex"])
         self._match_index[frm] = match
+        if match > before:
+            self._backed_to.pop(frm, None)
         self._next_index[frm] = max(self._next_index.get(frm, 1), match + 1)
         if sent is not None and match >= sent["snapshot"]["lastIncludedIndex"]:
             del self._snapshot_sent[frm]
@@ -929,6 +948,8 @@ class RaftNode:
         if m["success"]:
             new_match = max(match, m["matchIndex"])
             self._match_index[frm] = new_match
+            if new_match > match:
+                self._backed_to.pop(frm, None)
             self._next_index[frm] = max(nxt, new_match + 1)
             # Caught up past a transfer under way (by entries already in flight): drop it and its text.
             sent = self._snapshot_sent.get(frm)
@@ -947,9 +968,12 @@ class RaftNode:
                 prev = nxt - 1
             if prev <= match:
                 return self._serve_reads()
+            if prev > self._backed_to.get(frm, prev):
+                return self._serve_reads()
             backed = max(match + 1, min(prev, m["matchIndex"] + 1))
             if backed < nxt:
                 self._next_index[frm] = backed
+                self._backed_to[frm] = backed - 1
                 self._send_append_entries(frm)
             return self._serve_reads()
         backed = max(match + 1, min(nxt - 1, m["matchIndex"] + 1))

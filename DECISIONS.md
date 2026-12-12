@@ -651,7 +651,8 @@ Settled with the owner on 2026-11-28, before any code was written.
   `changeConfig` stays as the primitive underneath.
 - **Availability, scripted after the dissertation's figure 4.4(a).** Voters {0,1,2}, a spare, no
   snapshots and 2,000 entries in the log; crash one follower, add the spare, then a write every
-  10 ms for 3 s. Longest any write waited, seeds 1–5:
+  10 ms for 3 s. Longest any write waited, seeds 1–5 (as measured then; "A new leader's first
+  requests" has later figures, and the test now uses 5,000 entries):
 
   | Spare | Placed at once | Through addServer |
   | --- | --- | --- |
@@ -827,7 +828,9 @@ Settled with the owner on 2026-11-28, before any code was written.
   `maxEntriesPerMessage` of them, from the current term), sends no reply, and handles it once the
   log reaches it. If the missing entries never come, the leader's no-progress rewind resends them.
   (That rewind was then made only when the leader pipelines, so a leader that did not, with a
-  follower that did, could stall it for good; it now rewinds either way. See "Mixed pipelining".)
+  follower that did, could stall it for good; it now rewinds either way. See "Mixed pipelining".
+  And a follower now holds a request only from a leader it has matched: see "A new leader's first
+  requests".)
   - One bug on the way: a heartbeat and the entries sent after it share a `prevLogIndex`, and a held
     heartbeat replaced the held entries, stalling the follower until the rewind. The held request
     with more entries now wins; the follower unit test fails with the old rule.
@@ -890,7 +893,8 @@ Settled with the owner on 2026-11-28, before any code was written.
   keeps the old replication. The `pipeline` profile went, since every profile now pipelines. The
   old path keeps three tests: the unit test that contrasts the two send patterns, the follower
   profile's seeds 1-10 with pipelining off, and the round-echo test, which needs a follower to
-  refuse a request past the end of its log (pipelining holds it instead).
+  refuse a request past the end of its log (pipelining holds it instead, though since "A new
+  leader's first requests" only from a leader it has matched).
 - **Every run moved**, so every pinned seed was searched for again: from seed 1, in the same mix,
   the first seed whose violation matches and whose control run is clean.
 
@@ -4654,7 +4658,9 @@ The review found two more things, both now fixed:
   refusal carries its last index (`src/node.ts`, the hold before the refusal, and
   `replyAppend`). Its matchIndex is therefore at least the prevLogIndex refused. The first
   drafts sent prevLogIndex - 1. That did not weaken them, because below or at the match the
-  hint is clamped away, but the tests now send possible values.
+  hint is clamped away, but the tests now send possible values. (This holds once the follower
+  has matched the leader. Before that it now refuses a gap too, with a hint below the
+  prevLogIndex: see "A new leader's first requests".)
 - **"One step back" was not pinned.** Every refusal past the match was at match + 1, where the
   `match + 1` floor gives the same answer whatever the step. Backing off two steps survived
   both suites. Each test now refuses a send two or more past the match and checks the resend
@@ -4668,7 +4674,7 @@ this check costs resends or liveness rather than safety.
 Left, as the review found them, and not proved equivalent:
 
 - the `match + 1` floor dropped (its inference: with every server pipelining, a refusal's hint
-  never puts the floor in play);
+  never puts the floor in play). (It does since "A new leader's first requests", which tests it.)
 - the stale branch returning without serving reads. (Since caught in both ports: see "A refusal
   can complete a read".)
 
@@ -4726,7 +4732,8 @@ coverage is 99.83%, and `tests/mutants.py` holds 253.
 value, so a cluster mixing the two never ran. Many unit tests inject a refusal whose hint (the
 follower's last index) is below the `prevLogIndex` it refuses. A pipelining follower almost
 never sends one: it holds a request past its log instead of refusing it (`src/node.ts`, the
-hold before the refusal). A server that does not pipeline does send one. So those tests
+hold before the refusal; it does now, to a leader it has not matched: see "A new leader's first
+requests"). A server that does not pipeline does send one. So those tests
 describe a mixed cluster, or rarely a refusal for an older term (below).
 
 The simulator now takes `pipeline: 'mixed'`, where odd-numbered servers do not pipeline. On the
@@ -4769,7 +4776,8 @@ review ran, with no unsettled run and no violation:
 - **Forbidding mixed clusters.** A leader cannot see its peers' settings without a new message
   field, and changing the setting server by server is mixed by nature.
 
-So the fix is on the leader, and the snapshot cost with pipelining off is recorded here.
+So the fix is on the leader, and the snapshot cost with pipelining off is recorded here. (The next
+section changes the follower too, after which this rewind is a backstop.)
 
 **The seed test** (`test/pipeline.test.ts`) runs mixed seeds 1-10 of the follower profile and
 checks three things:
@@ -4795,3 +4803,91 @@ Python has no simulator, so its fix is covered only by the unit test.
 Results: TypeScript, 289 tests pass, coverage 100% lines and 98.44% branches, and
 `test/mutants.ts` holds 106 mutants. Python, 315 tests pass (1 skipped), mypy is clean,
 coverage is 99.83%, and `tests/mutants.py` holds 254.
+
+## A new leader's first requests
+
+**The bug.** With pipelining on (the default), some clusters elected leaders forever. It was there
+before this change. It needs no planted bug, only slow links or slow heartbeats:
+
+1. A new leader starts every peer's nextIndex from the end of its own log.
+2. A pipelining follower whose log is shorter held that first request and sent no reply.
+3. If enough followers were short, the leader heard from too few servers. CheckQuorum deposed it
+   after `electionTimeoutMinMs` (150 ms).
+4. The leader repairs a silent peer only at its second heartbeat without progress. With slow
+   heartbeats that comes after it has been deposed, and with slow links the repair is answered
+   too late. The next leader started the same way.
+
+Every server setting was mixed across servers to look for this kind of fault, and only mixed
+heartbeat intervals left runs unsettled. The same thing then turned up with one interval
+everywhere. Runs that did not settle, of seeds 1-60 in each of the default, follower, transfer and
+catchup profiles:
+
+| Setting | Before | Now |
+| --- | --- | --- |
+| as the profiles are | 0 of 240 | 0 |
+| heartbeat 100 ms (profiles: 50) | 74 of 240 | 0 |
+| one-way delay 30-60 ms | 59 of 240 | 0 |
+| mixed pipelining | 0 of 240 | 0 |
+
+None of these runs broke a safety rule.
+
+**The follower.** It now holds a gap only from a leader it has already answered with a success in
+this term (`matchedTerm`). An installed snapshot, or one already covered, counts as well. Until
+then it refuses, and the refusal carries its last index, so the leader hears from it and resends
+from the right place in one round trip.
+
+**The leader.** On its own, that made catching up costly. Each request in flight was refused, and
+each refusal brought a resend of the whole backlog. The review found this. Reproduced with a
+follower 100 entries behind, a write every 1 ms and a 20 ms delay: 602 entries were sent before,
+5,585 with the follower's change alone, and 442 now, with the same catch-up time. The leader
+remembers where its last resend to a peer started (`backedTo`). A refusal of a later send still
+counts as an answer and can complete a read's round, but brings no resend. The record is cleared
+when the peer's match moves, when a heartbeat rewinds the peer, and at election.
+
+**The alternative** was to leave the follower alone and have the leader rewind at its first
+heartbeat. It also cleared the 100 ms setting, but left a run unsettled at 140 ms. The review
+measured at least 36 of 300 unsettled with it at 20-50 ms delays and a 100 ms heartbeat.
+
+**What it costs:**
+
+- At the profiles' own timings, messages per committed write changed by under 2%, and entries sent
+  per write fell 2-4%.
+- With pipelining off everywhere, nothing: the review got identical trace hashes, old and new, in
+  all 8 profiles and 5 slow settings.
+- The unconditional rewind of "Mixed pipelining" is now a backstop. It is kept, since during a
+  rolling upgrade the followers may be older.
+
+**Limits:**
+
+- Slow settings still cost extra elections. The change stops them repeating forever; it does not
+  remove them. After the follower's change the review counted final terms over 300 seeds of 3,218,
+  against 2,405 with pipelining off, at a 100 ms heartbeat (3,895 against 2,709 at 140 ms).
+- Under heavy simulated load one default run of 15 had not settled when its time ran out, before
+  and now.
+
+**Seeds and recordings.** Every run with pipelining moved, so the pinned seeds were searched for
+again, and the tests' comments give the new counts. Rates stayed low where they were low:
+`forgetVoteOnRestart` is found once in 120,000 seeds, and `changeBeforeTermCommit` twice.
+`discardLogOnInstall` was rare in every mix tried (0 to 3 of 3,000), so its test now checks one
+seed of the `inflight` profile instead of searching the default one. The Python fixtures were
+recorded again, and Python replays all 32,613 recordings the TypeScript tests make, exactly.
+
+**The visualizer's examples had gone stale.** They are seeds too, and nothing ran them. The review
+found that four of the bug examples caught nothing before this change, and that this change broke
+more, with the link in the README. All now show their bug, and `test/viz.test.ts` runs each one
+with its bug and without it.
+
+**Reviews.** An independent review of the follower's change found no counterexample, and found the
+resend cost, the stale examples and the extra elections above. A second pass over `backedTo`
+watched about 18,000 ignored refusals over 7 chaotic mixes of 120 seeds and found no peer left
+stuck. It found two gaps in the tests, now closed: a step that could not happen, and nothing
+checking that only a match that *moves* clears the record. The fixes for those two, and the
+simulator test below, came after it and were not reviewed.
+
+**A coverage line that depended on luck.** Moving the seeds left four lines of the simulator
+unrun: a snapshot restored over writes still waiting for an answer. `test/sim-paths.test.ts` now
+reaches them directly.
+
+Results: TypeScript, 299 tests pass, coverage 100% lines and 98.45% branches, and
+`test/mutants.ts` holds 130 mutants, all caught. Python, 323 tests pass (1 skipped), mypy is
+clean, coverage is 99.83%, and `tests/mutants.py` holds 274, all caught.

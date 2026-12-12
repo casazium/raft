@@ -209,26 +209,28 @@ test('planted noContactOnStart: a restarted voter elects a new leader inside the
 });
 
 test('planted leaseIgnoresDrift: a slow leader’s lease outlives fast followers’ promises', () => {
-  // Lease profile seed 477 (985 before snapshots in pieces, 3 of seeds 1-2,500 either way; 2068
+  // Lease profile seed 3778 since a gap is held only from a leader already matched (9 of seeds
+  // 1-20,000). Before that, 477 (985 before snapshots in pieces, 3 of seeds 1-2,500 either way; 2068
   // before pipelining): every clock 20% fast or slow. Traced at
   // harsh seed 1670: leader 0 (clock 0.8) sends round 29 at 2,027 ms, answered by node 4 (clock 1.2), and is isolated at
   // 2,070. Node 4's 150 ms promise ends near 2,175; node 5 wins term 2 at 2,211 with its vote.
   // The correct lease (100 ms of the slow clock) ended at 2,152; the planted one runs to ~2,214.
-  assert.match(soak(477, { ...profiles.lease, plantedBugs: { leaseIgnoresDrift: true } }).violation ?? '', /lease overlap/);
-  assert.equal(soak(477, profiles.lease).violation, null);
+  assert.match(soak(3778, { ...profiles.lease, plantedBugs: { leaseIgnoresDrift: true } }).violation ?? '', /lease overlap/);
+  assert.equal(soak(3778, profiles.lease).violation, null);
 });
 
 test('planted leaseFromReply: a late reply restarts the lease', () => {
   // Not found in 4,000 lease-profile seeds; caught with uniform clocks and faults every 30-300 ms.
   // Traced: leader 3's confirmed round advanced on replies delivered late (slow path), the planted
   // lease restarted from their arrival, and node 0 won term 7 inside it. That was seed 2586; with
-  // pipelining the first catch was 4391, and with shared read rounds it is 6488, neither traced.
+  // pipelining the first catch was 4391, and with shared read rounds 6488. Since a gap is held only
+  // from a leader already matched it is 444 (5 of 15,000). Only the first was traced.
   const opts = {
     reads: 'lease',
     clockDrift: 0.2,
     spares: 2,
     nemesis: { reconfigure: true, bounce: true, minIntervalMs: 30, maxIntervalMs: 300 },
   } as const;
-  assert.match(soak(6488, { ...opts, plantedBugs: { leaseFromReply: true } }).violation ?? '', /lease overlap/);
-  assert.equal(soak(6488, opts).violation, null);
+  assert.match(soak(444, { ...opts, plantedBugs: { leaseFromReply: true } }).violation ?? '', /lease overlap/);
+  assert.equal(soak(444, opts).violation, null);
 });

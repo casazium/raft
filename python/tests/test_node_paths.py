@@ -201,6 +201,11 @@ class RefusalTest(unittest.TestCase):
         m, _ = committed_leader([0, 1, 2, 3], initial_voters=[0, 1, 2])
         self.assertTrue(m.add_server(3))
         self.assertFalse(m.add_server(3))  # one catch-up at a time
+        k, _ = committed_leader([0, 1, 2, 3], initial_voters=[0, 1, 2])
+        self.assertIsNotNone(k.change_config([0, 1]))
+        self.assertFalse(k.add_server(3))  # the removal of server 2 is not committed
+        k.on_message(1, ack(2, 2))
+        self.assertTrue(k.add_server(3))
 
     def test_transfer_leadership_refusals(self) -> None:
         f, _ = follower([0, 1, 2])
@@ -235,12 +240,25 @@ class ReadOnRefusalTest(unittest.TestCase):
         n.on_message(1, self.refusal(1, 1, round))
         self.assertEqual(h.ready, [7])
 
+    def test_a_refusal_past_the_last_resend_serves_the_read(self) -> None:
+        # Server 2 has an empty log. It refuses the send at 1, which brings a resend from 0, and then
+        # the read's round at 2, which adds nothing.
+        n, h = committed_leader([0, 1, 2])
+        n.propose("x")
+        self.assertTrue(n.read(7))
+        round = [m for to, m in sent(h, "AppendEntries") if to == 2][-1]["round"]
+        n.on_message(2, self.refusal(1, 0, 0))
+        self.assertEqual(h.ready, [])
+        h.sent.clear()
+        n.on_message(2, self.refusal(2, 0, round))
+        self.assertEqual((h.ready, h.sent), ([7], []))
+
     def test_a_refusal_that_moves_nothing_serves_the_read_with_real_followers(self) -> None:
         # Every refusal here comes from a follower's own code. Server 1 conflicts with the leader
-        # from index 4; at most two entries go per message. A refusal backs next_index off and
-        # resends a batch that ends exactly at the read's round send, so when that send is refused
-        # in turn, backing off would not move next_index and nothing is resent. The refusal must
-        # still serve the read.
+        # from index 4; at most two entries go per message. The read's round send is on its way when
+        # two heartbeats without progress rewind next_index to the start, below that send. So when
+        # the send is refused, backing off would not move next_index and nothing is resent. The
+        # refusal must still serve the read.
         queue: list[tuple[int, int, dict[str, Any]]] = []
 
         class Routed(Host):
@@ -291,12 +309,16 @@ class ReadOnRefusalTest(unittest.TestCase):
         self.assertEqual([q[2]["prevLogIndex"] for q in queue if q[1] == 1], [9, 11])
         deliver(take(lambda q: q[1] == 1))  # A
         deliver(take(lambda q: q[0] == 1))  # A refused: back to 9, a batch at 8 resent, next 11
+        n.on_timer("heartbeat")
+        n.on_timer("heartbeat")  # no progress since the last: next_index 1, and two entries sent from 0
+        n.end_batch()
+        self.assertEqual([q for q in queue if q[1] == 1][-1][2]["prevLogIndex"], 0)
         self.assertEqual(hosts[0].ready, [])
         deliver(take(lambda q: q[1] == 1 and q[2]["round"] == rnd))  # B
         r = next(q[2] for q in queue if q[0] == 1)
         self.assertEqual((r["success"], r["prevLogIndex"], r["matchIndex"], r["round"]), (False, 11, 12, rnd))
         sends = sum(1 for q in queue if q[0] == 0)
-        deliver(take(lambda q: q[0] == 1))  # B refused: backed = max(1, min(11, 13)) = 11 = next
+        deliver(take(lambda q: q[0] == 1))  # B refused: backed = max(1, min(11, 13)) = 11, next 3
         self.assertEqual(sum(1 for q in queue if q[0] == 0), sends)  # nothing resent
         self.assertEqual(hosts[0].ready, [7])
 
@@ -469,6 +491,111 @@ class CatchUpTest(unittest.TestCase):
         self.assertEqual((n.view().role, counts(n)), ("follower", (0, 0, 1)))
 
 
+class FirstRequestsTest(unittest.TestCase):
+    """A gap from a leader this server has not matched is refused; from one it has, held."""
+
+    def start(self, last: int, term: int = 1) -> None:
+        self.h = Host()
+        log = [{"term": 1, "command": None}] * last
+        self.f = RaftNode(1, [0, 1, 2], self.h, config(), {"currentTerm": term, "votedFor": None, "log": log, "snapshot": None})
+        self.f.start()
+
+    def append(self, term: int, prev: int, prev_term: int, *terms: int) -> Any:
+        """Send an AppendEntries; what came back: (success, matchIndex, prevLogIndex, round), or "held"."""
+        self.h.sent.clear()
+        m = append(term, 0, prev=prev, prev_term=prev_term, entries=[{"term": t, "command": None} for t in terms])
+        self.f.on_message(0, {**m, "round": 9})
+        self.f.end_batch()
+        replies = sent(self.h, "AppendEntriesReply")
+        held = self.f._early.get(prev)
+        if not replies:
+            assert held is not None and held["term"] == term, "no reply, so it is held"
+            return "held"
+        assert held is None or held["term"] != term, "answered, so it is not held too"
+        [(_, r)] = replies
+        return r["success"], r["matchIndex"], r["prevLogIndex"], r["round"]
+
+    def piece(self, term: int, offset: int, data: str, done: bool) -> int:
+        self.h.sent.clear()
+        self.f.on_message(0, {"type": "InstallSnapshot", "term": term, "leaderId": 0, "lastIncludedIndex": 5, "lastIncludedTerm": 1,
+                              "config": [0, 1, 2], "offset": offset, "data": data, "done": done, "round": 0})
+        self.f.end_batch()
+        [(_, r)] = sent(self.h, "InstallSnapshotReply")
+        match: int = r["matchIndex"]
+        return match
+
+    def test_a_gap_is_refused_until_the_leader_has_matched(self) -> None:
+        self.start(2)
+        self.assertEqual(self.append(2, 5, 1, 2), (False, 2, 5, 9))  # a new leader: our last index
+        self.assertEqual(self.append(2, 3, 1), (False, 2, 3, 9))  # a refusal is not a match
+        self.assertEqual(self.append(2, 2, 2), (False, 2, 2, 9))  # a conflict at the end of the log
+        self.assertEqual(self.append(2, 4, 2), (False, 2, 4, 9))  # is not a match either
+        self.assertEqual(self.append(2, 2, 1, 2), (True, 3, 2, 9))  # a match
+        self.assertEqual(self.append(2, 4, 2, 2), "held")
+        # A leader of an older term is refused, and changes nothing: the next gap is still held.
+        self.assertEqual(self.append(1, 9, 1), (False, 3, 9, 0))
+        self.assertEqual(self.append(2, 5, 2, 2), "held")
+        # The next leader starts over.
+        self.assertEqual(self.append(3, 6, 2), (False, 3, 6, 9))
+        self.assertEqual(self.append(3, 3, 2), (True, 3, 3, 9))
+        self.assertEqual(self.append(3, 6, 3), "held")
+        # One entry past the log is a gap; the end of the log is not.
+        self.assertEqual(self.append(3, 4, 3), "held")
+        # A restart forgets: what was held is gone, so the gap may be all of it.
+        self.start(3, term=3)
+        self.assertEqual(self.append(3, 6, 3), (False, 3, 6, 9))
+
+    def test_a_snapshot_counts_once_installed_or_already_held(self) -> None:
+        self.start(0)
+        self.assertEqual(self.piece(2, 0, '{"k"', False), 0)
+        self.assertEqual(self.append(2, 7, 2), (False, 0, 7, 9))  # part of a snapshot: refused
+        self.assertEqual(self.piece(2, 4, ':"v"}', True), 5)
+        self.assertEqual(self.append(2, 7, 2), "held")
+        # The next leader offers the snapshot this server has: matched, with nothing installed.
+        self.assertEqual(self.append(3, 7, 2), (False, 5, 7, 9))
+        self.assertEqual(self.piece(3, 0, '{"k"', False), 5)
+        self.assertEqual(self.append(3, 7, 2), "held")
+        # And the one after sends entries the snapshot covers.
+        self.assertEqual(self.append(4, 7, 2), (False, 5, 7, 9))
+        self.assertEqual(self.append(4, 2, 1, 1, 1), (True, 4, 2, 9))
+        self.assertEqual(self.append(4, 7, 2), "held")
+
+    def test_a_new_leader_whose_followers_all_lag_repairs_them_with_no_timer(self) -> None:
+        # Three real servers. The leader's log ends at 5; server 1's at 1, server 2's is empty. Its
+        # first sends start from 5. Held in silence, they left it hearing from no one until its
+        # second heartbeat, and where CheckQuorum came first it stepped down, and so did every
+        # leader after it (DECISIONS.md, "A new leader's first requests").
+        queue: list[tuple[int, int, dict[str, Any]]] = []
+
+        class Routed(Host):
+            def __init__(self, me: int) -> None:
+                super().__init__()
+                self.me = me
+
+            def send(self, to: int, msg: dict[str, Any]) -> None:
+                queue.append((self.me, to, msg))
+
+        ns = [RaftNode(i, [0, 1, 2], Routed(i), config(),
+                       {"currentTerm": 1, "votedFor": None, "log": [{"term": 1, "command": None}] * last, "snapshot": None})
+              for i, last in enumerate((5, 1, 0))]
+        for x in ns:
+            x.start()
+        sends: dict[int, list[tuple[int, int]]] = {1: [], 2: []}
+        ns[0].on_timer("election")
+        ns[0].end_batch()
+        while queue:
+            frm, to, m = queue.pop(0)
+            if m["type"] == "AppendEntries":
+                sends[to].append((m["prevLogIndex"], len(m["entries"])))
+            ns[to].on_message(frm, m)
+            ns[to].end_batch()
+        self.assertEqual(sends, {1: [(5, 1), (1, 5)], 2: [(5, 1), (0, 6)]})  # refused once, then what is missing
+        self.assertEqual([x.view().last_log_index for x in ns], [6, 6, 6])
+        self.assertEqual(ns[0].view().commit_index, 6)
+        ns[0].on_timer("quorum")
+        self.assertEqual(ns[0].view().role, "leader")
+
+
 class PipelineRefusalTest(unittest.TestCase):
     def test_a_refusal_that_would_not_move_next_index_back_sends_nothing(self) -> None:
         n, h = committed_leader([0, 1, 2])
@@ -492,8 +619,8 @@ class PipelineRefusalTest(unittest.TestCase):
         n.on_message(1, ack(2, 3))
         self.assertEqual((n._match_index[1], n._next_index[1]), (3, 6))
         h.sent.clear()
-        # A pipelining follower refuses only an entry it holds, so its hint (its last index) is at
-        # least the prevLogIndex it refuses. Refusals of sends at 2, and at 3 (exactly what has
+        # Once a pipelining follower has matched, it refuses only an entry it holds, so its hint
+        # (its last index) is at least the prevLogIndex it refuses. Refusals of sends at 2, and at 3 (exactly what has
         # matched since), are both stale, each on its own.
         for prev in (2, 3):
             n.on_message(1, {"type": "AppendEntriesReply", "term": 2, "success": False, "matchIndex": prev + 1, "round": 0, "prevLogIndex": prev})
@@ -502,6 +629,94 @@ class PipelineRefusalTest(unittest.TestCase):
         for prev in (5, 4):
             n.on_message(1, {"type": "AppendEntriesReply", "term": 2, "success": False, "matchIndex": 9, "round": 0, "prevLogIndex": prev})
         self.assertEqual([m["prevLogIndex"] for to, m in sent(h, "AppendEntries") if to == 1], [4, 3])
+
+
+class OneResendTest(unittest.TestCase):
+    """Pipelined: refusals of sends past the last resend bring no resend of their own."""
+
+    def act(self, f: Any, *a: Any) -> list[Any]:
+        self.h.sent.clear()
+        f(*a)
+        self.n.end_batch()
+        return ["snapshot" if m["type"] == "InstallSnapshot" else (m["prevLogIndex"], len(m["entries"])) for to, m in self.h.sent if to == 1]
+
+    def refuse(self, prev: int, last: int, term: int = 2) -> list[Any]:
+        return self.act(self.n.on_message, 1, {"type": "AppendEntriesReply", "term": term, "success": False, "matchIndex": last, "round": 0, "prevLogIndex": prev})
+
+    def propose(self, commands: str) -> None:
+        for c in commands:
+            self.n.propose(c)
+            self.n.end_batch()
+
+    def test_the_backlog_is_resent_once_and_again_only_after_a_rewind(self) -> None:
+        self.n, self.h = leader([0, 1, 2])
+        self.propose("wxyz")  # sends at 0 (the no-op), 1, 2, 3 and 4
+        self.assertEqual(self.refuse(1, 0), [(0, 5)])
+        for prev in (2, 3, 4):
+            self.assertEqual(self.refuse(prev, 0), [], prev)
+        self.assertEqual(self.act(self.n.propose, "v"), [(5, 1)])
+        self.assertEqual(self.refuse(5, 0), [])  # a send made after the resend
+        # The resend is lost: the second heartbeat sees no progress, rewinds, and refusals count again.
+        self.act(self.n.on_timer, "heartbeat")
+        self.assertEqual(self.act(self.n.on_timer, "heartbeat"), [(0, 6)])
+        self.assertEqual(self.refuse(6, 0), [(0, 6)])
+
+    def test_a_refusal_of_the_resend_itself_counts(self) -> None:
+        self.n, self.h = leader([0, 1, 2])
+        self.propose("wxyz")
+        self.assertEqual([self.refuse(prev, 9) for prev in (4, 4, 3, 4, 3, 2)], [[(3, 2)], [], [(2, 3)], [], [], [(1, 4)]])
+
+    def test_refusals_count_again_once_the_match_moves_and_in_a_new_term_of_office(self) -> None:
+        # Leader of term 2 with a snapshot through 4 and its no-op at 5; then entries 6 to 9.
+        self.h = Host()
+        snap = {"lastIncludedIndex": 4, "lastIncludedTerm": 1, "config": [0, 1, 2], "data": {"k": "v"}}
+        self.n = RaftNode(0, [0, 1, 2], self.h, config(), {"currentTerm": 1, "votedFor": None, "log": [], "snapshot": snap})
+        self.n.start()
+
+        def elect(term: int) -> None:
+            self.n.on_timer("election")
+            self.n.on_message(1, {"type": "RequestVoteReply", "term": term, "voteGranted": True})
+            self.n.end_batch()
+            self.assertEqual((self.n.view().role, self.n.view().term), ("leader", term))
+
+        elect(2)
+        self.propose("wxyz")  # sends at 4, 5, 6, 7 and 8
+        self.assertEqual(self.refuse(4, 9), ["snapshot"])  # it conflicts at 4, and 3 is compacted away
+        self.assertEqual(self.refuse(7, 9), [])
+        self.n.on_message(1, {"type": "InstallSnapshotReply", "term": 2, "matchIndex": 4, "lastIncludedIndex": 4, "offset": 9, "round": 0})
+        self.assertEqual(self.refuse(6, 9), [(5, 4)])  # the snapshot moved the match to 4
+        self.n.on_message(1, {"type": "InstallSnapshotReply", "term": 2, "matchIndex": 4, "lastIncludedIndex": 4, "offset": 9, "round": 0})
+        self.assertEqual(self.refuse(7, 9), [])  # the same answer again moves nothing
+        self.n.on_message(1, ack(2, 6))
+        self.assertEqual(self.refuse(7, 9), [(6, 3)])  # entries moved it to 6
+        self.n.on_message(1, ack(2, 6))
+        self.assertEqual(self.refuse(8, 9), [])  # the same answer again moves nothing
+        # Deposed and elected again: the new term's sends start from the end of the log, 9, and
+        # server 1 still ends at 6.
+        self.n.on_message(2, {"type": "RequestVoteReply", "term": 3, "voteGranted": False})
+        elect(4)
+        self.assertEqual(self.refuse(9, 6, term=4), [(6, 4)])
+
+
+class LateShortRefusalTest(unittest.TestCase):
+    def test_a_late_refusal_naming_a_short_log_resends_from_just_past_the_match(self) -> None:
+        # A server with an empty log refuses a new leader's first sends, each naming index 0. The
+        # first refusal's resend has matched through 3 by the time the last refusal arrives.
+        n, h = leader([0, 1, 2])
+        for c in "abcd":
+            n.propose(c)
+            n.end_batch()
+
+        def refuse(prev: int) -> list[tuple[int, int]]:
+            h.sent.clear()
+            n.on_message(1, {"type": "AppendEntriesReply", "term": 2, "success": False, "matchIndex": 0, "round": 0, "prevLogIndex": prev})
+            n.end_batch()
+            return [(m["prevLogIndex"], len(m["entries"])) for to, m in sent(h, "AppendEntries") if to == 1]
+
+        self.assertEqual(refuse(1), [(0, 5)])
+        n.on_message(1, ack(2, 3))
+        self.assertEqual(refuse(3), [])  # at the match: stale
+        self.assertEqual(refuse(4), [(3, 2)])  # past it, from a log that was still empty
 
 
 class SnapshotResendTest(unittest.TestCase):

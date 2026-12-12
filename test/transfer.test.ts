@@ -227,8 +227,9 @@ test('planted leaseAfterAbortedTransfer: a TimeoutNow outlives the transfer it b
   // Traced: leader 3 is asked to transfer to 4 at 18,767 ms and sends TimeoutNow, which takes the
   // slow path; it gives up at 19,142 and takes its lease back; the TimeoutNow reaches 4 at 19,764,
   // and 4 wins term 8 with the flag while 3's lease runs. That was seed 775; with pipelining the
-  // first catch was 1143, and with shared read rounds 137. With snapshots in pieces it is 470 (6
-  // of seeds 1-2,000, against 5 before). None of these traced.
-  assert.match(soak(470, { ...profiles.transfer, plantedBugs: { leaseAfterAbortedTransfer: true } }).violation ?? '', /lease overlap/);
-  assert.equal(soak(470, profiles.transfer).violation, null);
+  // first catch was 1143, and with shared read rounds 137. With snapshots in pieces it was 470 (6
+  // of seeds 1-2,000, against 5 before), and since a gap is held only from a leader already matched
+  // it is 1057 (4 of 2,000). None of these traced.
+  assert.match(soak(1057, { ...profiles.transfer, plantedBugs: { leaseAfterAbortedTransfer: true } }).violation ?? '', /lease overlap/);
+  assert.equal(soak(1057, profiles.transfer).violation, null);
 });

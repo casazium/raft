@@ -31,10 +31,10 @@ The visualizer runs the real simulator in the page. Pick a seed, profile and pla
 one of the example buttons), then scrub, step or play through the run: node roles and terms,
 messages in flight on each directed link, cut links, every node's log with its snapshot and
 commit point, and the event trace. Faults and any violation are marked on the timeline. Links
-carry the run in the hash, e.g. `#seed=329&profile=membership&bug=multiServerChange`.
+carry the run in the hash, e.g. `#seed=1060&profile=membership&bug=multiServerChange`.
 `reads=log` (`--reads log` for replay) runs as before ReadIndex: reads as log entries and no
 leader no-op. The forgotten-vote bug is found in that mode. PreVote and CheckQuorum are on everywhere; replay's
-`--classic` turns both off, which is where random seeds still find `readStaleAcks` (seed 5107; with both on, the `inflight` profile does, at seeds 223, 3634 and 4529). Profiles: `default`, `sparse` (few
+`--classic` turns both off, which is where random seeds still find `readStaleAcks` (seed 15333; with both on, the `inflight` profile does, first at seed 2717). Profiles: `default`, `sparse` (few
 writes, frequent faults) and `membership` (two spare servers, and the leader asked to add or remove
 one among the faults), `lease` (lease reads, drifting clocks, restarts), `catchup` (new servers caught up before they vote),
 `transfer` (leadership transfers on the lease mix), `follower` (clients read from any server) and
@@ -79,7 +79,7 @@ servers outside the configuration are drawn dashed.
 | Follower reads | Done: `follower` profile; a follower asks the leader for a read index (ReadIndex steps 1–3 on the leader), then waits to apply that far and serves from its own state machine |
 | In-flight messages across cuts | Done: `inflight` profile; a cut stops what is sent while it stands, but not what was already on the way. Random seeds then find `readStaleAcks` with PreVote and CheckQuorum on |
 | Load model | Done: `SimOptions.load` gives messages, client requests and disk syncs a cost, so a server can saturate; off by default |
-| Pipelining | Done, on by default: the leader sends each entry once and followers hold requests that arrive early (dissertation 10.2.2); `pipeline: false` sends from `nextIndex` until a reply moves it, as before |
+| Pipelining | Done, on by default: the leader sends each entry once and followers hold requests that arrive early (dissertation 10.2.2), once they have matched that leader; `pipeline: false` sends from `nextIndex` until a reply moves it, as before |
 | Shared read rounds | Done, on by default: a read that arrives while a leadership-check round is unanswered waits for the next round, so at most one is in flight (dissertation 6.4); `shareReadRounds: false` sends a round per read |
 | Batching | Done; off by default in `RaftConfig`, on by default in the simulator: `batch: true` holds a server's sends until the host ends the batch, then sends one AppendEntries per peer, syncs once and releases everything (dissertation 10.2.2); the simulator ends a batch when a busy server's inbox empties |
 | Recorder | Done, for the Python port (`PYTHON_PORT.md` phase 3): `recordNodes` records every node incarnation at its boundary, and a replayer reproduces each one exactly; `npm run test:replay` replays every simulator the tests make |

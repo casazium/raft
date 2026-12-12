@@ -228,6 +228,46 @@ test('localReads: a leader answers a read from its own store at once; a follower
   assert.equal(sim.clientHistory().length, before + 1);
 });
 
+test('a snapshot that covers a deposed leader\'s waiting writes drops them: no answer, and the client tries again', () => {
+  // The leader is cut off with writes of its own and a client's waiting on it. The others elect a
+  // leader, commit past those writes and compact, so after the heal the old leader gets a snapshot
+  // over their indices and can never see what was applied there.
+  const sim = new Simulator({
+    seed: 1, nodeCount: 3, nemesis: false, timings: { snapshotThreshold: 4 },
+    network: { dropRate: 0, duplicateRate: 0, longDelayRate: 0 }, workload: { clients: 2, minIntervalMs: 1, maxIntervalMs: 5 },
+  });
+  const l = stable(sim);
+  sim.network.partition([[l], sim.ids.filter((i) => i !== l)]);
+  for (const k of ['a', 'b']) assert.ok(sim.propose(l, { id: k, op: 'put', key: k, value: k }));
+  const waiting = sim['pending'][l]!;
+  const client = sim['clients'][0]!;
+  const op = sim.clientHistory().at(-1)!;
+  // Just before the restore, three more are made to wait: a client's write inside the snapshot (its
+  // timeout would usually have moved it on by then), and one at each side of the snapshot's end.
+  const late = Math.max(...waiting.keys());
+  const restore = sim.nodes[l]!['host'].restore;
+  let before: number[] = [];
+  let through = 0;
+  sim.nodes[l]!['host'].restore = (snap) => {
+    waiting.set(late + 1, { op, client });
+    client.waiting = { node: l, index: late + 1 };
+    waiting.set(snap.lastIncludedIndex, { op, client: null });
+    waiting.set(snap.lastIncludedIndex + 1, { op, client: null });
+    before = [...waiting.keys()];
+    through = snap.lastIncludedIndex;
+    restore.call(sim.nodes[l]!['host'], snap);
+    assert.deepEqual([...waiting.keys()], [through + 1], 'only the write past the snapshot still waits');
+    assert.equal(client.waiting, null, 'the client is free to try again');
+    waiting.clear();
+  };
+  sim.runFor(1_000);
+  sim.network.heal();
+  sim.runFor(1_000);
+  assert.ok(before.includes(late) && through > late, `restored through ${through} over ${before}`);
+  const open = sim.clientHistory().filter((o) => ['a', 'b'].includes(o.key));
+  assert.deepEqual(open.map((o) => o.ret), [null, null], 'never answered');
+});
+
 test('traceLog keeps every trace line with the event count it was written at; without it, none', () => {
   const sim = new Simulator({ seed: 4, ...quiet, traceLog: true });
   stable(sim);

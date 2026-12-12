@@ -29,9 +29,10 @@ test('voting twice in one term breaks election safety', () => {
 test('counting votes from an earlier term is caught', () => {
   // Needs two split elections in a row plus a reply delayed across them: rare per seed.
   // Sparse finds it sooner: sparse seed 1045 since PreVote and CheckQuorum (353 before them), and
-  // none in 2,000 default seeds. With pipelining the first catch moved to 3177, so this checks it.
-  assert.match(soak(3177, { ...profiles.sparse, plantedBugs: { countStaleVotes: true } }).violation ?? '', /election safety|leader completeness/);
-  assert.equal(soak(3177, profiles.sparse).violation, null, 'the same seed is clean without the bug');
+  // none in 2,000 default seeds. With pipelining the first catch moved to 3177, and since a gap is
+  // held only from a leader already matched, to 1285 (8 of 20,000). So this checks it.
+  assert.match(soak(1285, { ...profiles.sparse, plantedBugs: { countStaleVotes: true } }).violation ?? '', /election safety|leader completeness/);
+  assert.equal(soak(1285, profiles.sparse).violation, null, 'the same seed is clean without the bug');
 });
 
 test('skipping the prevLogIndex check breaks log matching or state machine safety', () => {
@@ -49,10 +50,11 @@ test('committing an old-term entry by counting replicas (figure 8) breaks leader
   // holding a term-4 entry there, wins term 11 without it. With pipelining (on by default since),
   // none in 120,000 seeds of that mix; with reads as log entries as well, the first catch is 91008:
   // index 29 commits in term 11 under the bug, and leader 0 of term 13 lacks it. Found by
-  // searching 91,008 seeds, so this checks that seed. If it moves, search from seed 1 again.
+  // searching 91,008 seeds. Since a gap is held only from a leader already matched, the first is
+  // 38667 (5 of 120,000), not traced. So this checks that seed. If it moves, search from 1 again.
   const opts = { ...profiles.sparse, ...preReadIndex };
-  assert.match(soak(91008, { ...opts, plantedBugs: { commitOldTermEntries: true } }).violation ?? '', /leader completeness/);
-  assert.equal(soak(91008, opts).violation, null, 'the same seed is clean without the bug');
+  assert.match(soak(38667, { ...opts, plantedBugs: { commitOldTermEntries: true } }).violation ?? '', /leader completeness/);
+  assert.equal(soak(38667, opts).violation, null, 'the same seed is clean without the bug');
 });
 
 test('replying before the vote or entries are synced is caught once disks can lose writes', () => {
@@ -71,11 +73,11 @@ test('forgetting votedFor across a restart breaks election safety', () => {
   // Needs a node to vote, restart, and be asked again in the same term: rare per seed. First caught
   // at sparse seed 152 under membership changes; PreVote makes real elections rarer still (a vote is
   // only asked for once a majority has said it would give one), and the first catch moved to 9638,
-  // and with pipelining to 4913, under a minute of searching. So this checks that seed. If it
-  // moves, search from seed 1 again.
+  // and with pipelining to 4913 (1 of 60,000). Since a gap is held only from a leader already
+  // matched it is 22844 (1 of 120,000). So this checks that seed. If it moves, search from 1 again.
   const opts = { ...profiles.sparse, ...preReadIndex };
-  assert.match(soak(4913, { ...opts, plantedBugs: { forgetVoteOnRestart: true } }).violation ?? '', /election safety/);
-  assert.equal(soak(4913, opts).violation, null, 'the same seed is clean without the bug');
+  assert.match(soak(22844, { ...opts, plantedBugs: { forgetVoteOnRestart: true } }).violation ?? '', /election safety/);
+  assert.equal(soak(22844, opts).violation, null, 'the same seed is clean without the bug');
 });
 
 // --- Phase 4: snapshots ---------------------------------------------------------
@@ -94,15 +96,13 @@ test('discarding acknowledged entries on InstallSnapshot strands the follower', 
   // follower refuses every AppendEntries from then on. It shows as a liveness failure, not a safety
   // one. Traced at default seed 467 before client sessions: node 0 lost index 124 and the leader kept
   // sending from 125. First caught at default seed 27 after membership changes (4.2.3), and at 54
-  // (never settles) since PreVote and CheckQuorum.
-  let found: string | null = null;
-  for (let seed = 1; seed <= 2_000 && found === null; seed++) {
-    const r = soak(seed, { plantedBugs: { discardLogOnInstall: true } });
-    if (r.violation) found = r.violation;
-    else if (!r.settled) found = 'did not settle';
-  }
-  assert.ok(found !== null, 'planted bug survived 2000 seeds');
-  assert.match(found, /did not settle|leader completeness|committed/);
+  // (never settles) since PreVote and CheckQuorum. By 5b88d29 it was rare in every profile tried
+  // (0 to 3 of seeds 1-3,000), and since a gap is held only from a leader already matched it still
+  // is: none in 3,000 default seeds, 3 of 3,000 inflight. So this checks the first of those.
+  const r = soak(281, { ...profiles.inflight, plantedBugs: { discardLogOnInstall: true } });
+  assert.deepEqual([r.violation, r.settled], [null, false], 'a follower never catches up');
+  const clean = soak(281, profiles.inflight);
+  assert.deepEqual([clean.violation, clean.settled], [null, true], 'the same seed settles without the bug');
 });
 
 // --- ReadIndex (dissertation section 6.4) ----------------------------------------------
@@ -132,12 +132,13 @@ test('readStaleAcks serves a stale read', () => {
   // anything of term 2 does. The bug counts it as answering the current round. Over 10,000 default
   // seeds with PreVote and CheckQuorum off it is caught 4 times (417, 852, 2036, 9665); PreVote
   // alone, once (5552); CheckQuorum alone and both, none. Why CheckQuorum: see the next test.
-  // With pipelining, both off: once in 10,000 (5972); with shared read rounds too, once (5107).
-  // Neither traced.
+  // With pipelining, both off: once in 10,000 (5972); with shared read rounds too, once (5107);
+  // since a gap is held only from a leader already matched, 5 of 50,000 (15333 first).
+  // None traced.
   const classic = { preVote: false, checkQuorum: false } as const;
-  const r = soak(5107, { ...classic, plantedBugs: { readStaleAcks: true } });
+  const r = soak(15333, { ...classic, plantedBugs: { readStaleAcks: true } });
   assert.match(r.violation ?? '', /read freshness:/);
-  assert.equal(soak(5107, classic).violation, null, 'the same seed is clean without the bug');
+  assert.equal(soak(15333, classic).violation, null, 'the same seed is clean without the bug');
 });
 
 /**
@@ -200,13 +201,14 @@ test('readStaleAcks with PreVote and CheckQuorum on: two slow replies line it up
   assert.equal(slowRepliesAcrossCut(25, [200, 300]), null, 'the same run is clean without the bug');
 });
 
-test('readStaleAcks is found by random faults once in-flight messages cross cuts: inflight seed 11118', () => {
+test('readStaleAcks is found by random faults once in-flight messages cross cuts: inflight seed 2717', () => {
   // inflight is the default mix with that one change. Caught at seeds 877 and 6190 of 10,000,
   // against none in 26,000 default seeds; with pipelining, 5 of 10,000 (38, 1318, 2089, 5390, 8230);
   // with shared read rounds too, 3 (223, 3634, 4529). With snapshots in pieces, none in 10,000 and 3
-  // in 20,000 (11118, 17145, 19440): fewer, but too few either way to call the rate changed.
-  assert.match(soak(11118, { ...profiles.inflight, plantedBugs: { readStaleAcks: true } }).violation ?? '', /read freshness/);
-  assert.equal(soak(11118, profiles.inflight).violation, null, 'the same seed is clean without the bug');
+  // in 20,000 (11118, 17145, 19440): fewer, but too few either way to call the rate changed. Since
+  // a gap is held only from a leader already matched, 5 in 20,000 (2717 first).
+  assert.match(soak(2717, { ...profiles.inflight, plantedBugs: { readStaleAcks: true } }).violation ?? '', /read freshness/);
+  assert.equal(soak(2717, profiles.inflight).violation, null, 'the same seed is clean without the bug');
 });
 
 // --- Membership changes (dissertation chapter 4) ------------------------------------------
@@ -227,7 +229,8 @@ test('control: two-server changes are harmless without faults', () => {
 test('changing the configuration before committing an entry of the term breaks leader completeness', () => {
   // The bug in Ongaro's 2015 raft-dev errata. Not found in 2,000 membership seeds (the no-op commits
   // within a round trip, closing the window) nor in 3,000 without the no-op; found with faults every
-  // 30-300 ms and sparse writes. With pipelining, first caught at 8923, not traced. Traced at
+  // 30-300 ms and sparse writes. With pipelining, first caught at 8923, and since a gap is held only
+  // from a leader already matched at 44008 (2 of 120,000; before, 2 of 60,000). Neither traced. Traced at
   // 1787, the seed before pipelining (2093 before PreVote and CheckQuorum): leader 4 (term 4), isolated, places {0,1,2,4,5} at index 13 and it never commits.
   // Leader 1 (term 5), before committing anything of its own term, places {0,1,4} at index 13 and
   // commits it; entries through 16 commit in term 6. A partition then leaves 4 with 2, 3, 5 and 6,
@@ -238,8 +241,8 @@ test('changing the configuration before committing an entry of the term breaks l
     nemesis: { reconfigure: true, minIntervalMs: 30, maxIntervalMs: 300 },
     workload: { minIntervalMs: 50, maxIntervalMs: 600, clients: 1 },
   } as const;
-  assert.match(soak(8923, { ...opts, plantedBugs: { changeBeforeTermCommit: true } }).violation ?? '', /leader completeness/);
-  assert.equal(soak(8923, opts).violation, null, 'the same seed is clean without the bug');
+  assert.match(soak(44008, { ...opts, plantedBugs: { changeBeforeTermCommit: true } }).violation ?? '', /leader completeness/);
+  assert.equal(soak(44008, opts).violation, null, 'the same seed is clean without the bug');
 });
 
 test('a snapshot without its configuration sends a restored server back to the initial one', () => {

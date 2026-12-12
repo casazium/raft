@@ -32,7 +32,8 @@ test('a replay fails at the first line the node does not reproduce', () => {
   for (const kind of ['send', 'timer', 'persist', 'apply']) fails(bump(at(kind)), new RegExp(`^line ${at(kind) + 1}: expected`));
   // An answer is an input: a different random number shows up in what the node does with it.
   fails(bump(at('rand')), /expected \["timer","election"/);
-  fails(lines.toSpliced(100, 0, '["sync"]'), /^line 101: expected \["sync"\]/);
+  const s = at('send'); // a call the recording has and the node does not make
+  fails(lines.toSpliced(s, 0, '["sync"]'), new RegExp(`^line ${s + 1}: expected \\["sync"\\]`));
   fails(lines.slice(0, -1), /was never reproduced/);
   const head = JSON.parse(lines[0] as string);
   head[1].config.preVote = false;

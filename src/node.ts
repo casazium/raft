@@ -138,7 +138,8 @@ export interface RaftConfig {
    * entries, not when the follower acknowledges them, so each entry goes out once rather than again
    * with every send until a reply moves nextIndex. It rewinds to matchIndex + 1 when a heartbeat
    * interval passes with no progress, and on a rejection. A follower holds a request that arrives
-   * ahead of its log until the log reaches it. Default true; false keeps nextIndex until a reply.
+   * ahead of its log until the log reaches it, once it has matched a request of that leader's;
+   * before that it refuses. Default true; false keeps nextIndex until a reply.
    */
   pipeline?: boolean;
   /**
@@ -266,6 +267,12 @@ export class RaftNode {
   /** Each server's matchIndex at the previous heartbeat, to tell when it has stalled. */
   private matchAtHeartbeat = new Map<NodeId, number>();
   /**
+   * Pipelining: the prevLogIndex of the resend a server's last refusal brought about. Refusals of
+   * later sends were on the way already, or follow from the same gap: answering each with a resend
+   * would send the backlog once per request in flight. Cleared when its match moves, and by a rewind.
+   */
+  private backedTo = new Map<NodeId, number>();
+  /**
    * Figure 13: for each server being sent a snapshot, which one, its text, and where its next piece
    * starts. A transfer under way keeps its snapshot when a newer one is taken, or a server slower to
    * receive one than the leader is to compact would start over for ever.
@@ -277,6 +284,12 @@ export class RaftNode {
    */
   private early = new Map<number, AppendEntries>();
   private earlyTerm = 0;
+  /**
+   * The last term whose leader this server has answered with a success. Only that leader's
+   * requests are held: until then the gap may be the whole difference between two logs, and a
+   * silent follower does not count toward the leader's CheckQuorum.
+   */
+  private matchedTerm = 0;
   private draining = false;
   /** ReadIndex (dissertation 6.4): the latest leadership-check round sent, and each peer's latest echo. */
   private round = 0;
@@ -590,9 +603,9 @@ export class RaftNode {
       // With leases, every heartbeat is a round, so the lease is renewed continuously.
       if (this.config.leaseReads || this.readsAwaitRound()) this.startRound();
       // Rewind a peer that made no progress over a whole interval, pipelining or not: a follower
-      // that pipelines holds a request past its log without answering, so a leader that does not
-      // pipeline would otherwise resend the same request to it forever (DECISIONS.md, "Mixed
-      // pipelining").
+      // may hold a request past its log without answering, and a leader that does not pipeline
+      // would otherwise resend the same request to it forever (DECISIONS.md, "Mixed pipelining").
+      // Since a follower holds one only from a leader it has matched, this is a backstop there.
       this.rewindStalled();
       for (const p of this.replicaTargets()) this.sendAppendEntries(p);
       this.host.setTimer('heartbeat', this.config.heartbeatIntervalMs);
@@ -787,6 +800,7 @@ export class RaftNode {
     this.nextIndex.clear();
     this.matchIndex.clear();
     this.matchAtHeartbeat.clear();
+    this.backedTo.clear();
     this.snapshotSent.clear();
     this.ackedRound.clear();
     this.trackPeers();
@@ -877,6 +891,7 @@ export class RaftNode {
       const next = this.nextIndex.get(p);
       if (next !== undefined && next > match + 1 && this.matchAtHeartbeat.get(p) === match) {
         this.nextIndex.set(p, match + 1);
+        this.backedTo.delete(p);
       }
       this.matchAtHeartbeat.set(p, match);
     }
@@ -921,8 +936,14 @@ export class RaftNode {
     if (!this.bugs.skipPrevLogCheck) {
       // Pipelining: a request that arrived ahead of the entries it follows waits for them rather
       // than being refused, since a leader that pipelines has most likely sent them already. No
-      // reply: if they never come, the leader sees no progress and sends again.
-      if (this.config.pipeline !== false && prevLogIndex > this.lastLogIndex()) return this.holdEarly(m);
+      // reply: if they never come, the leader sees no progress and sends again. But a new leader
+      // starts from the end of its own log, so until one of its requests has matched, a gap means
+      // this log is short, and the refusal below tells it how short. Held instead, enough lagging
+      // followers kept silent cost each new leader its quorum (DECISIONS.md, "A new leader's
+      // first requests").
+      if (this.config.pipeline !== false && prevLogIndex > this.lastLogIndex() && this.matchedTerm === m.term) {
+        return this.holdEarly(m);
+      }
       if (prevLogIndex > this.lastLogIndex() || this.termAt(prevLogIndex) !== prevLogTerm) {
         return this.replyAppend(m, false);
       }
@@ -995,6 +1016,7 @@ export class RaftNode {
   }
 
   private replyAppend(req: AppendEntries, success: boolean, matchIndex = 0): void {
+    if (success) this.matchedTerm = req.term;
     const reply: AppendEntriesReply = {
       type: 'AppendEntriesReply',
       term: this.currentTerm,
@@ -1068,6 +1090,7 @@ export class RaftNode {
   }
 
   private replySnapshot(req: InstallSnapshot, matchIndex: number, offset: number): void {
+    if (matchIndex > 0) this.matchedTerm = req.term;
     const reply: InstallSnapshotReply = {
       type: 'InstallSnapshotReply',
       term: this.currentTerm,
@@ -1093,6 +1116,7 @@ export class RaftNode {
     const before = this.matchIndex.get(from) ?? 0;
     const match = Math.max(before, m.matchIndex);
     this.matchIndex.set(from, match);
+    if (match > before) this.backedTo.delete(from);
     this.nextIndex.set(from, Math.max(this.nextIndex.get(from) ?? 1, match + 1));
     if (sent && match >= sent.snapshot.lastIncludedIndex) this.snapshotSent.delete(from);
     this.advanceCommitIndex();
@@ -1113,6 +1137,7 @@ export class RaftNode {
       // Replies can arrive duplicated or out of order, so indices only ever move forward.
       const newMatch = Math.max(match, m.matchIndex);
       this.matchIndex.set(from, newMatch);
+      if (newMatch > match) this.backedTo.delete(from);
       this.nextIndex.set(from, Math.max(next, newMatch + 1));
       // Caught up past a transfer under way (by entries already in flight): drop it and its text.
       const sent = this.snapshotSent.get(from);
@@ -1127,12 +1152,15 @@ export class RaftNode {
     if (this.config.pipeline !== false) {
       // nextIndex has run ahead of the rejected send, so back off from that send instead: one
       // step, or straight to just past the follower's log if that is shorter. A rejection at or
-      // below matchIndex is stale: a later send has matched past it since.
+      // below matchIndex is stale: a later send has matched past it since. One past the last
+      // resend (backedTo) adds nothing: that resend is the one whose answer counts.
       const prev = m.prevLogIndex ?? next - 1;
       if (prev <= match) return this.serveReads();
+      if (prev > (this.backedTo.get(from) ?? Infinity)) return this.serveReads();
       const backed = Math.max(match + 1, Math.min(prev, m.matchIndex + 1));
       if (backed < next) {
         this.nextIndex.set(from, backed);
+        this.backedTo.set(from, backed - 1);
         this.sendAppendEntries(from);
       }
       return this.serveReads();

@@ -15,30 +15,31 @@ const RAFT_BUGS = [
   'followerSkipsApplyWait', 'followerOwnCommit', 'readIdsRestart',
 ];
 const SERVICE_BUGS = ['localReads', 'ackOnPlacement', 'ackByIndex', 'noDedup', 'sessionsNotInSnapshot'];
-// Seeds are each bug's first catch in its profile; they move whenever the fault or client mix does.
+// Seeds are each bug's first catch in its profile; they move whenever the node, the
+// fault mix or the client mix changes behavior. test/viz.test.ts runs every one of them.
 // reads: 'log' runs as before ReadIndex (reads as log entries, no leader no-op), where the
 // figure 8 and forgotten-vote bugs are found; the no-op all but closes their window.
 const EXAMPLES = [
   { label: 'Clean run', seed: 1, profile: 'default', bug: '', reads: 'readIndex' },
-  { label: 'Figure 8', seed: 91008, profile: 'sparse', bug: 'commitOldTermEntries', reads: 'log' },
-  { label: 'Stale votes', seed: 3177, profile: 'sparse', bug: 'countStaleVotes', reads: 'readIndex' },
-  { label: 'Reply before sync', seed: 5, profile: 'default', bug: 'lazySync', reads: 'readIndex' },
-  { label: 'Forgotten vote', seed: 4913, profile: 'sparse', bug: 'forgetVoteOnRestart', reads: 'log' },
-  { label: 'Snapshot wipes acked entries', seed: 591, profile: 'default', bug: 'discardLogOnInstall', reads: 'readIndex' },
+  { label: 'Figure 8', seed: 38667, profile: 'sparse', bug: 'commitOldTermEntries', reads: 'log' },
+  { label: 'Stale votes', seed: 1285, profile: 'sparse', bug: 'countStaleVotes', reads: 'readIndex' },
+  { label: 'Reply before sync', seed: 1, profile: 'default', bug: 'lazySync', reads: 'readIndex' },
+  { label: 'Forgotten vote', seed: 22844, profile: 'sparse', bug: 'forgetVoteOnRestart', reads: 'log' },
+  { label: 'Snapshot wipes acked entries', seed: 281, profile: 'inflight', bug: 'discardLogOnInstall', reads: 'readIndex' },
   { label: 'Read without quorum', seed: 200, profile: 'sparse', bug: 'readWithoutQuorum', reads: 'readIndex' },
-  { label: 'Stale local read', seed: 4, profile: 'sparse', bug: 'localReads', reads: 'readIndex' },
-  { label: 'Retry applied twice', seed: 8, profile: 'sparse', bug: 'noDedup', reads: 'readIndex' },
+  { label: 'Stale local read', seed: 20, profile: 'sparse', bug: 'localReads', reads: 'readIndex' },
+  { label: 'Retry applied twice', seed: 4, profile: 'sparse', bug: 'noDedup', reads: 'readIndex' },
   { label: 'Membership changes', seed: 15, profile: 'membership', bug: '', reads: 'readIndex' },
-  { label: 'Two servers at once', seed: 329, profile: 'membership', bug: 'multiServerChange', reads: 'readIndex' },
+  { label: 'Two servers at once', seed: 1060, profile: 'membership', bug: 'multiServerChange', reads: 'readIndex' },
   { label: 'Votes from non-voters', seed: 4, profile: 'membership', bug: 'countNonVoterVotes', reads: 'readIndex' },
-  { label: 'Pre-votes taken as votes', seed: 3, profile: 'default', bug: 'preVoteElects', reads: 'readIndex' },
+  { label: 'Pre-votes taken as votes', seed: 2, profile: 'default', bug: 'preVoteElects', reads: 'readIndex' },
   { label: 'Leader never checks quorum', seed: 1, profile: 'default', bug: 'checkQuorumNeverResets', reads: 'readIndex' },
-  { label: 'Lease ignores drift', seed: 985, profile: 'lease', bug: 'leaseIgnoresDrift', reads: 'readIndex' },
-  { label: 'Lease back after a transfer', seed: 137, profile: 'transfer', bug: 'leaseAfterAbortedTransfer', reads: 'readIndex' },
+  { label: 'Lease ignores drift', seed: 3778, profile: 'lease', bug: 'leaseIgnoresDrift', reads: 'readIndex' },
+  { label: 'Lease back after a transfer', seed: 1057, profile: 'transfer', bug: 'leaseAfterAbortedTransfer', reads: 'readIndex' },
   { label: 'Catching up new servers', seed: 2, profile: 'catchup', bug: '', reads: 'readIndex' },
   { label: 'Follower reads', seed: 1, profile: 'follower', bug: '', reads: 'readIndex' },
-  { label: 'Follower serves before applying', seed: 2, profile: 'follower', bug: 'followerSkipsApplyWait', reads: 'readIndex' },
-  { label: 'Stale reply across a cut', seed: 223, profile: 'inflight', bug: 'readStaleAcks', reads: 'readIndex' },
+  { label: 'Follower serves before applying', seed: 1, profile: 'follower', bug: 'followerSkipsApplyWait', reads: 'readIndex' },
+  { label: 'Stale reply across a cut', seed: 2717, profile: 'inflight', bug: 'readStaleAcks', reads: 'readIndex' },
 ];
 const MESSAGE_COLORS = {
   RequestVote: 'var(--m-vote)', RequestVoteReply: 'var(--m-vote-reply)',
