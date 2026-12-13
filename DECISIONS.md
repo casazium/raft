@@ -5428,3 +5428,20 @@ later (`25d1d52`, 2026-12-08). What it means to check, that the leader can still
 the restarted follower, does not need the same leader throughout, so a fix would assert on the
 second write and on who leads after it, not on an unchanged role line. It is left as it is, and
 recorded here so a second failure is recognised.
+
+**The next run, for `f66913a` (this section alone), failed three ways** (run 49171300622). None of
+the code under test had changed since `dc7a556`, whose rerun had passed.
+- **A race in a test of "Refused reads told", now fixed.** On GitHub Linux 3.15,
+  `test_a_read_on_a_server_removed_from_the_configuration_fails_at_once_naming_the_leader` found
+  server 3 had heard of its removal (`(1, 2) != (1, 2, 3)`): the change can reach it in a heartbeat
+  already on its way. The test now holds back the leader's AppendEntries and InstallSnapshot to
+  server 3 before the change, so the case it means to test is certain. 8 parallel runs pass.
+- **Another leader that moved, on macOS 3.15:** `BackgroundSyncTest.test_a_slow_disk_that_works_keeps_sending_copies_past_the_limit`
+  found its leader a follower in term 2 (`('follower', 2) != ('leader', 1)`). It asserts the leader
+  keeps its term through 3 s of 0.6 s syncs with 150-300 ms election timeouts. Three voters and no
+  follower reads, so "Refused reads told" changes nothing it does (`_lose_leader` clears a leader
+  the pre-vote clears in the same call). 8 parallel local runs pass. Not explained.
+- **The TypeScript job hit its 15-minute limit** in the mutant step and was cancelled. The runner
+  was about twice as slow: `npm run coverage` took 538 s against 263 s in the run for `dc7a556`,
+  on the same code, and the job took 917 s against 507 s. The last six runs of that job took 507 to
+  598 s, so the limit leaves room for a runner about 1.5 times slower, not twice.

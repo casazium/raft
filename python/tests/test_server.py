@@ -926,6 +926,15 @@ class RefusedReadServerTest(unittest.IsolatedAsyncioTestCase):
         await until(lambda: s1.view().role == "leader")
         self.assertIsNone(await s1.propose({"k": "x", "v": 1}))
         await until(lambda: s3.view().last_applied >= s1.view().commit_index)
+        # As a removed server usually is: the change never reaches it. Without holding it back, it
+        # sometimes did, in a heartbeat already on its way (CI, GitHub Linux 3.15).
+        real = s1.transport.send
+
+        def send(to: int, msg: dict[str, Any]) -> None:
+            if not (to == 3 and msg["type"] in ("AppendEntries", "InstallSnapshot")):
+                real(to, msg)
+
+        s1.transport.send = send  # type: ignore[method-assign]
         await s1.change_config([1, 2])
         self.assertEqual(s3.view().voters, (1, 2, 3), "it has not heard that it was removed")
         start = time.monotonic()
