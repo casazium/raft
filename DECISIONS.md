@@ -5390,3 +5390,41 @@ it, and both ports stay in lockstep. It found two untested behaviours (a non-vot
 waiting forgetting its leader, and the order of the refusals against the pre-vote in TypeScript),
 now tested, plus a doc comment on the wrong method, stale comments in the simulator, and the
 wording fixed above.
+
+## A process-test flake on macOS
+
+Dated 2026-12-13. The CI run for `dc7a556` ("Refused reads told"), run 49161914153, failed in one
+job, `python (macos-latest, 3.15)`, at the step that tests the installed wheel. The other four
+Python jobs and the TypeScript job passed, as did the Mutants run (390 of 390). Rerunning only the
+failed job passed.
+
+**What failed:** `tests.test_processes.ProcessTest.test_a_follower_that_lost_power_hears_the_leader_once_it_restarts`
+(from "A peer that lost power"), with `('leader', 3) != ('follower', 2)` at its last line.
+- The test finds the leader, puts a write through, cuts one follower's power, restarts it, waits
+  1 s, and notes the leader's role line. Then it stops the other follower, puts a second write
+  through, and asserts the leader's role line is unchanged.
+- The line it noted was already `('follower', 2)`. So the leader had stepped down within term 2
+  before the other follower was stopped. By the end it led again, in term 3.
+- A step-down that keeps the term is what check-quorum does when a leader hears from no majority
+  for an election timeout (inference: the log does not show why). With one follower powered off,
+  that means the leader heard nothing from the other one for that long.
+
+**Why it is not "Refused reads told":**
+- The process tests do not turn follower reads on (`follower_reads` appears nowhere in
+  `test_processes.py` or `cluster.py`), so no ReadIndex reaches the leader to be refused, and
+  `readRefused` never fires.
+- For a voter, `loseLeader` only clears a leader that its pre-vote or election clears anyway, and
+  it has no follower reads to give up. That covers every server in this test.
+- Run locally on the new code, it passed 6 of 6 runs one at a time and 8 of 8 run in parallel.
+
+**Not explained:** why the leader heard nothing from a live follower for an election timeout on
+that runner. A stall of the runner, or the restarted follower's redial, would fit, but neither was
+seen.
+
+**Not done:** the test takes a leader and assumes it stays leader for about 2 s of faults, the
+pattern "Tests that take a leader and use it" removed from `test_server.py` and `test_client.py`.
+That section (`9c74868`, 2026-12-06) did not cover `test_processes.py`, and this test came two days
+later (`25d1d52`, 2026-12-08). What it means to check, that the leader can still commit with only
+the restarted follower, does not need the same leader throughout, so a fix would assert on the
+second write and on who leads after it, not on an unchanged role line. It is left as it is, and
+recorded here so a second failure is recognised.
