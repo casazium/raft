@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 from typing import Any, Callable, Optional, cast
+from unittest import mock
 
 from raft_kv import RaftConfig
 from raft_kv.client import Client
@@ -230,6 +231,153 @@ class ConnTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(a, [2, 2])
         self.assertEqual((len(got2), len(got3)), (2, 0))
         self.assertEqual((c.attempts, c._turn, c._target), (4, 1, second))
+
+    async def test_the_client_pauses_before_each_retry_but_not_a_first_redirect(self) -> None:
+        # A redirect is followed at once; a second one in the same call means the servers' views are
+        # stale, so the client waits retry_pause first. Every other retry (a server it cannot reach,
+        # an answer that moves it on, one retried where it came from) waits retry_pause too. The
+        # pauses are counted, not timed: the pause is a value nothing else sleeps for. Before this
+        # test, a pause dropped or moved changed no test's result (DECISIONS.md, "Retry pauses,
+        # counted").
+        pause = 0.0123
+        real_sleep = asyncio.sleep
+        pauses: list[float] = []
+
+        async def sleep(delay: float, *a: Any, **k: Any) -> Any:
+            if delay == pause:
+                pauses.append(delay)
+            return await real_sleep(delay, *a, **k)
+
+        def script(*answers: Callable[[], dict[str, Any]]) -> Callable[[tuple[str, int]], dict[str, Any]]:
+            it = iter(answers)
+            return lambda me: next(it)()
+
+        def to(addr: tuple[str, int]) -> Callable[[], dict[str, Any]]:
+            return lambda: {"error": "NotLeader", "message": "x", "address": list(addr)}
+
+        def give(answer: dict[str, Any]) -> Callable[[], dict[str, Any]]:
+            return lambda: answer
+
+        ok = give({"ok": 7})
+        (dead,) = free_ports(1)
+
+        async def run(name: str, addresses: list[tuple[str, int]], redirects: int, attempts: int,
+                      want: list[float]) -> None:
+            with self.subTest(name):
+                pauses.clear()
+                c = Client(addresses, retry_pause=pause)
+                self.addAsyncCleanup(c.close)
+                with mock.patch("asyncio.sleep", sleep):
+                    self.assertEqual(await asyncio.wait_for(c._send({"op": "query"}), 5.0), 7)
+                self.assertEqual((c.attempts, c.redirects), (attempts, redirects))
+                self.assertEqual(pauses, want)
+
+        # One redirect: no pause.
+        b, _ = await self._fake(lambda me: {"ok": 7})
+        a, _ = await self._fake(lambda me: to(b)())
+        await run("one redirect", [a, b], 1, 2, [])
+        # Two servers naming each other: the second redirect waits, the first does not.
+        holder: dict[str, tuple[str, int]] = {}
+        a2, _ = await self._fake(script(lambda: to(holder["b"])(), ok))
+        b2, _ = await self._fake(lambda me: to(a2)())
+        holder["b"] = b2
+        await run("a second redirect", [a2, b2], 2, 3, [pause])
+        # Three redirects: the second and the third wait.
+        a3, _ = await self._fake(script(lambda: to(holder["b3"])(), lambda: to(holder["b3"])()))
+        b3, _ = await self._fake(script(lambda: to(a3)(), ok))
+        holder["b3"] = b3
+        await run("a third redirect", [a3, b3], 3, 4, [pause, pause])
+        # A server that cannot be reached: one pause, then the next address.
+        live, _ = await self._fake(lambda me: {"ok": 7})
+        await run("a server that cannot be reached", [("127.0.0.1", dead), live], 0, 2, [pause])
+        # An answer that moves the client on, including NotLeader naming no leader or the server
+        # itself (a move-on, not a redirect): one pause each.
+        for name, answer in [("ServerStopped", {"error": "ServerStopped", "message": "x"}),
+                             ("OutcomeUnknown", {"error": "OutcomeUnknown", "message": "x"}),
+                             ("NotLeader naming no leader", {"error": "NotLeader", "message": "x"})]:
+            second, _ = await self._fake(lambda me: {"ok": 7})
+            first, _ = await self._fake(script(give(answer)))
+            await run(name, [first, second], 0, 2, [pause])
+        second, _ = await self._fake(lambda me: {"ok": 7})
+        first, _ = await self._fake(lambda me: to(me)())
+        await run("NotLeader naming itself", [first, second], 0, 2, [pause])
+        # Answers retried where they came from: one pause each.
+        one, _ = await self._fake(script(lambda: {"error": "ProposalLost", "message": "x"},
+                                         lambda: {"error": "ReadAborted", "message": "y"}, ok))
+        await run("answers retried in place", [one], 0, 3, [pause, pause])
+        # A final answer at once: no pause at all.
+        one, _ = await self._fake(lambda me: {"ok": 7})
+        await run("an answer at once", [one], 0, 1, [])
+
+    async def test_redirects_are_counted_per_call_and_every_failed_attempt_pauses(self) -> None:
+        # The first test's scenarios each make one call with one kind of retry. Here: redirects are
+        # counted per call, not over the client's life; a move-on between two redirects neither
+        # resets the count nor adds to it; and an attempt that times out or whose server hangs up
+        # pauses like one refused. Each of these survived the first test (DECISIONS.md, "Retry
+        # pauses, counted").
+        pause = 0.0123
+        real_sleep = asyncio.sleep
+        pauses: list[float] = []
+
+        async def sleep(delay: float, *a: Any, **k: Any) -> Any:
+            if delay == pause:
+                pauses.append(delay)
+            return await real_sleep(delay, *a, **k)
+
+        def to(addr: tuple[str, int]) -> dict[str, Any]:
+            return {"error": "NotLeader", "message": "x", "address": list(addr)}
+
+        async def call(name: str, c: Client, attempts: int, redirects: int, want: list[float]) -> None:
+            with self.subTest(name):
+                pauses.clear()
+                with mock.patch("asyncio.sleep", sleep):
+                    self.assertEqual(await asyncio.wait_for(c._send({"op": "query"}), 5.0), 7)
+                self.assertEqual((c.attempts, c.redirects), (attempts, redirects))
+                self.assertEqual(pauses, want)
+
+        def client(addresses: list[tuple[str, int]], **kw: Any) -> Client:
+            c = Client(addresses, retry_pause=pause, **kw)
+            self.addAsyncCleanup(c.close)
+            return c
+
+        # Two calls, one redirect each: neither waits, though the client has now been redirected twice.
+        b, _ = await self._fake(lambda me: {"ok": 7})
+        a, _ = await self._fake(lambda me: to(b))
+        c = client([a, b])
+        await call("a first call's redirect", c, 2, 1, [])
+        c._target = a
+        await call("a second call's redirect", c, 4, 2, [])
+        # A redirect, a move-on, a redirect: the move-on pauses, and the second redirect waits too.
+        d, _ = await self._fake(lambda me: {"ok": 7})
+        z, _ = await self._fake(lambda me: to(d))
+        y, _ = await self._fake(lambda me: {"error": "ServerStopped", "message": "x"})
+        x, _ = await self._fake(lambda me: to(y))
+        await call("a move-on between two redirects", client([x, y, z]), 4, 2, [pause, pause])
+        # NotLeader naming no leader is a move-on, not a redirect: the redirect after it is the
+        # call's first, and does not wait.
+        d, _ = await self._fake(lambda me: {"ok": 7})
+        y, _ = await self._fake(lambda me: to(d))
+        x, _ = await self._fake(lambda me: {"error": "NotLeader", "message": "x"})
+        await call("a move-on, then a redirect", client([x, y]), 3, 1, [pause])
+
+        # An attempt that times out, and a server that hangs up mid-request: one pause each.
+        async def silent(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            try:
+                await r.read()
+            finally:
+                w.close()
+
+        async def hang_up(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            await read_frame(r, 1 << 20)  # the hello
+            await read_frame(r, 1 << 20)  # the request
+            w.close()
+
+        for name, handler in [("an attempt that times out", silent), ("a server that hangs up", hang_up)]:
+            server = await asyncio.start_server(handler, "127.0.0.1", 0)
+            self.addCleanup(server.close)
+            bad = cast(tuple[str, int], tuple(server.sockets[0].getsockname()[:2]))
+            live, _ = await self._fake(lambda me: {"ok": 7})
+            await call(name, client([bad, live], attempt_timeout=0.1), 2, 0, [pause])
 
     def test_a_client_needs_at_least_one_address(self) -> None:
         with self.assertRaisesRegex(ValueError, "no server addresses"):

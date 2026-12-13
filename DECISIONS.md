@@ -4159,7 +4159,7 @@ did: `test_calls_and_queries_reach_the_leader_from_any_first_address`).
 - **Not done:** mutants that change only when the client pauses survive `tests.test_client`:
   the pause before a second redirect moved to the first, or dropped; the pause after a move-on or
   a connection error dropped. They change how fast a client retries, not where it
-  goes.
+  goes. (Since "Retry pauses, counted", tests catch them.)
 
 ## A catch-up test paced by the machine
 
@@ -5068,3 +5068,50 @@ found the older-version limit, and these, since fixed:
 - Two tests too tight for a slow machine, and two lines no test covered.
 
 The fixes were not reviewed again.
+
+An error not seen again: in the full run before that commit,
+`BackgroundSyncTest.test_a_follower_read_waits_for_the_snapshot_it_was_answered_from` reported one
+error, and its traceback was not kept. It has not recurred: 12 runs of the class under 14 busy
+loops (load average up to 125), and 3 full runs of the suite under coverage, all passed. Alone, it
+takes 0.47 s and its read 0.31 s, against timeouts of 5 and 10 s, so a slow machine alone is an
+unlikely cause. It stays unexplained.
+
+## Retry pauses, counted
+
+"Answers that move the client on" left mutants surviving `tests.test_client` that change only when
+the client pauses. `Client._send` follows a first redirect at once, waits `retry_pause` before a
+second or later redirect in the same call, and waits it before every other retry: after a
+connection error, an attempt timed out, or an error answer.
+
+**Measured:** 12 mutants, each failing nothing in `tests.test_client` at the base:
+
+- a pause on the first redirect;
+- no pause on later redirects;
+- no pause after a connection error;
+- no pause after an error answer, or a pause of 0 there;
+- redirects counted over the client's life instead of per call;
+- the count reset by a move-on;
+- a move-on `NotLeader` counted as a redirect;
+- no pause after an attempt times out, or after a hang-up (each with the exception clause split);
+- the pause doubled on a redirect, or after a connection error.
+
+**The change:** two tests against fake servers, in `tests.test_client.ConnTest`, that count the
+pauses rather than time them. `retry_pause` is 0.0123, a value nothing else sleeps for, and
+`asyncio.sleep` is patched for the call to record it. Each case checks attempts, redirects and the
+list of pauses.
+
+- The first test: one, two and three redirects (pauses `[]`, one, two); a server that cannot be
+  reached; each move-on (`ServerStopped`, `OutcomeUnknown`, `NotLeader` naming no leader or the
+  server itself); answers retried in place; and an answer at once.
+- The second test: two calls on one client with a redirect each (neither waits); a move-on
+  between two redirects; a move-on then a redirect; an attempt that times out; a server that hangs
+  up mid-request.
+
+**Results:** all 12 mutants caught in 3 of 3 runs each, and 30 of 30 runs of each test under 14
+busy loops. 351 tests pass (1 skipped); `client.py` stays at 100% coverage; mypy is clean.
+
+**Review.** The first version had the first test and five mutants. An independent agent confirmed
+the five survived the base, were caught, and that the expected values hold by hand from the code.
+It planted the mutants of the second test, which survived the first, and found a comment that did
+not match its cases. The second test and those mutants come from that review, with the two doubled
+pauses added. They were not reviewed again.

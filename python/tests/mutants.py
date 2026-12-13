@@ -63,6 +63,9 @@ _LC = "tests.test_server_paths.LoopClosedTest."
 _COV = "Measured coverage"
 _SET = "Settings that cannot work"
 _PRO = "Leases sized by what each server promised"
+_PAUSE = "Retry pauses, counted"
+_PT = "tests.test_client.ConnTest.test_the_client_pauses_before_each_retry_but_not_a_first_redirect"
+_PT2 = "tests.test_client.ConnTest.test_redirects_are_counted_per_call_and_every_failed_attempt_pauses"
 _KEP = "A promise kept across a change of settings"
 _LP = "tests.test_server.LeasePromiseTest."
 _PW = "tests.test_wire.WireTest.test_a_promise_is_a_duration_and_may_be_left_out"
@@ -868,4 +871,17 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant("drift_shortens_the_wait", "raft_kv/server.py", (('self._wait_out(before / 1000)', 'self._wait_out(before / 1000 / (1 + self.config.max_clock_drift))'),), (_LP + "test_only_a_start_that_would_break_the_last_promise_waits",), _KEP),
     Mutant("promise_rewritten_every_start", "raft_kv/server.py", (('        if now != before:\n', '        if now != before or now > 0:\n'),), (_LP + "test_only_a_start_that_would_break_the_last_promise_waits",), _KEP),
     Mutant("stale_disk_thread_after_reopening", "raft_kv/storage.py", (('        self._submit = None  # a thread an earlier open was given (run_on) may be gone\n', ''),), (_LP + "test_a_start_that_failed_can_be_tried_again_and_lets_the_directory_go",), _KEP),
+    # "Retry pauses, counted"
+    Mutant("pause_on_first_redirect", "raft_kv/client.py", (('                if redirects > 1:  # servers naming each other: their views are stale, so wait a little\n', '                if redirects > 0:  # servers naming each other: their views are stale, so wait a little\n'),), (_PT,), _PAUSE),
+    Mutant("no_pause_on_second_redirect", "raft_kv/client.py", (('                    await asyncio.sleep(self.retry_pause)\n                continue\n', '                    pass\n                continue\n'),), (_PT,), _PAUSE),
+    Mutant("no_pause_after_connection_error", "raft_kv/client.py", (('                self._next_target(target)\n                await asyncio.sleep(self.retry_pause)\n                continue\n', '                self._next_target(target)\n                continue\n'),), (_PT,), _PAUSE),
+    Mutant("no_pause_after_a_retried_answer", "raft_kv/client.py", (('                self._next_target(target)\n            await asyncio.sleep(self.retry_pause)\n\n    def _next_target', '                self._next_target(target)\n\n    def _next_target'),), (_PT,), _PAUSE),
+    Mutant("retried_answer_pause_zero", "raft_kv/client.py", (('                self._next_target(target)\n            await asyncio.sleep(self.retry_pause)\n\n    def _next_target', '                self._next_target(target)\n            await asyncio.sleep(0)\n\n    def _next_target'),), (_PT,), _PAUSE),
+    Mutant('redirects_counted_over_the_clients_life', "raft_kv/client.py", (('                if redirects > 1:  # servers naming each other: their views are stale, so wait a little\n', '                if self.redirects > 1:  # servers naming each other: their views are stale, so wait a little\n'),), (_PT2,), _PAUSE),
+    Mutant('move_on_resets_the_redirect_count', "raft_kv/client.py", (('                self._next_target(target)\n            await asyncio.sleep(self.retry_pause)\n\n    def _next_target', '                self._next_target(target)\n            redirects = 0\n            await asyncio.sleep(self.retry_pause)\n\n    def _next_target'),), (_PT2,), _PAUSE),
+    Mutant('move_on_notleader_counted_as_a_redirect', "raft_kv/client.py", (('                self._next_target(target)\n            await asyncio.sleep(self.retry_pause)\n\n    def _next_target', '                self._next_target(target)\n                if kind == "NotLeader":\n                    redirects += 1\n            await asyncio.sleep(self.retry_pause)\n\n    def _next_target'),), (_PT2,), _PAUSE),
+    Mutant('no_pause_after_an_attempt_times_out', "raft_kv/client.py", (('            except (OSError, ConnectionError, TimeoutError):\n', '            except TimeoutError:\n                self._next_target(target)\n                continue\n            except (OSError, ConnectionError):\n'),), (_PT2,), _PAUSE),
+    Mutant('no_pause_after_a_hang_up', "raft_kv/client.py", (('            except (OSError, ConnectionError, TimeoutError):\n', '            except ConnectionError as e:\n                if "closed" in str(e):\n                    self._next_target(target)\n                    continue\n                self._next_target(target)\n                await asyncio.sleep(self.retry_pause)\n                continue\n            except (OSError, TimeoutError):\n'),), (_PT2,), _PAUSE),
+    Mutant('redirect_pause_doubled', "raft_kv/client.py", (('                    await asyncio.sleep(self.retry_pause)\n                continue\n', '                    await asyncio.sleep(self.retry_pause * 2)\n                continue\n'),), (_PT,), _PAUSE),
+    Mutant('connection_error_pause_doubled', "raft_kv/client.py", (('                self._next_target(target)\n                await asyncio.sleep(self.retry_pause)\n                continue\n', '                self._next_target(target)\n                await asyncio.sleep(self.retry_pause * 2)\n                continue\n'),), (_PT,), _PAUSE),
 )
