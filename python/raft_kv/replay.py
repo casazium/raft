@@ -35,6 +35,7 @@ INPUTS = {
     "transferLeadership": "transfer_leadership",
     "endBatch": "end_batch",
     "holdsLease": "holds_lease",
+    "cancelRead": "cancel_read",
 }
 
 

@@ -841,6 +841,67 @@ class LeasePromiseTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.on_disk(), 0)  # and the directory was let go
 
 
+class AskAgainServerTest(unittest.IsolatedAsyncioTestCase):
+    """A follower read whose request to the leader is lost (DECISIONS.md, "Follower reads asked again")."""
+
+    async def asyncSetUp(self) -> None:
+        self.root = tempfile.mkdtemp()
+        self.cluster: Optional[Cluster] = None
+
+    async def asyncTearDown(self) -> None:
+        if self.cluster is not None:
+            for i in list(self.cluster.servers):
+                await self.cluster.stop(i)
+        shutil.rmtree(self.root, True)
+
+    async def test_a_follower_read_whose_request_is_lost_is_answered_after_it_asks_again(self) -> None:
+        # Before, it waited until the term changed: with timeout=None, for as long as the leader
+        # held office.
+        self.cluster = c = Cluster([1, 2, 3], self.root, follower_reads=True)
+        for i in c.ids:
+            await c.start(i)
+        s1, s2 = c.servers[1], c.servers[2]
+        s1._set_timer("election", 0)
+        await until(lambda: s1.view().role == "leader")
+        self.assertIsNone(await s1.propose({"k": "x", "v": 1}))
+        await until(lambda: s2.view().last_applied >= s1.view().commit_index)
+        term = s1.view().term
+        asked: list[float] = []
+        real = s2.transport.send
+
+        def send(to: int, msg: dict[str, Any]) -> None:
+            if msg["type"] == "ReadIndex":
+                asked.append(time.monotonic())
+                if len(asked) == 1:
+                    return  # lost
+            real(to, msg)
+
+        s2.transport.send = send  # type: ignore[method-assign]
+        got = await asyncio.wait_for(s2.read(lambda sm: sm.d.get("x"), timeout=None), 10)
+        self.assertEqual(got, 1)
+        self.assertEqual(len(asked), 2, "asked once more, and answered")
+        self.assertGreaterEqual(asked[1] - asked[0], c.config["election_timeout_min_ms"] / 1000 * 0.95,
+                                "not asked again before the threshold")
+        self.assertEqual((s1.view().role, s1.view().term, s2.view().term), ("leader", term, term))
+        self.assertEqual(s2._node()._follower_reads, [])
+
+    async def test_a_follower_read_its_caller_gave_up_on_is_forgotten_by_the_node(self) -> None:
+        # Otherwise the follower would keep asking the leader for it.
+        self.cluster = c = Cluster([1, 2, 3], self.root, follower_reads=True)
+        for i in c.ids:
+            await c.start(i)
+        s1, s2 = c.servers[1], c.servers[2]
+        s1._set_timer("election", 0)
+        await until(lambda: s1.view().role == "leader")
+        self.assertIsNone(await s1.propose({"k": "x", "v": 1}))
+        real = s2.transport.send
+        s2.transport.send = lambda to, msg: None if msg["type"] == "ReadIndex" else real(to, msg)  # type: ignore[method-assign]
+        with self.assertRaises(ReadAborted):
+            await s2.read(lambda sm: sm.d.get("x"), timeout=0.2)
+        await until(lambda: s2._node()._follower_reads == [], 2)
+        self.assertEqual(s2._reads, {})
+
+
 class SnapshotExpansionTest(unittest.IsolatedAsyncioTestCase):
     """Server's snapshot_expansion: a snapshot once the log since the last one reaches the expansion
     times the newest checkpoint, both in bytes on disk, and never sooner than the configured

@@ -921,6 +921,9 @@ export class Simulator implements FaultTarget {
   }
 
   private attempt(c: Client): string {
+    // A read given up on: the node forgets it, as a server does when its caller's timeout runs out.
+    const w = c.waiting;
+    if (w && 'read' in w && this.isUp(w.node)) this.node(w.node).cancelRead(w.read);
     this.unwait(c);
     const cmd = c.command as KvCommand;
     // With follower reads, any server may take a read: spread them over the cluster.

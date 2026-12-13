@@ -708,6 +708,7 @@ Settled with the owner on 2026-11-28, before any code was written.
     answer still in flight across a restart never matches a read registered after it. The nonce is
     drawn only with `followerReads` on, so every other profile draws the same random numbers.
   - Nothing is resent: a lost request or answer costs the client its 250 ms timeout and a retry.
+    (Since "Follower reads asked again", a follower asks again after `electionTimeoutMinMs`.)
 - **The `follower` profile:** the membership mix with `followerReads`, and clients send each read
   to a random server, voter or not; one that knows no leader refuses. Writes still go to the leader they believe
   in. The other profiles are unchanged.
@@ -1389,7 +1390,7 @@ put the Python node behind a real host. Standard library only, asyncio, tested o
   only by the queue's byte limit, and a snapshot over `max_frame` never reaches anyone (chunked
   InstallSnapshot, figure 13, is not implemented; done since 2026-12-05, "Snapshots in pieces"). `OutcomeUnknown` from a snapshot covering a
   proposal is untested. A read with `timeout=None` whose ReadIndex message is lost waits until the
-  term changes. No client protocol, sessions or leader-finding client (phase 6), and no
+  term changes (done since 2026-12-13, "Follower reads asked again"). No client protocol, sessions or leader-finding client (phase 6), and no
   multi-process or partition tests (phase 7). (Phase 6 limited the snapshot resend and tested the
   snapshot case: "Application API" below.)
 
@@ -5115,3 +5116,127 @@ the five survived the base, were caught, and that the expected values hold by ha
 It planted the mutants of the second test, which survived the first, and found a comment that did
 not match its cases. The second test and those mutants come from that review, with the two doubled
 pauses added. They were not reviewed again.
+
+## Follower reads asked again
+
+A follower serving a read sent the leader one ReadIndex request and never another. If the request
+or its answer was lost, the read waited until the term changed. A server's `read(timeout=None)`
+waited that long too, and a read whose caller gave up stayed in the node all the while.
+
+**Measured** in the follower profile, seeds 1-40, after each run settles under a stable leader:
+31 runs ended with follower reads still waiting, 150 in all. Nothing would have released them in
+that term.
+
+**The change**, in both ports:
+
+- A follower notes its clock, and the request's number, when it asks for a read's index.
+- On each AppendEntries or InstallSnapshot from the leader, if some read has waited
+  `electionTimeoutMinMs` for its index, the follower sends one new request, at most once per
+  `electionTimeoutMinMs`.
+- The answer to request n serves, or refuses, every read first asked for in requests up to n. The
+  leader takes its index after request n arrives, so after each of those reads began. An id from
+  another incarnation (another nonce) serves nothing.
+- The clock is read only while a read waits for its index. A replay answers every clock reading
+  from the recording, so a reading taken with nothing waiting would change every follower-read
+  recording.
+- `cancelRead(token)` / `cancel_read` forgets a read whose caller gave up. The simulator's client
+  calls it on every read timeout, and `Server._drop_read` calls it. On a leader it drops the
+  leader's own pending read. So it changes what a leader does in every profile, with follower reads
+  on or off.
+
+**Results:**
+
+- Seeds 1-40 again: 9 runs end with reads waiting, 11 in all. The oldest has waited 210 ms since
+  its first request. Every read over 150 ms had been asked for again, within the bound below.
+- No violation in 5,000 seeds of the follower profile, or in 500 of each of the seven others with
+  follower reads on.
+- Overload, 1,600 clients with the load model (`messageMs` 0.1) for 5 s, seeds 1-8, operations
+  completed:
+
+  | Seed | Before | After |
+  |---|---|---|
+  | 1 | 36,204 | 36,576 |
+  | 2 | 36,163 | 36,603 |
+  | 3 | 35,896 | 36,425 |
+  | 4 | 35,986 | 34,721 |
+  | 5 | 36,149 | 36,606 |
+  | 6 | 34,140 | 34,423 |
+  | 7 | 30,949 | 31,147 |
+  | 8 | 35,649 | 36,919 |
+
+  0.8% more in all; seed 4 alone is worse, by 3.5%. There were 120 re-asks a run, near the ceiling
+  of about 133: four followers, at most one each per 150 ms for 5 s. At 800 clients, seed 1: 38,534 against 38,502.
+- `readIdsRestart` is now caught at 81 follower seeds of 1-15,000, against 3 before; the test uses
+  the first, 214. After a restart that reuses ids, an answer to the old incarnation's request n now
+  serves any new read numbered n or less, not only one with the same id.
+- Fixtures written again: every profile but membership, catchup seed 20, and the bugs
+  `followerSkipsApplyWait`, `readIdsRestart`, `checkQuorumNeverResets` and `readJoinsSentRound`.
+  Catchup seed 20 still pins `CATCH_UP_PATIENCE`: with 9 or 11 it diverges. Python replays all
+  32,579 recordings exactly.
+
+**Two versions were wrong first.**
+
+1. **Ask again per read, under the same id.** The first review measured 4,644 operations against
+   36,204 at 1,600 clients: a leader that was only slow looked like a lost request. On the way to
+   the next version (seed 1):
+   - with the cancel added, 12,476;
+   - with the leader also ignoring a copy it already held, 11,699, because the cost is the
+     messages themselves;
+   - with one re-ask under a new id that replaced each read's id, 32,178. That was 12% fewer on
+     each of 5 seeds. The answer to the first request, slow but not lost, no longer matched.
+2. **Keep the first id and the latest re-ask's.** That fixed the load figures, but the second review
+   found the read could starve. If the first request is lost and each answer takes longer than
+   `electionTimeoutMinMs`, every answer comes after the next re-ask has replaced the id it
+   matches. Driven that way (first request dropped, heartbeats every 50 ms, every later request
+   answered after a fixed delay), a read answered after 160, 200 or 400 ms was never served in
+   10 s, though all 67 requests were answered. Under the seq rule it is served after 310, 550 and,
+   with 2 s answers, 2,150 ms.
+
+**Tests:**
+
+- Ten node tests in TypeScript and eleven in Python, where the leader's cancel is a test of its own.
+  They cover:
+  - the threshold at 149 and 150 ms;
+  - the rate limit, and one request whose answer serves every read waiting;
+  - a lost read served by an answer that comes after the next re-ask;
+  - no read served by an answer to an earlier request, or by another incarnation's;
+  - a refusal dropping every read asked for up to its request, and none after;
+  - a read with its index left out;
+  - InstallSnapshot as a trigger;
+  - a cancelled read on a follower and on a leader;
+  - no clock reading with nothing waiting, nor with a read that waits only to apply;
+  - the contact timer set before the re-ask is sent, the order a replay checks.
+- Two real-server tests in Python: a lost request answered after the re-ask, with
+  `timeout=None`, where the old code waits past 10 s; and a read whose caller timed out, forgotten
+  by the node.
+- 21 mutants in each port, plus one in the server, all caught.
+
+**Limits:**
+
+- A lost read waits up to about twice `electionTimeoutMinMs`, plus a heartbeat interval and a round
+  trip, and longer if a re-ask is lost too. The rate limit is the reason: a re-ask for another read
+  can delay this one's by up to `electionTimeoutMinMs`.
+- The rate limit is not reset when the term changes, so the first re-ask of a new term can wait up
+  to `electionTimeoutMinMs` longer. This is harmless.
+- A follower removed from the configuration hears from no leader, so it never asks again. It is
+  never replicated to either, so its reads cannot be served at all. This was so before this change:
+  the first review found it, and it is not fixed here.
+
+**Reviews.** Two independent agents checked this.
+
+- The first checked the first version. It confirmed its measurements, seeds and tests. It found:
+  - the collapse under load;
+  - three untested behaviours (InstallSnapshot as a trigger, the clock read once per check, two
+    reads due at once);
+  - the stale claim in "Follower reads";
+  - the removed follower.
+- The second checked the second version. It confirmed the load figures, the seeds, the lockstep
+  of the two ports, and no safety fault in 20,000 follower seeds and 2,000 of each other profile.
+  It found:
+  - the starvation;
+  - eight fixtures stale that this section had not listed;
+  - an oldest-waiting figure measured from the latest request rather than the first;
+  - two orderings that only Python's fixture replay pinned (now tested in both ports);
+  - a comment naming every message from the leader as a trigger.
+- The figures for the first version above were measured in this session and not kept, so the
+  repository cannot reproduce them.

@@ -338,7 +338,14 @@ export class RaftNode {
    */
   private reads: { token: number; index: number | null; round: number; remote?: { to: NodeId; id: string } }[] = [];
   /** Follower reads registered here: the request's id, and the leader's read index once it answers. */
-  private followerReads: { id: string; token: number; index: number | null }[] = [];
+  /**
+   * id and seq: the request that first asked for the read's index, and its number. An answer to that
+   * request or to any later one of this node's serves the read (handleReadIndexReply). sentAt: this
+   * node's clock when it asked.
+   */
+  private followerReads: { id: string; seq: number; token: number; index: number | null; sentAt: number }[] = [];
+  /** This node's clock when it last asked again for follower reads (askAgain). */
+  private askedAgainAt = -Infinity;
   /** Follower reads: request ids are `${readNonce}.${readSeq}`. The nonce is drawn at construction. */
   private readNonce = '';
   private readSeq = 0;
@@ -539,15 +546,47 @@ export class RaftNode {
     }
     if (!this.config.followerReads || this.role !== 'follower' || this.leaderId === null) return false;
     if (this.bugs.followerOwnCommit) {
-      this.followerReads.push({ id: '', token, index: this.commitIndex });
+      this.followerReads.push({ id: '', seq: 0, token, index: this.commitIndex, sentAt: 0 });
       this.serveReads();
       return true;
     }
     const id = `${this.readNonce}.${++this.readSeq}`;
-    this.followerReads.push({ id, token, index: null });
+    this.followerReads.push({ id, seq: this.readSeq, token, index: null, sentAt: this.host.now() });
     const req: ReadIndex = { type: 'ReadIndex', term: this.currentTerm, id };
     this.send(this.leaderId, req);
     return true;
+  }
+
+  /**
+   * Ask the leader again, in one request under a new id, when some read has waited
+   * electionTimeoutMinMs for its index: the request or its answer was lost, and nothing else would
+   * release the read until the term changes. Its answer serves every read waiting, as any answer to
+   * a later request does (handleReadIndexReply). At most one such request per electionTimeoutMinMs,
+   * so a leader that is only slow gets one more message from each follower, not one per waiting
+   * read. Checked on each AppendEntries and InstallSnapshot from the leader, reading the clock only
+   * while a read waits for its index (DECISIONS.md, "Follower reads asked again").
+   */
+  private askAgain(): void {
+    if (!this.followerReads.some((f) => f.index === null)) return;
+    const now = this.host.now();
+    const min = this.config.electionTimeoutMinMs;
+    if (now - this.askedAgainAt < min) return;
+    if (!this.followerReads.some((f) => f.index === null && now - f.sentAt >= min)) return;
+    this.askedAgainAt = now;
+    const id = `${this.readNonce}.${++this.readSeq}`;
+    const req: ReadIndex = { type: 'ReadIndex', term: this.currentTerm, id };
+    this.send(this.leaderId as NodeId, req);
+  }
+
+  /**
+   * Forget the read registered under `token`: its caller gave up. A follower stops asking the leader
+   * for its index; a leader stops waiting to serve it. Without this a follower would keep asking
+   * for every read its clients abandoned, which under load swamps the leader (DECISIONS.md,
+   * "Follower reads asked again").
+   */
+  cancelRead(token: number): void {
+    this.followerReads = this.followerReads.filter((f) => f.token !== token);
+    this.reads = this.reads.filter((r) => r.remote !== undefined || r.token !== token);
   }
 
   /** Register a read on this leader: its own client's (token), or a follower's request (remote). */
@@ -590,10 +629,16 @@ export class RaftNode {
   /** The leader's answer: the read waits for this node to apply that far (step 4), or is dropped. */
   private handleReadIndexReply(m: ReadIndexReply): void {
     if (m.term !== this.currentTerm) return;
-    const r = this.followerReads.find((f) => f.id === m.id && f.index === null);
-    if (!r) return;
-    if (m.index === null) this.followerReads = this.followerReads.filter((f) => f !== r);
-    else r.index = m.index;
+    // The answer to request n serves, or refuses, every read first asked for in requests up to n: the
+    // leader took its index after request n arrived, so after each of them began. So a read whose
+    // own request was lost is served by the answer to a later one (askAgain), however late it comes.
+    const dot = m.id.lastIndexOf('.');
+    if (dot < 0 || m.id.slice(0, dot) !== this.readNonce) return;
+    const n = Number(m.id.slice(dot + 1));
+    const rs = this.followerReads.filter((f) => f.index === null && f.seq <= n);
+    if (rs.length === 0) return;
+    if (m.index === null) this.followerReads = this.followerReads.filter((f) => !rs.includes(f));
+    else for (const r of rs) r.index = m.index;
     this.serveReads();
   }
 
@@ -956,6 +1001,7 @@ export class RaftNode {
     this.resetElectionTimer();
     this.leaderContact = true;
     this.host.setTimer('contact', this.config.electionTimeoutMinMs);
+    this.askAgain();
   }
 
   private handleAppendEntries(m: AppendEntries): void {

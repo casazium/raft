@@ -195,6 +195,224 @@ test('planted readIdsRestart: an answer sent before a restart serves a read regi
   }
 });
 
+test('a follower asks again for a read the leader has not answered within electionTimeoutMinMs', () => {
+  // The request or the answer was lost: before this, nothing released the read until the term
+  // changed (DECISIONS.md, "Follower reads asked again").
+  const r = rig();
+  const n = follower(r, 3);
+  const beat = (): void => n.onMessage(0, append(3, [], 3));
+  r.clock.t = 1_000;
+  n.read(1);
+  const first = asks(r)[0]?.id as string;
+  r.clock.t = 1_149;
+  beat();
+  assert.equal(asks(r).length, 1, 'not yet: 149 ms');
+  r.clock.t = 1_150;
+  beat();
+  const second = asks(r)[1]?.id as string;
+  assert.equal(asks(r).length, 2, 'at 150 ms, once');
+  assert.notEqual(second, first, 'under a new id');
+  assert.deepEqual(asks(r)[1], { type: 'ReadIndex', term: 1, id: second });
+  assert.equal(r.sent.at(-2)?.to, 0, 'to the leader');
+  r.clock.t = 1_299;
+  beat();
+  assert.equal(asks(r).length, 2, 'counted again from the second request');
+  r.clock.t = 1_300;
+  beat();
+  assert.equal(asks(r).length, 3);
+  // The first request was only slow: its answer still serves the read, and the later ones are ignored.
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: first, index: 3 });
+  assert.deepEqual(r.ready, [1], 'served by the answer to the first request');
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: second, index: 3 });
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: asks(r)[2]?.id as string, index: 3 });
+  assert.deepEqual(r.ready, [1]);
+  r.clock.t = 2_000;
+  beat();
+  assert.equal(asks(r).length, 3, 'a served read is not asked for again');
+});
+
+test('one request asks again for all reads overdue, at most once per electionTimeoutMinMs, and its answer serves every read waiting', () => {
+  const r = rig();
+  let readings = 0;
+  const now = r.host.now;
+  r.host.now = () => (readings++, now());
+  const n = follower(r, 3);
+  const beat = (): void => n.onMessage(0, append(3, [], 3));
+  r.clock.t = 1_000;
+  n.read(1); // answered with an index this node has not applied: it waits to apply, not to ask
+  n.read(2);
+  n.read(3);
+  r.clock.t = 1_100;
+  n.read(4);
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: asks(r)[0]?.id as string, index: 9 });
+  r.clock.t = 1_150;
+  readings = 0;
+  beat();
+  assert.equal(readings, 1, 'one clock reading for the check');
+  assert.equal(asks(r).length, 5, 'reads 2 and 3 in one request; read 1 has its index, read 4 is 50 ms old');
+  const both = asks(r)[4]?.id as string;
+  r.clock.t = 1_250;
+  beat();
+  assert.equal(asks(r).length, 5, 'read 4 is due, but the follower asked again 100 ms ago');
+  r.clock.t = 1_300;
+  beat();
+  assert.equal(asks(r).length, 6, 'and again at 300 ms, for read 4, though reads 2 and 3 are in it too');
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: both, index: 3 });
+  assert.deepEqual(r.ready, [2, 3, 4], 'the answer to the first request asked again serves all three');
+});
+
+test('a lost read is served by an answer that comes after the next request asked again', () => {
+  // Answers slower than electionTimeoutMinMs: each comes after the follower has asked again. Taking
+  // only the latest request's answer, a read whose first request was lost was never served.
+  const r = rig();
+  const n = follower(r, 3);
+  const beat = (): void => n.onMessage(0, append(3, [], 3));
+  r.clock.t = 1_000;
+  n.read(1);
+  r.clock.t = 1_150;
+  beat();
+  const middle = asks(r)[1]?.id as string;
+  r.clock.t = 1_300;
+  beat();
+  assert.equal(asks(r).length, 3);
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: middle, index: 3 });
+  assert.deepEqual(r.ready, [1]);
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: asks(r)[2]?.id as string, index: 3 });
+  assert.deepEqual(r.ready, [1]);
+});
+
+test('an answer serves no read first asked for after its request; nor does one from another incarnation', () => {
+  const r = rig();
+  const n = follower(r, 3);
+  n.read(1);
+  n.read(2);
+  const one = asks(r)[0]?.id as string;
+  const two = asks(r)[1]?.id as string;
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: one, index: 3 });
+  assert.deepEqual(r.ready, [1], 'read 2 was asked for after request 1');
+  const other = `x${two}`;
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: other, index: 3 });
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: 'nodot', index: 3 });
+  assert.deepEqual(r.ready, [1], 'another nonce, or no number, serves nothing');
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: two, index: 3 });
+  assert.deepEqual(r.ready, [1, 2]);
+});
+
+test('a read with its index is not asked for again, though another read waits', () => {
+  const r = rig();
+  const n = follower(r, 3);
+  r.clock.t = 1_000;
+  n.read(1);
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: asks(r)[0]?.id as string, index: 9 }); // not yet applied
+  r.clock.t = 1_100;
+  n.read(2);
+  r.clock.t = 1_150;
+  n.onMessage(0, append(3, [], 3));
+  assert.equal(asks(r).length, 2, 'read 1 is due by age but has its index; read 2 is 50 ms old');
+});
+
+test('a refusal drops every read asked for up to its request, and none after', () => {
+  const r = rig();
+  const n = follower(r, 3);
+  r.clock.t = 1_000;
+  n.read(1);
+  n.read(2);
+  r.clock.t = 1_150;
+  n.onMessage(0, append(3, [], 3));
+  const again = asks(r).at(-1)?.id as string;
+  n.read(3);
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: again, index: null });
+  // Answers to their own first requests now find nothing: both were dropped.
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: asks(r)[0]?.id as string, index: 3 });
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: asks(r)[1]?.id as string, index: 3 });
+  assert.deepEqual(r.ready, []);
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: asks(r)[3]?.id as string, index: 3 });
+  assert.deepEqual(r.ready, [3], 'read 3 was asked for after the refused request');
+});
+
+test('a message from the leader carrying a snapshot is a time to ask again too', () => {
+  const r = rig();
+  const n = follower(r, 3);
+  r.clock.t = 1_000;
+  n.read(1);
+  r.clock.t = 1_150;
+  // A snapshot this node already has (index 3, committed): it only answers, but it heard the leader.
+  n.onMessage(0, { type: 'InstallSnapshot', term: 1, leaderId: 0, lastIncludedIndex: 3, lastIncludedTerm: 1, config: [0, 1, 2], offset: 0, data: '', done: true, round: 1 });
+  assert.equal(asks(r).length, 2);
+});
+
+test('a read cancelled is not asked for again, nor served; a leader keeps the reads of its followers', () => {
+  const r = rig();
+  const n = follower(r, 3);
+  r.clock.t = 1_000;
+  n.read(1);
+  n.read(2);
+  n.cancelRead(1);
+  r.clock.t = 1_150;
+  n.onMessage(0, append(3, [], 3));
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: asks(r)[0]?.id as string, index: 3 });
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: asks(r)[2]?.id as string, index: 3 });
+  assert.deepEqual(r.ready, [2], 'read 1 neither asked for again nor served');
+  // A leader: its own read cancelled is never served; a follower's request (token 0) stays.
+  const lr = rig();
+  const leader = new RaftNode(0, [0, 1, 2], lr.host, cfg());
+  leader.start();
+  leader.onTimer('election');
+  leader.onMessage(1, { type: 'RequestVoteReply', term: 1, voteGranted: true });
+  leader.onMessage(1, { type: 'AppendEntriesReply', term: 1, success: true, matchIndex: 1, round: 0 });
+  assert.equal(leader.view().commitIndex, 1);
+  leader.read(7);
+  leader.onMessage(2, { type: 'ReadIndex', term: 1, id: 'f.1' });
+  leader.cancelRead(7);
+  leader.cancelRead(0);
+  // Two rounds: the follower's request joined the one after the round its own read started.
+  for (let i = 0; i < 2; i++) {
+    const round = Math.max(...lr.sent.map((s) => (s.msg as { round?: number }).round ?? 0));
+    leader.onMessage(1, { type: 'AppendEntriesReply', term: 1, success: true, matchIndex: 1, round });
+  }
+  assert.deepEqual(lr.ready, [], 'its own read was cancelled');
+  assert.deepEqual(answers(lr).map((a) => [a.id, a.index]), [['f.1', 1]], 'the follower is still answered');
+});
+
+test('a follower with no read waiting does not read its clock for one', () => {
+  // A replay answers each clock reading from the recording, so a reading taken when nothing waits
+  // would change every recording made with follower reads on.
+  const r = rig();
+  let readings = 0;
+  const now = r.host.now;
+  r.host.now = () => (readings++, now());
+  const n = follower(r, 3);
+  readings = 0;
+  for (let i = 0; i < 5; i++) n.onMessage(0, append(3, [], 3));
+  assert.equal(readings, 0, 'heartbeats with nothing waiting');
+  n.read(1);
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: asks(r)[0]?.id as string, index: 3 });
+  readings = 0;
+  n.onMessage(0, append(3, [], 3));
+  assert.equal(readings, 0, 'after the read is served');
+  n.read(2);
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: asks(r)[1]?.id as string, index: 9 });
+  readings = 0;
+  n.onMessage(0, append(3, [], 3));
+  assert.equal(readings, 0, 'with a read that has its index and waits only to apply');
+});
+
+test('asking again comes after the contact timer is set', () => {
+  // The order a replay checks: the timer, then the request.
+  const r = rig();
+  const order: string[] = [];
+  const send = r.host.send;
+  r.host.send = (to, msg) => (order.push(msg.type), send(to, msg));
+  r.host.setTimer = (kind) => void order.push(kind);
+  const n = follower(r, 3);
+  r.clock.t = 1_000;
+  n.read(1);
+  r.clock.t = 1_150;
+  order.length = 0;
+  n.onMessage(0, append(3, [], 3));
+  assert.deepEqual(order.slice(0, 3), ['election', 'contact', 'ReadIndex']);
+});
+
 // --- In the simulator ------------------------------------------------------------
 
 test('fault-free: followers serve reads, and every read passes the freshness check', () => {
@@ -206,15 +424,17 @@ test('fault-free: followers serve reads, and every read passes the freshness che
   }
 });
 
-test('planted readIdsRestart is found by random faults: follower seed 310', () => {
+test('planted readIdsRestart is found by random faults: follower seed 214', () => {
   // With pipelining, 2 of 10,000 (2068, 3954); before it, 4 (5337, 6690, 6961, 8441). With shared
   // read rounds too, none in seeds 1-30,000 and 5 in 30,001-60,000 (30594, 32680, 43143, 55861,
   // 56740). With the simulator batching by default, 1 in seeds 1-15,000 (2394); with snapshots in
   // pieces, also 1 (6388). Since a gap is held only from a leader already matched, 3 (310, 2485,
-  // 14643).
-  // Why the rate moves is not traced.
-  assert.match(soak(310, { ...profiles.follower, plantedBugs: { readIdsRestart: true } }).violation ?? '', /read freshness/);
-  assert.equal(soak(310, profiles.follower).violation, null);
+  // 14643). Since follower reads are asked for again, 3 (4362, 6518, 12434). Since an answer serves
+  // every read asked for up to its request, 81, the first 214: after a restart, an answer to the old
+  // incarnation's request n now serves any new read numbered n or less, not only the one whose id is
+  // the same. Why the rate moved before that is not traced.
+  assert.match(soak(214, { ...profiles.follower, plantedBugs: { readIdsRestart: true } }).violation ?? '', /read freshness/);
+  assert.equal(soak(214, profiles.follower).violation, null);
 });
 
 test('planted followerSkipsApplyWait and followerOwnCommit are caught by read freshness', () => {

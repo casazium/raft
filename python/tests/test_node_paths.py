@@ -147,14 +147,13 @@ class ReadIndexTest(unittest.TestCase):
         # A second answer for the refused id finds nothing to change.
         n.on_message(0, {"type": "ReadIndexReply", "term": 2, "id": ids[0], "index": 0})
         self.assertEqual([r.token for r in n._follower_reads], [6, 7])
-        # Granted at index 4, which this follower has not reached: it waits there. A second answer
-        # for it, naming a lower index, is not taken: only a read not yet answered is matched.
+        # Granted at index 4 for the third request, which this follower has not reached: reads 6 and
+        # 7, both asked for by then, wait there. Later answers naming a lower index are not taken.
         n.on_message(0, {"type": "ReadIndexReply", "term": 2, "id": ids[2], "index": 4})
         n.on_message(0, {"type": "ReadIndexReply", "term": 2, "id": ids[2], "index": 0})
-        self.assertEqual(h.ready, [])
-        # Granted at index 0, which this follower has applied: served.
         n.on_message(0, {"type": "ReadIndexReply", "term": 2, "id": ids[1], "index": 0})
-        self.assertEqual(h.ready, [6])
+        self.assertEqual(h.ready, [])
+        self.assertEqual([(r.token, r.index) for r in n._follower_reads], [(6, 4), (7, 4)])
 
     def test_a_newer_term_in_a_reply_drops_the_waiting_reads(self) -> None:
         n, h = follower([0, 1, 2], follower_reads=True)
@@ -170,6 +169,191 @@ class ReadIndexTest(unittest.TestCase):
         self.assertTrue(n.read(9))
         self.assertEqual(sent(h, "ReadIndex"), [])
         self.assertEqual(h.ready, [9])
+
+
+class AskAgainTest(unittest.TestCase):
+    """A read index not given within election_timeout_min_ms is asked for again (DECISIONS.md,
+    "Follower reads asked again"); the TypeScript tests in test/follower-reads.test.ts, ported."""
+
+    def setUp(self) -> None:
+        self.n, self.h = follower([0, 1, 2], follower_reads=True)
+        self.t = 1000.0
+        self.readings = 0
+
+        def now() -> float:
+            self.readings += 1
+            return self.t
+
+        self.h.now = now  # type: ignore[method-assign]
+        self.min = self.n._config.election_timeout_min_ms
+
+    def beat(self) -> None:
+        self.n.on_message(0, append(2, 0))
+
+    def asks(self) -> list[dict[str, Any]]:
+        return [m for _, m in sent(self.h, "ReadIndex")]
+
+    def reply(self, rid: str, index: Optional[int]) -> None:
+        self.n.on_message(0, {"type": "ReadIndexReply", "term": 2, "id": rid, "index": index})
+
+    def test_it_asks_again_from_the_threshold_on_under_a_new_id(self) -> None:
+        n, h = self.n, self.h
+        n.read(1)
+        first = self.asks()[0]["id"]
+        self.t = 1000 + self.min - 1
+        self.beat()
+        self.assertEqual(len(self.asks()), 1, "not yet")
+        self.t = 1000 + self.min
+        self.beat()
+        self.assertEqual(len(self.asks()), 2)
+        second = self.asks()[1]["id"]
+        self.assertNotEqual(second, first)
+        self.assertEqual(self.asks()[1], {"type": "ReadIndex", "term": 2, "id": second})
+        self.assertEqual(sent(h, "ReadIndex")[1][0], 0, "to the leader")
+        self.t = 1000 + 2 * self.min - 1
+        self.beat()
+        self.assertEqual(len(self.asks()), 2, "counted again from the second request")
+        self.t = 1000 + 2 * self.min
+        self.beat()
+        self.assertEqual(len(self.asks()), 3)
+        # The first request was only slow: its answer still serves the read.
+        self.reply(first, 0)
+        self.assertEqual(h.ready, [1])
+        self.reply(second, 0)
+        self.reply(self.asks()[2]["id"], 0)
+        self.assertEqual(h.ready, [1])
+        self.t = 5000
+        self.beat()
+        self.assertEqual(len(self.asks()), 3, "a served read is not asked for again")
+
+    def test_one_request_asks_again_for_all_reads_overdue_and_its_answer_serves_every_read_waiting(self) -> None:
+        n = self.n
+        n.read(1)  # answered with an index not yet applied: it waits to apply, not to ask
+        n.read(2)
+        n.read(3)
+        self.t = 1000 + self.min / 2
+        n.read(4)
+        self.reply(self.asks()[0]["id"], 9)
+        self.t = 1000 + self.min
+        self.readings = 0
+        self.beat()
+        self.assertEqual(self.readings, 1, "one clock reading for the check")
+        self.assertEqual(len(self.asks()), 5, "reads 2 and 3 in one request")
+        both = self.asks()[4]["id"]
+        self.t = 1000 + self.min * 1.6
+        self.beat()
+        self.assertEqual(len(self.asks()), 5, "read 4 is due, but the follower asked again too recently")
+        self.t = 1000 + self.min * 2
+        self.beat()
+        self.assertEqual(len(self.asks()), 6)
+        self.reply(both, 0)
+        self.assertEqual(self.h.ready, [2, 3, 4], "the first request asked again serves all three")
+
+    def test_a_lost_read_is_served_by_an_answer_that_comes_after_the_next_request_asked_again(self) -> None:
+        self.n.read(1)
+        self.t = 1000 + self.min
+        self.beat()
+        middle = self.asks()[1]["id"]
+        self.t = 1000 + 2 * self.min
+        self.beat()
+        self.assertEqual(len(self.asks()), 3)
+        self.reply(middle, 0)
+        self.assertEqual(self.h.ready, [1])
+        self.reply(self.asks()[2]["id"], 0)
+        self.assertEqual(self.h.ready, [1])
+
+    def test_an_answer_serves_no_read_asked_for_after_its_request_nor_one_from_another_incarnation(self) -> None:
+        self.n.read(1)
+        self.n.read(2)
+        one, two = self.asks()[0]["id"], self.asks()[1]["id"]
+        self.reply(one, 0)
+        self.assertEqual(self.h.ready, [1])
+        self.reply("x" + two, 0)
+        self.reply("nodot", 0)
+        self.reply(two.rpartition(".")[0] + ".x", 0)
+        self.assertEqual(self.h.ready, [1])
+        self.reply(two, 0)
+        self.assertEqual(self.h.ready, [1, 2])
+
+    def test_a_read_with_its_index_is_not_asked_for_again_though_another_read_waits(self) -> None:
+        self.n.read(1)
+        self.reply(self.asks()[0]["id"], 9)  # not yet applied
+        self.t = 1000 + self.min / 2
+        self.n.read(2)
+        self.t = 1000 + self.min
+        self.beat()
+        self.assertEqual(len(self.asks()), 2)
+
+    def test_a_refusal_drops_every_read_asked_for_up_to_its_request_and_none_after(self) -> None:
+        n = self.n
+        n.read(1)
+        n.read(2)
+        self.t = 1000 + self.min
+        self.beat()
+        again = self.asks()[-1]["id"]
+        n.read(3)
+        self.reply(again, None)
+        for a in self.asks()[:2]:  # answers to their own first requests: reads 1 and 2 are gone
+            self.reply(a["id"], 0)
+        self.assertEqual(self.h.ready, [])
+        self.reply(self.asks()[3]["id"], 0)
+        self.assertEqual(self.h.ready, [3])
+
+    def test_a_snapshot_from_the_leader_is_a_time_to_ask_again_too(self) -> None:
+        self.n.read(1)
+        self.t = 1000 + self.min
+        self.n.on_message(0, {"type": "InstallSnapshot", "term": 2, "leaderId": 0, "lastIncludedIndex": 0, "lastIncludedTerm": 0,
+                              "config": [0, 1, 2], "offset": 0, "data": "", "done": True, "round": 1})
+        self.assertEqual(len(self.asks()), 2)
+
+    def test_a_read_cancelled_is_not_asked_for_again_nor_served(self) -> None:
+        n = self.n
+        n.read(1)
+        n.read(2)
+        n.cancel_read(1)
+        self.t = 1000 + self.min
+        self.beat()
+        self.reply(self.asks()[0]["id"], 0)
+        self.reply(self.asks()[2]["id"], 0)
+        self.assertEqual(self.h.ready, [2])
+
+    def test_a_leader_forgets_its_own_cancelled_read_and_keeps_its_followers(self) -> None:
+        n, h = committed_leader([0, 1, 2], follower_reads=True)
+        n.read(7)
+        n.on_message(2, {"type": "ReadIndex", "term": 2, "id": "f.1"})
+        n.cancel_read(7)
+        n.cancel_read(0)
+        for _ in range(2):  # the follower's request joined the round after its own read's
+            rnd = max(m.get("round", 0) for _, m in h.sent)
+            n.on_message(1, ack(2, 1, round=rnd))
+        self.assertEqual(h.ready, [])
+        self.assertEqual([(m["id"], m["index"]) for _, m in sent(h, "ReadIndexReply")], [("f.1", 1)])
+
+    def test_with_no_read_waiting_it_does_not_read_its_clock_for_one(self) -> None:
+        # A replay answers each clock reading from the recording.
+        for _ in range(5):
+            self.beat()
+        self.assertEqual(self.readings, 0)
+        self.n.read(1)
+        self.n.on_message(0, {"type": "ReadIndexReply", "term": 2, "id": self.asks()[0]["id"], "index": 0})
+        self.readings = 0
+        self.beat()
+        self.assertEqual(self.readings, 0, "after the read is served")
+        self.assertEqual(self.h.ready, [1])
+        self.n.read(2)
+        self.reply(self.asks()[1]["id"], 9)
+        self.readings = 0
+        self.beat()
+        self.assertEqual(self.readings, 0, "with a read that has its index and waits only to apply")
+
+    def test_asking_again_comes_after_the_contact_timer_is_set(self) -> None:
+        self.n.read(1)
+        self.t = 1000 + self.min
+        self.h.calls.clear()
+        self.h.set_timer = lambda kind, ms: self.h.calls.append(f"timer {kind}")  # type: ignore[method-assign]
+        self.beat()
+        calls = [c for c in self.h.calls if c.startswith("timer") or c.startswith("send")]
+        self.assertEqual(calls[:3], ["timer election", "timer contact", "send 0 ReadIndex"])
 
 
 class RefusalTest(unittest.TestCase):

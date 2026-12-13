@@ -40,6 +40,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import dataclasses
+import functools
 import json
 import logging
 import math
@@ -879,8 +880,13 @@ class Server:
         for t, r in list(self._reads.items()):
             if r.fut is fut:
                 del self._reads[t]
+                # The node forgets it too: a follower would otherwise keep asking the leader for it.
+                self._enqueue(functools.partial(self._cancel_read, t))
         if not fut.done():
             fut.cancel()
+
+    def _cancel_read(self, token: int) -> None:
+        self._node().cancel_read(token)
 
     def _fail_all(self, e: RaftError) -> None:
         self._proposals.clear()

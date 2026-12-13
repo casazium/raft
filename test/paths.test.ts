@@ -406,14 +406,14 @@ test('a refused follower read is dropped, and the others wait', () => {
   // A second answer for the refused id finds nothing to change.
   n.onMessage(0, { type: 'ReadIndexReply', term: 2, id: ids[0]!, index: 0 });
   assert.deepEqual(waiting(), [6, 7]);
-  // Granted at index 4, which this follower has not reached: it waits there. A second answer for
-  // it, naming a lower index, is not taken: only a read not yet answered is matched.
+  // Granted at index 4 for the third request, which this follower has not reached: reads 6 and 7,
+  // both asked for by then, wait there (an answer serves every read asked for up to its request).
+  // Later answers, naming a lower index, are not taken: only a read not yet answered is matched.
   n.onMessage(0, { type: 'ReadIndexReply', term: 2, id: ids[2]!, index: 4 });
   n.onMessage(0, { type: 'ReadIndexReply', term: 2, id: ids[2]!, index: 0 });
-  assert.deepEqual(ready, []);
-  // Granted at index 0, which this follower has applied: served.
   n.onMessage(0, { type: 'ReadIndexReply', term: 2, id: ids[1]!, index: 0 });
-  assert.deepEqual(ready, [6]);
+  assert.deepEqual(ready, []);
+  assert.deepEqual(n['followerReads'].map((f) => [f.token, f.index]), [[6, 4], [7, 4]]);
 });
 
 test('without pipelining a follower refuses a gap instead of holding it', () => {

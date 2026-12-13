@@ -15,7 +15,7 @@ import json
 import math
 import re
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence, cast
 
 from .types import (
     Host,
@@ -212,12 +212,14 @@ class _Read:
 
 
 class _FollowerRead:
-    __slots__ = ("id", "token", "index")
+    __slots__ = ("id", "seq", "token", "index", "sent_at")
 
-    def __init__(self, id: str, token: int, index: Optional[int]) -> None:
-        self.id = id
+    def __init__(self, id: str, seq: int, token: int, index: Optional[int], sent_at: float) -> None:
+        self.id = id  # the request that first asked for the index
+        self.seq = seq  # its number: an answer to it or to any later request serves the read
         self.token = token
         self.index = index
+        self.sent_at = sent_at  # this node's clock when it asked the leader for the index
 
 
 class _CatchUp:
@@ -314,6 +316,7 @@ class RaftNode:
         self._follower_reads: list[_FollowerRead] = []
         self._read_nonce = ""
         self._read_seq = 0
+        self._asked_again_at = float("-inf")  # this node's clock when it last asked again (_ask_again)
         self._round_sent_at: dict[int, float] = {}
         # When the promise in each peer's answer to its latest round runs out, on this clock.
         self._promised_until: dict[NodeId, float] = {}
@@ -430,14 +433,38 @@ class RaftNode:
         if not self._config.follower_reads or self._role != "follower" or self._leader_id is None:
             return False
         if self._bugs.get("followerOwnCommit"):
-            self._follower_reads.append(_FollowerRead("", token, self._commit_index))
+            self._follower_reads.append(_FollowerRead("", 0, token, self._commit_index, 0))
             self._serve_reads()
             return True
         self._read_seq += 1
         rid = f"{self._read_nonce}.{self._read_seq}"
-        self._follower_reads.append(_FollowerRead(rid, token, None))
+        self._follower_reads.append(_FollowerRead(rid, self._read_seq, token, None, self._host.now()))
         self._send(self._leader_id, {"type": "ReadIndex", "term": self._current_term, "id": rid})
         return True
+
+    def _ask_again(self) -> None:
+        """Ask the leader again, in one request under a new id, when some read has waited
+        election_timeout_min_ms for its index, at most once per election_timeout_min_ms. Its answer
+        serves every read waiting, as any answer to a later request does (DECISIONS.md, "Follower
+        reads asked again")."""
+        if not any(f.index is None for f in self._follower_reads):
+            return
+        now = self._host.now()
+        min_ms = self._config.election_timeout_min_ms
+        if now - self._asked_again_at < min_ms:
+            return
+        if not any(f.index is None and now - f.sent_at >= min_ms for f in self._follower_reads):
+            return
+        self._asked_again_at = now
+        self._read_seq += 1
+        rid = f"{self._read_nonce}.{self._read_seq}"
+        self._send(cast(NodeId, self._leader_id), {"type": "ReadIndex", "term": self._current_term, "id": rid})
+
+    def cancel_read(self, token: int) -> None:
+        """Forget the read registered under `token`: its caller gave up. A follower stops asking the
+        leader for its index; a leader stops waiting to serve it."""
+        self._follower_reads = [f for f in self._follower_reads if f.token != token]
+        self._reads = [r for r in self._reads if r.remote is not None or r.token != token]
 
     def _leader_read(self, token: int, remote: Optional[tuple[NodeId, str]] = None) -> None:
         if self._config.lease_reads and self._term_committed() and self._lease_valid():
@@ -469,13 +496,19 @@ class RaftNode:
     def _handle_read_index_reply(self, m: Message) -> None:
         if m["term"] != self._current_term:
             return
-        r = next((f for f in self._follower_reads if f.id == m["id"] and f.index is None), None)
-        if r is None:
+        # The answer to request n serves, or refuses, every read first asked for in requests up to n.
+        nonce, dot, num = m["id"].rpartition(".")
+        if not dot or nonce != self._read_nonce or not num.isdigit():
+            return
+        n = int(num)
+        rs = [f for f in self._follower_reads if f.index is None and f.seq <= n]
+        if not rs:
             return
         if m["index"] is None:
-            self._follower_reads = [f for f in self._follower_reads if f is not r]
+            self._follower_reads = [f for f in self._follower_reads if f not in rs]
         else:
-            r.index = m["index"]
+            for r in rs:
+                r.index = m["index"]
         self._serve_reads()
 
     def change_config(self, voters: Sequence[NodeId]) -> Optional[dict[str, int]]:
@@ -768,6 +801,7 @@ class RaftNode:
         self._reset_election_timer()
         self._leader_contact = True
         self._host.set_timer("contact", self._config.election_timeout_min_ms)
+        self._ask_again()
 
     def _handle_append_entries(self, m: Message) -> None:
         if m["term"] < self._current_term:
