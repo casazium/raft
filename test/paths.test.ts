@@ -631,15 +631,15 @@ test('a refusal that moves nothing still serves the read it completes, with real
 test('answers for a round never sent grant no lease; the round that was sent does', () => {
   const { n } = leader([0, 1, 2], { leaseReads: true });
   n.onTimer('heartbeat'); // round 1, sent at time 0
-  n.onMessage(1, ack(1, 6)); // both peers claim round 6, which this leader never started
-  n.onMessage(2, ack(1, 6));
+  n.onMessage(1, { ...ack(1, 6), promise: 150 }); // both peers claim round 6, which this leader never started
+  n.onMessage(2, { ...ack(1, 6), promise: 150 });
   assert.equal(n.holdsLease(), false);
   // The guard this pins has no public effect: without it the expiry is NaN, and now < NaN is false
   // too. The private read keeps the expiry a number, so a later use of it cannot get NaN.
   assert.equal(n['leaseExpiry'](), -Infinity);
   const { n: m, r } = leader([0, 1, 2], { leaseReads: true });
   m.onTimer('heartbeat');
-  m.onMessage(1, ack(1, 1));
+  m.onMessage(1, { ...ack(1, 1), promise: 150 });
   assert.equal(m.holdsLease(), true);
   r.clock.t = 149.9;
   assert.equal(m.holdsLease(), true);

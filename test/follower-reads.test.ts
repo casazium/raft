@@ -164,7 +164,7 @@ test('a leader holding a lease answers at once', () => {
   const r = rig();
   const n = leader(r, { leaseReads: true, maxClockDrift: 0.05 });
   n.onTimer('heartbeat');
-  n.onMessage(1, { type: 'AppendEntriesReply', term: 1, success: true, matchIndex: 1, round: 1 });
+  n.onMessage(1, { type: 'AppendEntriesReply', term: 1, success: true, matchIndex: 1, round: 1, promise: 150 / 1.05 });
   assert.ok(n.holdsLease());
   r.sent.length = 0;
   n.onMessage(2, { type: 'ReadIndex', term: 1, id: 'z' });

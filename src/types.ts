@@ -83,6 +83,12 @@ export interface AppendEntriesReply {
   round: number;
   /** The request's prevLogIndex, echoed, so a pipelining leader knows which send was rejected. */
   prevLogIndex?: number;
+  /**
+   * Lease reads: at least this many ms of real time, from when the request arrived, the follower
+   * will vote for no one else, even if it restarts. Absent from one that promises nothing. Not in
+   * figure 2.
+   */
+  promise?: number;
 }
 
 /**
@@ -124,6 +130,8 @@ export interface InstallSnapshotReply {
   offset: number;
   /** The request's round, echoed; 0 when the request was rejected for its stale term. */
   round: number;
+  /** As in AppendEntriesReply. */
+  promise?: number;
 }
 
 /**

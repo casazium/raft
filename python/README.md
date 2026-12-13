@@ -149,8 +149,13 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   fill the session table and keep it full, and then nobody else can open one (`SessionLimit`).
 - A `RaftConfig` that cannot work, or is not safe, raises `ValueError` when the `Server` is made, or
   when it starts if a first voter has no address. The heartbeat must be shorter than the minimum
-  election timeout; on slow links leave more room than that. Settings that must be the same on
-  every server (`lease_reads`, the election timeouts, `initial_voters`) are not compared.
+  election timeout; on slow links leave more room than that. `initial_voters` must be the
+  same on every server, and is not compared. With `lease_reads`, servers may differ in that, in
+  their timeouts and in `max_clock_drift`, but before restarting a server with leases newly off, or
+  with a shorter minimum timeout, keep it down for its old one: a leader may still count on it.
+- Do not mix versions from before and after 2026-12-12 while `lease_reads` is on: the older closes
+  the connection at the newer's answers, which carry a new field, and the cluster can stop
+  committing. Turn leases off first, or stop every server.
 - Snapshots go in pieces of `RaftConfig.snapshot_chunk_size` characters (1 MiB by default; figure
   13), one in flight per follower, so a snapshot of any size reaches a lagging follower; `Server`
   refuses a piece size whose message could exceed `max_frame`. The state machine's snapshot must be

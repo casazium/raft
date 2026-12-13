@@ -38,7 +38,9 @@ const cfg = (bugs?: PlantedBugs, extra: Partial<RaftConfig> = {}): RaftConfig =>
   ...(bugs ? { plantedBugs: bugs } : {}),
   ...extra,
 });
-const ack = (matchIndex: number, round: number): AppendEntriesReply => ({ type: 'AppendEntriesReply', term: 1, success: true, matchIndex, round });
+/** From a follower set like the leader, which refuses other candidates for 150 ms of its clock. */
+const ack = (matchIndex: number, round: number, promise: number | undefined = 150 / 1.05): AppendEntriesReply =>
+  ({ type: 'AppendEntriesReply', term: 1, success: true, matchIndex, round, promise });
 const timeoutNows = (r: Rig): NodeId[] => r.sent.filter((s) => s.msg.type === 'TimeoutNow').map((s) => s.to);
 
 /** Node 0 leading {0,1,2} in term 1, its no-op (index 1) on node 1 and committed, holding a lease. */

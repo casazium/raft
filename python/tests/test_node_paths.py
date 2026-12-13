@@ -5,7 +5,7 @@ what it refuses, and what it leaves unchanged.
 """
 
 import unittest
-from typing import Any
+from typing import Any, Optional
 
 from raft_kv import RaftNode, node
 from tests.test_node import Host, config, leader
@@ -29,8 +29,8 @@ def append(term: int, frm: int, prev: int = 0, prev_term: int = 0, entries: list
             "entries": list(entries), "leaderCommit": commit, "round": 0}
 
 
-def ack(term: int, match: int, round: int = 0, prev: int = 0) -> dict[str, Any]:
-    return {"type": "AppendEntriesReply", "term": term, "success": True, "matchIndex": match, "round": round, "prevLogIndex": prev}
+def ack(term: int, match: int, round: int = 0, prev: int = 0, **kw: Any) -> dict[str, Any]:
+    return {**kw, "type": "AppendEntriesReply", "term": term, "success": True, "matchIndex": match, "round": round, "prevLogIndex": prev}
 
 
 def committed_leader(ids: list[int], **kw: Any) -> tuple[RaftNode, Host]:
@@ -751,8 +751,8 @@ class LeaseTest(unittest.TestCase):
         n.on_timer("heartbeat")  # starts round 1, sent at time 0
         self.assertEqual(n._round, 1)
         # Both peers claim round 6, so a majority "confirms" a round with no send time: no lease.
-        n.on_message(1, ack(2, 1, round=6))
-        n.on_message(2, ack(2, 1, round=6))
+        n.on_message(1, ack(2, 1, round=6, promise=150))
+        n.on_message(2, ack(2, 1, round=6, promise=150))
         self.assertEqual(n._confirmed_round(), 6)
         self.assertFalse(n.holds_lease())
         self.assertEqual(n._lease_expiry(), float("-inf"))  # no lease at any time, not one that ran out
@@ -761,12 +761,156 @@ class LeaseTest(unittest.TestCase):
         mh_clock = ClockHost()
         m._host = mh_clock
         m.on_timer("heartbeat")
-        m.on_message(1, ack(2, 1, round=m._round))
+        m.on_message(1, ack(2, 1, round=m._round, promise=150))
         self.assertTrue(m.holds_lease())
         mh_clock.t = 149.9
         self.assertTrue(m.holds_lease())
         mh_clock.t = 150
         self.assertFalse(m.holds_lease())
+
+    def lead(self, promises: list[Optional[float]], **kw: Any) -> tuple[RaftNode, ClockHost]:
+        """Leading {0..4}, having sent round 1 at 1000 and had answers from 1, 2, ... with these promises."""
+        h = ClockHost()
+        h.t = 1000
+        n = RaftNode(0, [0, 1, 2, 3, 4], h, config(lease_reads=True, **{"max_clock_drift": 0.05, **kw}))
+        n.start()
+        n.on_timer("election")
+        for p in (1, 2):
+            n.on_message(p, {"type": "RequestVoteReply", "term": 1, "voteGranted": True})
+        n.on_timer("heartbeat")
+        h.t = 1010
+        for i, promise in enumerate(promises):
+            self.answer(n, i + 1, 1, promise)
+        return n, h
+
+    @staticmethod
+    def answer(n: RaftNode, frm: int, round: int, promise: Optional[float], **kw: Any) -> None:
+        m = {**ack(1, 1, round=round), **kw}
+        n.on_message(frm, m if promise is None else {**m, "promise": promise})
+
+    def ends_at(self, n: RaftNode, h: ClockHost, end: float) -> None:
+        h.t = end - 0.01
+        self.assertTrue(n.holds_lease())
+        h.t = end
+        self.assertFalse(n.holds_lease())
+
+    def test_a_lease_runs_as_long_as_a_majority_has_promised(self) -> None:
+        cases: list[tuple[list[Optional[float]], Optional[float], float]] = [
+            ([60, 100], 60, 0.05), ([100, 60], 60, 0.05), ([60, 100, 120], 100, 0.05), ([60, None, 100], 60, 0.05),
+            ([500, 500, 500, 500], 150 / 1.05, 0.05),  # never longer than the leader's own promise
+            ([100], None, 0.05), ([100, None, None, None], None, 0.05), ([0, 0, 0, 0], None, 0.05), ([60, 100], 60, 0),
+        ]
+        for promises, real, drift in cases:
+            with self.subTest(promises=promises, drift=drift):
+                n, h = self.lead(promises, max_clock_drift=drift)
+                if real is None:
+                    self.assertFalse(n.holds_lease())
+                else:
+                    self.ends_at(n, h, 1000 + real * (1 - drift))
+
+    def test_only_the_answer_to_the_latest_round_counts(self) -> None:
+        for again, real in ((40, 40), (None, None), (120, 120)):  # a server restarted with other settings
+            with self.subTest(again=again):
+                n, h = self.lead([150, 150])
+                h.t = 1050
+                n.on_timer("heartbeat")  # round 2
+                for p in (1, 2):
+                    self.answer(n, p, 2, again)
+                    self.answer(n, p, 1, 150)  # the first answer again, late
+                    self.answer(n, p, 2, 150)
+                if real is None:
+                    self.assertFalse(n.holds_lease())
+                else:
+                    self.ends_at(n, h, 1050 + real * 0.95)
+        n, h = self.lead([150, 150])
+        n.on_message(2, {"type": "RequestVoteReply", "term": 2, "voteGranted": False})
+        n.on_timer("election")
+        for p in (1, 2):
+            n.on_message(p, {"type": "RequestVoteReply", "term": 3, "voteGranted": True})
+        self.assertEqual((n.view().role, n._promised_until), ("leader", {}))  # promises to the old term's leader
+
+    def test_a_follower_keeps_its_promise_when_its_term_rises_before_the_vote_request_comes(self) -> None:
+        vote = {"type": "RequestVote", "term": 2, "candidateId": 2, "lastLogIndex": 0, "lastLogTerm": 0}
+
+        def asked(n: RaftNode, h: Host, m: dict[str, Any]) -> bool:
+            h.sent.clear()
+            n.on_message(2, m)
+            n.end_batch()
+            return h.sent[-1][1]["voteGranted"] is True
+
+        def follower(**kw: Any) -> tuple[RaftNode, Host]:
+            h = Host()
+            n = RaftNode(1, [0, 1, 2], h, config(**{"lease_reads": True, **kw}))
+            n.start()
+            n.on_timer("contact")
+            n.on_message(0, {"type": "AppendEntries", "term": 1, "leaderId": 0, "prevLogIndex": 0, "prevLogTerm": 0,
+                             "entries": [], "leaderCommit": 0, "round": 1})
+            # A late refusal brings the candidate's term first.
+            n.on_message(2, {"type": "RequestVoteReply", "term": 2, "voteGranted": False, "preVote": True})
+            self.assertEqual(n.view().term, 2)
+            return n, h
+
+        n, h = follower()
+        self.assertFalse(asked(n, h, vote))  # promised to server 0
+        n.on_timer("contact")
+        self.assertTrue(asked(n, h, vote))  # once the promise is over
+        self.assertTrue(asked(*follower(), {**vote, "transfer": True}))  # the leader asked for it, and has no lease
+        self.assertTrue(asked(*follower(lease_reads=False), vote))  # this server promised nothing
+
+    def test_a_leader_that_is_no_longer_a_voter_does_not_count_its_own_promise(self) -> None:
+        h = ClockHost()
+        n = RaftNode(0, [0, 1, 2], h, config(lease_reads=True))
+        n.start()
+        n.on_timer("election")
+        n.on_message(1, {"type": "RequestVoteReply", "term": 1, "voteGranted": True})
+        n.on_message(1, ack(1, 1))
+        self.assertIsNotNone(n.change_config([1, 2]))  # until this commits it leads, with voters 1 and 2 alone
+        n.on_timer("heartbeat")
+        self.answer(n, 1, n._round, 150)
+        self.assertEqual((n.view().role, n.holds_lease()), ("leader", False))
+        self.answer(n, 2, n._round, 150)
+        self.assertTrue(n.holds_lease())
+
+    def test_a_promise_in_answer_to_a_snapshot_piece_counts(self) -> None:
+        n, h = self.lead([])
+        for p in (1, 2):
+            n.on_message(p, {"type": "InstallSnapshotReply", "term": 1, "matchIndex": 0, "lastIncludedIndex": 0, "offset": 0,
+                             "round": 1, "promise": 80})
+        self.ends_at(n, h, 1000 + 80 * 0.95)
+
+    def test_a_follower_says_how_long_it_will_vote_for_no_one_else(self) -> None:
+        for kw, promise in (({}, 150 / 1.05), ({"election_timeout_min_ms": 60}, 60 / 1.05), ({"max_clock_drift": 0}, 150),
+                            ({"lease_reads": False}, "none")):
+            with self.subTest(**kw):
+                h = Host()
+                n = RaftNode(1, [0, 1, 2], h, config(**{"lease_reads": True, "max_clock_drift": 0.05, **kw}))
+                n.start()
+                m = {"type": "AppendEntries", "term": 1, "leaderId": 0, "prevLogIndex": 0, "prevLogTerm": 0, "entries": [],
+                     "leaderCommit": 0, "round": 3}
+                n.on_message(0, m)
+                n.on_message(0, {**m, "entries": entries(1, None)})
+                n.on_message(0, {**m, "prevLogIndex": 1, "prevLogTerm": 9})  # a conflict: refused
+                n.on_message(0, {"type": "InstallSnapshot", "term": 1, "leaderId": 0, "lastIncludedIndex": 9, "lastIncludedTerm": 1,
+                                 "config": [0, 1, 2], "offset": 0, "data": "{", "done": False, "round": 3})
+                n.end_batch()
+                said = [(r["type"], r.get("success"), r.get("promise", "none")) for _, r in h.sent]
+                self.assertEqual(said, [("AppendEntriesReply", True, promise), ("AppendEntriesReply", True, promise),
+                                        ("AppendEntriesReply", False, promise), ("InstallSnapshotReply", None, promise)])
+
+    def test_only_rounds_a_lease_could_rest_on_are_remembered(self) -> None:
+        n, h = self.lead([])
+        for _ in range(1000):
+            h.t += 50
+            n.on_timer("heartbeat")  # never answered
+            self.assertLessEqual(len(n._round_sent_at), 3)
+        now = h.t
+        for p in (1, 2):
+            self.answer(n, p, n._round - 3, 150)  # sent 150 ms ago
+        self.assertFalse(n.holds_lease())
+        for p in (1, 2):
+            self.answer(n, p, n._round - 2, 150)  # 100 ms ago
+        self.ends_at(n, h, now - 100 + 150 / 1.05 * 0.95)
+
 
 if __name__ == "__main__":
     unittest.main()

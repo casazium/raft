@@ -62,6 +62,8 @@ _KEPT = "A transfer kept through compaction"
 _LC = "tests.test_server_paths.LoopClosedTest."
 _COV = "Measured coverage"
 _SET = "Settings that cannot work"
+_PRO = "Leases sized by what each server promised"
+_PW = "tests.test_wire.WireTest.test_a_promise_is_a_duration_and_may_be_left_out"
 _CFG = "tests.test_config.CheckConfigTest."
 _LCIP = "tests/local_ci.py"
 _LCI = "tests.test_local_ci."
@@ -390,13 +392,13 @@ MUTANTS: tuple[Mutant, ...] = (
            (_NP + "SnapshotResendTest.test_a_transfer_whose_every_piece_arrived_but_did_not_take_starts_again",), _COV),
     Mutant("snapshot_offset_reset_strict", _N, (('if sent is not None and sent["offset"] >= len(sent["text"]):', 'if sent is not None and sent["offset"] > len(sent["text"]):'),),
            (_NP + "SnapshotResendTest.test_a_transfer_whose_every_piece_arrived_but_did_not_take_starts_again",), _COV),
-    Mutant("lease_without_send_time", _N, (("        if start is None:\n            return -INF", "        if start is None:\n            start = 0"),),
+    Mutant("lease_without_send_time", _N, (("        if start is None or promise is None:\n            return -INF", "        if promise is None:\n            return -INF\n        if start is None:\n            start = 0"),),
            (_NP + "LeaseTest.test_answers_for_a_round_never_sent_grant_no_lease",), _COV),
     Mutant("catch_up_eleven_rounds", _N, (("if c.round >= 10:", "if c.round >= 11:"),),
            (_NP + "CatchUpTest.test_ten_slow_rounds_give_up",), _COV),
     Mutant("catch_up_end_frozen", _N, (("        c.end = self._last_log_index()\n", ""),),
            (_NP + "CatchUpTest.test_ten_slow_rounds_give_up",), _COV),
-    Mutant("lease_from_time_zero", _N, (("        if start is None:\n            return -INF", "        if start is None:\n            return 0.0"),),
+    Mutant("lease_from_time_zero", _N, (("        if start is None or promise is None:\n            return -INF", "        if start is None or promise is None:\n            return 0.0"),),
            (_NP + "LeaseTest.test_answers_for_a_round_never_sent_grant_no_lease",), _COV),
     Mutant("refused_promotion_uncounted", _N, (("            if not self._promote(frm):\n                self.stats.catch_up_aborts += 1",
                                                 "            self._promote(frm)"),),
@@ -775,7 +777,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant("stale_refusal_serves_no_read", _N, (('            if prev <= match:\n                return self._serve_reads()\n', '            if prev <= match:\n                return\n'),), (_NP + "ReadOnRefusalTest.test_a_stale_refusal_serves_the_read",), _COV),
     Mutant("idle_refusal_serves_no_read", _N, (('                self._send_append_entries(frm)\n            return self._serve_reads()\n        backed = max(match + 1, min(nxt - 1', '                self._send_append_entries(frm)\n            return\n        backed = max(match + 1, min(nxt - 1'),), (_NP + "ReadOnRefusalTest.test_a_refusal_that_moves_nothing_serves_the_read_with_real_followers",), _COV),
     Mutant("unpipelined_refusal_serves_no_read", _N, (('        self._next_index[frm] = max(1, backed)\n        self._send_append_entries(frm)\n        self._serve_reads()\n', '        self._next_index[frm] = max(1, backed)\n        self._send_append_entries(frm)\n'),), (_NP + "ReadOnRefusalTest.test_an_unpipelined_refusal_serves_the_read",), _COV),
-    Mutant("refusal_acks_no_round", _N, (('        self._ack_round(frm, m["round"])\n        match = self._match_index.get(frm, 0)\n', '        if m["success"]:\n            self._ack_round(frm, m["round"])\n        match = self._match_index.get(frm, 0)\n'),), (_NP + "ReadOnRefusalTest.test_a_stale_refusal_serves_the_read",), _COV),
+    Mutant("refusal_acks_no_round", _N, (('        self._ack_round(frm, m["round"], m.get("promise"))\n        match = self._match_index.get(frm, 0)\n', '        if m["success"]:\n            self._ack_round(frm, m["round"], m.get("promise"))\n        match = self._match_index.get(frm, 0)\n'),), (_NP + "ReadOnRefusalTest.test_a_stale_refusal_serves_the_read",), _COV),
     Mutant("rewind_only_when_pipelining", _N, (('            self._rewind_stalled()\n            for p in self._replica_targets():\n                self._send_append_entries(p)\n            self._host.set_timer("heartbeat"', '            if self._config.pipeline is not False:\n                self._rewind_stalled()\n            for p in self._replica_targets():\n                self._send_append_entries(p)\n            self._host.set_timer("heartbeat"'),), (_NP + "PipelineOffTest.test_a_leader_waits_for_each_answer_and_backs_off_one_step",), _COV),
     Mutant("first_requests_held", _N, (('                and self._matched_term == m["term"]\n', ''),), (_NP + "FirstRequestsTest.test_a_new_leader_whose_followers_all_lag_repairs_them_with_no_timer",), _COV),
     Mutant("matched_under_any_leader", _N, (('and self._matched_term == m["term"]', 'and self._matched_term > 0'),), (_NP + "FirstRequestsTest.test_a_gap_is_refused_until_the_leader_has_matched",), _COV),
@@ -824,4 +826,23 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant("config_voters_not_copied", _N, (('            self.initial_voters = list(self.initial_voters)\n', '            pass\n'),), (_CFG + "test_initial_voters_may_be_any_iterable_and_is_copied",), _SET),
     Mutant("no_room_for_a_command", _S, (('        if self.max_command_bytes < 1:\n', '        if False:\n'),), (_CFG + "test_a_server_whose_frames_hold_no_command_is_refused",), _SET),
     Mutant("room_for_one_byte_refused", _S, (('if self.max_command_bytes < 1:', 'if self.max_command_bytes <= 1:'),), (_CFG + "test_a_server_whose_frames_hold_no_command_is_refused",), _SET),
+    Mutant("lease_ignores_promises", _N, (('min(promise, self._promise())', 'self._promise()'), ('if start is None or promise is None:', 'if start is None:'),), (_NP + "LeaseTest.test_a_lease_runs_as_long_as_a_majority_has_promised",), _PRO),
+    Mutant("lease_past_the_leaders_own", _N, (('min(promise, self._promise())', 'promise'),), (_NP + "LeaseTest.test_a_lease_runs_as_long_as_a_majority_has_promised",), _PRO),
+    Mutant("lease_ignores_the_leaders_clock", _N, ((' * (1 - self._drift())\n', '\n'),), (_NP + "LeaseTest.test_a_lease_runs_as_long_as_a_majority_has_promised",), _PRO),
+    Mutant("longest_promise_kept", _N, (('self._promised_until[frm] = self._promise_end(echoed, promise)', 'self._promised_until[frm] = max(self._promised_until.get(frm, -INF), self._promise_end(echoed, promise))'),), (_NP + "LeaseTest.test_only_the_answer_to_the_latest_round_counts",), _PRO),
+    Mutant("repeated_answer_promises_again", _N, (('if echoed <= self._acked_round.get(frm, 0):', 'if echoed < self._acked_round.get(frm, 0):'),), (_NP + "LeaseTest.test_only_the_answer_to_the_latest_round_counts",), _PRO),
+    Mutant("promises_outlive_the_term", _N, (('        self._promised_until.clear()\n', ''),), (_NP + "LeaseTest.test_only_the_answer_to_the_latest_round_counts",), _PRO),
+    Mutant("promise_ignores_own_clock", _N, (('return self._config.election_timeout_min_ms / (1 + self._drift())', 'return self._config.election_timeout_min_ms'),), (_NP + "LeaseTest.test_a_follower_says_how_long_it_will_vote_for_no_one_else",), _PRO),
+    Mutant("append_answer_promises_nothing", _N, (('                "prevLogIndex": req["prevLogIndex"],\n                **({"promise": self._promise()} if self._config.lease_reads else {}),\n', '                "prevLogIndex": req["prevLogIndex"],\n'),), (_NP + "LeaseTest.test_a_follower_says_how_long_it_will_vote_for_no_one_else",), _PRO),
+    Mutant("snapshot_answer_promises_nothing", _N, (('                "offset": offset,\n                "round": req["round"],\n                **({"promise": self._promise()} if self._config.lease_reads else {}),\n', '                "offset": offset,\n                "round": req["round"],\n'),), (_NP + "LeaseTest.test_a_follower_says_how_long_it_will_vote_for_no_one_else",), _PRO),
+    Mutant("promise_without_leases", _N, (('                "prevLogIndex": req["prevLogIndex"],\n                **({"promise": self._promise()} if self._config.lease_reads else {}),\n', '                "prevLogIndex": req["prevLogIndex"],\n                "promise": self._promise(),\n'),), (_NP + "LeaseTest.test_a_follower_says_how_long_it_will_vote_for_no_one_else",), _PRO),
+    Mutant("snapshot_promise_ignored", _N, (('self._ack_round(frm, m["round"], m.get("promise"))\n        # Send again only', 'self._ack_round(frm, m["round"])\n        # Send again only'),), (_NP + "LeaseTest.test_a_promise_in_answer_to_a_snapshot_piece_counts",), _PRO),
+    Mutant("rounds_never_forgotten", _N, (('            del self._round_sent_at[r]\n', '            pass\n'),), (_NP + "LeaseTest.test_only_rounds_a_lease_could_rest_on_are_remembered",), _PRO),
+    Mutant("rounds_forgotten_early", _N, (('if now - sent_at < self._config.election_timeout_min_ms:', 'if now - sent_at < self._config.election_timeout_min_ms / 2:'),), (_NP + "LeaseTest.test_only_rounds_a_lease_could_rest_on_are_remembered",), _PRO),
+    Mutant("promise_negative", "raft_kv/wire.py", (('return type(v) in (int, float) and 0 <= v <= 2**53 - 1', 'return type(v) in (int, float) and v <= 2**53 - 1'),), (_PW,), _PRO),
+    Mutant("promise_unbounded", "raft_kv/wire.py", (('and 0 <= v <= 2**53 - 1', 'and 0 <= v'),), (_PW,), _PRO),
+    Mutant("same_term_vote_breaks_a_promise", _N, (('m["term"] == self._current_term and not promised', 'm["term"] == self._current_term'),), (_NP + "LeaseTest.test_a_follower_keeps_its_promise_when_its_term_rises_before_the_vote_request_comes",), _PRO),
+    Mutant("promise_kept_from_a_transfer", _N, (('        promised = self._config.lease_reads and self._leader_contact and m.get("transfer") is not True\n', '        promised = self._config.lease_reads and self._leader_contact\n'),), (_NP + "LeaseTest.test_a_follower_keeps_its_promise_when_its_term_rises_before_the_vote_request_comes",), _PRO),
+    Mutant("promise_kept_without_leases", _N, (('        promised = self._config.lease_reads and self._leader_contact and m.get("transfer") is not True\n', '        promised = self._leader_contact and m.get("transfer") is not True\n'),), (_NP + "LeaseTest.test_a_follower_keeps_its_promise_when_its_term_rises_before_the_vote_request_comes",), _PRO),
+    Mutant("removed_leader_counts_its_promise", _N, (('        if self._is_voter(self.id):\n            ends.append(', '        if True:\n            ends.append('),), (_NP + "LeaseTest.test_a_leader_that_is_no_longer_a_voter_does_not_count_its_own_promise",), _PRO),
 )

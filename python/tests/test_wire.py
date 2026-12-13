@@ -31,6 +31,18 @@ class WireTest(unittest.TestCase):
             check_message(frm, m)
         self.assertGreater(len(msgs), 10000)
 
+    def test_a_promise_is_a_duration_and_may_be_left_out(self) -> None:
+        msgs = sent()
+        for t in ("AppendEntriesReply", "InstallSnapshotReply"):
+            frm, m = next((f, m) for f, m in msgs if m["type"] == t)
+            bare = {k: v for k, v in m.items() if k != "promise"}
+            check_message(frm, bare)
+            for good in (0, 150, 142.85714285714286, 2**53 - 1):
+                check_message(frm, {**bare, "promise": good})
+            for bad in (-1, -0.5, float("nan"), float("inf"), 2**53, 10**400, True, None, "150", [150]):
+                with self.assertRaises(ValueError, msg=repr(bad)[:20]):
+                    check_message(frm, {**bare, "promise": bad})
+
     def test_malformed_messages_are_refused(self) -> None:
         msgs = sent()
         one = {t: next((f, m) for f, m in msgs if m["type"] == t) for t in SHAPES}
@@ -55,7 +67,7 @@ class WireTest(unittest.TestCase):
                     self.assertIn((k, repr(bad)), ok, (t, k, bad))
                 mm = copy.deepcopy(m)
                 del mm[k]
-                if k not in ("preVote", "transfer", "prevLogIndex"):
+                if k not in ("preVote", "transfer", "prevLogIndex", "promise"):
                     with self.assertRaises(ValueError, msg=(t, k)):
                         check_message(frm, mm)
             with self.assertRaises(ValueError):

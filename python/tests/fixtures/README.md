@@ -3,7 +3,9 @@
 Recordings of the TypeScript node (`sim/recording.ts`), gzipped JSON lines, replayed by
 `test_replay.py`. All were written on 2026-12-12 from the working tree of the change that holds a gap only from a
 leader already matched (DECISIONS.md, "A new leader's first requests"; on top of `5b88d29`), before
-it was committed.
+it was committed. The lease and transfer profiles and the bugs `leaseIgnoresDrift`,
+`leaseFromReply`, `leaseAfterAbortedTransfer` and `transferKeepsLease` were written again the same
+day, for "Leases sized by what each server promised" (on top of `ae45a46`).
 
 - `profile-<name>-seed1.jsonl.gz`: seed 1 of each fault profile, from
   `npm run record -- --seeds 20 --out DIR` (the file `DIR/<name>/1.jsonl.gz`). Every node
@@ -16,7 +18,7 @@ it was committed.
   `npm run record -- --from 45 --seeds 1 --profile catchup --out DIR`). It is the first such seed, of
   1-200; seed 1 never reaches that path.
 - `bug-<name>.jsonl.gz`: one node incarnation per planted bug, from
-  `RECORD_DIR=DIR npm run test:replay` (32,613 files). For each bug, the smallest of its files that
+  `RECORD_DIR=DIR npm run test:replay` (32,586 files). For each bug, the smallest of its files that
   stops replaying when the bug is removed from the header, so the fixture exercises the bug. Five
   of them end in `["throw"]`, where the simulator's host threw because the bug broke an invariant.
 

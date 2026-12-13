@@ -80,8 +80,13 @@ class RaftConfig:
     initial_voters: Optional[Sequence[NodeId]] = None
     pre_vote: bool = True
     check_quorum: bool = True
+    #: With this on, each answer says how long this server will vote for no one else, and a leader
+    #: sizes its lease by what a majority has said. Servers may differ in this, in
+    #: election_timeout_min_ms and in max_clock_drift. But one restarted with this newly off, or with a
+    #: shorter timeout, forgets what it last said: keep it down for its old timeout first.
     lease_reads: bool = False
     follower_reads: bool = False
+    #: Most this server's clock rate may differ from real time, as a fraction from 0 (0.01: 1%).
     max_clock_drift: float = 0
     pipeline: bool = True
     share_read_rounds: bool = True
@@ -309,6 +314,8 @@ class RaftNode:
         self._read_nonce = ""
         self._read_seq = 0
         self._round_sent_at: dict[int, float] = {}
+        # When the promise in each peer's answer to its latest round runs out, on this clock.
+        self._promised_until: dict[NodeId, float] = {}
         self._lease_floor_round = 0
         self._transfer_target: Optional[NodeId] = None
         self._timeout_now_sent = False
@@ -650,7 +657,11 @@ class RaftNode:
 
     def _handle_request_vote(self, m: Message) -> None:
         grant = False
-        if m["term"] == self._current_term:
+        # Leases: this server has promised a leader its vote to no one else for a while. on_message
+        # holds it to that for a newer term, but another message may have brought that term here first
+        # (DECISIONS.md, "Leases sized by what each server promised").
+        promised = self._config.lease_reads and self._leader_contact and m.get("transfer") is not True
+        if m["term"] == self._current_term and not promised:
             free = self._voted_for is None or self._voted_for == m["candidateId"] or self._bugs.get("voteTwicePerTerm") is True
             if free and self._candidate_up_to_date(m["lastLogIndex"], m["lastLogTerm"]):
                 grant = True
@@ -696,6 +707,7 @@ class RaftNode:
         self._backed_to.clear()
         self._snapshot_sent.clear()
         self._acked_round.clear()
+        self._promised_until.clear()
         self._track_peers()
         if self._config.noop_on_election is not False:
             self._log.append({"term": self._current_term, "command": None})
@@ -850,6 +862,7 @@ class RaftNode:
                 "matchIndex": match_index if success else self._last_log_index(),
                 "round": req["round"],
                 "prevLogIndex": req["prevLogIndex"],
+                **({"promise": self._promise()} if self._config.lease_reads else {}),
             },
         )
 
@@ -953,13 +966,14 @@ class RaftNode:
                 "lastIncludedIndex": req["lastIncludedIndex"],
                 "offset": offset,
                 "round": req["round"],
+                **({"promise": self._promise()} if self._config.lease_reads else {}),
             },
         )
 
     def _handle_install_snapshot_reply(self, frm: NodeId, m: Message) -> None:
         if self._role != "leader" or m["term"] != self._current_term:
             return
-        self._ack_round(frm, m["round"])
+        self._ack_round(frm, m["round"], m.get("promise"))
         # Send again only on news: a reply that moves nothing (a repeat, or an answer to a
         # heartbeat's copy) would otherwise start another chain of sends, one more per heartbeat.
         sent = self._snapshot_sent.get(frm)
@@ -987,7 +1001,7 @@ class RaftNode:
     def _handle_append_entries_reply(self, frm: NodeId, m: Message) -> None:
         if self._role != "leader" or m["term"] != self._current_term:
             return
-        self._ack_round(frm, m["round"])
+        self._ack_round(frm, m["round"], m.get("promise"))
         match = self._match_index.get(frm, 0)
         nxt = self._next_index.get(frm, 1)
         if m["success"]:
@@ -1028,20 +1042,26 @@ class RaftNode:
 
     # --- Reads (dissertation section 6.4) ----------------------------------------
 
-    def _ack_round(self, frm: NodeId, round: int) -> None:
+    def _ack_round(self, frm: NodeId, round: int, promise: Optional[float] = None) -> None:
         self._recent_active.add(frm)
         echoed = self._round if self._bugs.get("readStaleAcks") else round
-        if echoed > self._acked_round.get(frm, 0):
-            self._acked_round[frm] = echoed
-        if self._bugs.get("leaseFromReply") and self._config.lease_reads:
-            c = self._confirmed_round()
-            if c > 0 and -c not in self._round_sent_at:
-                self._round_sent_at[-c] = self._host.now()
+        if echoed <= self._acked_round.get(frm, 0):
+            return
+        self._acked_round[frm] = echoed
+        if self._config.lease_reads:
+            self._promised_until[frm] = self._promise_end(echoed, promise)
 
     def _start_round(self) -> None:
         self._round += 1
-        if self._config.lease_reads:
-            self._round_sent_at[self._round] = self._host.now()
+        if not self._config.lease_reads:
+            return
+        now = self._host.now()
+        self._round_sent_at[self._round] = now
+        # No promise counts for longer than election_timeout_min_ms, so older rounds are of no more use.
+        for r, sent_at in list(self._round_sent_at.items()):
+            if now - sent_at < self._config.election_timeout_min_ms:
+                break
+            del self._round_sent_at[r]
 
     def _confirmed_round(self) -> int:
         rounds = [self._acked_round.get(p, 0) for p in self._peers()]
@@ -1051,15 +1071,34 @@ class RaftNode:
         k = self._majority() - 1
         return rounds[k] if k < len(rounds) else 0
 
+    def _drift(self) -> float:
+        """A bound on this server's clock: the fraction its rate may differ from real time."""
+        return 0 if self._bugs.get("leaseIgnoresDrift") else (self._config.max_clock_drift or 0)
+
+    def _promise(self) -> float:
+        """Real ms for which this server, having just heard from a leader, votes for no one else: the
+        4.2.3 rule holds for election_timeout_min_ms of its clock, which may run fast, and a restart
+        counts as contact."""
+        return self._config.election_timeout_min_ms / (1 + self._drift())
+
+    def _promise_end(self, round: int, promise: Optional[float]) -> float:
+        """Local time until which a promise made in answer to `round` surely holds. It began after the
+        round was sent, and this clock may run slow. Never counted for longer than this server's own."""
+        start = self._host.now() if self._bugs.get("leaseFromReply") else self._round_sent_at.get(round)
+        if start is None or promise is None:
+            return -INF
+        return start + min(promise, self._promise()) * (1 - self._drift())
+
     def _lease_expiry(self) -> float:
-        r = self._confirmed_round()
-        if r <= self._lease_floor_round:
-            return -INF
-        start = self._round_sent_at.get(-r) if self._bugs.get("leaseFromReply") else self._round_sent_at.get(r)
-        if start is None:
-            return -INF
-        d = 0 if self._bugs.get("leaseIgnoresDrift") else (self._config.max_clock_drift or 0)
-        return start + (self._config.election_timeout_min_ms * (1 - d)) / (1 + d)
+        """Local time the lease runs out (dissertation 6.4.1): the last moment at which a majority still
+        holds to its promise (this server to its own, from the latest round)."""
+        floor = self._lease_floor_round
+        ends = [self._promised_until.get(p, -INF) if self._acked_round.get(p, 0) > floor else -INF for p in self._peers()]
+        if self._is_voter(self.id):
+            ends.append(self._promise_end(self._round, self._promise()) if self._round > floor else -INF)
+        ends.sort(reverse=True)
+        k = self._majority() - 1
+        return ends[k] if k < len(ends) else -INF
 
     # --- Catching up a new server (dissertation 4.2.1) ---------------------------
 

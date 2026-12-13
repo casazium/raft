@@ -17,6 +17,11 @@ def _nat(v: Any) -> bool:
     return type(v) is int and v >= 0
 
 
+def _ms(v: Any) -> bool:
+    """A duration: not negative, finite, and no NaN (json.loads takes it)."""
+    return type(v) in (int, float) and 0 <= v <= 2**53 - 1
+
+
 def _bool(v: Any) -> bool:
     return type(v) is bool
 
@@ -52,7 +57,8 @@ SHAPES: dict[str, tuple[dict[str, _Check], dict[str, _Check]]] = {
         {"term": _nat, "leaderId": _nat, "prevLogIndex": _nat, "prevLogTerm": _nat, "entries": _entries, "leaderCommit": _nat, "round": _nat},
         {},
     ),
-    "AppendEntriesReply": ({"term": _nat, "success": _bool, "matchIndex": _nat, "round": _nat}, {"prevLogIndex": _nat}),
+    "AppendEntriesReply": ({"term": _nat, "success": _bool, "matchIndex": _nat, "round": _nat},
+                           {"prevLogIndex": _nat, "promise": _ms}),
     "InstallSnapshot": (
         {
             "term": _nat, "leaderId": _nat, "lastIncludedIndex": _nat, "lastIncludedTerm": _nat, "config": _voters,
@@ -60,7 +66,8 @@ SHAPES: dict[str, tuple[dict[str, _Check], dict[str, _Check]]] = {
         },
         {},
     ),
-    "InstallSnapshotReply": ({"term": _nat, "matchIndex": _nat, "lastIncludedIndex": _nat, "offset": _nat, "round": _nat}, {}),
+    "InstallSnapshotReply": ({"term": _nat, "matchIndex": _nat, "lastIncludedIndex": _nat, "offset": _nat, "round": _nat},
+                             {"promise": _ms}),
     "TimeoutNow": ({"term": _nat, "leaderId": _nat}, {}),
     "ReadIndex": ({"term": _nat, "id": _str}, {}),
     "ReadIndexReply": ({"term": _nat, "id": _str, "index": _index_or_null}, {}),

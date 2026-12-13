@@ -105,6 +105,8 @@ export interface SimOptions {
    * in between.
    */
   clockSpread?: 'uniform' | 'extremes';
+  /** Settings of each server's own, over the ones all share. */
+  perServer?: (id: NodeId) => Partial<Omit<RaftConfig, 'random'>>;
   /** RaftConfig.snapshotChunkSize for every node. Default: drawn per seed, 64 to 4096. */
   snapshotChunkSize?: number;
   /**
@@ -401,6 +403,7 @@ export class Simulator implements FaultTarget {
         ...(opts.clockDrift ? { maxClockDrift: opts.clockDrift } : {}),
         ...(opts.spares ? { initialVoters } : {}),
         ...(opts.plantedBugs ? { plantedBugs: opts.plantedBugs } : {}),
+        ...opts.perServer?.(id),
       };
     });
     this.workloadRng = root.fork();
@@ -417,7 +420,7 @@ export class Simulator implements FaultTarget {
       gen: 0,
     }));
     this.diskRng = root.fork();
-    this.checkQuorumMs = opts.checkQuorum === false ? null : (this.configs[0] as RaftConfig).electionTimeoutMinMs;
+    this.checkQuorumMs = opts.checkQuorum === false ? null : Math.max(...this.configs.map((c) => c.electionTimeoutMinMs));
     this.office = this.ids.map(() => null);
     // Unless fixed by the caller, each seed compacts at its own threshold, from every few
     // entries (snapshots constantly in flight) to rarely.

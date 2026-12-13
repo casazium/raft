@@ -73,7 +73,7 @@ servers outside the configuration are drawn dashed.
 | ReadIndex reads | Done: reads skip the log; a new leader commits a no-op first; every read checked for freshness |
 | Membership changes | Done: one server at a time (dissertation chapter 4); `membership` soak profile with spares |
 | PreVote and CheckQuorum | Done, on by default: a server that cannot win leaves terms alone; a leader that has lost its majority steps down, checked against message deliveries |
-| Lease reads | Done: `lease` profile, clocks 20% fast or slow; a leader serves reads with no round trip while a majority's promise not to vote holds; every lease checked against every newer leader |
+| Lease reads | Done: `lease` profile, clocks 20% fast or slow; a leader serves reads with no round trip while a majority's promise not to vote holds, each server saying how long that is; every lease checked against every newer leader |
 | Catching up new servers | Done: `catchup` profile; `addServer` replicates to the newcomer as a non-voter in rounds and adds it after a round shorter than an election timeout, or gives up |
 | Leadership transfer | Done: `transfer` profile; TimeoutNow after the target catches up, flagged votes past the 4.2.3 rule, and the lease ended for the rest of the term once TimeoutNow is sent |
 | Follower reads | Done: `follower` profile; a follower asks the leader for a read index (ReadIndex steps 1–3 on the leader), then waits to apply that far and serves from its own state machine |

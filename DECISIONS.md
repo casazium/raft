@@ -475,10 +475,12 @@ Settled with the owner on 2026-11-28, before any code was written.
 - **The lease.** With `reads: 'lease'` (`RaftConfig.leaseReads`), every heartbeat starts a
   leadership-check round, and the leader records the local time it sent each one. Say a majority
   has answered round r, sent at local time s. The lease runs to s + min x (1 - d) / (1 + d), where
-  min is `electionTimeoutMinMs` and d is `RaftConfig.maxClockDrift`.
+  min is `electionTimeoutMinMs` and d is `RaftConfig.maxClockDrift`. (Each follower's own, since
+  "Leases sized by what each server promised".)
   - **Why that bound.** Each server that answered got the round after s. It then refuses any newer
     vote request for min of its own clock (the 4.2.3 rule), which is at least min / (1 + d) of real
-    time. The leader's clock may run up to (1 + d) / (1 - d) faster relative to that.
+    time. (Not quite: it could grant one of a term it had already moved to. Fixed in "Leases sized
+    by what each server promised".) The leader's clock may run up to (1 + d) / (1 - d) faster relative to that.
   - **Why it is safe.** Any majority that elects someone else includes one of those servers, so no
     newer leader exists before the lease ends.
   - **Serving.** A read that arrives during the lease, once this leader has committed an entry of
@@ -4951,7 +4953,7 @@ election timeout.
 **Not checked:**
 
 - settings that must agree between servers (`leaseReads`, `electionTimeoutMinMs` with leases, the
-  first voters): a server sees only its own;
+  first voters): a server sees only its own (the first two need not agree since the next section);
 - on/off settings: the string `'false'` counts as on;
 - very long timeouts, which only make elections slow;
 - a snapshot stored by an older version that already holds a repeated voter.
@@ -4965,3 +4967,64 @@ Results: TypeScript, 305 tests pass, coverage 100% lines and 98.47% branches, an
 `test/mutants.ts` holds 155 mutants, all caught. Python, 331 tests pass (1 skipped), mypy is
 clean, coverage is 99.83%, and `tests/mutants.py` holds 301, all caught. No valid configuration
 behaves differently, so no seed moved and the recordings stand.
+
+## Leases sized by what each server promised
+
+This began as the gap left by "Settings that cannot work": nothing compared the settings that must
+match between servers. It ended in two ways to serve a stale read, one of which needed no mismatch.
+
+**A mismatch.** A lease lasts while a majority will vote for no one else. The leader took that time
+from its own `electionTimeoutMinMs` and `maxClockDrift`, as if every server had the same. Server 0
+on the defaults, the others with timeouts of 60-90 ms and no clock drift: 3 of 300 `lease` runs
+elected a leader inside server 0's lease. With leases off on some servers no run failed, but such a
+server does not wait after a restart, as a lease needs.
+
+**The fix.** Each answer to a leader now says how long the server will vote for no one else
+(`promise`): its own minimum timeout, less its own clock's drift. A server without leases leaves it
+out. The leader counts each promise from when it sent the round, allows for its own clock, and
+never counts more than its own timeout. The lease ends when fewer than a majority still hold. With
+too few promises there is no lease, and reads take a round as before. With equal settings a lease is
+as long as it was (a last-digit rounding aside), and every profile's message and write counts over
+60 seeds are unchanged.
+
+**A broken promise, with equal settings.** The review found this, and that it was there before.
+While a server hears from a leader it refuses vote requests of a *newer* term (4.2.3). But another
+message can bring it that term first:
+
+1. Server 2 cannot reach leader 0 and starts term 2. Its vote request to server 1 is slow.
+2. Server 1 answers leader 0's heartbeat, which renews the lease.
+3. Server 2's late refusal of a pre-vote arrives at server 1, which moves to term 2.
+4. The vote request arrives. It is no longer newer, so server 1 grants it.
+5. Server 2 commits a write, and leader 0 serves a read without it.
+
+It takes only loss and delay. The review also reached it with every link in order, so TCP does not
+prevent it. With leases on, a server now refuses its vote for as long as it promised, whatever term
+it has by then. A transfer's vote request is the exception, since the leader's lease ended first.
+Random runs do not find this (the review: none in 20,000 seeds without the fix), so
+`test/lease.test.ts` runs the schedule itself.
+
+**A leak, found on the way.** A leader with leases on remembered when it sent every round of its
+term: 72,000 after an hour of 50 ms heartbeats. It now drops those older than the timeout, and
+keeps 3.
+
+**Limits:**
+
+- **Restarts.** A server restarted with a shorter minimum timeout, or with leases newly off, has
+  forgotten what it promised. It must stay down for its old timeout first.
+- **`maxClockDrift` must be true of each server's own clock.** With it set to 0 on servers whose
+  clocks drifted 20%, 1 of 300 runs had a lease overlap (measured before this change). No message
+  can reveal that.
+- **Upgrades with leases on.** An older Python server closes the connection at an answer with the
+  new field. The review ran one old and one new server of three: in one run the old one led six
+  terms in 12 s and committed nothing. Safety is not affected. Turn leases off first, or stop every
+  server.
+
+**Seeds.** `leaseFromReply` now counts each answer from its arrival. It is caught at seed 37853, the
+only one of 60,000. Two other mixes caught none in 15,000. Only the lease and transfer recordings
+changed, and Python replays all 32,586 exactly.
+
+**Review.** Besides the broken promise, it found no counterexample in 15,000 seeds with random
+timeouts, drift and leases off; a missing test, that a leader no longer a voter does not count its
+own promise (6 overlaps in 4,000 of its seeds without that check); and a stale line in
+`python/README.md`. Its fix for the vote was its own suggestion and it ran 5,000 seeds with it. The
+tests and wording written since were not reviewed.
