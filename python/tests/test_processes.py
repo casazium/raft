@@ -312,16 +312,29 @@ class ProcessTest(unittest.IsolatedAsyncioTestCase):
         # other follower stopped, the leader then had no majority it could hear from (3 of 3 runs
         # before the leader redialed on the follower's new boot number; on real TCP the old
         # connection ends once a retransmission is refused, which can take long).
-        c = await self.cluster()
-        leader = await c.wait_leader()
-        f, g = [i for i in c.ids if i != leader]
-        cl = self.client(c.addresses())
-        await cl.call({"op": "put", "key": "a", "value": "1"}, timeout=5)
-        await c.lose_power(f)
-        await asyncio.sleep(0.5)
-        await c.start_server(f)
-        await asyncio.sleep(1.0)  # its log is short: caught up long before, if it hears the leader
-        term = c.roles[leader]
+        #
+        # Until g is stopped the leader has g, so leadership moving before then is not the fault
+        # under test: it starts again on a new cluster. It did move, once, on CI (GitHub macOS
+        # 3.15: the leader was a follower when its role was noted, and led again in a later term;
+        # why is not known; DECISIONS.md, "Tests that outlast a slow runner"). Before, a move then
+        # made the test vacuous, comparing a follower's role line with itself.
+        for _ in range(3):
+            c = await self.cluster()
+            leader = await c.wait_leader()
+            term = c.roles[leader]
+            f, g = [i for i in c.ids if i != leader]
+            cl = self.client(c.addresses())
+            await cl.call({"op": "put", "key": "a", "value": "1"}, timeout=5)
+            await c.lose_power(f)
+            await asyncio.sleep(0.5)
+            await c.start_server(f)
+            await asyncio.sleep(1.0)  # its log is short: caught up long before, if it hears the leader
+            if c.roles[leader] == term:
+                break
+            print(f"\n  leadership moved from {leader} {term} before {g} was stopped: new cluster", end=" ")
+            await c.stop()
+        else:
+            self.fail("leadership moved before the follower was stopped on 3 clusters in a row")
         await c.kill(g)
         await cl.call({"op": "put", "key": "b", "value": "2"}, timeout=3)
         self.assertEqual(c.roles[leader], term)

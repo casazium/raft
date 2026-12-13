@@ -16,7 +16,10 @@ concurrency:
 jobs:
   typescript:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # About 2.5 times the job's usual 8-10 minutes, as the Python jobs' 20 is of their 6-8. At 15 a
+    # runner twice as slow as usual ran out mid-mutants (DECISIONS.md, "Tests that outlast a slow
+    # runner").
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7

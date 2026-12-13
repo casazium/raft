@@ -1148,6 +1148,11 @@ class SnapshotExpansionTest(unittest.IsolatedAsyncioTestCase):
         self.assertLess(counts[4.0], counts[None])
 
 
+#: The slow-disk tests' shorter election timeout, in ms (a leader's check-quorum window): shorter than
+#: each of their syncs.
+SLOW_MIN_MS = 300
+
+
 class Gate:
     """Storage.sync_fd, held closed for chosen servers (by the sync thread's name) or failing."""
 
@@ -1658,8 +1663,14 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
     async def test_a_slow_disk_that_works_keeps_sending_copies_past_the_limit(self) -> None:
         # Each sync is under copy_limit, one after another for longer than it: the age is the
         # running sync's, so copies keep going and the leader, which depends on 3, keeps its term.
-        self.cluster = c = Cluster([1, 2, 3], self.root, election_timeout_min_ms=150,
-                                   election_timeout_max_ms=300, server={"copy_limit": 1.0})
+        # Each sync is also longer than the leader's check-quorum window (election_timeout_min_ms),
+        # so the copies are what keep it in office. On CI (GitHub macOS 3.15) the leader once lost
+        # its term at 150-300 ms timeouts, a 0.6 s sync and a 1 s limit; why is not known. Here, an
+        # event loop blocked for about 60 ms at a time did the same, with no copy withheld. So the
+        # timeouts, the sync and the limit are twice those (DECISIONS.md, "Tests that outlast a slow
+        # runner").
+        self.cluster = c = Cluster([1, 2, 3], self.root, election_timeout_min_ms=SLOW_MIN_MS,
+                                   election_timeout_max_ms=2 * SLOW_MIN_MS, server={"copy_limit": 2.0})
         for i in c.ids:
             await c.start(i)
         s1 = c.servers[1]
@@ -1674,11 +1685,11 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
                 if (i, to) not in cut:
                     real(to, msg)
             srv.transport.send = send  # type: ignore[method-assign]
-        self.gate.delay[3] = 0.6
+        self.gate.delay[3] = 1.2
         try:
             t0 = asyncio.get_running_loop().time()
             n = 0
-            while asyncio.get_running_loop().time() - t0 < 3.0:
+            while asyncio.get_running_loop().time() - t0 < 5.0:
                 await s1.propose({"k": "w", "v": n}, timeout=5)
                 n += 1
             self.assertGreaterEqual(n, 3)
@@ -1730,10 +1741,12 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(s1.view().role, "follower")
 
     async def test_a_leader_on_a_slow_disk_that_works_keeps_its_term(self) -> None:
-        # The leader's syncs each take 0.6 s, one after another for 3 s, under copy_limit 1:
-        # the age is the running sync's, so it keeps sending and keeps its term.
-        self.cluster = c = Cluster([1, 2, 3], self.root, election_timeout_min_ms=150,
-                                   election_timeout_max_ms=300, server={"copy_limit": 1.0})
+        # The leader's syncs each take 1.2 s, one after another for 5 s, under copy_limit 2:
+        # the age is the running sync's, so it keeps sending and keeps its term. Each sync is
+        # longer than the followers' election timeouts, so heartbeats withheld for the whole sync
+        # would cost the term. Twice the timings it had, as in the test above.
+        self.cluster = c = Cluster([1, 2, 3], self.root, election_timeout_min_ms=SLOW_MIN_MS,
+                                   election_timeout_max_ms=2 * SLOW_MIN_MS, server={"copy_limit": 2.0})
         for i in c.ids:
             await c.start(i)
         s1 = c.servers[1]
@@ -1741,11 +1754,11 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
         await until(lambda: s1.view().role == "leader")
         self.assertIsNone(await s1.propose({"k": "a", "v": 0}))
         term = s1.view().term
-        self.gate.delay[1] = 0.6
+        self.gate.delay[1] = 1.2
         try:
             t0 = asyncio.get_running_loop().time()
             n = 0
-            while asyncio.get_running_loop().time() - t0 < 3.0:
+            while asyncio.get_running_loop().time() - t0 < 5.0:
                 await s1.propose({"k": "w", "v": n}, timeout=5)
                 n += 1
             self.assertGreaterEqual(n, 3)

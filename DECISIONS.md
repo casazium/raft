@@ -5427,7 +5427,8 @@ That section (`9c74868`, 2026-12-06) did not cover `test_processes.py`, and this
 later (`25d1d52`, 2026-12-08). What it means to check, that the leader can still commit with only
 the restarted follower, does not need the same leader throughout, so a fix would assert on the
 second write and on who leads after it, not on an unchanged role line. It is left as it is, and
-recorded here so a second failure is recognised.
+recorded here so a second failure is recognised. (Fixed since another way: it starts again on a new
+cluster when leadership moves before the follower is stopped; "Tests that outlast a slow runner".)
 
 **The next run, for `f66913a` (this section alone), failed three ways** (run 49171300622). None of
 the code under test had changed since `dc7a556`, whose rerun had passed.
@@ -5440,8 +5441,81 @@ the code under test had changed since `dc7a556`, whose rerun had passed.
   found its leader a follower in term 2 (`('follower', 2) != ('leader', 1)`). It asserts the leader
   keeps its term through 3 s of 0.6 s syncs with 150-300 ms election timeouts. Three voters and no
   follower reads, so "Refused reads told" changes nothing it does (`_lose_leader` clears a leader
-  the pre-vote clears in the same call). 8 parallel local runs pass. Not explained.
+  the pre-vote clears in the same call). 8 parallel local runs pass. Not explained. (Its timings
+  are doubled since; "Tests that outlast a slow runner".)
 - **The TypeScript job hit its 15-minute limit** in the mutant step and was cancelled. The runner
   was about twice as slow: `npm run coverage` took 538 s against 263 s in the run for `dc7a556`,
   on the same code, and the job took 917 s against 507 s. The last six runs of that job took 507 to
-  598 s, so the limit leaves room for a runner about 1.5 times slower, not twice.
+  598 s, so the limit leaves room for a runner about 1.5 times slower, not twice. (Now 25 minutes;
+  "Tests that outlast a slow runner".)
+
+## Tests that outlast a slow runner
+
+Dated 2026-12-13. Two of the failures in "A process-test flake on macOS" were tests that need a
+leader to keep its term, and lost it for reasons outside the code under test. The third was the
+TypeScript job running out of time. This makes all three hold up better; it does not explain the
+two leader moves.
+
+**What CI showed, and what it did not.** Both Python failures were on GitHub macOS 3.15, and each
+showed only that leadership had moved. The runner was not measurably slow either time: those jobs'
+test steps took 216 s and 201 s, against 201 to 214 s in passing runs. So what follows reproduces
+the failures under a model of a contended machine; it does not show that this is what happened on
+CI. The TypeScript job's runner was slow: `npm run coverage` took 538 s against 263 s.
+
+**The models** (scripts kept outside the repository, not run in CI):
+- an event loop blocked for a random 0.5-1.5 times STALL ms, every 50-150 ms, for the in-process
+  tests in `test_server.py`, where all three servers share one loop;
+- one server process at a time frozen with SIGSTOP for a random 0.5-1.5 times STALL ms, about every
+  100 ms, for `test_processes.py`.
+
+**The slow-disk tests** in `BackgroundSyncTest`. Both assert that a leader keeps its term through 3 s
+of syncs that each take 0.6 s, under a 1 s `copy_limit`, at 150-300 ms election timeouts:
+- `test_a_slow_disk_that_works_keeps_sending_copies_past_the_limit` (the follower's disk; this is
+  the one that failed on CI) and its twin `test_a_leader_on_a_slow_disk_that_works_keeps_its_term`
+  (the leader's disk), found by the review.
+- Under 60 ms stalls the leader stepped down at check-quorum, having heard nothing from server 3
+  for a whole 150 ms window, with no copy withheld; server 3 ran pre-votes as well.
+- **The fix:** the timeouts, the syncs and the limit are doubled (300-600 ms, 1.2 s, 2 s), and the
+  run is 5 s. The ratios the tests depend on are unchanged: each sync is four times the shorter
+  timeout, so without early copies (or heartbeats, for the twin) the term is lost, and the limit
+  is 1.67 times a sync.
+- **Measured** at 60 ms stalls, 12 runs each against `a9e7ead`: the follower's-disk test failed 2
+  before and 0 after; the twin failed 6 before and 0 after. At 80 ms the follower's-disk test still
+  failed 2 of 8 (the review: 2 of 8, against 6 of 8 on the older tree), so this widens the margin
+  rather than removing the failure.
+- **Still caught:** `sync_age_never_reset` and `hang_without_age`. The review ran 30 mutants of the
+  sync code against both versions of the follower's-disk test, and each caught the same four. With
+  early copies turned off it fails; the twin fails alone when any running sync counts as hung.
+- **One thing lost:** an early-copy throttle widened from 25 ms to 200-250 ms was caught by the old
+  test and not by the new one (the review, 3 of 3 each). Two other tests in the class still catch
+  it. No mutant in the list covers the throttle.
+
+**The power-loss process test.** `test_a_follower_that_lost_power_hears_the_leader_once_it_restarts`
+notes the leader's role line after the follower restarts, stops the other follower, and asserts the
+line is unchanged after a write.
+- On CI the line was `('follower', 2)` when noted: leadership had moved before the step under test.
+  A move then also made the old test vacuous, since it compared a follower's line with itself; it
+  failed only because the old leader came back in term 3.
+- **The fix:** it starts again on a new cluster, up to three times, if the leader's line has changed
+  before the other follower is stopped. The pattern is the stale-read test's.
+- **Why the retry cannot hide the fault it is for** (the restarted follower's boot-number redial):
+  until the other follower is stopped, it keeps the leader in office. The restarted follower's
+  pre-votes are refused by a follower with leader contact, and a leader refuses a RequestVote of
+  a higher term without taking that term (`node.py`, `on_message`). With
+  `no_boot_redial` planted it still failed 3 of 3 here and 4 of 4 in the review, each on the first
+  cluster with no retry.
+- **Measured**, one process frozen at a time: at 150 ms, `a9e7ead` failed 1 of 6 and the new test 0
+  of 6, retrying in 5 of them (the review). At 200-300 ms, longer than the cluster's own 150 ms
+  timeout, both fail about half the time, the new one by moving leadership on three clusters in a
+  row. Stalls that long move leadership during the step under test too, and there a move is what
+  the fault itself looks like, so no retry can tell them apart.
+
+**The TypeScript job's limit** is 25 minutes, not 15: about 2.5 times its usual 503-598 s, as the
+Python jobs' 20 minutes is of their 352-472 s. At 15 it allowed a runner 1.5 times slower; the one
+in run 49171300622 was about 2 times slower.
+
+**Not done** (from the review): seven more places in `test_server.py` set 150-300 ms timeouts, for
+tests that by the review's reading assert a leader keeps its term. Under 60 ms stalls, 8 runs each, two failed once
+(`test_a_leader_stays_while_its_followers_disks_stall`,
+`test_a_follower_whose_disk_hung_keeps_no_leader_in_office`) and one never; the rest were not
+measured. None has failed on CI.
