@@ -5,6 +5,8 @@ Layout of a data directory, for generation N:
     LOCK            held with flock while a Storage is open, so two servers cannot share a directory
     checkpoint-N    one frame: {"node": id, "state": PersistentState or null}, written by atomic replace
     log-N           frames appended after checkpoint-N was taken: a PersistRecord each, and sync marks
+    PROMISE         one frame: {"promised": ms}, how long this server may have told a leader it will
+                    vote for no one else (lease reads); absent until a server runs with leases on
 
 A frame is a 4-byte big-endian payload length, a 4-byte CRC-32 of the payload, a 4-byte CRC-32 of
 those eight bytes, then the payload, which is compact UTF-8 JSON. The state at start is checkpoint-N
@@ -176,6 +178,8 @@ class Storage:
         self.writes = 0
         self.syncs = 0
         self.checkpoints = 0
+        #: The most this server may have promised a leader before this start, in ms (0: nothing).
+        self.promised: float = 0
         #: The newest checkpoint's size in bytes, as written or read back (0 before open).
         self.checkpoint_bytes = 0
 
@@ -188,6 +192,7 @@ class Storage:
 
     def open(self) -> Optional[PersistentState]:
         """Lock the directory and read back the stored state (None: nothing stored yet)."""
+        self._submit = None  # a thread an earlier open was given (run_on) may be gone
         os.makedirs(self.path, exist_ok=True)
         self._lock_fd = os.open(os.path.join(self.path, "LOCK"), os.O_RDWR | os.O_CREAT, 0o644)
         try:
@@ -211,6 +216,7 @@ class Storage:
             m = _NAME.match(name)
             if m:
                 gens[m.group(1)].append(int(m.group(2)))
+        self.promised = self._read_promise()
         newest = max(gens["checkpoint"], default=-1)
         for g in gens["log"]:
             if g > newest:
@@ -276,6 +282,30 @@ class Storage:
         _sync_dir(self.path, self.sync_mode)
         self._open = True
         return _copy_state(state)
+
+    # --- What was promised to a leader (lease reads) ---------------------------
+
+    def _read_promise(self) -> float:
+        try:
+            with open(os.path.join(self.path, "PROMISE"), "rb") as f:
+                payloads, _, why = read_frames(f.read())
+        except FileNotFoundError:
+            return 0
+        # Damaged, it must not read as "nothing promised".
+        doc = json.loads(payloads[0]) if len(payloads) == 1 and why is None else None
+        if not isinstance(doc, dict) or type(doc.get("promised")) not in (int, float):
+            raise StorageError(f"{self.path}: PROMISE is damaged. It says how long this server may still have to vote for no "
+                               "one else; keep it down for its last election_timeout_min_ms, then delete the file")
+        promised: float = doc["promised"]
+        return promised
+
+    def promise(self, ms: float) -> None:
+        """Record what this server may promise from now on, durably, before it promises any of it.
+        Inline: a server calls it while starting, before run_on()."""
+        if not self._open:
+            raise StorageError("storage is not open")
+        self._replace(os.path.join(self.path, "PROMISE"), encode_frame(_dumps({"promised": ms})))
+        self.promised = ms
 
     # --- The Host's persist() and sync() ---------------------------------------
     #
@@ -390,20 +420,23 @@ class Storage:
         one directory sync: two syncs in all. Returns the new log's descriptor."""
         log_fd = self._open_log(gen, create=True)
         try:
-            final = self._file("checkpoint", gen)
-            tmp = final + ".tmp"
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-            try:
-                _write_all(fd, frame)
-                _full_sync(fd, self.sync_mode)
-            finally:
-                os.close(fd)
-            os.replace(tmp, final)
-            _sync_dir(self.path, self.sync_mode)
+            self._replace(self._file("checkpoint", gen), frame)
         except BaseException:
             os.close(log_fd)
             raise
         return log_fd
+
+    def _replace(self, final: str, frame: bytes) -> None:
+        """Write a file holding one frame by atomic replace, and make it durable: two syncs."""
+        tmp = final + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        try:
+            _write_all(fd, frame)
+            _full_sync(fd, self.sync_mode)
+        finally:
+            os.close(fd)
+        os.replace(tmp, final)
+        _sync_dir(self.path, self.sync_mode)
 
     def _open_log(self, gen: int, create: bool) -> int:
         """Open log-gen for appending; with create, a new file, made durable by the caller's directory sync."""

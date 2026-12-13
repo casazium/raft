@@ -63,6 +63,8 @@ _LC = "tests.test_server_paths.LoopClosedTest."
 _COV = "Measured coverage"
 _SET = "Settings that cannot work"
 _PRO = "Leases sized by what each server promised"
+_KEP = "A promise kept across a change of settings"
+_LP = "tests.test_server.LeasePromiseTest."
 _PW = "tests.test_wire.WireTest.test_a_promise_is_a_duration_and_may_be_left_out"
 _CFG = "tests.test_config.CheckConfigTest."
 _LCIP = "tests/local_ci.py"
@@ -432,9 +434,9 @@ MUTANTS: tuple[Mutant, ...] = (
            (_SP + "test_constructor_refusals",), _COV),
     Mutant("planted_bugs_in_a_server", _S, (("        if cfg.planted_bugs:", "        if False:"),),
            (_SP + "test_constructor_refusals",), _COV),
-    Mutant("server_starts_twice", _S, (("if self._running or self.failure is not None:", "if self.failure is not None:"),),
+    Mutant("server_starts_twice", _S, (("if self._running or self._starting or self._stopped is not None or self.failure is not None:", "if self._starting or self._stopped is not None or self.failure is not None:"),),
            (_SP + "test_a_server_starts_once",), _COV),
-    Mutant("failed_start_keeps_lock", _S, (("        except BaseException:\n            self.storage.close()\n", "        except BaseException:\n"),),
+    Mutant("failed_start_keeps_lock", _S, (("            self.storage.close()\n            if self._disk is not None:\n", "            if self._disk is not None:\n"),),
            (_SP + "test_a_start_that_cannot_listen_releases_the_directory",), _COV),
     Mutant("truncation_unsaid", _S, (("        if self.storage.truncated[0]:", "        if False:"),),
            (_SP + "test_a_torn_log_tail_is_cut_and_said_so_at_start",), _COV),
@@ -845,4 +847,25 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant("promise_kept_from_a_transfer", _N, (('        promised = self._config.lease_reads and self._leader_contact and m.get("transfer") is not True\n', '        promised = self._config.lease_reads and self._leader_contact\n'),), (_NP + "LeaseTest.test_a_follower_keeps_its_promise_when_its_term_rises_before_the_vote_request_comes",), _PRO),
     Mutant("promise_kept_without_leases", _N, (('        promised = self._config.lease_reads and self._leader_contact and m.get("transfer") is not True\n', '        promised = self._leader_contact and m.get("transfer") is not True\n'),), (_NP + "LeaseTest.test_a_follower_keeps_its_promise_when_its_term_rises_before_the_vote_request_comes",), _PRO),
     Mutant("removed_leader_counts_its_promise", _N, (('        if self._is_voter(self.id):\n            ends.append(', '        if True:\n            ends.append('),), (_NP + "LeaseTest.test_a_leader_that_is_no_longer_a_voter_does_not_count_its_own_promise",), _PRO),
+    Mutant("promise_not_waited_out", "raft_kv/server.py", (('            await self._wait_out(before / 1000)\n', ''),), (_LP + "test_no_stale_read_after_followers_restart_with_leases_off",), _KEP),
+    Mutant("promise_not_waited_out_shorter", "raft_kv/server.py", (('            await self._wait_out(before / 1000)\n', ''),), (_LP + "test_no_stale_read_after_followers_restart_with_a_shorter_timeout",), _KEP),
+    Mutant("promise_waited_for_the_new_timeout", "raft_kv/server.py", (('            await self._wait_out(before / 1000)\n', '            await self._wait_out(now / 1000)\n'),), (_LP + "test_only_a_start_that_would_break_the_last_promise_waits",), _KEP),
+    Mutant("promise_waited_at_every_start", "raft_kv/server.py", (('        if now < before:\n', '        if now <= before:\n'),), (_LP + "test_only_a_start_that_would_break_the_last_promise_waits",), _KEP),
+    Mutant("promise_of_leases_off", "raft_kv/server.py", (('self.config.election_timeout_min_ms if self.config.lease_reads else 0', 'self.config.election_timeout_min_ms'),), (_LP + "test_only_a_start_that_would_break_the_last_promise_waits",), _KEP),
+    Mutant("promise_forgotten_before_the_wait", "raft_kv/server.py", (('        if now < before:\n', '        self.storage.promise(now)\n        if now < before:\n'),), (_LP + "test_while_it_waits_it_takes_no_part_and_an_interrupted_wait_starts_again",), _KEP),
+    Mutant("promise_never_lowered", "raft_kv/server.py", (('        if now != before:\n', '        if now > before:\n'),), (_LP + "test_only_a_start_that_would_break_the_last_promise_waits",), _KEP),
+    Mutant("promise_never_raised", "raft_kv/server.py", (('        if now != before:\n', '        if now < before:\n'),), (_LP + "test_only_a_start_that_would_break_the_last_promise_waits",), _KEP),
+    Mutant("started_after_a_stop", "raft_kv/server.py", (('            if self._stopped is not None:\n                raise ServerStopped', '            if False:\n                raise ServerStopped'),), (_LP + "test_stopped_while_it_waits_it_never_starts",), _KEP),
+    Mutant("started_twice_at_once", "raft_kv/server.py", (('self._running or self._starting or', 'self._running or'),), (_LP + "test_while_it_waits_it_takes_no_part_and_an_interrupted_wait_starts_again",), _KEP),
+    Mutant("started_after_stopping", "raft_kv/server.py", ((' or self._stopped is not None or self.failure', ' or self.failure'),), (_LP + "test_stopped_while_it_waits_it_never_starts",), _KEP),
+    Mutant("failed_wait_keeps_the_directory", "raft_kv/server.py", (('            await self._keep_promise()\n        except BaseException:\n            self.storage.close()\n', '            await self._keep_promise()\n        except BaseException:\n'),), (_LP + "test_a_server_that_cannot_record_its_promise_does_not_start",), _KEP),
+    Mutant("damaged_promise_reads_as_none", "raft_kv/storage.py", (('if not isinstance(doc, dict) or type(doc.get("promised")) not in (int, float):\n', 'if not isinstance(doc, dict) or type(doc.get("promised")) not in (int, float):\n            return 0\n'),), (_STO + ".test_a_damaged_promise_refuses_to_open",), _KEP),
+    Mutant("promise_not_read_back", "raft_kv/storage.py", (('        self.promised = self._read_promise()\n', ''),), (_STO + ".test_what_was_promised_is_read_back_and_outlives_checkpoints",), _KEP),
+    Mutant("promise_replaced_unsynced", "raft_kv/storage.py", (('            _write_all(fd, frame)\n            _full_sync(fd, self.sync_mode)\n', '            _write_all(fd, frame)\n'),), (_STO + ".test_a_promise_is_durable_before_it_counts_and_a_crash_leaves_the_last_one",), _KEP),
+    Mutant("promise_name_not_synced", "raft_kv/storage.py", (('        os.replace(tmp, final)\n        _sync_dir(self.path, self.sync_mode)\n', '        os.replace(tmp, final)\n'),), (_STO + ".test_a_promise_is_durable_before_it_counts_and_a_crash_leaves_the_last_one",), _KEP),
+    Mutant("start_not_tried_again", "raft_kv/server.py", (('        finally:\n            self._starting = False\n', '        finally:\n            pass\n'),), (_LP + "test_a_start_that_failed_can_be_tried_again_and_lets_the_directory_go",), _KEP),
+    Mutant("stop_leaves_the_wait", "raft_kv/server.py", (('            self._waiting_out.set()\n', '            pass\n'),), (_LP + "test_stopped_while_it_waits_it_never_starts",), _KEP),
+    Mutant("drift_shortens_the_wait", "raft_kv/server.py", (('self._wait_out(before / 1000)', 'self._wait_out(before / 1000 / (1 + self.config.max_clock_drift))'),), (_LP + "test_only_a_start_that_would_break_the_last_promise_waits",), _KEP),
+    Mutant("promise_rewritten_every_start", "raft_kv/server.py", (('        if now != before:\n', '        if now != before or now > 0:\n'),), (_LP + "test_only_a_start_that_would_break_the_last_promise_waits",), _KEP),
+    Mutant("stale_disk_thread_after_reopening", "raft_kv/storage.py", (('        self._submit = None  # a thread an earlier open was given (run_on) may be gone\n', ''),), (_LP + "test_a_start_that_failed_can_be_tried_again_and_lets_the_directory_go",), _KEP),
 )

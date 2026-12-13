@@ -218,6 +218,8 @@ class Server:
         self._next_token = 0
         self._seen = (0, "follower")
         self._running = False
+        self._starting = False
+        self._waiting_out: Optional[asyncio.Event] = None  # set by stop() to end _keep_promise's wait
         self._stopped: Optional[asyncio.Future[None]] = None
         self._room: Optional[asyncio.Event] = None
         self.batches = 0
@@ -254,14 +256,57 @@ class Server:
     # --- Life cycle ------------------------------------------------------------
 
     async def start(self) -> None:
-        """Read back storage, listen, dial peers, and start the node."""
-        if self._running or self.failure is not None:
+        """Read back storage, listen, dial peers, and start the node.
+
+        If the last run had lease_reads on and this one has it off, or a shorter
+        election_timeout_min_ms, this first waits that run's election_timeout_min_ms (_keep_promise)."""
+        if self._running or self._starting or self._stopped is not None or self.failure is not None:
             raise RuntimeError("a Server starts once")
+        self._starting = True
+        try:
+            await self._start()
+        finally:
+            self._starting = False
+
+    async def _keep_promise(self) -> None:
+        """A server with lease_reads tells a leader for how long it will vote for no one else, and
+        after a restart still owes the last of that. The node waits out its own
+        election_timeout_min_ms before it votes, which covers it unless the settings have changed:
+        with a shorter one, or leases off, it could help elect a leader while the old one, cut off,
+        still served reads. So the longest this server may promise is on its disk before it
+        promises anything, and a start that would not cover the last run's waits it out, taking
+        part in nothing (DECISIONS.md, "A promise kept across a change of settings")."""
+        now = self.config.election_timeout_min_ms if self.config.lease_reads else 0
+        before = self.storage.promised
+        if now < before:
+            log.warning("server %s: starting in %g ms, once what it promised a leader under its last settings is over",
+                        self.id, before)
+            await self._wait_out(before / 1000)
+            if self._stopped is not None:
+                raise ServerStopped(f"server {self.id} stopped")
+        if now != before:
+            self.storage.promise(now)
+
+    async def _wait_out(self, seconds: float) -> None:
+        """Sleep, or return early once stop() is called."""
+        self._waiting_out = asyncio.Event()
+        try:
+            async with asyncio.timeout(seconds):
+                await self._waiting_out.wait()
+        except TimeoutError:
+            pass
+
+    async def _start(self) -> None:
         self._loop = asyncio.get_running_loop()
         self._room = asyncio.Event()
         self._room.set()
         persisted = self.storage.open()
         self._durable_term = persisted["currentTerm"] if persisted else 0
+        try:
+            await self._keep_promise()
+        except BaseException:
+            self.storage.close()
+            raise
         if self.disk_thread:
             self._disk = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix=f"raft-disk-{self.id}")
             self.storage.run_on(self._disk.submit)
@@ -288,6 +333,8 @@ class Server:
             return await asyncio.shield(self._stopped)
         assert self._loop is not None
         self._stopped = self._loop.create_future()
+        if self._waiting_out is not None:
+            self._waiting_out.set()
         self._running = False
         for h in self._timers.values():
             h.cancel()

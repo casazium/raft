@@ -11,7 +11,7 @@ import unittest
 from typing import Any, Optional
 from unittest import mock
 
-from raft_kv import apply_record
+from raft_kv import apply_record, storage
 from raft_kv.replay import incarnations
 from raft_kv.storage import Storage, StorageError, encode_frame, read_frames
 
@@ -405,6 +405,66 @@ class StorageTest(unittest.TestCase):
         _, state = self.open()
         self.assertEqual(state, {"currentTerm": 2, "votedFor": 1, "snapshot": snap2,
                                  "log": [{"term": 2, "command": "z"}, {"term": 2, "command": "w"}]})
+
+    def test_what_was_promised_is_read_back_and_outlives_checkpoints(self) -> None:
+        s, _ = self.open()
+        self.assertEqual(s.promised, 0)
+        for ms in (150, 142.5, 0, 2**31 - 1):
+            s.promise(ms)
+            self.assertEqual(s.promised, ms)
+            s.persist({"termVote": {"currentTerm": 1, "votedFor": None},
+                       "snapshot": {"lastIncludedIndex": 1, "lastIncludedTerm": 1, "config": [1], "data": None}})
+            s.close()
+            s, state = self.open()
+            self.assertEqual(s.promised, ms)
+            assert state is not None
+            self.assertEqual(state["currentTerm"], 1)
+        s.close()
+        with self.assertRaises(StorageError):
+            s.promise(1)
+
+    def test_a_damaged_promise_refuses_to_open(self) -> None:
+        s, _ = self.open()
+        s.promise(150)
+        s.close()
+        file = os.path.join(self.path(), "PROMISE")
+        with open(file, "rb") as f:
+            good = f.read()
+        for bad in (b"", good[:-1], good[:5], good + good, good + b"x", good[:-2] + b"9}",
+                    *(encode_frame(p) for p in (b"{}", b"150", b"null", b'{"promised":"150"}', b'{"promised":null}'))):
+            with self.subTest(bad=bad):
+                with open(file, "wb") as f:
+                    f.write(bad)
+                with self.assertRaisesRegex(StorageError, "PROMISE"):
+                    self.open()
+        with open(file, "wb") as f:
+            f.write(good)
+        self.assertEqual(self.open()[0].promised, 150)
+
+    def test_a_promise_is_durable_before_it_counts_and_a_crash_leaves_the_last_one(self) -> None:
+        s, _ = self.open()
+        s.promise(150)
+        done: list[str] = []
+        real = (storage._full_sync, os.replace, storage._sync_dir)
+
+        def step(name: str, fn: Any) -> Any:
+            def run(*a: Any) -> None:
+                done.append(name)
+                fn(*a)
+            return run
+
+        with mock.patch.object(storage, "_full_sync", step("sync", real[0])), mock.patch.object(os, "replace", step("replace", real[1])), \
+                mock.patch.object(storage, "_sync_dir", step("directory", lambda *a: None)):
+            s.promise(200)
+        self.assertEqual(done, ["sync", "replace", "directory"])
+        with mock.patch.object(os, "replace", side_effect=OSError("crash")):
+            with self.assertRaises(OSError):
+                s.promise(60)
+        self.assertEqual(s.promised, 200)
+        s.close()
+        s, _ = self.open()
+        self.assertEqual(s.promised, 200)
+        self.assertEqual([f for f in os.listdir(self.path()) if f.endswith(".tmp")], [])
 
     def test_sync_mode_must_be_known(self) -> None:
         for mode in ("full", "fsync"):

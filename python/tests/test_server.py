@@ -663,6 +663,184 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(t._peers[2].queued_bytes, sum(len(f) for f in t._peers[2].queue))
 
 
+class LeasePromiseTest(unittest.IsolatedAsyncioTestCase):
+    """A server whose settings would break what it promised a leader (lease_reads) waits that out first."""
+
+    LONG: dict[str, Any] = {"lease_reads": True, "election_timeout_min_ms": 1000, "election_timeout_max_ms": 2000}
+    SHORT: dict[str, Any] = {"election_timeout_min_ms": 60, "election_timeout_max_ms": 90, "heartbeat_interval_ms": 20}
+
+    def setUp(self) -> None:
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, True)
+
+    async def restarted_followers_leave_the_lease_alone(self, **after: Any) -> None:
+        c = Cluster([1, 2, 3], self.root, **self.LONG)
+        try:
+            for i in c.ids:
+                await c.start(i)
+            c.servers[1]._set_timer("election", 0)
+            old = await c.leader()
+            await old.propose({"op": "set", "k": "x", "v": 1})
+            node = old.node
+            assert node is not None
+            await until(node.holds_lease)  # its first round after the election is in
+            others = [i for i in c.ids if i != old.id]
+            for i in others:
+                await c.stop(i)
+            # Cut off: from here it hears nothing and is heard by no one.
+            heard = cast(Any, old)
+            heard.transport.on_message = lambda *a: None
+            heard.transport.send = lambda *a: None
+            c.config = {**c.config, **after}
+            await asyncio.gather(*(c.start(i) for i in others))
+            new: list[Server] = []
+
+            def elected() -> bool:
+                new[:] = [c.servers[i] for i in others if c.servers[i].view().role == "leader"]
+                return bool(new)
+
+            await until(elected, 10)
+            await new[0].propose({"op": "set", "k": "x", "v": 2})
+            with self.assertRaises((ReadAborted, NotLeader)):
+                self.fail(f"read {await old.read(lambda m: m.d['x'], timeout=0.2)} after a newer leader wrote 2")
+        finally:
+            for i in list(c.servers):
+                await c.stop(i)
+
+    async def test_no_stale_read_after_followers_restart_with_leases_off(self) -> None:
+        await self.restarted_followers_leave_the_lease_alone(**self.SHORT, lease_reads=False)
+
+    async def test_no_stale_read_after_followers_restart_with_a_shorter_timeout(self) -> None:
+        await self.restarted_followers_leave_the_lease_alone(**self.SHORT)
+
+    def server(self, min_ms: float, leases: bool = True, drift: float = 0) -> Server:
+        cfg = RaftConfig(random=random.random, batch=True, lease_reads=leases, election_timeout_min_ms=cast(int, min_ms),
+                         election_timeout_max_ms=5000, heartbeat_interval_ms=20, max_clock_drift=drift)
+        return Server(1, {1: ("127.0.0.1", self.port)}, os.path.join(self.root, "1"), KV(), cfg, sync_mode="fsync")
+
+    async def asyncSetUp(self) -> None:
+        self.port = free_ports(1)[0]
+
+    def on_disk(self) -> float:
+        st = Storage(os.path.join(self.root, "1"), 1, "fsync")
+        try:
+            st.open()
+            return st.promised
+        finally:
+            st.close()
+
+    async def test_only_a_start_that_would_break_the_last_promise_waits(self) -> None:
+        waited: list[float] = []
+        written: list[float] = []
+
+        async def wait_out(s: float) -> None:
+            waited.append(s)
+
+        def write(ms: float) -> None:
+            written.append(ms)
+            real(ms)
+
+        # (minimum timeout, leases on, clock drift) -> how long the start waits, and what is then recorded.
+        # The drift does not shorten the wait: the same clock measures it.
+        steps: list[tuple[tuple[float, bool, float], Optional[float], float]] = [
+            ((123, False, 0), None, 0), ((123, True, 0), None, 123), ((123, True, 0), None, 123), ((456, True, 0.2), None, 456),
+            ((455.5, True, 0.2), 0.456, 455.5), ((456, False, 0), 0.4555, 0), ((60, False, 0), None, 0), ((77, True, 0), None, 77),
+            ((60, True, 0), 0.077, 60)]
+        last = 0.0
+        for (min_ms, leases, drift), wait, recorded in steps:
+            with self.subTest(min_ms=min_ms, leases=leases):
+                waited.clear()
+                written.clear()
+                s = self.server(min_ms, leases, drift)
+                real = s.storage.promise
+                with mock.patch.object(s, "_wait_out", wait_out), \
+                        mock.patch.object(s.storage, "promise", write):
+                    await s.start()
+                    await s.stop()
+                self.assertEqual(waited, [] if wait is None else [wait])
+                self.assertEqual(self.on_disk(), recorded)
+                self.assertEqual(written, [] if recorded == last else [recorded])  # two syncs, only when it changes
+                last = recorded
+                if min_ms == 123 and not leases:  # never had leases on: no file, and no syncs for one
+                    self.assertFalse(os.path.exists(os.path.join(self.root, "1", "PROMISE")))
+
+    async def begun(self, s: Server) -> "asyncio.Task[None]":
+        """s's start(), now waiting."""
+        t = asyncio.ensure_future(s.start())
+        await asyncio.sleep(0.05)
+        self.assertFalse(t.done())
+        return t
+
+    async def test_while_it_waits_it_takes_no_part_and_an_interrupted_wait_starts_again(self) -> None:
+        s = self.server(1500)
+        await s.start()
+        await s.stop()
+        s = self.server(60, False)
+        t = await self.begun(s)
+        self.assertFalse(s.running)
+        self.assertIsNone(s.node)
+        with self.assertRaises(OSError):
+            await asyncio.open_connection("127.0.0.1", self.port)
+        with self.assertRaisesRegex(RuntimeError, "starts once"):
+            await s.start()
+        t.cancel()  # as a crash would
+        with self.assertRaises(asyncio.CancelledError):
+            await t
+        self.assertEqual(self.on_disk(), 1500)  # the directory was let go, and still says it
+        s = self.server(60, False)
+        began = time.monotonic()
+        await s.start()
+        self.assertGreaterEqual(time.monotonic() - began, 1.5)
+        await s.stop()
+        self.assertEqual(self.on_disk(), 0)
+
+    async def test_stopped_while_it_waits_it_never_starts(self) -> None:
+        s = self.server(5000)
+        await s.start()
+        await s.stop()
+        s = self.server(60)
+        t = await self.begun(s)
+        await s.stop()
+        with self.assertRaises(ServerStopped):
+            async with asyncio.timeout(2):  # at once, not when the wait would have ended
+                await t
+        self.assertFalse(s.running)
+        self.assertIsNone(s.node)
+        self.assertEqual(self.on_disk(), 5000)
+        with self.assertRaisesRegex(RuntimeError, "starts once"):
+            await s.start()
+
+    async def test_a_start_that_failed_can_be_tried_again_and_lets_the_directory_go(self) -> None:
+        s = self.server(60)
+        busy = await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", self.port)
+        with self.assertRaises(OSError):
+            await s.start()
+        self.assertEqual(self.on_disk(), 60)
+        st = Storage(os.path.join(self.root, "1"), 1, "fsync")  # meanwhile another run, with a longer timeout
+        st.open()
+        st.promise(1500)
+        st.close()
+        t = await self.begun(s)
+        t.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await t
+        self.assertEqual(self.on_disk(), 1500)
+        busy.close()
+        await busy.wait_closed()
+        await s.start()
+        self.assertTrue(s.running)
+        await s.stop()
+
+    async def test_a_server_that_cannot_record_its_promise_does_not_start(self) -> None:
+        s = self.server(300)
+        with mock.patch.object(s.storage, "promise", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                await s.start()
+        self.assertFalse(s.running)
+        self.assertIsNone(s.node)
+        self.assertEqual(self.on_disk(), 0)  # and the directory was let go
+
+
 class SnapshotExpansionTest(unittest.IsolatedAsyncioTestCase):
     """Server's snapshot_expansion: a snapshot once the log since the last one reaches the expansion
     times the newest checkpoint, both in bytes on disk, and never sooner than the configured

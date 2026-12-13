@@ -151,8 +151,11 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   when it starts if a first voter has no address. The heartbeat must be shorter than the minimum
   election timeout; on slow links leave more room than that. `initial_voters` must be the
   same on every server, and is not compared. With `lease_reads`, servers may differ in that, in
-  their timeouts and in `max_clock_drift`, but before restarting a server with leases newly off, or
-  with a shorter minimum timeout, keep it down for its old one: a leader may still count on it.
+  their timeouts and in `max_clock_drift`. A server restarted with leases newly off, or with a
+  shorter minimum timeout, waits out its old one before it starts, since a leader may still count
+  on it: `start()` takes that much longer, once. It knows the old one from its data directory
+  (`PROMISE`), which earlier versions neither write nor update: if the last run
+  was one of those with leases on, keep the server down for that run's timeout first.
 - Do not mix versions from before and after 2026-12-12 while `lease_reads` is on: the older closes
   the connection at the newer's answers, which carry a new field, and the cluster can stop
   committing. Turn leases off first, or stop every server.

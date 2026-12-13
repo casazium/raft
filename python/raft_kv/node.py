@@ -83,7 +83,8 @@ class RaftConfig:
     #: With this on, each answer says how long this server will vote for no one else, and a leader
     #: sizes its lease by what a majority has said. Servers may differ in this, in
     #: election_timeout_min_ms and in max_clock_drift. But one restarted with this newly off, or with a
-    #: shorter timeout, forgets what it last said: keep it down for its old timeout first.
+    #: shorter timeout, forgets what it last said: keep it down for its old timeout first (a Server
+    #: does that itself).
     lease_reads: bool = False
     follower_reads: bool = False
     #: Most this server's clock rate may differ from real time, as a fraction from 0 (0.01: 1%).

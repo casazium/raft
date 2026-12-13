@@ -5010,7 +5010,8 @@ keeps 3.
 **Limits:**
 
 - **Restarts.** A server restarted with a shorter minimum timeout, or with leases newly off, has
-  forgotten what it promised. It must stay down for its old timeout first.
+  forgotten what it promised. It must stay down for its old timeout first. (The Python server now
+  does that itself: next section.)
 - **`maxClockDrift` must be true of each server's own clock.** With it set to 0 on servers whose
   clocks drifted 20%, 1 of 300 runs had a lease overlap (measured before this change). No message
   can reveal that.
@@ -5028,3 +5029,42 @@ timeouts, drift and leases off; a missing test, that a leader no longer a voter 
 own promise (6 overlaps in 4,000 of its seeds without that check); and a stale line in
 `python/README.md`. Its fix for the vote was its own suggestion and it ran 5,000 seeds with it. The
 tests and wording written since were not reviewed.
+
+## A promise kept across a change of settings
+
+"Leases sized by what each server promised" left a limit: a server restarted with a shorter minimum
+timeout, or with leases newly off, forgets what it told a leader, and the operator had to keep it
+down long enough. Nothing enforced that.
+
+**Measured with real servers.** Three servers with leases and a 1,000 ms minimum timeout. The leader
+is cut off and both followers restart at 60-90 ms, with leases off or still on. Traced once, the new
+leader took a write within 0.1 s of the restart. The old leader, still inside its lease, then served
+the value from before it. Both cases failed in 3 of 3 runs.
+
+**The fix.** With leases on, a Python `Server` writes its minimum timeout to `PROMISE` in its data
+directory, synced, before it starts. A start that would wait less than the last run promised sleeps
+that long first, neither listening nor voting, and only then records its own. Equal or longer
+settings do not wait, since the node already waits its own timeout before voting. A server that has
+never had leases on writes nothing. The whole timeout is recorded, not the shorter figure sent to
+leaders, because the same clock measures it again.
+
+It is in the server and not the node because the node has no disk of its own. A program that hosts
+the TypeScript or Python node directly must still do this itself (`leaseReads`, `src/node.ts`).
+
+**Limits:**
+
+- **The last run was an older version with leases on.** There is no record, or a stale one, so the
+  server does not wait. Keep it down for that run's timeout.
+- **A damaged `PROMISE` refuses to open**, rather than read as nothing promised. The error says what
+  to do.
+
+**Review.** It found no safety fault in the new logic: 3,000 random restart sequences, with crashes
+in the wait and in the write, gave no early start, and 1,129 did once it cut the wait by 10%. It
+found the older-version limit, and these, since fixed:
+
+- `stop()` during the wait left `start()` pending until the wait ended.
+- A `Server` whose first start failed, tried again and cancelled in the wait, kept its directory
+  locked. Storage still held the disk thread of the failed start.
+- Two tests too tight for a slow machine, and two lines no test covered.
+
+The fixes were not reviewed again.
