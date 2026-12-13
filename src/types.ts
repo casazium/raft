@@ -261,9 +261,17 @@ export interface Host {
    * A read registered with RaftNode.read() may now be served from this node's state machine:
    * it reflects every write committed before the read was registered. Called at most once per
    * read; a read dropped (leadership lost, the term moved on, the leader refused) is never called
-   * back.
+   * back here.
    */
   readReady(token: number): void;
+  /**
+   * A follower read registered with RaftNode.read() will never be served here: the leader refused
+   * it, or this server heard nothing from its leader for an election timeout and gave it up. The
+   * other ways a read is dropped show in the node's view (the term or the role changes); these do
+   * not, so without them the caller would wait out its timeout, or forever on a server removed
+   * from the configuration, whose term never moves (DECISIONS.md, "Refused reads told").
+   */
+  readRefused(token: number): void;
 }
 
 /** A read-only view of a node, for invariant checkers and visualizers. */

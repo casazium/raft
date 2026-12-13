@@ -117,3 +117,10 @@ class Host(Protocol):
     def read_ready(self, token: int) -> None:
         """A read registered with RaftNode.read() may now be served from this node's state machine."""
         ...
+
+    def read_refused(self, token: int) -> None:
+        """A follower read registered with RaftNode.read() will never be served here: the leader
+        refused it, or this server heard nothing from its leader for an election timeout and gave it
+        up. Other drops show in the node's view (the term or the role changes); these do not
+        (DECISIONS.md, "Refused reads told")."""
+        ...

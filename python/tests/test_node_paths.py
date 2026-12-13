@@ -356,6 +356,113 @@ class AskAgainTest(unittest.TestCase):
         self.assertEqual(calls[:3], ["timer election", "timer contact", "send 0 ReadIndex"])
 
 
+class RefusedReadTest(unittest.TestCase):
+    """A refused follower read is told to the host (DECISIONS.md, "Refused reads told")."""
+
+    def test_a_leader_refuses_a_read_from_a_server_it_does_not_replicate_to_and_answers_one_it_is_catching_up(self) -> None:
+        n, h = committed_leader([0, 1, 2, 3], follower_reads=True, initial_voters=[0, 1, 2])
+        n.on_message(3, {"type": "ReadIndex", "term": 2, "id": "x.1"})
+        n.on_message(9, {"type": "ReadIndex", "term": 2, "id": "y.1"})
+
+        def answers() -> list[tuple[str, Optional[int]]]:
+            return [(m["id"], m["index"]) for _, m in sent(h, "ReadIndexReply")]
+
+        self.assertEqual(answers(), [("x.1", None), ("y.1", None)], "refused at once")
+        self.assertTrue(n.add_server(3))
+        n.on_message(3, {"type": "ReadIndex", "term": 2, "id": "x.2"})
+        n.on_message(1, {"type": "ReadIndex", "term": 2, "id": "z.1"})
+        for _ in range(2):
+            rnd = max(m.get("round", 0) for _, m in h.sent)
+            n.on_message(1, ack(2, 1, round=rnd))
+        self.assertEqual(answers(), [("x.1", None), ("y.1", None), ("x.2", 1), ("z.1", 1)])
+
+    def test_a_follower_tells_its_host_of_each_read_the_leader_refused_once_and_of_no_other(self) -> None:
+        n, h = follower([0, 1, 2], follower_reads=True)
+        inside: list[int] = []
+
+        def refused(token: int) -> None:
+            h.refused.append(token)
+            inside[:] = [f.token for f in n._follower_reads]
+
+        h.read_refused = refused  # type: ignore[method-assign]
+        n.read(1)
+        n.read(2)
+        n.read(3)
+        n.cancel_read(1)
+        one, two, three = (m["id"] for _, m in sent(h, "ReadIndex"))
+
+        def reply(term: int, rid: str, index: Optional[int]) -> None:
+            n.on_message(0, {"type": "ReadIndexReply", "term": term, "id": rid, "index": index})
+
+        reply(1, two, None)
+        self.assertEqual(h.refused, [], "a refusal from an older term")
+        reply(2, two, None)
+        self.assertEqual(h.refused, [2], "read 1 was cancelled; read 3 was asked for after request 2")
+        self.assertEqual(inside, [3], "dropped before the host hears of it")
+        reply(2, two, None)
+        reply(2, one, None)
+        self.assertEqual(h.refused, [2], "told once")
+        reply(2, three, 0)
+        self.assertEqual((h.ready, h.refused), ([3], [2]), "a read granted is served, not refused")
+
+    def test_one_refusal_covering_several_reads_tells_the_host_of_each(self) -> None:
+        n, h = follower([0, 1, 2], follower_reads=True)
+        n.read(1)
+        n.read(2)
+        n.on_message(0, {"type": "ReadIndexReply", "term": 2, "id": sent(h, "ReadIndex")[1][1]["id"], "index": None})
+        self.assertEqual(h.refused, [1, 2])
+
+    def test_a_follower_that_hears_nothing_from_its_leader_for_an_election_timeout_gives_up_its_reads(self) -> None:
+        idle, ih = follower([0, 1, 2], follower_reads=True)
+        idle.on_timer("election")
+        self.assertEqual(ih.refused, [], "no read waiting: nothing to tell")
+        n, h = follower([0, 1, 2], follower_reads=True)
+        n.read(1)
+        n.read(2)
+        n.on_message(0, {"type": "ReadIndexReply", "term": 2, "id": sent(h, "ReadIndex")[0][1]["id"], "index": 9})
+        n.on_timer("election")
+        self.assertEqual(h.refused, [1, 2], "one granted an index not reached, one not yet answered")
+        self.assertIsNone(n.view().leader_id)
+        self.assertEqual(h.ready, [])
+        self.assertFalse(n.read(3), "and takes no new read without a leader")
+
+    def test_a_server_outside_its_own_configuration_forgets_its_leader_too_though_it_starts_no_election(self) -> None:
+        n, h = follower([0, 1, 2, 3], follower_reads=True, initial_voters=[0, 2, 3])
+        n.read(1)
+        h.sent.clear()
+        n.on_timer("election")
+        self.assertEqual((h.refused, n.view().leader_id, n.view().role), ([1], None, "follower"))
+        self.assertEqual(n._follower_reads, [], "given up, not only told")
+        self.assertEqual(h.sent, [], "no pre-vote, no vote request")
+        idle, _ = follower([0, 1, 2, 3], follower_reads=True, initial_voters=[0, 2, 3])
+        idle.on_timer("election")
+        self.assertEqual((idle.view().leader_id, idle.read(2)), (None, False), "with no read waiting too")
+
+    def test_with_pre_vote_on_the_host_hears_of_reads_given_up_before_the_pre_vote_goes_out(self) -> None:
+        h = Host()
+        n = RaftNode(1, [0, 1, 2], h, node.RaftConfig(random=lambda: 0.5, follower_reads=True),
+                     {"currentTerm": 1, "votedFor": None, "log": [], "snapshot": None})
+        n.start()
+        n.on_message(0, append(2, 0))
+        order: list[str] = []
+        send = h.send
+
+        def sends(to: int, msg: dict[str, Any]) -> None:
+            order.append(msg["type"])
+            send(to, msg)
+
+        def refused(token: int) -> None:
+            order.append(f"refused {token}")
+
+        h.send = sends  # type: ignore[method-assign]
+        h.read_refused = refused  # type: ignore[method-assign]
+        n.read(1)
+        order.clear()
+        n.on_timer("election")
+        self.assertEqual(order, ["refused 1", "RequestVote", "RequestVote"])
+        self.assertEqual(n.view().role, "follower", "a pre-vote, not an election")
+
+
 class RefusalTest(unittest.TestCase):
     def test_change_config_refusals(self) -> None:
         # Each refusal below is one only that check makes: each asks for a single change.

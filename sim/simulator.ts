@@ -305,6 +305,9 @@ export class Simulator implements FaultTarget {
   /** Follower reads: ReadIndex requests sent, and reads a server served while not leader. */
   readIndexRequests = 0;
   followerReadsServed = 0;
+  /** Follower reads refused by the leader or given up on a lost leader (readRefused); their clients
+   * tried again after the retry pause rather than at their timeout. */
+  readsRefused = 0;
   private readonly followerReads: boolean;
   traceHash = 0x811c9dc5;
 
@@ -914,7 +917,8 @@ export class Simulator implements FaultTarget {
       c.op = this.openOp(c.command);
     } else {
       this.retries++;
-      // A timeout: the node may be partitioned, slow or deposed. Try somewhere else.
+      // A timeout: the node may be partitioned, slow or deposed. Try somewhere else. (Or a read the
+      // node refused, readRefused: waiting is null then, so the guess stays.)
       if (c.waiting) c.guess = this.workloadRng.pick(this.ids);
     }
     return this.attempt(c);
@@ -1151,6 +1155,17 @@ export class Simulator implements FaultTarget {
         r.client.waiting = null;
         this.record(`read ${id} #${token} at ${applied}${byFollower ? ' (follower)' : ''}`);
         this.respond(r.client, (this.kv[id] as KvStore).get(r.client.command?.key ?? '') ?? null);
+      },
+      readRefused: (token: number): void => {
+        const r = (this.pendingReads[id] as Map<number, PendingRead>).get(token);
+        if (!r) return; // the client gave up on this attempt
+        // Refused by the leader, or given up when the node lost its leader: the read will never be
+        // served here, so try again after the retry pause rather than at the timeout. The node has
+        // already dropped it: nothing to cancel.
+        this.unwait(r.client);
+        this.readsRefused++;
+        this.record(`read ${id} #${token} refused`);
+        this.scheduleClient(r.client, this.workloadRng.int(RETRY_MIN_MS, RETRY_MAX_MS));
       },
     };
   }

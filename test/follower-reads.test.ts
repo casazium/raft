@@ -12,12 +12,13 @@ interface Rig {
   sent: { to: NodeId; msg: Message }[];
   timers: TimerKind[];
   ready: number[];
+  refused: number[];
   persisted: PersistentState | null;
   clock: { t: number };
 }
 
 function rig(): Rig {
-  const r: Rig = { sent: [], timers: [], ready: [], persisted: null, clock: { t: 1_000 }, host: undefined as unknown as Host };
+  const r: Rig = { sent: [], timers: [], ready: [], refused: [], persisted: null, clock: { t: 1_000 }, host: undefined as unknown as Host };
   r.host = {
     now: () => r.clock.t,
     send: (to, msg) => r.sent.push({ to, msg }),
@@ -28,6 +29,7 @@ function rig(): Rig {
     snapshot: () => null,
     restore: () => {},
     readReady: (token) => r.ready.push(token),
+    readRefused: (token) => r.refused.push(token),
   };
   return r;
 }
@@ -374,6 +376,144 @@ test('a read cancelled is not asked for again, nor served; a leader keeps the re
   assert.deepEqual(answers(lr).map((a) => [a.id, a.index]), [['f.1', 1]], 'the follower is still answered');
 });
 
+test('a leader refuses a read from a server it does not replicate to, and answers one it is catching up', () => {
+  // Node 3 is in the cluster but not a voter: the leader sends it nothing, so it could never reach
+  // the index it would be given.
+  const r = rig();
+  const n = new RaftNode(0, [0, 1, 2, 3], r.host, cfg(undefined, { initialVoters: [0, 1, 2] }));
+  n.start();
+  n.onTimer('election');
+  n.onMessage(1, { type: 'RequestVoteReply', term: 1, voteGranted: true });
+  n.onMessage(1, { type: 'AppendEntriesReply', term: 1, success: true, matchIndex: 1, round: 0 });
+  assert.equal(n.view().commitIndex, 1);
+  n.onMessage(3, { type: 'ReadIndex', term: 1, id: 'x.1' });
+  n.onMessage(9, { type: 'ReadIndex', term: 1, id: 'y.1' });
+  assert.deepEqual(answers(r).map((a) => [a.id, a.index]), [['x.1', null], ['y.1', null]], 'refused at once');
+  assert.equal(n.addServer(3), true);
+  n.onMessage(3, { type: 'ReadIndex', term: 1, id: 'x.2' });
+  n.onMessage(1, { type: 'ReadIndex', term: 1, id: 'z.1' });
+  for (let i = 0; i < 2; i++) {
+    const round = Math.max(...r.sent.map((m) => (m.msg as { round?: number }).round ?? 0));
+    n.onMessage(1, { type: 'AppendEntriesReply', term: 1, success: true, matchIndex: 1, round });
+  }
+  assert.deepEqual(
+    answers(r).map((a) => [a.id, a.index]),
+    [['x.1', null], ['y.1', null], ['x.2', 1], ['z.1', 1]],
+    'the server being caught up, and a voter, are answered',
+  );
+});
+
+test('a follower tells its host of each read the leader refused, once, and of no other', () => {
+  const r = rig();
+  const n = follower(r, 3);
+  let inside: number[] = [];
+  r.host.readRefused = (token) => {
+    r.refused.push(token);
+    inside = n['followerReads'].map((f) => f.token);
+  };
+  n.read(1);
+  n.read(2);
+  n.read(3);
+  n.cancelRead(1);
+  const [one, two, three] = [0, 1, 2].map((i) => asks(r)[i]?.id as string) as [string, string, string];
+  n.onMessage(0, { type: 'ReadIndexReply', term: 0, id: two, index: null });
+  assert.deepEqual(r.refused, [], 'a refusal from an older term');
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: two, index: null });
+  assert.deepEqual(r.refused, [2], 'read 1 was cancelled; read 3 was asked for after request 2');
+  assert.deepEqual(inside, [3], 'dropped before the host hears of it');
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: two, index: null });
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: one, index: null });
+  assert.deepEqual(r.refused, [2], 'told once');
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: three, index: 3 });
+  assert.deepEqual([r.ready, r.refused], [[3], [2]], 'a read granted is served, not refused');
+});
+
+test('one refusal covering several reads tells the host of each', () => {
+  const r = rig();
+  const n = follower(r, 3);
+  n.read(1);
+  n.read(2);
+  n.onMessage(0, { type: 'ReadIndexReply', term: 1, id: asks(r)[1]?.id as string, index: null });
+  assert.deepEqual(r.refused, [1, 2]);
+});
+
+test('a follower that hears nothing from its leader for an election timeout forgets it and gives up its reads', () => {
+  // A server removed from the configuration hears from no leader, and its term stands still: a read
+  // granted an index it never reaches, or whose request was lost, would otherwise wait forever.
+  const idle = rig();
+  follower(idle, 3).onTimer('election');
+  assert.deepEqual(idle.refused, [], 'no read waiting: nothing to tell');
+  const r = rig();
+  const m = follower(r, 3);
+  m.read(1);
+  m.read(2);
+  m.onMessage(0, { type: 'ReadIndexReply', term: 1, id: asks(r)[0]?.id as string, index: 9 });
+  m.onTimer('election');
+  assert.deepEqual(r.refused, [1, 2], 'one granted an index not reached, one not yet answered');
+  assert.equal(m.view().leaderId, null);
+  assert.deepEqual(r.ready, []);
+  assert.equal(m.read(3), false, 'and takes no new read without a leader');
+});
+
+test('with pre-vote on, the host hears of reads given up before the pre-vote goes out', () => {
+  // The order a replay checks.
+  const r = rig();
+  const order: string[] = [];
+  const send = r.host.send;
+  r.host.send = (to, msg) => (order.push(msg.type), send(to, msg));
+  r.host.readRefused = (token) => void order.push(`refused ${token}`);
+  const n = follower(r, 3, undefined, { preVote: true });
+  n.read(1);
+  order.length = 0;
+  n.onTimer('election');
+  assert.deepEqual(order, ['refused 1', 'RequestVote', 'RequestVote']);
+  assert.equal(n.view().role, 'follower', 'a pre-vote, not an election');
+});
+
+test('a server outside its own configuration forgets its leader too, though it starts no election', () => {
+  const r = rig();
+  const n = new RaftNode(1, [0, 1, 2, 3], r.host, cfg(undefined, { initialVoters: [0, 2, 3] }));
+  n.start();
+  n.onMessage(0, append(0, entries(3), 3));
+  assert.equal(n.view().leaderId, 0);
+  n.read(1);
+  r.sent.length = 0;
+  n.onTimer('election');
+  assert.deepEqual([r.refused, n.view().leaderId, n.view().role], [[1], null, 'follower']);
+  assert.deepEqual(n['followerReads'], [], 'given up, not only told');
+  assert.deepEqual(r.sent, [], 'no pre-vote, no vote request');
+  assert.ok(r.timers.includes('election'), 'its timer runs on');
+  // With no read waiting it forgets its leader too, and then takes no read.
+  const idle = new RaftNode(1, [0, 1, 2, 3], rig().host, cfg(undefined, { initialVoters: [0, 2, 3] }));
+  idle.start();
+  idle.onMessage(0, append(0, entries(3), 3));
+  idle.onTimer('election');
+  assert.deepEqual([idle.view().leaderId, idle.read(2)], [null, false]);
+});
+
+test('a simulated client whose read is refused tries again after the retry pause, not at its timeout', () => {
+  let sim!: Simulator;
+  soak(1, { ...profiles.follower, traceLog: true } as typeof profiles.follower, (s) => (sim = s));
+  const trace = sim.trace as string[];
+  const at = (l: string): number => Number(l.split(' ')[0]);
+  const owner = new Map<string, string>();
+  for (const l of trace) {
+    const m = / client (\S+) get .* read #(\d+)$/.exec(l);
+    if (m) owner.set(m[2] as string, m[1] as string);
+  }
+  const gaps: number[] = [];
+  trace.forEach((l, i) => {
+    const m = / read \d+ #(\d+) refused$/.exec(l);
+    if (!m) return;
+    const c = owner.get(m[1] as string) as string;
+    const next = trace.slice(i + 1).find((x) => x.includes(` client ${c} `));
+    if (next) gaps.push(at(next) - at(l));
+  });
+  assert.ok(sim.readsRefused > 0 && gaps.length > 0, `${sim.readsRefused} refused`);
+  assert.equal(gaps.length, sim.readsRefused, 'each refusal counted once');
+  assert.ok(gaps.every((g) => g >= 10 && g <= 50), `retried within the retry pause: ${gaps}`);
+});
+
 test('a follower with no read waiting does not read its clock for one', () => {
   // A replay answers each clock reading from the recording, so a reading taken when nothing waits
   // would change every recording made with follower reads on.
@@ -424,7 +564,7 @@ test('fault-free: followers serve reads, and every read passes the freshness che
   }
 });
 
-test('planted readIdsRestart is found by random faults: follower seed 214', () => {
+test('planted readIdsRestart is found by random faults: follower seed 56', () => {
   // With pipelining, 2 of 10,000 (2068, 3954); before it, 4 (5337, 6690, 6961, 8441). With shared
   // read rounds too, none in seeds 1-30,000 and 5 in 30,001-60,000 (30594, 32680, 43143, 55861,
   // 56740). With the simulator batching by default, 1 in seeds 1-15,000 (2394); with snapshots in
@@ -432,9 +572,10 @@ test('planted readIdsRestart is found by random faults: follower seed 214', () =
   // 14643). Since follower reads are asked for again, 3 (4362, 6518, 12434). Since an answer serves
   // every read asked for up to its request, 81, the first 214: after a restart, an answer to the old
   // incarnation's request n now serves any new read numbered n or less, not only the one whose id is
-  // the same. Why the rate moved before that is not traced.
-  assert.match(soak(214, { ...profiles.follower, plantedBugs: { readIdsRestart: true } }).violation ?? '', /read freshness/);
-  assert.equal(soak(214, profiles.follower).violation, null);
+  // the same. Why the rate moved before that is not traced. Since a follower gives up its reads when
+  // it loses its leader, 130, the first 56.
+  assert.match(soak(56, { ...profiles.follower, plantedBugs: { readIdsRestart: true } }).violation ?? '', /read freshness/);
+  assert.equal(soak(56, profiles.follower).violation, null);
 });
 
 test('planted followerSkipsApplyWait and followerOwnCommit are caught by read freshness', () => {

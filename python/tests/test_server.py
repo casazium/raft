@@ -902,6 +902,84 @@ class AskAgainServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(s2._reads, {})
 
 
+class RefusedReadServerTest(unittest.IsolatedAsyncioTestCase):
+    """A follower read the leader refuses fails at once (DECISIONS.md, "Refused reads told")."""
+
+    async def asyncSetUp(self) -> None:
+        self.root = tempfile.mkdtemp()
+        self.cluster: Optional[Cluster] = None
+
+    async def asyncTearDown(self) -> None:
+        if self.cluster is not None:
+            for i in list(self.cluster.servers):
+                await self.cluster.stop(i)
+        shutil.rmtree(self.root, True)
+
+    async def test_a_read_on_a_server_removed_from_the_configuration_fails_at_once_naming_the_leader(self) -> None:
+        # Before, it was never served: the leader answered it with an index the removed server never
+        # reaches, and its term never moves, so with timeout=None it waited forever.
+        self.cluster = c = Cluster([1, 2, 3], self.root, follower_reads=True)
+        for i in c.ids:
+            await c.start(i)
+        s1, s3 = c.servers[1], c.servers[3]
+        s1._set_timer("election", 0)
+        await until(lambda: s1.view().role == "leader")
+        self.assertIsNone(await s1.propose({"k": "x", "v": 1}))
+        await until(lambda: s3.view().last_applied >= s1.view().commit_index)
+        await s1.change_config([1, 2])
+        self.assertEqual(s3.view().voters, (1, 2, 3), "it has not heard that it was removed")
+        start = time.monotonic()
+        with self.assertRaises(NotLeader) as e:
+            await asyncio.wait_for(s3.read(lambda sm: sm.d.get("x"), timeout=None), 5)
+        self.assertLess(time.monotonic() - start, 1.0)
+        self.assertEqual((e.exception.leader_id, e.exception.leader_address), (1, s3.addresses[1]))
+        self.assertEqual((s3._reads, s3._node()._follower_reads), ({}, []))
+        self.assertEqual(await s1.read(lambda sm: sm.d.get("x")), 1, "the leader it names serves it")
+
+    async def test_a_removed_server_whose_read_request_is_lost_gives_it_up_after_an_election_timeout(self) -> None:
+        # It hears from no leader, so it never asks again; before, with timeout=None, it waited forever.
+        self.cluster = c = Cluster([1, 2, 3], self.root, follower_reads=True)
+        for i in c.ids:
+            await c.start(i)
+        s1, s3 = c.servers[1], c.servers[3]
+        s1._set_timer("election", 0)
+        await until(lambda: s1.view().role == "leader")
+        self.assertIsNone(await s1.propose({"k": "x", "v": 1}))
+        await until(lambda: s3.view().last_applied >= s1.view().commit_index)
+        await s1.change_config([1, 2])
+        real = s3.transport.send
+
+        def send(to: int, msg: dict[str, Any]) -> None:
+            if msg["type"] != "ReadIndex":
+                real(to, msg)
+
+        s3.transport.send = send  # type: ignore[method-assign]
+        start = time.monotonic()
+        with self.assertRaises(NotLeader) as e:
+            await asyncio.wait_for(s3.read(lambda sm: sm.d.get("x"), timeout=None), 10)
+        took = time.monotonic() - start
+        self.assertLess(took, 3 * c.config["election_timeout_max_ms"] / 1000)
+        self.assertIsNone(e.exception.leader_id)
+        self.assertEqual((s3.view().term, s3._reads, s3._node()._follower_reads), (s1.view().term, {}, []))
+
+    async def test_a_refusal_for_a_read_its_caller_gave_up_on_or_never_made_is_skipped(self) -> None:
+        from raft_kv.server import _PendingRead
+        self.cluster = c = Cluster([1, 2, 3], self.root, follower_reads=True)
+        s = await c.start(1)
+        loop = asyncio.get_running_loop()
+        gone, waiting = loop.create_future(), loop.create_future()
+        s._reads[7] = _PendingRead(lambda sm: "read", gone, False, 1)
+        s._reads[8] = _PendingRead(lambda sm: "read", waiting, False, 1)
+        gone.cancel()
+        s._read_refused(7)
+        s._read_refused(8)
+        s._read_refused(9)
+        self.assertTrue(gone.cancelled())
+        self.assertIsInstance(waiting.exception(), NotLeader)
+        self.assertEqual(s._reads, {})
+        self.assertIsNone(s.failure)
+
+
 class SnapshotExpansionTest(unittest.IsolatedAsyncioTestCase):
     """Server's snapshot_expansion: a snapshot once the log since the last one reaches the expansion
     times the newest checkpoint, both in bytes on disk, and never sooner than the configured

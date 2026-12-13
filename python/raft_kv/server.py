@@ -652,6 +652,13 @@ class Server:
         except Exception as e:
             self._after_sync(r.fut, exc=e)
 
+    def _read_refused(self, token: int) -> None:
+        # NotLeader rather than ReadAborted: a client retries ReadAborted on the same server, which a
+        # server removed from the configuration would refuse forever; NotLeader names the leader.
+        r = self._reads.pop(token, None)
+        if r is not None and not r.fut.done():
+            r.fut.set_exception(self._not_leader())
+
     # --- Syncs off the event loop ---------------------------------------------------
     #
     # The node calls sync() and then acts as if the disk had it: it sends messages that promise
@@ -1015,6 +1022,9 @@ class _Host:
 
     def read_ready(self, token: int) -> None:
         self._s._read_ready(token)
+
+    def read_refused(self, token: int) -> None:
+        self._s._read_refused(token)
 
 
 def _query(sm: Any, q: Any) -> Any:

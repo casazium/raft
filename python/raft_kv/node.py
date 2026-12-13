@@ -488,7 +488,9 @@ class RaftNode:
         return any(r.round > self._round for r in self._reads)
 
     def _handle_read_index(self, frm: NodeId, m: Message) -> None:
-        if m["term"] < self._current_term or self._role != "leader":
+        # A server this leader does not replicate to (removed, or not yet added) would wait for the
+        # index forever: nothing brings its log there. Refused, its caller goes elsewhere.
+        if m["term"] < self._current_term or self._role != "leader" or frm not in self._replica_targets():
             self._send(frm, {"type": "ReadIndexReply", "term": self._current_term, "id": m["id"], "index": None})
             return
         self._leader_read(0, (frm, m["id"]))
@@ -506,9 +508,11 @@ class RaftNode:
             return
         if m["index"] is None:
             self._follower_reads = [f for f in self._follower_reads if f not in rs]
-        else:
             for r in rs:
-                r.index = m["index"]
+                self._host.read_refused(r.token)
+            return
+        for r in rs:
+            r.index = m["index"]
         self._serve_reads()
 
     def change_config(self, voters: Sequence[NodeId]) -> Optional[dict[str, int]]:
@@ -550,6 +554,7 @@ class RaftNode:
             return self._check_catch_up()
         if kind == "election":
             if self._role != "leader":
+                self._lose_leader()
                 if not self._is_voter(self.id):
                     self._reset_election_timer()
                 elif self._config.pre_vote is not False:
@@ -606,6 +611,18 @@ class RaftNode:
             self._handle_read_index_reply(msg)
 
     # --- Elections -------------------------------------------------------------
+
+    def _lose_leader(self) -> None:
+        """No word from the leader for an election timeout: forget it, and give up the follower reads
+        waiting on it, which nothing else would end while the term stands still (DECISIONS.md,
+        "Refused reads told")."""
+        self._leader_id = None
+        gone = self._follower_reads
+        if not gone:
+            return
+        self._follower_reads = []
+        for f in gone:
+            self._host.read_refused(f.token)
 
     def _start_pre_vote(self) -> None:
         if self._bugs.get("preVoteBumpsTerm"):

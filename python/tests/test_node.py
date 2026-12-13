@@ -15,6 +15,7 @@ class Host:
         self.records: list[dict[str, Any]] = []
         self.applied: list[tuple[int, Any]] = []
         self.ready: list[int] = []
+        self.refused: list[int] = []
         self.timers: dict[str, int] = {}
 
     def send(self, to: int, msg: dict[str, Any]) -> None:
@@ -46,6 +47,9 @@ class Host:
 
     def read_ready(self, token: int) -> None:
         self.ready.append(token)
+
+    def read_refused(self, token: int) -> None:
+        self.refused.append(token)
 
 
 def config(**kw: Any) -> RaftConfig:

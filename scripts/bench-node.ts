@@ -42,6 +42,7 @@ function run(entries: number, window: number): { seconds: number; counts: Counts
       snapshot: () => ({ ...kv }),
       restore: (s: Snapshot) => { kv = { ...(s.data as Record<string, string>) }; },
       readReady: (_t: number) => {},
+      readRefused: () => {},
     };
     const config = {
       electionTimeoutMinMs: 150, electionTimeoutMaxMs: 300, heartbeatIntervalMs: 50,

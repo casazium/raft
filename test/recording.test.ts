@@ -25,6 +25,18 @@ test('recording leaves a run unchanged, and every incarnation replays exactly', 
   }
 });
 
+test('a refused read is recorded as such, and its replay checks it', () => {
+  const { recordings } = recorded(1, profiles.follower);
+  const all = recordings.flat();
+  const refused = all.filter((l) => l.startsWith('["refused",'));
+  assert.ok(refused.length > 0, 'follower seed 1 has refusals');
+  for (const lines of recordings) assert.equal(replay(lines), lines.length);
+  const lines = recordings.find((ls) => ls.some((l) => l.startsWith('["refused",'))) as string[];
+  const i = lines.findIndex((l) => l.startsWith('["refused",'));
+  const other = lines.with(i, (lines[i] as string).replace(/\d+/, (m) => String(Number(m) + 1)));
+  fails(other, new RegExp(`^line ${i + 1}: expected \\["refused"`));
+});
+
 test('a replay fails at the first line the node does not reproduce', () => {
   const lines = recorded(1).recordings[0] as string[];
   const at = (kind: string) => lines.findIndex((l, i) => i > 50 && l.startsWith(`["${kind}"`));
@@ -46,7 +58,7 @@ test('a run whose host throws (an invariant broke) replays up to the throw', () 
   let syncs = 0;
   const host = rec.host({
     now: () => 0, send: () => {}, setTimer: () => {}, persist: () => {}, apply: () => {},
-    snapshot: () => null, restore: () => {}, readReady: () => {},
+    snapshot: () => null, restore: () => {}, readReady: () => {}, readRefused: () => {},
     sync: () => {
       if (++syncs === 2) throw new Error('invariant');
     },

@@ -115,6 +115,9 @@ class _Host:
     def read_ready(self, token: int) -> None:
         self._r.out(["ready", token])
 
+    def read_refused(self, token: int) -> None:
+        self._r.out(["refused", token])
+
 
 def replay(lines: list[str]) -> int:
     """Replay one incarnation; raises ReplayMismatch at the first line not reproduced. Returns lines replayed."""

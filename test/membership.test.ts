@@ -24,6 +24,7 @@ function recorder(): Recorder {
     snapshot: () => 'state',
     restore: () => {},
     readReady: () => {},
+    readRefused: () => {},
   };
   return r;
 }

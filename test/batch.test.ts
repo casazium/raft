@@ -24,6 +24,7 @@ function recorder() {
     snapshot: () => null,
     restore: () => {},
     readReady: () => {},
+    readRefused: () => {},
   };
   return { host, calls, sent };
 }

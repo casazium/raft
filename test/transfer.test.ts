@@ -25,6 +25,7 @@ function rig(): Rig {
     snapshot: () => null,
     restore: () => {},
     readReady: () => {},
+    readRefused: () => {},
   };
   return r;
 }
@@ -231,7 +232,8 @@ test('planted leaseAfterAbortedTransfer: a TimeoutNow outlives the transfer it b
   // and 4 wins term 8 with the flag while 3's lease runs. That was seed 775; with pipelining the
   // first catch was 1143, and with shared read rounds 137. With snapshots in pieces it was 470 (6
   // of seeds 1-2,000, against 5 before), and since a gap is held only from a leader already matched
-  // it is 1057 (4 of 2,000). None of these traced.
-  assert.match(soak(1057, { ...profiles.transfer, plantedBugs: { leaseAfterAbortedTransfer: true } }).violation ?? '', /lease overlap/);
-  assert.equal(soak(1057, profiles.transfer).violation, null);
+  // it was 1057 (4 of 2,000). Since a server outside its configuration forgets its leader after an
+  // election timeout, 118 (5 of 2,000: 118, 784, 1167, 1272, 1440). None of these traced.
+  assert.match(soak(118, { ...profiles.transfer, plantedBugs: { leaseAfterAbortedTransfer: true } }).violation ?? '', /lease overlap/);
+  assert.equal(soak(118, profiles.transfer).violation, null);
 });

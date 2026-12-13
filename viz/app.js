@@ -35,7 +35,7 @@ const EXAMPLES = [
   { label: 'Pre-votes taken as votes', seed: 2, profile: 'default', bug: 'preVoteElects', reads: 'readIndex' },
   { label: 'Leader never checks quorum', seed: 1, profile: 'default', bug: 'checkQuorumNeverResets', reads: 'readIndex' },
   { label: 'Lease ignores drift', seed: 3778, profile: 'lease', bug: 'leaseIgnoresDrift', reads: 'readIndex' },
-  { label: 'Lease back after a transfer', seed: 1057, profile: 'transfer', bug: 'leaseAfterAbortedTransfer', reads: 'readIndex' },
+  { label: 'Lease back after a transfer', seed: 118, profile: 'transfer', bug: 'leaseAfterAbortedTransfer', reads: 'readIndex' },
   { label: 'Catching up new servers', seed: 2, profile: 'catchup', bug: '', reads: 'readIndex' },
   { label: 'Follower reads', seed: 1, profile: 'follower', bug: '', reads: 'readIndex' },
   { label: 'Follower serves before applying', seed: 1, profile: 'follower', bug: 'followerSkipsApplyWait', reads: 'readIndex' },

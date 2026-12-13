@@ -21,6 +21,7 @@ function recorder(): { host: Host; sent: { to: NodeId; msg: Message }[] } {
     snapshot: () => null,
     restore: () => {},
     readReady: () => {},
+    readRefused: () => {},
   };
   return { host, sent };
 }

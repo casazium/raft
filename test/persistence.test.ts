@@ -51,6 +51,7 @@ function recordingHost(): { host: Host; calls: string[]; disk: SimDisk } {
     send: (to: NodeId, msg: Message) => calls.push(`send ${msg.type} to ${to}`),
     setTimer: () => {},
     readReady: () => {},
+    readRefused: () => {},
     persist: (s) => {
       calls.push('persist');
       disk.write(s);
@@ -181,7 +182,7 @@ test('applyRecord: a snapshot drops the entries it covers, and a log record repl
 test('a node writes only what changed: a vote is term and vote, a write is its one entry', () => {
   const records: PersistRecord[] = [];
   const host: Host = {
-    now: () => 0, send: () => {}, setTimer: () => {}, readReady: () => {}, sync: () => {},
+    now: () => 0, send: () => {}, setTimer: () => {}, readReady: () => {}, readRefused: () => {}, sync: () => {},
     persist: (rec) => records.push(rec), apply: () => {}, snapshot: () => null, restore: () => {},
   };
   const n = new RaftNode(0, [0, 1, 2], host, { ...defaultTimings, random: () => 0.5, preVote: false, noopOnElection: false });

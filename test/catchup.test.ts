@@ -25,6 +25,7 @@ function rig(): Rig {
     snapshot: () => null,
     restore: () => {},
     readReady: () => {},
+    readRefused: () => {},
   };
   return r;
 }

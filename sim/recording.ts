@@ -95,6 +95,7 @@ export class NodeRecorder {
       snapshot: () => this.answer('snap', () => inner.snapshot()),
       restore: (snapshot) => this.out(['restore', snapshot], () => inner.restore(snapshot)),
       readReady: (token) => this.out(['ready', token], () => inner.readReady(token)),
+      readRefused: (token) => this.out(['refused', token], () => inner.readRefused(token)),
     };
   }
 
@@ -219,6 +220,7 @@ export class Replayer {
       snapshot: () => this.expectAnswer('snap'),
       restore: (snapshot) => this.expectOut(['restore', snapshot]),
       readReady: (token) => this.expectOut(['ready', token]),
+      readRefused: (token) => this.expectOut(['refused', token]),
     };
     const config: RaftConfig = { ...h.config, random: () => this.expectAnswer('rand') as number };
     this.node = new RaftNode(h.id, h.cluster, host, config, h.persisted);

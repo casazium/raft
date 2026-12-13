@@ -64,6 +64,9 @@ class _Host:
     def read_ready(self, token: int) -> None:
         pass
 
+    def read_refused(self, token: int) -> None:
+        pass
+
 
 def run(entries: int, window: int) -> tuple[float, Counts]:
     ids: list[NodeId] = [1, 2, 3]

@@ -23,6 +23,7 @@ function rig(): Rig {
     snapshot: () => null,
     restore: () => {},
     readReady: (token) => r.ready.push(token),
+    readRefused: () => {},
   };
   return r;
 }

@@ -619,7 +619,9 @@ export class RaftNode {
 
   /** A follower asks for a read index. Not leader of its term: say so, and it drops the read. */
   private handleReadIndex(from: NodeId, m: ReadIndex): void {
-    if (m.term < this.currentTerm || this.role !== 'leader') {
+    // A server this leader does not replicate to (removed, or not yet added) would wait for the
+    // index forever: nothing brings its log there. Refused, its caller goes elsewhere.
+    if (m.term < this.currentTerm || this.role !== 'leader' || !this.replicaTargets().includes(from)) {
       const no: ReadIndexReply = { type: 'ReadIndexReply', term: this.currentTerm, id: m.id, index: null };
       return this.send(from, no);
     }
@@ -637,8 +639,12 @@ export class RaftNode {
     const n = Number(m.id.slice(dot + 1));
     const rs = this.followerReads.filter((f) => f.index === null && f.seq <= n);
     if (rs.length === 0) return;
-    if (m.index === null) this.followerReads = this.followerReads.filter((f) => !rs.includes(f));
-    else for (const r of rs) r.index = m.index;
+    if (m.index === null) {
+      this.followerReads = this.followerReads.filter((f) => !rs.includes(f));
+      for (const r of rs) this.host.readRefused(r.token);
+      return;
+    }
+    for (const r of rs) r.index = m.index;
     this.serveReads();
   }
 
@@ -681,6 +687,7 @@ export class RaftNode {
       // on). A server outside its own latest configuration never does: it has been removed, or
       // not yet added.
       if (this.role !== 'leader') {
+        this.loseLeader();
         if (!this.isVoter(this.id)) this.resetElectionTimer();
         else if (this.config.preVote !== false) this.startPreVote();
         else this.startElection();
@@ -742,6 +749,20 @@ export class RaftNode {
   }
 
   // --- Elections -----------------------------------------------------------
+
+  /**
+   * No word from the leader for an election timeout: forget it, and give up the follower reads
+   * waiting on it. Nothing else would end them while the term stands still, as on a server removed
+   * from the configuration: the leader no longer sends it entries, nor answers it, and its
+   * pre-votes fail (DECISIONS.md, "Refused reads told").
+   */
+  private loseLeader(): void {
+    this.leaderId = null;
+    const gone = this.followerReads;
+    if (gone.length === 0) return;
+    this.followerReads = [];
+    for (const f of gone) this.host.readRefused(f.token);
+  }
 
   /**
    * Dissertation 9.6: ask the voters whether they would vote for this node in the next term,

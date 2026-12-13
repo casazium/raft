@@ -5220,7 +5220,9 @@ that term.
   to `electionTimeoutMinMs` longer. This is harmless.
 - A follower removed from the configuration hears from no leader, so it never asks again. It is
   never replicated to either, so its reads cannot be served at all. This was so before this change:
-  the first review found it, and it is not fixed here.
+  the first review found it, and it is not fixed here. (Fixed since, in "Refused reads told": the
+  leader refuses such a server's requests, and a follower that hears nothing from its leader for an
+  election timeout gives up its reads; either way its caller is told.)
 
 **Reviews.** Two independent agents checked this.
 
@@ -5240,3 +5242,151 @@ that term.
   - a comment naming every message from the leader as a trigger.
 - The figures for the first version above were measured in this session and not kept, so the
   repository cannot reproduce them.
+
+## Refused reads told
+
+Two gaps left over from "Follower reads asked again".
+
+**A server removed from the configuration could hold a read forever.**
+- The leader stops replicating to a removed server as soon as it appends the change. So the server
+  usually never receives the change: it still counts itself a voter and keeps its leader, until its
+  first election timeout. Its pre-votes then fail, since its peers hear from the leader, so its term
+  never moves.
+- It went on taking follower reads. The leader answered them with an index the server would never
+  reach.
+- Reproduced on three real servers: server 3 removed, its voters still (1, 2, 3), and a read with
+  `timeout=None` unanswered after 5 s.
+
+**A dropped read the term did not end never reached the caller.**
+- `readReady` was the only callback. A drop that changes the term or the role shows in the node's
+  view, and the server fails those reads at once. Two kinds of drop did not show:
+  - a refusal from the leader;
+  - a read left behind when its leader went quiet.
+- So the caller waited out its timeout: 250 ms for a simulated client, any length on a server.
+- Counted in 200 seeds of the follower profile, before the change: the leader answered 773 requests
+  from servers it does not replicate to, and 494 refusals in the reader's own term dropped 553
+  reads.
+
+**The change**, in both ports:
+- A leader refuses a ReadIndex from a server outside its replica targets: its peers, plus a server
+  it is catching up.
+- On an election timeout, a follower or candidate gives up its follower reads, whether it then
+  starts an election or not. A voter already forgot its leader there (its pre-vote or election does
+  so); a server outside its own configuration now forgets it too, where before it kept it for good.
+  - In Python, a voter's follower reads used to fail with `ReadAborted` once the role changed; they
+    now fail first with `NotLeader`, naming no leader, so the client moves on instead of retrying
+    the same server.
+- A new `Host` method, `readRefused(token)` / `read_refused(token)`, is called once for each read
+  dropped those two ways, after the node has dropped it. It is required. In TypeScript a host
+  written against the old interface no longer type-checks; Python's `Protocol` is not checked at
+  run time, so (inference) an old Python host would raise `AttributeError` at its first call.
+- The simulator's client tries again after the usual retry pause (10-50 ms), rather than at its
+  timeout. Recordings write the call as `["refused", token]`, and both replays check it.
+- The server fails the read with `NotLeader`, naming the server's leader (none once it has gone
+  quiet), and not `ReadAborted`. The client retries `ReadAborted` on the same server, which a
+  removed server would refuse forever. On `NotLeader` it goes to the leader named, or to the next
+  server.
+
+**Results on real servers:**
+- A read on a removed server fails with `NotLeader` naming server 1 in under 1 s (0.0 s measured),
+  and server 1 serves it.
+- The review found two more ways to hang, and both now end in `NotLeader` with no leader after an
+  election timeout, where before they hit `TimeoutError` at 10 s:
+  - the read was granted an index, and then the server was removed: 1.93 s;
+  - the read's one request was lost: 1.18 s in my run, and 1.04-1.92 s over 5 runs of the second
+    review, as 1-2 s election timeouts would give.
+- A server whose catch-up ended, after the leader died: the client now gets the value in 0.06 s.
+  Before, it gave up after 8 s and 8 attempts at the same server.
+
+**Results in the simulator:**
+- No violation in 5,000 seeds of the follower profile, or in 500 of each of the seven others with
+  follower reads on (six distinct: membership with follower reads on is the follower profile).
+- 300 seeds of each of three profiles with follower reads on:
+
+  | Profile | Reads refused or given up | Gets issued, before / after | Completed, before / after | p50 before / after | p99 before / after |
+  |---|---|---|---|---|---|
+  | follower | 2,268 | 39,353 / 40,143 | 99.66% / 99.73% | 53 / 52 ms | 1,487 / 1,496 ms |
+  | catchup | 2,186 | 39,758 / 41,016 | 99.62% / 99.74% | 53 / 53 ms | 1,438 / 1,432 ms |
+  | default | 2,502 | 41,384 / 41,585 | 99.73% / 99.79% | 40 / 41 ms | 1,625 / 1,628 ms |
+
+  Faults dominate these latencies, so thousands of reads freed 200 ms early barely show. Client
+  retries rose with the refusals: in the follower profile, 158,082 before and 172,265 after (9%).
+- In 200 follower seeds after the change, 590 refusals in the reader's own term drop 650 reads. 207
+  requests came from servers the leader does not replicate to, and all were refused.
+- Seeds moved:
+  - `readIdsRestart` is caught at 130 follower seeds of 1-15,000, and the test uses the first, 56.
+  - `leaseAfterAbortedTransfer` is caught at 5 transfer seeds of 2,000 (118, 784, 1167, 1272,
+    1440). The test and the visualizer's example use 118. The transfer profile has follower
+    reads off; non-voters forgetting their leader moved it.
+- Fixtures written again: the follower and lease profiles, and the bugs `followerSkipsApplyWait`,
+  `leaseAfterAbortedTransfer`, `multiServerChange`, `readIdsRestart` and `snapshotDropsConfig`.
+  The planted-bug recordings are now 30,647 files, and Python replays all of them exactly.
+
+**Tests:**
+- Node tests, in each port:
+  - a leader refuses a server it does not replicate to, and one outside the cluster, and answers
+    one it is catching up, and a voter;
+  - a follower tells its host of each refused read once, after dropping it, and of no other: not
+    one cancelled, not one asked for after the refused request, not one granted, and not on a
+    refusal from an older term;
+  - one refusal covering two reads tells of both;
+  - an election timeout gives up a read granted an index and one not yet answered, forgets the
+    leader, and takes no new read; with no read waiting, it tells nothing;
+  - with pre-vote on, the host hears of the reads given up before the pre-vote goes out, the order
+    a replay checks;
+  - a server outside its own configuration does the same, without starting an election, and
+    forgets its leader with no read waiting too.
+- One recording test: follower seed 1's refusals are recorded, every incarnation replays, and a
+  changed refusal token fails the replay. Before it, nothing in `npm test` ran the recorder's or the
+  replayer's `readRefused`.
+- One simulator test: in follower seed 1, each refused read's client tries again within 10-50 ms,
+  and each refusal is counted once.
+- Three server tests:
+  - a removed server's read fails at once, naming the leader;
+  - a removed server whose request is lost gives the read up within three election timeouts;
+  - a refusal for a read whose caller gave up, or that was never made, is skipped.
+- Mutants: 16 in TypeScript and 15 in Python, all caught. Six older mutants (four TypeScript, two
+  Python) named code this change moved, and were re-anchored. The lists hold 210 and 390, all
+  caught.
+- Coverage: simulator branches fell from 98.03% to 97.83%. The branch never taken is
+  `readRefused`'s guard for a client that already gave up. That seems unreachable, since a client
+  giving up cancels its read first. It is kept to match `readReady`'s identical guard, which no run
+  takes either.
+
+**Limits:**
+- A removed server that has not yet hit an election timeout still takes a read, and it costs the
+  client one round trip to the leader to be refused. After the timeout it has no leader, and
+  `read()` refuses at once.
+- A read that loses its leader waits up to one election timeout before it is given up.
+- A host that calls `cancelRead` inside `readRefused`, for another read of the same batch, is still
+  told of that one. This is harmless for the server and the simulator.
+- Writes on a removed server were never stuck: it is not the leader, so `propose()` refuses them,
+  and the server answers `NotLeader` at once. After its first election timeout that answer names no
+  leader, where it used to name the real one: the client tries the next server rather than going
+  straight to the leader, and the simulator's client picks one at random.
+- A follower that misses an election timeout's worth of heartbeats gives up reads it might soon
+  have served. The second review measured it over 300 seeds per profile: 3 to 32 reads given up
+  with an index, of which at most 15 would have been served by the same leader within the client's
+  timeout. None could already be served when given up.
+
+**Review.** An independent agent checked the first version. It found the scheme safe in every
+membership case it tried (a change appended but not committed, a catch-up ended, an uncommitted
+configuration, a transfer, leases, snapshots, a server re-added). Every number it re-derived
+matched. It found:
+- the two hangs above, so the first version's claim to have fixed the removed server was too
+  broad;
+- the client loop on a server whose catch-up had ended (it predates this change);
+- two untested behaviours: telling only the first of several refused reads, and the recording of
+  the call;
+- the function-coverage drop that untested recording caused;
+- a table that read "a few hundred" against its own column of thousands, and counted completions
+  without the number issued;
+- four small inaccuracies in the text and one in a simulator comment.
+
+A second independent agent checked the version with `loseLeader`. It found no bug: giving up a read
+is never wrong, a follower's timer never fires within `electionTimeoutMinMs` of the leader's last
+message (about 39,000 timeouts per profile), clearing a non-voter's leader breaks nothing that reads
+it, and both ports stay in lockstep. It found two untested behaviours (a non-voter with no read
+waiting forgetting its leader, and the order of the refusals against the pre-vote in TypeScript),
+now tested, plus a doc comment on the wrong method, stale comments in the simulator, and the
+wording fixed above.

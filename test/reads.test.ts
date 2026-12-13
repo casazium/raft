@@ -24,6 +24,7 @@ function recorder(): Recorder {
     snapshot: () => null,
     restore: () => {},
     readReady: (token) => r.served.push(token),
+    readRefused: () => {},
   };
   return r;
 }

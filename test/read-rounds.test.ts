@@ -21,6 +21,7 @@ function leader(shareReadRounds: boolean) {
     snapshot: () => null,
     restore: () => {},
     readReady: (token) => served.push(token),
+    readRefused: () => {},
   };
   const n = new RaftNode(0, [0, 1, 2], host, { ...defaultTimings, random: () => 0.5, preVote: false, shareReadRounds }, {
     currentTerm: 1, votedFor: null, log: [], snapshot: null,
