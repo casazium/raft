@@ -14,7 +14,7 @@ from unittest import mock
 from raft_kv import RaftConfig
 from raft_kv.client import Client
 from raft_kv.errors import BadRequest, BadResult, CommandFailed, OutcomeUnknown, QueryFailed, SessionExpired, SessionLimit
-from raft_kv.server import Server
+from raft_kv.server import Server, _encode_response
 from raft_kv.transport import encode, read_frame
 
 from .test_server import MOVE_LEADER, move_leader
@@ -654,8 +654,18 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             async with asyncio.timeout(5):
                 resp = await read_frame(r, 1 << 20)
             w.close()
-            if resp is not None:  # at 100,000 levels the frame does not even parse: the connection closes
+            if resp is not None:  # 100,000 levels does not parse on 3.11 (the connection closes); on 3.15 it does
                 self.assertEqual(resp["error"], "BadRequest", depth)
+        # A request whose id is not an integer is refused, the id echoed if it can be written. A deep
+        # one could not (3.15 reads 100,000 levels and writes fewer): the answer failed to encode, the
+        # client got none, and the task died (the review). Built without json, so every version meets it.
+        deep: list[Any] = []
+        for _ in range(100_000):
+            deep = [deep]
+        for rid, echoed in ((deep, None), ([[[[1]]]], [[[[1]]]]), ("x", "x"), (1.5, 1.5)):
+            resp = await leader._client_request({"id": rid, "op": "register"})
+            self.assertEqual((resp["id"], resp["error"]), (echoed, "BadRequest"))
+            _encode_response(resp)
         with self.assertRaises(BadRequest):
             await c.call({"add": "x" * (leader.max_command_bytes + 1)})
         with self.assertRaises(BadRequest):

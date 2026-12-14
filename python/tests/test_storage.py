@@ -14,6 +14,7 @@ from unittest import mock
 from raft_kv import apply_record, storage
 from raft_kv.replay import incarnations
 from raft_kv.storage import Storage, StorageError, encode_frame, read_frames
+from raft_kv.types import _short
 
 # Plain fsync: what is synced is the same, without waiting on the drive's cache (raft_kv.storage.SYNC_MODES).
 SYNC = "fsync"
@@ -554,12 +555,15 @@ class StorageTest(unittest.TestCase):
     def test_a_payload_that_json_does_not_allow_is_refused_on_opening(self) -> None:
         # NaN and Infinity, which Python's json reads and the writer refuses: a log entry holding
         # one was taken, and the next checkpoint could not be written. Nesting too deep to read was
-        # a RecursionError.
-        deep = b"[" * 100_000 + b"]" * 100_000
+        # a RecursionError. How deep json reads depends on the version and the stack (3.11 stops
+        # near 1,000 levels; 3.15 on macOS read 100,000 and not 1,000,000): read or not, it is a
+        # ValueError.
+        deep = b"[" * 1_000_000 + b"]" * 1_000_000
         nan = b'{"log": {"from": 1, "entries": [{"term": 1, "command": %s}]}}'
         cases = [("log", nan % c, "is not JSON") for c in (b"NaN", b"Infinity", b"-Infinity")]
         cases += [("checkpoint", b'{"node": 1, "state": {"currentTerm": NaN, "votedFor": null, "log": [], "snapshot": null}}', "is not JSON"),
-                  ("log", deep, "nested too deeply"), ("checkpoint", deep, "nested too deeply")]
+                  ("log", deep, "nested too deeply|is not an object"),
+                  ("checkpoint", deep, "nested too deeply|is not an object holding")]
         for kind, payload, why in cases:
             with self.subTest(kind=kind, payload=payload[:40]):
                 shutil.rmtree(self.path(), ignore_errors=True)
@@ -570,6 +574,48 @@ class StorageTest(unittest.TestCase):
         self.stored("log", b'{"log": {"from": 1, "entries": [{"term": 1, "command": [[[1e308, -0.0, "NaN"]]]}]}}')
         _, state = self.open()
         self.assertEqual(state["log"], [{"term": 1, "command": [[[1e308, -0.0, "NaN"]]]}])  # type: ignore[index]
+
+    def test_an_error_shows_a_deeply_nested_payload_without_a_recursion_error(self) -> None:
+        # On Python 3.15, json reads 100,000 levels and repr() cannot show them: the error for such
+        # a payload was a RecursionError on macOS (CI, fa498fe). Built here without json, so every
+        # version meets it.
+        deep: list[Any] = []
+        for _ in range(100_000):
+            deep = [deep]
+        s, _ = self.open()
+        with self.assertRaisesRegex(ValueError, r"^record is not an object: \[\[\[\[\[\[\[\.\.\.\]\]\]\]\]\]\]$"):
+            s.persist(deep)  # type: ignore[arg-type]
+        self.assertEqual(_short({"log": deep}), "{'log': [[[[[[...]]]]]]}")
+        self.assertEqual(s.writes, 0)
+        # Still bounded in length (strings now cut in the middle), and a short payload shows as
+        # repr() shows it: whole to six levels, its keys in their order, not sorted.
+        self.assertEqual(_short({"log": {"from": "x", "entries": [1, 2, 3]}, "a": [[[[1]]]]}),
+                         "{'log': {'from': 'x', 'entries': [1, 2, 3]}, 'a': [[[[1]]]]}")
+        self.assertEqual(_short({"b": 1, "a": 2, "c": {}}), "{'b': 1, 'a': 2, 'c': {}}")
+        self.assertEqual(_short({1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7}), "{1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, ...}")
+        self.assertEqual(_short([{"a": {"b": {"c": {"d": {"e": {"f": 1}}}}}}]), "[{'a': {'b': {'c': {'d': {'e': {...}}}}}}]")
+        self.assertEqual(_short("x" * 100), "'" + "x" * 27 + "..." + "x" * 28 + "'")
+        self.assertEqual(_short(list(range(1000))), "[0, 1, 2, 3, 4, 5, ...]")
+        self.assertEqual(_short({"synced": 1.5}), "{'synced': 1.5}")
+
+    def test_nesting_too_deep_for_json_is_a_value_error_both_ways(self) -> None:
+        # How deep json goes depends on the version and the stack (3.11 stops near 1,000 levels;
+        # 3.15 on macOS encoded and read 100,000), so the RecursionError is made here: before, it
+        # escaped persist() and opening as it was.
+        s, _ = self.open()
+        s.persist({"termVote": {"currentTerm": 1, "votedFor": 1}})
+        snap = {"lastIncludedIndex": 0, "lastIncludedTerm": 0, "config": [1], "data": None}
+        with mock.patch("json.dumps", side_effect=RecursionError):
+            for rec in ({"log": {"from": 1, "entries": []}}, {"snapshot": snap}):
+                with self.subTest(rec=rec), self.assertRaisesRegex(ValueError, "^a payload nested too deeply to write$"):
+                    s.persist(rec)
+        self.assertEqual((s.writes, s.checkpoints), (1, 0))
+        s.close()
+        with mock.patch("json.loads", side_effect=RecursionError), \
+                self.assertRaisesRegex(ValueError, "^a payload nested too deeply to read$"):
+            self.open()
+        _, state = self.open()
+        self.assertEqual(state, {"currentTerm": 1, "votedFor": 1, "log": [], "snapshot": None})
 
     def test_a_snapshot_record_with_parts_that_are_not_json_changes_nothing(self) -> None:
         # Parts outside the snapshot, including any the fold would drop, are checked as before.

@@ -73,7 +73,12 @@ def encode_frame(payload: bytes) -> bytes:
 
 
 def _dumps(v: Any) -> bytes:
-    return json.dumps(v, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    """Raises ValueError for what cannot be written: NaN or Infinity, a string that is not UTF-8, or
+    nesting too deep to encode (a RecursionError, before; how deep depends on the version)."""
+    try:
+        return json.dumps(v, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except RecursionError:
+        raise ValueError("a payload nested too deeply to write") from None
 
 
 #: How sync() reaches the disk. "full": F_FULLFSYNC where the OS has it (macOS), else fsync. "fsync":

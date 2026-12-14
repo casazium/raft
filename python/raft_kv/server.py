@@ -814,6 +814,8 @@ class Server:
         rid = req.get("id") if type(req) is dict else None
         try:
             if type(rid) is not int:
+                if not within_depth(rid):
+                    rid = None  # echoed, it could not be encoded: 3.15's json reads 100,000 levels and writes fewer
                 raise BadRequest("a request is an object with an integer id")
             timeout = req.get("timeout", 5.0)
             if type(timeout) not in (int, float) or not 0 < timeout <= MAX_REQUEST_TIMEOUT:

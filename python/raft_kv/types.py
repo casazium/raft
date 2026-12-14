@@ -8,6 +8,8 @@ same bytes cross the boundary in TypeScript and in Python. The aliases below nam
 from __future__ import annotations
 
 import re
+import reprlib
+from itertools import islice
 from typing import Any, Literal, Optional, Protocol, TypeGuard
 
 from . import jsjson
@@ -56,8 +58,33 @@ def _is_int(v: Any) -> bool:
     return type(v) is int  # not bool, a subclass: True would stand for 1
 
 
+class _ShortRepr(reprlib.Repr):
+    """reprlib, which stops at a depth rather than recursing, but showing a dict's keys in the order
+    they came, as repr() does, rather than sorted."""
+
+    def repr_dict(self, x: dict[Any, Any], level: int) -> str:
+        if not x:
+            return "{}"
+        if level <= 0:
+            return "{...}"
+        pieces = [f"{self.repr1(k, level - 1)}: {self.repr1(x[k], level - 1)}" for k in islice(x, self.maxdict)]
+        if len(x) > self.maxdict:
+            pieces.append("...")
+        return "{" + ", ".join(pieces) + "}"
+
+
+# Attributes, not keywords, which came in 3.12. Six levels and six items a level: a record's shape
+# shows whole, and at most 6**6 pieces are built for a payload of any size.
+_SHORT = _ShortRepr()
+_SHORT.maxlevel = 6
+_SHORT.maxlist = _SHORT.maxtuple = _SHORT.maxdict = _SHORT.maxset = _SHORT.maxfrozenset = 6
+_SHORT.maxstring = _SHORT.maxother = 60
+
+
 def _short(v: Any) -> str:
-    t = repr(v)
+    """A payload shown in an error: bounded in depth and length, so a deeply nested one (which
+    Python 3.15's json reads and repr() cannot show) still gives the error, not a RecursionError."""
+    t = _SHORT.repr(v)
     return t if len(t) <= 60 else t[:57] + "..."
 
 

@@ -5685,7 +5685,8 @@ an exception that was not ValueError or StorageError, or opened when it should n
     -Infinity in a log entry and a checkpoint, and deep nesting in both, refused, while 1e308, -0.0
     and the string "NaN" are taken; the PROMISE cases NaN, Infinity, -Infinity and `{`; and two
     `synced` records added to the earlier section's malformed set and one state missing its
-    snapshot;
+    snapshot. (Fixed since: the deep-nesting case assumed 100,000 levels fail in `json`, true on
+    3.11 only, and it failed CI on 3.15, "Nesting that depends on the version".)
   - `ApplyRecordTest`: all of those malformed records raise ValueError and leave the state alone,
     and records at the edges (empty, term 0, vote 0, extra keys, snapshot index 0) fold.
   Against the old code every negative case fails or errors and the positive ones pass, apart from
@@ -5709,3 +5710,70 @@ overstated count in a test comment ("most" for 12 of 35, now 14 of 37); a messag
 not required; and this section cited before it existed. All fixed. Two of its own mutants survived
 and are equivalent in effect (`doc.get("state", 0) is not 0`, and taking the last mark rather than
 the largest, which agree on what `sync()` writes, since marks only grow).
+
+## Nesting that depends on the version
+
+Dated 2026-12-14. CI for fa498fe ("Every stored payload checked") failed on Python 3.15, Ubuntu
+and macOS, in the one test that fed 100,000 levels of nesting to the opening path. Mutants, the
+TypeScript job and both 3.11 jobs passed.
+
+- **Why:** the test assumed `json` fails at that depth. That holds on 3.11, which stops near 1,000
+  levels. The review measured, at top level on this Mac's main thread: 3.11.14 reads and writes
+  993 levels and repr() shows 995; 3.15.2 reads 130,740, writes 104,592 and repr() shows 74,710.
+  So on 3.15 the payload got past `json` and was refused as "not an object", which is right. Then:
+  - on Ubuntu, the message did not match the test's "nested too deeply";
+  - on macOS, building the message failed. `_short` called repr(), which overflowed the stack
+    ("Stack overflow (used 16352 kB) while getting the repr of an object"). That is a bug in the
+    change, not only in the test: on 3.15 a deeply nested payload's refusal was a RecursionError.
+- **The same fault elsewhere,** found by building such payloads without `json`:
+  - storage, from fa498fe and before: on 3.11 `persist()` encodes the record before checking it,
+    and encoding a deeply nested one raised RecursionError rather than ValueError;
+  - the wire (the review; there before fa498fe): a peer message whose `type` is nested 100,000
+    deep passes `json` on 3.15, and `check_message`'s repr() of it raised RecursionError, which
+    the transport's accept loop does not catch;
+  - the client protocol (the review; there before): a request whose `id` is not an integer was
+    answered with that id echoed. Nested deep enough, 3.15 reads it but cannot write the answer
+    (about 120,000 levels, reproduced by calling `_encode_response`), so the client got no answer
+    and the request's task died on a RecursionError.
+- **The fix:**
+  - `_short` (in `raft_kv/types.py`) uses `reprlib`, which stops at a depth: six levels, six items
+    a level (at most 6**6 pieces built), strings and other objects cut to 60 characters, keys in
+    their order rather than sorted (reprlib sorts them; `repr_dict` is overridden). It is set by
+    attributes because `Repr`'s keywords are not in 3.11. A short payload reads as repr() gives
+    it, with three changes: a string longer than 60 characters is cut in the middle rather than
+    the end; a container of more than six items shows six and `...`; and anything deeper than six
+    levels shows `...`.
+  - `_dumps` turns a RecursionError into a ValueError, as `_loads` does.
+  - `check_message` shows an unknown type with `_short`.
+  - A request id that is not an integer is echoed only if it is within `MAX_DEPTH`; otherwise the
+    BadRequest carries a null id.
+- **Tests:** each fails on fa498fe under 3.11 and under 3.15, and passes now under both.
+  - A 100,000-level list, built without `json`, given to `persist()`, is refused with a bounded
+    message. `_short` shows short payloads whole and in order, and cuts long and deep ones.
+  - `json.dumps` raising RecursionError on both `persist()` paths gives ValueError and changes
+    nothing; `json.loads` raising it on opening gives ValueError. Mocked, so the same on every
+    version.
+  - `check_message` with a deep `type` raises ValueError with a short message.
+  - `_client_request` with a deep id answers BadRequest with a null id that encodes; shallow ids
+    that are not integers (a list, a string, a float) are still echoed.
+  - The opening test now uses 1,000,000 levels and accepts either refusal. On this Mac it fails
+    inside `json` on both versions, so it no longer reaches `_short`; the test before covers that.
+    Whether any platform reads 1,000,000 levels is not known.
+- **Mutants:** 7 new, all caught: `dumps_recursion_uncaught`, `short_unbounded_depth`,
+  `short_dict_sorted`, `short_dict_whole_level`, `wire_type_unbounded`, `deep_request_id_echoed`,
+  `request_id_never_echoed`. `deep_nesting_uncaught` now runs against the mocked test. The mutants
+  job runs on 3.11 only.
+- **Limits:** how deep a stored payload can go is the running Python's. A record nested deeper
+  than about 1,000 levels is written by 3.15 and cannot be read back by 3.11 (the review wrote
+  2,000 levels on 3.15 and 3.11 refused it on opening). Nothing the node writes comes near that:
+  a command and a query are refused past `MAX_DEPTH`, 64 levels (`wire.py`, checked in
+  `server.py`), and log entries on the wire past 68.
+
+**Review** (an independent agent, its own copies, measurements and probes, on 3.11 and 3.15):
+confirmed the cause, that the new tests fail on fa498fe and pass now, and that the mock reaches
+storage's own code. It found that "short payloads read as before", in this section's first draft,
+was false (reprlib sorted keys and cut at four items and four levels); the wire and client-protocol
+faults above; that the 1,000,000-level test no longer reaches `_short`; and that the limit to cite
+was `MAX_DEPTH`. All fixed. It also noted that the snapshot case of the mocked test fails at the
+encoding of the record's other parts, so the checkpoint's own encoding is not reached under a mock;
+its unmocked run showed that one gives ValueError too.

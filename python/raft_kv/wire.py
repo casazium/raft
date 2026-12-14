@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from .types import NodeId
+from .types import NodeId, _short
 
 
 def _nat(v: Any) -> bool:
@@ -103,7 +103,7 @@ def check_message(frm: NodeId, msg: Any) -> None:
     t = msg.get("type")
     shape = SHAPES.get(t) if type(t) is str else None  # an unhashable type would raise TypeError
     if shape is None:
-        raise ValueError(f"unknown message type {msg.get('type')!r}")
+        raise ValueError(f"unknown message type {_short(msg.get('type'))}")  # bounded: repr() of a deep one overflows on 3.15
     required, optional = shape
     for k, v in msg.items():
         if k == "type":

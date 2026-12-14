@@ -24,6 +24,19 @@ def sent() -> list[tuple[int, dict[str, Any]]]:
 
 
 class WireTest(unittest.TestCase):
+    def test_an_unknown_type_nested_deeply_is_refused_with_a_short_message(self) -> None:
+        # Python 3.15's json reads 100,000 levels; the message's repr() of such a type then
+        # overflowed the stack, a RecursionError the transport does not catch (the review of
+        # "Nesting that depends on the version"). Built without json, so every version meets it.
+        deep: list[Any] = []
+        for _ in range(100_000):
+            deep = [deep]
+        for t in (deep, {"x": deep}):
+            with self.assertRaisesRegex(ValueError, r"^unknown message type [\[{].{0,60}$"):
+                check_message(1, {"type": t})
+        with self.assertRaisesRegex(ValueError, r"^unknown message type 'nope'$"):
+            check_message(1, {"type": "nope"})
+
     def test_every_recorded_message_passes(self) -> None:
         msgs = sent()
         self.assertEqual({m["type"] for _, m in msgs}, set(SHAPES))  # every type seen at least once
