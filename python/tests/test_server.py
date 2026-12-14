@@ -1577,8 +1577,11 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
         # term's, then the entries'. The leader gave a catch-up up after one check (150 ms) without
         # progress, so with syncs over about 150 ms it was given up on before its answers arrived
         # (0.2, 0.5 and 1.3 s, 1 run each). Now ten checks after the first, about 1.65 s.
+        # Here every figure is twice that, checks 300 ms apart and syncs of 0.8 s: at 150-300 ms an
+        # event loop blocked for about 60 ms at a time cost the leader its office or the test its
+        # deadline in 4 runs of 24 (DECISIONS.md, "The rest of the slow-runner tests").
         self.cluster = c = Cluster([1, 2, 3, 4], self.root, initial_voters=[1, 2, 3],
-                                   election_timeout_min_ms=150, election_timeout_max_ms=300)
+                                   election_timeout_min_ms=SLOW_MIN_MS, election_timeout_max_ms=2 * SLOW_MIN_MS)
         for i in (1, 2, 3):
             await c.start(i)
         s1 = c.servers[1]
@@ -1591,9 +1594,9 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
         # One that never answers is still given up on.
         t0 = asyncio.get_running_loop().time()
         self.assertTrue(await s1.add_server(4))
-        await until(lambda: st.catch_up_aborts == 1, timeout=5)
-        self.assertGreaterEqual(asyncio.get_running_loop().time() - t0, 1.4)
-        self.gate.delay[4] = 0.4
+        await until(lambda: st.catch_up_aborts == 1, timeout=10)
+        self.assertGreaterEqual(asyncio.get_running_loop().time() - t0, 2.8)
+        self.gate.delay[4] = 0.8
         try:
             await c.start(4)
             self.assertTrue(await s1.add_server(4))
@@ -1603,14 +1606,14 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
                 return st.catch_up_promotions + st.catch_up_aborts + st.catch_up_drops > 1
 
             try:
-                await until(ended, timeout=10)
+                await until(ended, timeout=20)
             except AssertionError:
                 pass
             v = s1.view()
             self.assertEqual((st.catch_up_promotions, st.catch_up_aborts, st.catch_up_drops), (1, 1, 0),
                              f"promotions, aborts, drops; s1 {v.role} in term {v.term}, catching up {v.catch_up}"
                              + (f", s1 failed: {s1.failure!r}" if s1.failure is not None else "")
-                             + ("" if ended() else ", no ending after 10 s"))
+                             + ("" if ended() else ", no ending after 20 s"))
             await until(lambda: s1.view().voters == (1, 2, 3, 4))
         finally:
             self.gate.delay.clear()
@@ -1620,8 +1623,12 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
         # answers kept 1 hearing from a majority (2 and 4), so it stayed while no write could
         # commit, and 2, hearing from it, refused 3's and 5's pre-votes: 0 of 9 writes in 5 s.
         # Past copy_limit 4 sends no copies, 1 steps down, and 2, 3 and 5 elect a leader.
-        self.cluster = c = Cluster([1, 2, 3, 4, 5], self.root, election_timeout_min_ms=150,
-                                   election_timeout_max_ms=300, server={"copy_limit": 1.0})
+        # Timeouts, limit, waits and deadlines are twice what they were: at 150-300 ms, a 1 s limit
+        # and 0.5 s, an event loop blocked for about 60 ms at a time failed it in 2 runs of 24 (the
+        # stuck write over before the limit, a deadline missed; DECISIONS.md, "The rest of the
+        # slow-runner tests").
+        self.cluster = c = Cluster([1, 2, 3, 4, 5], self.root, election_timeout_min_ms=SLOW_MIN_MS,
+                                   election_timeout_max_ms=2 * SLOW_MIN_MS, server={"copy_limit": 2.0})
         for i in c.ids:
             await c.start(i)
         s1 = c.servers[1]
@@ -1639,9 +1646,9 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
         self.gate.set({4})
         # A write, so 4 has a sync that never ends. (With nothing to sync it answers heartbeats
         # at once, and 1 rightly stays.)
-        stuck = asyncio.ensure_future(s1.propose({"k": "x", "v": 1}, timeout=10))
+        stuck = asyncio.ensure_future(s1.propose({"k": "x", "v": 1}, timeout=20))
         try:
-            await asyncio.sleep(0.5)  # under the limit, 4's copies keep 1 in office
+            await asyncio.sleep(1.0)  # under the limit, 4's copies keep 1 in office
             self.assertFalse(stuck.done())
             self.assertEqual((s1.view().role, s1.view().term), ("leader", term))
             self.assertEqual(c.servers[4].copies_withheld, 0)
@@ -1650,12 +1657,12 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
                 return next((c.servers[i] for i in (2, 3, 5)
                              if c.servers[i].view().role == "leader" and c.servers[i].view().term > term), None)
 
-            await until(lambda: new_leader() is not None, timeout=5)
+            await until(lambda: new_leader() is not None, timeout=10)
             self.assertNotEqual(s1.view().role, "leader")
             self.assertGreater(c.servers[4].copies_withheld, 0)
             leader = new_leader()
             assert leader is not None
-            self.assertIsNone(await leader.propose({"k": "b", "v": 1}, timeout=5))
+            self.assertIsNone(await leader.propose({"k": "b", "v": 1}, timeout=10))
         finally:
             self.gate.set(set())
             await asyncio.gather(stuck, return_exceptions=True)
@@ -1982,8 +1989,13 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
         # snapshot_resend. Dropped instead, the server heard nothing for 1 s: it asked for votes
         # (10 times in a run with 1.3 s syncs), and its answers, once a piece, were the leader's
         # only contact with it, so a leader depending on it stepped down (3 of 3, after 0.26 s).
+        # The timeouts are 300-600 ms, twice what they were: an event loop blocked for about 60 ms
+        # at a time failed it at 150-300 ms in 8 runs of 8, the server asking for votes or the
+        # leader stepping down (DECISIONS.md, "The rest of the slow-runner tests"). Its longest is
+        # still under snapshot_resend's 1 s and under each 1.3 s sync, so a dropped repeat still
+        # costs a silence it notices.
         self.cluster = c = Cluster([1, 2, 3], self.root, transport={"queue_limit": 2},
-                                   election_timeout_min_ms=150, election_timeout_max_ms=300,
+                                   election_timeout_min_ms=SLOW_MIN_MS, election_timeout_max_ms=2 * SLOW_MIN_MS,
                                    snapshot_threshold=4, snapshot_chunk_size=8000,
                                    server={"snapshot_expansion": None})
         for i in c.ids:
@@ -2014,7 +2026,7 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
         try:
             await c.start(3)
             await until(lambda: any(o > 0 for o in pieces), timeout=10)  # answering, on a slow disk
-            await asyncio.sleep(0.6)  # longer than any election timeout: nothing else for it to hear
+            await asyncio.sleep(1.2)  # longer than any election timeout: nothing else for it to hear
             await c.stop(2)  # the leader now has only 3 to count
             await until(lambda: s1.view().role != "leader"
                         or (s1.node is not None and s1.node._match_index.get(3, 0) >= snap), timeout=10)

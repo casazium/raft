@@ -5518,4 +5518,52 @@ in run 49171300622 was about 2 times slower.
 tests that by the review's reading assert a leader keeps its term. Under 60 ms stalls, 8 runs each, two failed once
 (`test_a_leader_stays_while_its_followers_disks_stall`,
 `test_a_follower_whose_disk_hung_keeps_no_leader_in_office`) and one never; the rest were not
-measured. None has failed on CI.
+measured. None has failed on CI. (Three of them changed since; "The rest of the slow-runner
+tests".)
+
+## The rest of the slow-runner tests
+
+Dated 2026-12-14. "Tests that outlast a slow runner" left eleven tests in `BackgroundSyncTest` at
+150-300 ms election timeouts. Each was run 8 times under the same model, the event loop blocked for
+about 60 ms at a time. Three failed, and now run at doubled timings like the first two. None has
+failed on CI; this is a margin against the next slow runner, not a fix for a seen failure.
+
+- **`test_a_leader_keeps_a_server_taking_a_snapshot_on_a_slow_disk_in_touch`** failed 8 of 8
+  (server 3 asking for votes, or the leader stepping down). Now 300-600 ms timeouts and a 1.2 s
+  wait; the syncs stay 1.3 s. The longest timeout is still under snapshot_resend's 1 s and each
+  sync, so a dropped repeat still means a silence the server notices: `repeat_dropped` fails it
+  alone, 3 of 3. It now fails only on the vote check; the leader no longer steps down as well.
+- **`test_a_new_server_on_a_slow_disk_is_caught_up_not_given_up_on`** failed 4 of 24. Now checks
+  300 ms apart, 0.8 s syncs, and the given-up server's deadline 2.8 s (was 1.4 s; ten checks after
+  the first make about 3.3 s). Its three mutants each fail it alone (the review).
+- **`test_a_follower_whose_disk_hung_keeps_no_leader_in_office`** failed 7 of 72. Now a 2 s
+  `copy_limit`, a 1 s wait under it, and the deadlines doubled. Its four mutants each fail it alone.
+  - Its rarest failure has the stuck write finished within the wait. Of those seen, both by the
+    review, both on the old timings, it had failed with NotLeader. It could also succeed: the
+    server's own rule is that a write is decided only when its index applies, and server 2, which
+    holds it, can be elected by 2, 3 and 5 and commit it. The review made that happen 3 of 3 by
+    cutting the leader off once server 2 had the entry. It cannot succeed through server 1, since
+    server 4's early copies carry only what is on its disk.
+
+**Measured** (60 ms stalls; before is `a9e7ead`):
+
+| Test | Here, one at a time | The review, 3 at a time under other load |
+|---|---|---|
+| in touch | 8/8 -> 0/24 | 11/16 -> 1/32 |
+| new server | 4/24 -> 0/24 | 16/32 -> 2/32 |
+| hung follower | 7/72 -> 2/96 | 19/96 -> 1/96 |
+
+So the margin is wider, and the failures are not gone. The class takes about 9 s longer than at
+`a9e7ead` with both rounds: 53 s against 62-69 s here, 58-60 s against 67-69 s in the review.
+
+**Not done:** of the eight still at 150-300 ms, all passed 8 of 8 here; in the review, under its
+heavier load, four failed 7 of 64 between them: `test_a_leader_stays_while_its_followers_disks_stall`
+3/8, `test_a_server_taking_a_snapshot_on_a_slow_disk_does_not_look_silent` 2/8,
+`test_a_leader_whose_disk_hung_gives_way_to_another` 1/8 and
+`test_a_leader_idle_past_the_limit_after_a_sync_keeps_its_term` 1/8. Left at their timings: none has
+failed on CI, and doubling all of them would cost more time on every run than they have cost so far.
+
+**Review** (an independent agent, its own runs): confirmed the mutants and ratio arguments. Found
+that the stuck write could succeed, where a draft said it could not; that the untouched tests are
+not clean under load, where a draft said all passed; that two comments gave one cause for failures
+that were mixed; and two write timeouts in the hung-follower test not doubled. All fixed.
