@@ -5847,11 +5847,16 @@ values that it then could not write back.
   node shown whole; marks past the end read with `json`). Three earlier ones were re-anchored to
   the changed lines.
 - **Limits:**
-  - The surrogate check rests on the writer escaping nothing above `\u001f`. That is `json`'s
-    behaviour with `ensure_ascii=False`, checked on 3.11.14 and 3.15.2, not a documented
-    promise.
+  - That the surrogate check costs nothing on the writer's data rests on `json`, with
+    `ensure_ascii=False`, escaping nothing above `\u001f`: behaviour, not a documented promise.
+    (Corrected since: an earlier wording said the check itself rested on it. It does not. Strict
+    UTF-8 leaves an escape the only way to a surrogate, so a change would make the check run
+    more often and miss nothing. A test now pins the behaviour on every version CI runs; "The
+    premise of the surrogate check, pinned".)
   - How deep a stored payload can go is still the running Python's ("Nesting that depends on
-    the version").
+    the version"). On 3.15 opening reads deeper objects than the writer can write back: 85,000
+    levels opened and the next checkpoint failed (found since, "The premise of the surrogate
+    check, pinned").
   - Opening still takes payloads the writer would have written differently (whitespace, key
     order, duplicate keys, escapes it does not use). They write back, so they are not refused.
 
@@ -5866,3 +5871,32 @@ check also took recursion margin on 3.11 (gone with it); the wrong-node message;
 cited before it existed; and a test comment naming a sync-mark case it did not test. All fixed.
 Its surviving mutant that skips the write-back check for marks past the end is equivalent: the
 mark's shape check refuses anything it would catch.
+
+## The premise of the surrogate check, pinned
+
+Dated 2026-12-14. "What opening reads, and where it fails" listed as a limit that its surrogate
+check "rests on the writer escaping nothing above `\u001f`". That overstated it. Opening decodes
+strict UTF-8, which refuses surrogates, so a `\uD...` escape is the only way one reaches a
+string, and the check runs wherever the text holds `\ud` or `\uD`. What rests on the writer is
+only the cost: it never writes such an escape, so the check runs on its data only where a string
+holds a backslash before "ud" or "uD" (written `\\ud`), and then passes it.
+
+- **The correction:** the limit now says that, with a note.
+- **The test:** `test_the_writer_escapes_nothing_the_surrogate_check_looks_for` encodes every code
+  point but the surrogates, as one string and as keys, and checks the writer's escapes are exactly
+  the 27 below `\u0020` that JSON requires and has no short form for, that neither `\ud` nor
+  `\uD` appears, and that the string reads back. About 0.45 s on 3.11, 0.25-0.28 s on 3.15. It is what
+  the earlier section measured by hand, now run by CI on both versions.
+- **Mutant:** `writer_escapes_non_ascii` (`ensure_ascii=True` in `_dumps`), caught.
+
+**Review** (an independent agent, on 3.11 and 3.15): found no JSON that reaches a lone surrogate
+without the check running (upper- and mixed-case escapes, escaped backslashes, raw and CESU-8
+surrogate bytes, keys). The test caught every realistic change to the writer it simulated
+(escaping U+2028/2029, DEL, the BOM or astral pairs; upper-case hex) and passed `\/` for `/`,
+which adds no `\u` escape. It found that "the check never runs on its data", in this section's
+first draft, was false for a backslash before "ud", and the test's comment the same; both fixed.
+It also found an older gap of another kind, reproduced here on 3.15.2: an object nested 85,000
+or 120,000 levels opens, and the next checkpoint fails ("a payload nested too deeply to write");
+60,000 opens and checkpoints. 3.11 refuses to read it (from about 990 levels). Not fixed here:
+`_loads`' docstring promises to refuse what cannot be written back, and does not for depth on
+3.15.

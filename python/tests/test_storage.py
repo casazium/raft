@@ -681,6 +681,21 @@ class StorageTest(unittest.TestCase):
         s.close()
         self.assertEqual(self.open()[1]["snapshot"]["lastIncludedIndex"], 1)  # type: ignore[index]
 
+    def test_the_writer_escapes_nothing_the_surrogate_check_looks_for(self) -> None:
+        # Opening encodes a value again only where its text holds a \ud or \uD escape. On the
+        # writer's own data that is only a backslash before "ud" in a string, because json, with
+        # ensure_ascii=False, escapes nothing above \u001f: behaviour, not a documented promise,
+        # so checked here on every version CI runs. Were it to change, the check would run more
+        # often and miss nothing (strict UTF-8 leaves an escape the only way to a surrogate).
+        cps = [c for c in range(0x110000) if not 0xD800 <= c <= 0xDFFF]
+        text = "".join(map(chr, cps))
+        for out in (storage._dumps(text), storage._dumps({chr(c): 0 for c in cps})):
+            escapes = set(re.findall(rb"\\u([0-9a-fA-F]{4})", out))
+            self.assertEqual(escapes, {b"%04x" % c for c in range(0x20)} - {b"0008", b"0009", b"000a", b"000c", b"000d"})
+            self.assertNotIn(b"\\ud", out)
+            self.assertNotIn(b"\\uD", out)
+        self.assertEqual(storage._loads(storage._dumps(text)), text)
+
     def test_an_error_on_opening_names_the_file_and_the_frame(self) -> None:
         # Before, it named neither ("Expecting value: line 1 column 1"), or only "log-0".
         s, _ = self.open()

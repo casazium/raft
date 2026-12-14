@@ -992,4 +992,5 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant('surrogate_guard_uppercase_only', _ST, (('if "\\\\ud" in text or "\\\\uD" in text:', 'if "\\\\uD" in text:'),), (_STO + '.test_a_payload_that_cannot_be_written_back_is_refused_on_opening',), _OPN),
     Mutant('node_shown_whole', _ST, (("{_short(doc.get('node'))}", "{doc.get('node')}"),), (_STO + '.test_a_checkpoint_of_its_shape_opens_and_another_nodes_is_refused',), _OPN),
     Mutant('node_error_unnamed', _ST, (('raise StorageError(f"{self._file(\'checkpoint\', gen)}: {self.path} belongs', 'raise StorageError(f"{self.path} belongs'),), (_STO + '.test_a_checkpoint_of_its_shape_opens_and_another_nodes_is_refused',), _OPN),
+    Mutant('writer_escapes_non_ascii', _ST, (('json.dumps(v, separators=(",", ":"), ensure_ascii=False, allow_nan=False)', 'json.dumps(v, separators=(",", ":"), ensure_ascii=True, allow_nan=False)'),), (_STO + '.test_the_writer_escapes_nothing_the_surrogate_check_looks_for',), _OPN),
 )
