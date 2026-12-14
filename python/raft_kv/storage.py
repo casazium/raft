@@ -73,13 +73,49 @@ def encode_frame(payload: bytes) -> bytes:
     return head + _LEN_CRC.pack(zlib.crc32(head)) + payload
 
 
+#: The deepest a stored payload may nest, writing and opening alike. How deep json goes is the
+#: running Python's: 3.11 stops near 990 levels, and 3.15 reads deeper than it writes (an object of
+#: 85,000 levels opened, and every checkpoint after it failed). One bound, under both, makes what
+#: one version writes readable by the other, and what opens writable. A command is capped at 64
+#: levels (wire.MAX_DEPTH) and an entry from the wire at 68, which a log record or checkpoint holds
+#: 4 deeper; only a state machine's snapshot or results can go further, and session.py bounds those
+#: (DECISIONS.md, "A depth every version reads").
+MAX_STORED_DEPTH = 512
+
+
+_CONTAINERS = (dict, list, tuple)  # what json writes as an array or object, subclasses too
+
+
+def _within(v: Any, limit: int) -> bool:
+    """wire.within_depth without its once-a-level dedup, which cost half again on a large snapshot.
+    Here it is not needed: v has just been written or read as text by json, which writes a shared
+    reference out in full, so the walk visits no more containers than the text has brackets."""
+    level = [v] if isinstance(v, _CONTAINERS) else []
+    for _ in range(limit):
+        if not level:
+            return True
+        level = [y for x in level for y in (x.values() if type(x) is dict else [v for _, v in x.items()] if isinstance(x, dict) and x
+                 else () if isinstance(x, dict) else x)
+                 if isinstance(y, _CONTAINERS)]  # as wire.within_depth reads children
+    return not level
+
+
+def _check_depth(v: Any, brackets: int) -> None:
+    # Nesting takes an opening bracket a level, so text with no more of them than the bound is
+    # within it, and is not walked: a log record of a few dozen small commands.
+    if brackets > MAX_STORED_DEPTH and not _within(v, MAX_STORED_DEPTH):
+        raise ValueError(f"a payload nested deeper than {MAX_STORED_DEPTH} levels")
+
+
 def _dumps(v: Any) -> bytes:
     """Raises ValueError for what cannot be written: NaN or Infinity, a string that is not UTF-8, or
-    nesting too deep to encode (a RecursionError, before; how deep depends on the version)."""
+    nesting deeper than MAX_STORED_DEPTH (or too deep for json to encode, a RecursionError before)."""
     try:
-        return json.dumps(v, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+        out = json.dumps(v, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
     except RecursionError:
         raise ValueError("a payload nested too deeply to write") from None
+    _check_depth(v, out.count(b"[") + out.count(b"{"))
+    return out
 
 
 #: How sync() reaches the disk. "full": F_FULLFSYNC where the OS has it (macOS), else fsync. "fsync":
@@ -183,6 +219,7 @@ def _loads(payload: bytes) -> Any:
         v = json.loads(text, parse_constant=_reject_constant, parse_float=_finite)
     except RecursionError:
         raise ValueError("a payload nested too deeply to read") from None
+    _check_depth(v, text.count("[") + text.count("{"))
     # A surrogate comes only from a \u escape, and _dumps writes none above \u001f: the full check
     # runs only where one could be, and costs no time on what the writer wrote (+60% on every open).
     if "\\ud" in text or "\\uD" in text:

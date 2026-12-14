@@ -5768,7 +5768,9 @@ TypeScript job and both 3.11 jobs passed.
   than about 1,000 levels is written by 3.15 and cannot be read back by 3.11 (the review wrote
   2,000 levels on 3.15 and 3.11 refused it on opening). Nothing the node writes comes near that:
   a command and a query are refused past `MAX_DEPTH`, 64 levels (`wire.py`, checked in
-  `server.py`), and log entries on the wire past 68.
+  `server.py`), and log entries on the wire past 68. (Fixed since: storage refuses past 512
+  levels both ways, on every version; and that cap missed a command proposed in process nested
+  through tuples, which counted as scalars. "A depth every version reads".)
 
 **Review** (an independent agent, its own copies, measurements and probes, on 3.11 and 3.15):
 confirmed the cause, that the new tests fail on fa498fe and pass now, and that the mock reaches
@@ -5856,7 +5858,8 @@ values that it then could not write back.
   - How deep a stored payload can go is still the running Python's ("Nesting that depends on
     the version"). On 3.15 opening reads deeper objects than the writer can write back: 85,000
     levels opened and the next checkpoint failed (found since, "The premise of the surrogate
-    check, pinned").
+    check, pinned"). (Fixed since: 512 levels, writing and opening, "A depth every version
+    reads".)
   - Opening still takes payloads the writer would have written differently (whitespace, key
     order, duplicate keys, escapes it does not use). They write back, so they are not refused.
 
@@ -5899,4 +5902,103 @@ It also found an older gap of another kind, reproduced here on 3.15.2: an object
 or 120,000 levels opens, and the next checkpoint fails ("a payload nested too deeply to write");
 60,000 opens and checkpoints. 3.11 refuses to read it (from about 990 levels). Not fixed here:
 `_loads`' docstring promises to refuse what cannot be written back, and does not for depth on
-3.15.
+3.15. (Fixed since, "A depth every version reads".)
+
+## A depth every version reads
+
+Dated 2026-12-14. Two open items, one cause: how deep a stored payload could nest was the running
+Python's. 3.11 stops near 990 levels. 3.15 read deeper than it wrote: an object of 85,000 levels in
+a log record opened, and every checkpoint after it failed ("a payload nested too deeply to write";
+60,000 read and wrote). And 3.15 wrote depths 3.11 cannot read (3,000, by the first review). Both
+reproduced on `ffc3a2b`.
+
+- **The bound:** `storage.MAX_STORED_DEPTH`, 512. `_dumps` and `_loads` refuse a payload nested
+  deeper ("a payload nested deeper than 512 levels"), on every version, so what one writes the other
+  reads, and what opens can be written back. 512 is under where 3.11 stops from where a server
+  opens its storage: 3.11 reads and writes about 992 levels less the stack's depth, and across
+  `test_server` the deepest call was 30 frames (the first review), so there are about 450 to spare.
+  It is far over what the node writes: a command is capped at 64 levels and an entry from the wire
+  at 68, which a log record or checkpoint holds 4 deeper.
+- **The walk:** skipped when the text has no more than 512 opening brackets, since a level takes one.
+  Otherwise storage walks the value a level at a time, keeping only containers. Every structural
+  bracket is a literal, so the count is never under the depth (the first review checked escapes,
+  non-ASCII and bytes against text). Storage's walk keeps every reference: the value has just been
+  written or read as text by `json`, which writes a shared reference out in full, so it visits no
+  more containers than the text has brackets.
+- **What `json` writes as an array or object counts as one.** `wire.within_depth` counted only exact
+  dicts and lists, so a tuple was a scalar to it. Found by the first review:
+  - a command proposed in process nested through tuples passed the cap of 64, and with this bound
+    the leader stopped when storage refused its log record. On the old code it was accepted, and a
+    follower refused the entry on the wire;
+  - storage wrote 600 levels of tuples, or of a list or dict subclass, and refused to open them.
+  - Both walks now count dict, list and tuple and their subclasses, and read a dict subclass's
+    children through `items()`, as `json` does, unless it is empty (`json` writes `{}` without
+    asking). The second review found the `items()` case: a subclass that overrides it passed the cap.
+- **`within_depth` is rewritten** to go a level at a time, keeping each object once a level (by id),
+  so shared or cyclic input costs what a tree does. The first rewrite kept every reference, and two
+  references to one list took 0.55 s at limit 22, doubling each level (the first review). On
+  `json`-decoded input, which is all the wire gives it, it answers as before: the second review found
+  0 differences over 3,000 random trees at limits 0-90, and it is 0.52-0.75 times the time on large
+  frames.
+- **Results and snapshots** (`raft_kv/session.py`). The session table keeps an application's result
+  7 levels down in the stored checkpoint (checkpoint, state, snapshot, data, sessions, row, record),
+  and its `snapshot()` 4 (under "app"). Both reviews checked those counts against the code.
+  - A result deeper than `RESULT_DEPTH`, 505, is BadResult: applied, its result lost. Before, it was
+    taken, and every replica stopped at its next snapshot (the first review: 506 levels; on 3.11 the
+    old limit was about 980).
+  - The depth is checked before `json`, whose own limit depends on the version: 3.11 recorded "not
+    JSON: maximum recursion depth exceeded" for 2,000 levels and 3.15 "nests deeper than 505", and
+    the table every replica holds differed (the second review).
+  - `SNAPSHOT_DEPTH`, 508, is the `StateMachine` contract, stated in its docstring and not
+    enforced: a deeper snapshot stops the server at every replica, as one holding a lone surrogate
+    does.
+- **Cost** (best of 7, this Mac, before and after). Writing and reading each take about 30 ms more
+  per 3 MB when the data is mostly small objects and lists; strings cost the count alone:
+
+| Payload | 3.11 write | 3.11 read | 3.15 write | 3.15 read |
+|---|---|---|---|---|
+| 100k keys, values `{a: [1, 2, {b: x}]}`, 3.1 MB | 46.5 -> 78.6 ms | 38.2 -> 70.5 | 27.7 -> 59.9 | 32.9 -> 65.8 |
+| 100k keys, string values, 3.2 MB | 10.1 -> 11.5 | 16.7 -> 17.8 | 4.8 -> 6.5 | 13.7 -> 15.2 |
+| 20k sessions, 0.6 MB | 6.0 -> 12.2 | 5.4 -> 11.4 | 3.8 -> 9.7 | 4.8 -> 10.6 |
+
+  A snapshot is written once the log has grown to four times the last checkpoint
+  (`snapshot_expansion`), and read once a restart. A draft said opening was within noise; that held
+  for the string-heavy log it measured, not for these (the second review). A regex scan of the
+  text was slower than the walk (90 ms on the first payload), and so was calling a function per
+  container in the walk (storage's walk a quarter slower, `within_depth` half).
+- **Upgrading** (the second review):
+  - a directory holding anything deeper than 512 does not open, and the only way back is the old
+    code: a result of 506-980 levels recorded on 3.11, a state machine's snapshot of 509 or more,
+    or anything 3.15 wrote deeper;
+  - with replicas on old and new code at once, an entry whose result nests past 505 is recorded
+    as the result on the old and as BadResult on the new, so their tables differ;
+  - a new follower stops on an InstallSnapshot deeper than 512 from an old leader.
+  None of these can happen with the KV state machine shipped here, whose snapshots nest about 70
+  deep (the first review).
+- **Tests**, each failing on `ffc3a2b` (given the new constants):
+  - the bound, writing and opening: 512 levels of lists, objects and both taken and 513 refused;
+    tuples, a list subclass, an OrderedDict and a dict subclass overriding `items()` counted as
+    `json` writes them; wide payloads with many brackets, and brackets in strings, taken; through
+    `persist()`, snapshot data of 509 taken and 510 refused, a command of 508 and 509 likewise;
+    a log record and a checkpoint one level over refused on opening, naming the file;
+  - `within_depth` against the old stack walk on what `json` makes of each value: 400 random
+    values with tuples, list subclasses and OrderedDicts, at limits -1 to 65; chains to 100,000;
+    shared and cyclic input fast (a walk that keeps every reference fails it within about a
+    second, before it could use much memory);
+  - a result of 505 levels taken and 506 and 2,000 BadResult, for lists, tuples and objects; with
+    the limit patched to 506, the snapshot made cannot be stored, so 505 is exact;
+  - in process, commands of 64 levels through tuples, a list subclass and an OrderedDict taken,
+    and 65 and 600 refused, with every server still running.
+  - Changed: the wrong-node test's deep node is 500 levels, from 900, under the bound.
+- **Mutants:** 26 in this section, all caught (the bound skipped either way, the count skipping the
+  walk or counting one bracket, one level more, each walk ending true or counting dict keys or
+  ignoring tuples, subclasses or `items()`, keeping every reference, asking an empty subclass;
+  the result check skipped, one over, after `json`, or its constant moved).
+
+**Reviews** (two independent agents, their own copies and probes, on 3.11 and 3.15). The first
+confirmed the cause, the soundness of the count, the margin on 3.11 and the snapshot arithmetic. It
+found the wrong-node test broken by the bound; tuple-nested commands and tuple-nested storage; deep
+results stopping every replica; the exponential first rewrite; the missing upgrade notes; and this
+section cited before it existed. The second confirmed each fixed and found the `items()` subclass,
+the version-dependent result error, the cost of opening misstated, and the upgrade notes still
+missing. All fixed.

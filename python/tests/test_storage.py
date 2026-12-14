@@ -8,11 +8,13 @@ import random
 import re
 import shutil
 import tempfile
+import time
 import unittest
+from collections import OrderedDict
 from typing import Any, Optional
 from unittest import mock
 
-from raft_kv import apply_record, storage
+from raft_kv import apply_record, storage, wire
 from raft_kv.replay import incarnations
 from raft_kv.storage import Storage, StorageError, encode_frame, read_frames
 from raft_kv.types import _short
@@ -560,7 +562,7 @@ class StorageTest(unittest.TestCase):
                     self.open()
         # A node nested deeply, or long, is shown short: the message was its whole repr (about 40,000
         # characters at 20,000 levels; on 3.15, at 100,000, a RecursionError building it).
-        for raw in (b"[" * 900 + b"1" + b"]" * 900, json.dumps("x" * 10_000).encode()):
+        for raw in (b"[" * 500 + b"1" + b"]" * 500, json.dumps("x" * 10_000).encode()):
             with self.subTest(node=raw[:3]):
                 shutil.rmtree(self.path())
                 where = self.stored("checkpoint", b'{"node": %s, "state": null}' % raw, replace=True)
@@ -786,6 +788,168 @@ class StorageTest(unittest.TestCase):
         self.assertEqual(_short("x" * 100), "'" + "x" * 27 + "..." + "x" * 28 + "'")
         self.assertEqual(_short(list(range(1000))), "[0, 1, 2, 3, 4, 5, ...]")
         self.assertEqual(_short({"synced": 1.5}), "{'synced': 1.5}")
+
+    @staticmethod
+    def nest(levels: int, how: str = "mixed") -> Any:
+        """A value nested `levels` deep: lists, objects, or the two in turn."""
+        v: Any = 1
+        for i in range(levels):
+            v = [v] if how == "list" or (how == "mixed" and i % 2) else {"k": v}
+        return v
+
+    def test_a_payload_deeper_than_the_bound_is_refused_writing_and_opening(self) -> None:
+        # How deep json goes was the running Python's: 3.11 stops near 990 levels, and 3.15 read
+        # objects it could not write (85,000 levels opened, then every checkpoint failed), and
+        # wrote what 3.11 cannot read. Now one bound, 512, both ways, on both.
+        bound = storage.MAX_STORED_DEPTH
+        self.assertEqual(bound, 512)
+        why = "^a payload nested deeper than 512 levels$"
+        for how in ("list", "dict", "mixed"):
+            with self.subTest(how=how):
+                ok, over = self.nest(bound, how), self.nest(bound + 1, how)
+                self.assertEqual(storage._loads(storage._dumps(ok)), ok)
+                with self.assertRaisesRegex(ValueError, why):
+                    storage._dumps(over)
+                text = json.dumps(over).encode()  # json writes 513 levels on every version
+                with self.assertRaisesRegex(ValueError, why):
+                    storage._loads(text)
+        # What json writes as arrays and objects counts as they do: before, a tuple or a subclass
+        # was a scalar to the walk, so 600 levels were written, and refused on opening.
+        class L(list):  # type: ignore[type-arg]
+            pass
+        deep_value = self.nest(bound)
+
+        class D(dict):  # type: ignore[type-arg]
+            def items(self) -> Any:  # what json writes; values() says 1
+                return [("k", deep_value)]
+        with self.assertRaisesRegex(ValueError, why):
+            storage._dumps(D(k=1))  # 513 levels: written before, and then refused on opening
+        for wrap in (lambda v: (v,), lambda v: L([v]), lambda v: OrderedDict(k=v)):
+            at: Any = 1
+            for _ in range(bound):
+                at = wrap(at)
+            self.assertEqual(storage._loads(storage._dumps(at)), json.loads(json.dumps(at)))
+            with self.assertRaisesRegex(ValueError, why):
+                storage._dumps(wrap(at))
+        # Many brackets, few levels: counted, walked, taken. Brackets in strings count only
+        # toward the walk.
+        wide: Any
+        for wide in ([[] for _ in range(10_000)], {str(i): {"a": [1]} for i in range(1_000)}, "[{" * 5_000,
+                     [self.nest(bound - 1)] * 3, {"[" * 600: "{" * 600}):
+            with self.subTest(wide=str(wide)[:20]):
+                self.assertEqual(storage._loads(storage._dumps(wide)), wide)
+        # persist(): a snapshot record is written as the checkpoint {node, state: {snapshot: {data}}},
+        # three levels over its data. A command is capped far lower, at the edge.
+        s, _ = self.open()
+        s.persist({"termVote": {"currentTerm": 1, "votedFor": 1}})
+        snap = {"lastIncludedIndex": 0, "lastIncludedTerm": 0, "config": [1]}
+        with self.assertRaisesRegex(ValueError, why):
+            s.persist({"snapshot": {**snap, "data": self.nest(bound - 2)}})
+        with self.assertRaisesRegex(ValueError, why):
+            s.persist({"log": {"from": 1, "entries": [{"term": 1, "command": self.nest(bound - 3)}]}})
+        self.assertEqual((s.writes, s.checkpoints), (1, 0))
+        s.persist({"snapshot": {**snap, "data": self.nest(bound - 3)}})
+        s.persist({"log": {"from": 1, "entries": [{"term": 1, "command": self.nest(bound - 4)}]}})
+        s.close()
+        _, state = self.open()
+        self.assertEqual(state["snapshot"]["data"], self.nest(bound - 3))  # type: ignore[index]
+        self.assertEqual(state["log"], [{"term": 1, "command": self.nest(bound - 4)}])  # type: ignore[index]
+        # Opening: a log record and a checkpoint one level over, refused naming where; at the
+        # bound, opened.
+        for kind, doc, opens in (("log", {"log": {"from": 1, "entries": [{"term": 1, "command": self.nest(bound - 4)}]}}, True),
+                                 ("log", {"log": {"from": 1, "entries": [{"term": 1, "command": self.nest(bound - 3)}]}}, False),
+                                 ("checkpoint", {"node": 1, "state": {"currentTerm": 1, "votedFor": None, "log": [],
+                                                 "snapshot": {**snap, "data": self.nest(bound - 3)}}}, True),
+                                 ("checkpoint", {"node": 1, "state": {"currentTerm": 1, "votedFor": None, "log": [],
+                                                 "snapshot": {**snap, "data": self.nest(bound - 2)}}}, False)):
+            with self.subTest(kind=kind, opens=opens):
+                shutil.rmtree(self.path())
+                where = self.stored(kind, doc, replace=kind == "checkpoint")
+                if opens:
+                    self.open()[0].close()
+                else:
+                    with self.assertRaisesRegex(ValueError, where + why[1:]):
+                        self.open()
+
+    def test_within_depth_counts_levels_as_json_writes_them(self) -> None:
+        # Rewritten to go a level at a time (about three times as fast), for the stored bound. It
+        # answers as the stack walk it replaces did on what json reads back (exact dicts and
+        # lists), and now counts what json writes as an array or object: tuples, and subclasses
+        # of dict and list, which the old walk took for scalars (the review: a command nested
+        # through tuples passed the cap of 64 and then stopped the leader).
+        def before(v: Any, limit: int) -> bool:
+            stack = [(v, 1)]
+            while stack:
+                x, d = stack.pop()
+                if type(x) is dict:
+                    items: Any = x.values()
+                elif type(x) is list:
+                    items = x
+                else:
+                    continue
+                if d > limit:
+                    return False
+                stack.extend((y, d + 1) for y in items)
+            return True
+        rng = random.Random(7)
+
+        class L(list):  # type: ignore[type-arg]
+            pass
+
+        def rand(d: int) -> Any:
+            r = rng.random()
+            if d == 0 or r < 0.3:
+                return rng.choice([1, "s", None, True, 1.5, [], {}, (), L()])
+            if r < 0.5:
+                return [rand(d - 1) for _ in range(rng.randrange(4))]
+            if r < 0.6:
+                return tuple(rand(d - 1) for _ in range(rng.randrange(4)))
+            if r < 0.7:
+                return L(rand(d - 1) for _ in range(rng.randrange(4)))
+            if r < 0.8:
+                return OrderedDict((str(i), rand(d - 1)) for i in range(rng.randrange(4)))
+            return {str(i): rand(d - 1) for i in range(rng.randrange(4))}
+        values: list[Any] = [1, None, "x", [], {}, (), [[]], {"a": {}}, (1, 2), [(1, [2])], ((),), {"a": [1, {"b": [[]]}]}]
+        values += [self.nest(d, how) for d in (1, 2, 5, 64, 65) for how in ("list", "dict", "mixed")]
+        values += [rand(8) for _ in range(400)]
+
+        class D(dict):  # type: ignore[type-arg]
+            """json writes a dict subclass through items(), which this one overrides (the second review)."""
+            def items(self) -> Any:
+                return [("k", [[[1]]])]
+        values += [D(k=1), [D(k=[[[[1]]]])], D()]
+        for v in values:
+            as_json = json.loads(json.dumps(v))
+            for limit in (-1, 0, 1, 2, 3, 4, 5, 8, 64, 65):
+                self.assertEqual(wire.within_depth(v, limit), before(as_json, limit), (v if len(str(v)) < 80 else "...", limit))
+        self.assertEqual((wire.within_depth(b"[[", 0), wire.within_depth({1, 2}, 0)), (True, True))  # not json's containers
+        self.assertTrue(wire.within_depth(self.nest(100_000), 100_000))  # still iterative
+        self.assertFalse(wire.within_depth(self.nest(100_000), 99_999))
+        t: Any = 1
+        for _ in range(600):
+            t = (t,)
+        self.assertEqual((wire.within_depth(t, 600), wire.within_depth(t, 599)), (True, False))
+        # Shared and cyclic input: each object once a level, so it costs what a tree does. The
+        # first version kept every reference, and took 0.55 s at limit 22 on two references to
+        # one list, doubling with each level (the review); the old walk was quick on these.
+        cyc: list[Any] = []
+        cyc.append(cyc)
+        cyc.append(cyc)
+        # First, a size that every reference kept would take about a second and 8M entries for,
+        # so a walk that does that fails here rather than running out of memory below.
+        loop = time.monotonic()
+        self.assertFalse(wire.within_depth(cyc, 23))
+        self.assertLess(time.monotonic() - loop, 0.2)
+        shared: Any = 1
+        for _ in range(70):
+            shared = [shared, shared, {"a": shared}]  # 140 levels through the objects
+        loop = time.monotonic()
+        self.assertEqual((wire.within_depth(shared, 140), wire.within_depth(shared, 139)), (True, False))
+        self.assertFalse(wire.within_depth(shared, 64))
+        self.assertFalse(wire.within_depth(cyc, 64))
+        self.assertFalse(wire.within_depth(cyc, 100_000))
+        self.assertLess(time.monotonic() - loop, 2.0)
+
 
     def test_nesting_too_deep_for_json_is_a_value_error_both_ways(self) -> None:
         # How deep json goes depends on the version and the stack (3.11 stops near 1,000 levels;

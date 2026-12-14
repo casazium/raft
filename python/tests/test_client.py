@@ -8,6 +8,7 @@ import shutil
 import tempfile
 import time
 import unittest
+from collections import OrderedDict
 from typing import Any, Callable, Optional, cast
 from unittest import mock
 
@@ -671,6 +672,22 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(BadRequest):
             await c.query([[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[["deep"]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]])
         self.assertEqual(await c.call({"add": "y" * (leader.max_command_bytes - 100)}), 1)
+        # In process, a command nested through tuples or subclasses is refused at the cap too: it
+        # passed it, json wrote it 600 deep, and the leader stopped when storage refused it (the
+        # review).
+        class L(list):  # type: ignore[type-arg]
+            pass
+        for wrap in (lambda v: (v,), lambda v: L([v]), lambda v: OrderedDict(k=v)):
+            for depth, refused in ((64, False), (65, True), (600, True)):
+                cmd: Any = "x"
+                for _ in range(depth - 1):
+                    cmd = wrap(cmd)
+                cmd = {"add": cmd}  # the KV takes {"add": ...}; the outer object is a level
+                if refused:
+                    with self.assertRaisesRegex(ValueError, "^a command nested deeper than 64$"):
+                        await leader.propose(cmd)
+                else:
+                    await leader.propose(cmd)
         self.assertTrue(all(s.running for s in self.servers.values()), [s.failure for s in self.servers.values()])
         # A full AppendEntries of the largest commands fits a frame.
         self.assertLessEqual(leader.max_command_bytes * leader.config.max_entries_per_message * 2, leader.transport.max_frame)

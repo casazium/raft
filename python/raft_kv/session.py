@@ -68,6 +68,9 @@ import json
 from collections import OrderedDict
 from typing import Any, Optional, Protocol
 
+from .storage import MAX_STORED_DEPTH
+from .wire import within_depth
+
 #: Largest timestamp or idle time accepted, in ms (about 285,000 years): bounds the arithmetic.
 MAX_MS = 1 << 53
 #: Most the table's clock moves for one entry, after its first: one wrong clock costs at most this.
@@ -75,6 +78,11 @@ MAX_STEP_MS = 3_600_000
 
 #: Longest client id accepted.
 MAX_CLIENT_ID = 64
+#: The deepest a result or snapshot() may nest: storage's bound, less the levels that hold each in a
+#: stored checkpoint (checkpoint, state, snapshot, data; then sessions, row and record for a result,
+#: or "app" for the state machine's snapshot).
+RESULT_DEPTH = MAX_STORED_DEPTH - 7
+SNAPSHOT_DEPTH = MAX_STORED_DEPTH - 4
 
 
 class StateMachine(Protocol):
@@ -85,7 +93,10 @@ class StateMachine(Protocol):
     snapshot() returns JSON-ready data for everything applied so far; restore() replaces the state
     with such data. JSON-ready includes UTF-8: no string with a lone surrogate (chr(0xD800), say),
     which commands cannot carry in but an application can make. A result with one is BadResult;
-    snapshot data with one stops the server, at every replica's next snapshot. query(q), optional, answers a read sent by a remote client (q is JSON data).
+    snapshot data with one stops the server, at every replica's next snapshot. JSON-ready includes
+    depth: a result nests at most RESULT_DEPTH (505) levels, or is BadResult, and snapshot() at most
+    SNAPSHOT_DEPTH (508), or the server stops the same way (storage.MAX_STORED_DEPTH, less what
+    holds them). query(q), optional, answers a read sent by a remote client (q is JSON data).
     """
 
     def apply(self, command: Any) -> Any: ...
@@ -205,6 +216,12 @@ class Sessions:
         except Exception as e:
             return Outcome(error=("CommandFailed", message(f"{type(e).__name__}: {e}")), exc=e)
         try:
+            # The table keeps it 7 levels down in the stored checkpoint (checkpoint, state, snapshot,
+            # data, sessions, row, record): deeper, and storage refuses the snapshot, at every
+            # replica. Checked before json, which fails at a depth that depends on the version, so
+            # every replica records the same error.
+            if not within_depth(result, RESULT_DEPTH):
+                return Outcome(error=("BadResult", f"applied, but the result nests deeper than {RESULT_DEPTH} levels"))
             # Recorded results must survive a snapshot, so the first answer and a repeat's agree, and
             # a snapshot is UTF-8: a lone surrogate (UnicodeEncodeError, a ValueError) is refused too.
             text = json.dumps(result, ensure_ascii=False, allow_nan=False)

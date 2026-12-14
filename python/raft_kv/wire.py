@@ -79,21 +79,30 @@ SHAPES: dict[str, tuple[dict[str, _Check], dict[str, _Check]]] = {
 MAX_DEPTH = 64
 
 
+_CONTAINERS = (dict, list, tuple)
+
+
 def within_depth(v: Any, limit: int = MAX_DEPTH) -> bool:
-    """Whether v nests lists and objects no deeper than limit. Iterative, so any depth is safe to ask."""
-    stack = [(v, 1)]
-    while stack:
-        x, d = stack.pop()
-        if type(x) is dict:
-            items: Any = x.values()
-        elif type(x) is list:
-            items = x
-        else:
-            continue
-        if d > limit:
-            return False
-        stack.extend((y, d + 1) for y in items)
-    return True
+    """Whether v nests arrays and objects no deeper than limit (v itself, if one, is level 1).
+
+    Counts what json writes as one: a dict, list or tuple, or a subclass of one, whose children it
+    reads as json does (a dict subclass's through items()). Before, only
+    exact dicts and lists counted, so a command nested through tuples passed the cap, and storage
+    wrote what it then would not open. Iterative, so any depth is safe to ask; a level at a time,
+    keeping only the containers, each once a level, so shared or cyclic input costs what a tree
+    does (DECISIONS.md, "A depth every version reads").
+    """
+    level = [v] if isinstance(v, _CONTAINERS) else []
+    for _ in range(limit):
+        if not level:
+            return True
+        # A container's children as json reads them: a dict subclass's through items(), which it
+        # may override, unless empty (json writes {} without asking). Written out, not called: a
+        # call per container cost a quarter to a half more.
+        level = list({id(y): y for x in level for y in (x.values() if type(x) is dict else [v for _, v in x.items()] if isinstance(x, dict) and x
+                      else () if isinstance(x, dict) else x)
+                      if isinstance(y, _CONTAINERS)}.values())
+    return not level
 
 
 def check_message(frm: NodeId, msg: Any) -> None:

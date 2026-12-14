@@ -3,6 +3,7 @@
 import json
 import random
 import unittest
+import unittest.mock
 from typing import Any, cast
 
 from raft_kv.session import Sessions, is_envelope
@@ -24,6 +25,13 @@ class Log:
             return ["\ud800"]  # applied, but UTF-8 cannot hold the result
         if c == "lone boom":
             raise RuntimeError("\udfff")
+        if type(c) is list and c[0] == "wide":  # ["wide", n]: n empty lists, two levels
+            return [[] for _ in range(c[1])]
+        if type(c) is list and c[0] == "deep":  # ["deep", levels, "list" | "tuple" | "dict"]
+            v: Any = 1
+            for _ in range(c[1]):
+                v = (v,) if c[2] == "tuple" else {"k": v} if c[2] == "dict" else [v]
+            return v
         return len(self.applied)
 
     def snapshot(self) -> Any:
@@ -104,6 +112,48 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(boom.error, ("CommandFailed", "RuntimeError: \\udfff"))
         self.assertEqual(s.apply(cmd(a, 2, "lone boom")).error, boom.error)
         json.dumps(s.snapshot(), ensure_ascii=False).encode("utf-8")  # raises if it cannot be stored
+
+    def test_a_result_too_deep_to_store_is_bad_result(self) -> None:
+        # The table keeps a result 7 levels down in the checkpoint storage writes. Deeper than
+        # storage's 512, it was taken, and every replica stopped at its next snapshot (the review:
+        # 506 levels; before storage had its bound, 3.11 took about 980).
+        from raft_kv import session, storage
+        self.assertEqual((session.RESULT_DEPTH, session.SNAPSHOT_DEPTH), (505, 508))
+
+        def stored(s: Sessions) -> bytes:  # as the server and the node hold it, then the checkpoint
+            snap = {"lastIncludedIndex": 1, "lastIncludedTerm": 1, "config": [1], "data": json.loads(json.dumps(s.snapshot()))}
+            return storage._dumps({"node": 1, "state": {"currentTerm": 1, "votedFor": None, "log": [], "snapshot": snap}})
+
+        for how in ("list", "tuple", "dict"):
+            with self.subTest(how=how):
+                s = Sessions(Log())
+                a = reg(s)
+                ok = s.apply(cmd(a, 1, ["deep", 505, how]))
+                self.assertIsNone(ok.error)
+                stored(s)  # writes
+                bad = s.apply(cmd(a, 2, ["deep", 506, how]))
+                self.assertEqual(bad.error, ("BadResult", "applied, but the result nests deeper than 505 levels"))
+                self.assertEqual(len(s.app.applied), 2)  # type: ignore[attr-defined]  # it did take effect
+                self.assertEqual(s.apply(cmd(a, 2, ["deep", 506, how])).error, bad.error)  # recorded
+                # Far deeper, the same error on every version: json's own limit gave 3.11 "not
+                # JSON: maximum recursion depth exceeded" and 3.15 this, and the table, which every
+                # replica holds, differed (the second review).
+                self.assertEqual(s.apply(cmd(a, 3, ["deep", 2_000, how])).error, bad.error)
+                stored(s)
+                # One level more allowed, and the snapshot it makes cannot be stored: the bound is
+                # exactly what the table can hold.
+                with unittest.mock.patch.object(session, "RESULT_DEPTH", 506):
+                    t = Sessions(Log())
+                    b = reg(t)
+                    self.assertIsNone(t.apply(cmd(b, 1, ["deep", 506, how])).error)
+                    with self.assertRaisesRegex(ValueError, "nested deeper than 512"):
+                        stored(t)
+        # Wide but shallow: more brackets than the bound, so walked, and taken.
+        s = Sessions(Log())
+        a = reg(s)
+        wide = s.apply(cmd(a, 1, ["wide", 2_000]))
+        self.assertEqual(wide.result, [[]] * 2_000)
+        stored(s)
 
     def test_unknown_sessions_and_bad_entries_are_refused(self) -> None:
         s = Sessions(Log())
