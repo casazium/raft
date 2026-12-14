@@ -5945,7 +5945,8 @@ reproduced on `ffc3a2b`.
   and its `snapshot()` 4 (under "app"). Both reviews checked those counts against the code.
   - A result deeper than `RESULT_DEPTH`, 505, is BadResult: applied, its result lost. Before, it was
     taken, and every replica stopped at its next snapshot (the first review: 506 levels; on 3.11 the
-    old limit was about 980).
+    old limit was about 960, past which a server stopped writing its checkpoint, and from about
+    970 results were BadResult; measured by the third review, "The limits, where users read them").
   - The depth is checked before `json`, whose own limit depends on the version: 3.11 recorded "not
     JSON: maximum recursion depth exceeded" for 2,000 levels and 3.15 "nests deeper than 505", and
     the table every replica holds differed (the second review).
@@ -5968,7 +5969,7 @@ reproduced on `ffc3a2b`.
   container in the walk (storage's walk a quarter slower, `within_depth` half).
 - **Upgrading** (the second review):
   - a directory holding anything deeper than 512 does not open, and the only way back is the old
-    code: a result of 506-980 levels recorded on 3.11, a state machine's snapshot of 509 or more,
+    code: a result of 506 to about 960 levels recorded on 3.11, a state machine's snapshot of 509 or more,
     or anything 3.15 wrote deeper;
   - with replicas on old and new code at once, an entry whose result nests past 505 is recorded
     as the result on the old and as BadResult on the new, so their tables differ;
@@ -6002,3 +6003,50 @@ results stopping every replica; the exponential first rewrite; the missing upgra
 section cited before it existed. The second confirmed each fixed and found the `items()` subclass,
 the version-dependent result error, the cost of opening misstated, and the upgrade notes still
 missing. All fixed.
+
+## The limits, where users read them
+
+Dated 2026-12-14. After "A depth every version reads", the package's README still said `BadResult`
+meant only "not JSON-ready", said nothing of the depths a result and a snapshot may reach, nor of
+the data that no longer opens; and neither it nor `Server.propose`'s docstring said that `propose`
+raises `BadResult`, which it has since `9191a58`, or `ValueError` for a malformed command
+(`_command_text`): for depth since then, for a lone surrogate since `40cc102`.
+
+- **The README** (`python/README.md`): `BadResult` names its three causes; the in-process list adds
+  what `apply()` raised, `BadResult` and `ValueError`; "Things to know" gives the stored bound (512),
+  the result's (505) and the snapshot's (508), what a deeper snapshot does, and the upgrade notes.
+- **`Server.propose`'s docstring** names `BadResult` and the `ValueError`s.
+- **The README and docstrings** also give the causes the review found missing: NaN or an infinity
+  is `BadRequest` remotely and `ValueError` in process, and a command that is not JSON (a set) is
+  `TypeError` in process. `Client.call`'s docstring names all three causes of `BadResult`.
+- **A test through a running cluster** (`test_a_result_too_deep_to_store_is_bad_result_and_snapshots_go_on`):
+  a 505-level result comes back whole to a client whose session makes no other call, so the table
+  keeps it; 506 in another session and 2,000 in process are `BadResult`, and so is a result that
+  is not JSON in process; then every server takes a snapshot, its table still holding the
+  505-level result (checked), and keeps running. The session-level test stored the checkpoint by
+  hand, as it believed the server and node shape it; this goes through `Server._snapshot`, the
+  node's snapshot record and `persist()`. In-process proposals retry on `NotLeader`, so it passes
+  with `RAFT_TEST_MOVE_LEADER=1`. 0 failures in 20 runs on each Python, half with the hook on. It
+  fails on `ffc3a2b` (`BadResult not raised`).
+- **Mutant** `stored_bound_one_short_of_a_result` (storage refuses 512, so the 505-level result
+  cannot be stored): caught by this test alone, by its servers stopping.
+
+**Review** (one independent agent, its own copies and probes, on 3.11 and 3.15). It confirmed the
+limits through a running cluster (505 and 508 stored by every server, 509 stopping each that
+reached its snapshot), that `propose` raises what `apply()` raised rather than `CommandFailed`, and
+that the test fails on `ffc3a2b`. It found:
+- the test's first version snapshotted nothing deep: the table keeps a session's latest outcome
+  only, and the same session's 506 call and 40 adds replaced the 505-level result, so every
+  checkpoint was 7 levels deep. The mutant above passed it;
+- it failed whenever leadership moved (10 of 10 with `RAFT_TEST_MOVE_LEADER=1`, `NotLeader`);
+- NaN, infinities and `TypeError` missing from the docstring, and the surrogate from it and from
+  `Client.call`'s;
+- "about 980" too high. On `ffc3a2b` and 3.11, results of up to 960 levels reached every
+  checkpoint, at 965 two of three servers stopped writing theirs, and from 970 results were
+  `BadResult` (rerun here with its probe: 950 and 960 stored by all three, 965 stopped two);
+- the README's mixed-version note missing the deep snapshot from an old leader;
+- "which it always has" wrong for the surrogate check, which came later.
+All fixed. Not fixed, and older: `test_deep_or_oversized_commands_are_refused_and_stop_nothing`
+and `test_a_lone_surrogate_is_refused_and_stops_nothing` also fail with `RAFT_TEST_MOVE_LEADER=1`
+(checked): each assumes the leader it found once still leads, the first calling `propose` on it
+(`NotLeader`), the second sending it a raw frame that expects an answer.

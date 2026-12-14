@@ -92,7 +92,8 @@ gets the first answer. What `call` can raise:
 
 - `CommandFailed`: `apply()` raised. It changed nothing, on every replica, and a retry gets the
   same error.
-- `BadResult`: the command took effect but its result was not JSON-ready, so it is lost.
+- `BadResult`: the command took effect but its result was not JSON-ready (not JSON, a string
+  with a lone surrogate, or nested deeper than 505 levels), so it is lost.
 - `OutcomeUnknown`: the timeout ran out; the command may or may not take effect. Its subclass
   `SessionExpired`: the session was evicted before this command arrived, so whether an earlier
   copy applied cannot be known. Sessions are evicted only when the table is full (`max_sessions`,
@@ -107,18 +108,33 @@ gets the first answer. What `call` can raise:
   long, and can be the reason.
 - `BadRequest`: refused as malformed: nested deeper than 64, a command over
   `server.max_command_bytes` in UTF-8 (`max_frame` / (2 x `max_entries_per_message`), 512 KiB
-  by default, so a full AppendEntries always fits a frame), or a string with a lone surrogate
-  (`"\ud800"`) in the command or the client id, which the log's UTF-8 cannot hold.
+  by default, so a full AppendEntries always fits a frame), NaN or an infinity, or a string with
+  a lone surrogate (`"\ud800"`) in the command or the client id, which the log's UTF-8 cannot
+  hold.
 
 `query` raises `QueryFailed` (no `query()`, or it raised) or `ReadAborted` (timeout). In process,
 `propose`, `register`, `propose_in_session` and `read` raise `NotLeader` (with the leader's id and
 address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerStopped`;
-`raft_kv.client` retries those itself. Things to know:
+`raft_kv.client` retries those itself. `propose` also raises what `apply()` raised and
+`BadResult`, and, before sending anything, `ValueError` for a command a remote call would get
+`BadRequest` for and `TypeError` for one that is not JSON. Things to know:
 
 - **Never restart a server under its id with an empty or older data directory.** Raft assumes
   persisted state survives: such a server can vote twice in a term, and the leader will not catch
   it up. A replaced machine joins under a new id (`add_server`), and the old id is removed.
 - Snapshots, commands and results go through JSON: dict keys become strings, tuples become lists.
+  JSON-ready also means UTF-8 (no lone surrogate) and a depth the disk takes: nothing stored nests
+  deeper than 512 levels (`raft_kv.storage.MAX_STORED_DEPTH`), which leaves 505 for a result,
+  past which it is `BadResult`, and 508 for what `snapshot()` returns. A `snapshot()` deeper than
+  that cannot be stored, and every replica stops at its next snapshot
+  (`raft_kv.session.StateMachine`).
+- Data directories written before 2026-12-14 that hold anything nested deeper than 512 levels do
+  not open: a result of 506 to about 960 levels recorded on Python 3.11, a snapshot of 509 or
+  more, or anything Python 3.15 wrote deeper. Don't run old and new servers together if a result
+  can nest past 505, since the old record it and the new record `BadResult`, so their tables
+  differ; or if `snapshot()` can nest past 508, since a new follower stops on such a snapshot
+  from an old leader. None of this can happen while results and snapshots stay shallow (DECISIONS.md, "A depth every
+  version reads").
 - Upgrade every server together across the change that added session clocks (2026-12-06):
   register and session entries now carry `at` and `idle`, which an older server rejects as a bad
   entry while a newer one applies them, so a mixed cluster's replicas diverge. Older logs and

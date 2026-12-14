@@ -14,7 +14,7 @@ from unittest import mock
 
 from raft_kv import RaftConfig
 from raft_kv.client import Client
-from raft_kv.errors import BadRequest, BadResult, CommandFailed, OutcomeUnknown, QueryFailed, SessionExpired, SessionLimit
+from raft_kv.errors import BadRequest, BadResult, CommandFailed, NotLeader, OutcomeUnknown, QueryFailed, SessionExpired, SessionLimit
 from raft_kv.server import Server, _encode_response
 from raft_kv.transport import encode, read_frame
 
@@ -36,6 +36,12 @@ class Tokens:
         if c == "set":
             self.tokens.append("set")
             return {1}  # applied, but not JSON
+        if type(c) is dict and "deep" in c:  # a result nested c["deep"] levels
+            self.tokens.append("deep")
+            v: Any = "x"
+            for _ in range(c["deep"]):
+                v = [v]
+            return v
         self.tokens.append(c["add"])
         return len(self.tokens)
 
@@ -750,6 +756,42 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await c.call({"add": "a"}), 2)
         # One session throughout: final answers keep it. On every replica, once each has applied.
         await until(lambda: all(len(s.sessions) == 1 and self.tokens(i) == ["set", "a"] for i, s in self.servers.items()))
+
+    async def test_a_result_too_deep_to_store_is_bad_result_and_snapshots_go_on(self) -> None:
+        # The session table keeps a session's latest result 7 levels down in the stored
+        # checkpoint, so 505 levels is the deepest that can be stored: one of 505 comes back whole
+        # and every server snapshots it, and one deeper is BadResult, in a session or in process.
+        await self.cluster(snapshot_expansion=None)  # a snapshot every 32 entries
+        kept = self.client(sessions=1)  # makes one call, so its result stays in the table
+        deep: Any = "x"
+        for _ in range(505):
+            deep = [deep]
+        self.assertEqual(await kept.call({"deep": 505}), deep)
+        c = self.client(sessions=1)
+        with self.assertRaisesRegex(BadResult, "^applied, but the result nests deeper than 505 levels$"):
+            await c.call({"deep": 506})
+
+        async def propose(command: Any) -> Any:
+            for _ in range(20):  # leadership may move (RAFT_TEST_MOVE_LEADER): NotLeader applies nothing
+                try:
+                    return await (await self.leader()).propose(command)
+                except NotLeader:
+                    await asyncio.sleep(0.05)
+            self.fail("no leader took the proposal")
+
+        with self.assertRaisesRegex(BadResult, "nests deeper than 505"):
+            await propose({"deep": 2_000})
+        with self.assertRaises(BadResult):
+            await propose("set")  # in process too
+        before = {i: s.storage.checkpoints for i, s in self.servers.items()}
+        for n in range(40):
+            await c.call({"add": str(n)})
+        # Every server snapshotted a table holding the 505-level result, and kept running.
+        await until(lambda: all(s.storage.checkpoints > before[i] for i, s in self.servers.items()))
+        self.assertTrue(all(s.running for s in self.servers.values()), [s.failure for s in self.servers.values()])
+        for i, s in self.servers.items():
+            self.assertIn({"ok": deep}, [row[1] for row in s.sessions._table.values()], i)
+        await until(lambda: all(self.tokens(i)[:4] == ["deep", "deep", "deep", "set"] for i in self.servers))
 
     async def test_a_lagging_follower_gets_one_snapshot_per_interval_not_one_per_heartbeat(self) -> None:
         await self.cluster()

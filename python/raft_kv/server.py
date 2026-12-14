@@ -373,7 +373,12 @@ class Server:
         what it raised. Not deduplicated: a retry after OutcomeUnknown may apply it twice (remote
         clients use sessions instead).
 
-        Raises NotLeader, ProposalLost, OutcomeUnknown (including on timeout) or ServerStopped.
+        Raises NotLeader, ProposalLost, OutcomeUnknown (including on timeout) or ServerStopped;
+        what apply() raised; BadResult if it was applied but its result cannot be kept (not JSON, a
+        string with a lone surrogate, or nested deeper than raft_kv.session.RESULT_DEPTH); and,
+        before anything is sent, ValueError for a command a remote call would get BadRequest for
+        (nested deeper than MAX_DEPTH, over max_command_bytes, NaN or an infinity, or a lone
+        surrogate) and TypeError for one that is not JSON (a set, say).
         """
         return await self._propose_entry({"command": self._command_copy(command)}, timeout, local=True)
 

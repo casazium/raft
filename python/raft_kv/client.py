@@ -156,7 +156,7 @@ class Client:
         """Apply a command once; return the state machine's result.
 
         Raises CommandFailed (the state machine raised), BadResult (applied, but the result was
-        not JSON), OutcomeUnknown (gave up, or SessionExpired), SessionLimit (no session could be
+        not JSON, held a lone surrogate or nested deeper than 505 levels), OutcomeUnknown (gave up, or SessionExpired), SessionLimit (no session could be
         opened; nothing applied), StaleCommand or BadRequest (a client or server bug).
         """
         async with self._slots:
