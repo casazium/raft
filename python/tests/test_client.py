@@ -442,6 +442,16 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
     def tokens(self, i: int) -> list[str]:
         return cast(list[str], self.servers[i].state_machine.tokens)  # type: ignore[attr-defined]
 
+    async def propose(self, command: Any) -> Any:
+        """Server.propose on whichever server leads. NotLeader applies nothing, so it is retried on
+        the next leader: leadership may move after a test has found it (RAFT_TEST_MOVE_LEADER)."""
+        for _ in range(20):
+            try:
+                return await (await self.leader()).propose(command)
+            except NotLeader:
+                await asyncio.sleep(0.05)
+        self.fail("no leader took the proposal")
+
     async def test_calls_and_queries_reach_the_leader_from_any_first_address(self) -> None:
         await self.cluster()
         leader = await self.leader()
@@ -653,6 +663,9 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         c = self.client()
         leader = await self.leader()
         for depth in (65, 980, 100_000):
+            # The leader found now: with RAFT_TEST_MOVE_LEADER=1 the first one found has already
+            # handed over, and these frames must reach the server that would persist them.
+            leader = await self.leader()
             r, w = await asyncio.open_connection(*self.addrs[leader.id])
             w.write(encode({"raft": 1, "client": True}))
             text = '{"id":1,"op":"command","client":"1","seq":1,"command":' + "[" * depth + "]" * depth + "}"
@@ -669,6 +682,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         deep: list[Any] = []
         for _ in range(100_000):
             deep = [deep]
+        leader = await self.leader()
         for rid, echoed in ((deep, None), ([[[[1]]]], [[[[1]]]]), ("x", "x"), (1.5, 1.5)):
             resp = await leader._client_request({"id": rid, "op": "register"})
             self.assertEqual((resp["id"], resp["error"]), (echoed, "BadRequest"))
@@ -689,11 +703,11 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
                 for _ in range(depth - 1):
                     cmd = wrap(cmd)
                 cmd = {"add": cmd}  # the KV takes {"add": ...}; the outer object is a level
-                if refused:
+                if refused:  # refused on any server, before anything is sent
                     with self.assertRaisesRegex(ValueError, "^a command nested deeper than 64$"):
                         await leader.propose(cmd)
                 else:
-                    await leader.propose(cmd)
+                    await self.propose(cmd)
         self.assertTrue(all(s.running for s in self.servers.values()), [s.failure for s in self.servers.values()])
         # A full AppendEntries of the largest commands fits a frame.
         self.assertLessEqual(leader.max_command_bytes * leader.config.max_entries_per_message * 2, leader.transport.max_frame)
@@ -702,9 +716,6 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         # A string with a lone surrogate parses from JSON ("\\ud800") but UTF-8, which the log
         # writes, cannot hold it: one such command, or client id, stopped the leader.
         await self.cluster()
-        leader = await self.leader()
-        r, w = await asyncio.open_connection(*self.addrs[leader.id])
-        w.write(encode({"raft": 1, "client": True}))
         reqs = [
             '{"id":1,"op":"command","client":"c","seq":1,"command":{"add":"\\ud800"}}',
             '{"id":2,"op":"command","client":"c","seq":1,"command":{"\\udfff":"a"}}',
@@ -712,16 +723,28 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             '{"id":4,"op":"query","query":{"echo":["x\\ud800y"]}}',
             '{"id":5,"op":"query","query":{"fail":"\\ud800"}}',
         ]
-        for text in reqs:
-            w.write(len(text).to_bytes(4, "big") + text.encode())
-        await w.drain()
-        got: dict[int, Any] = {}
-        async with asyncio.timeout(5):
-            while len(got) < len(reqs):
-                resp = await read_frame(r, 1 << 20)
-                assert resp is not None
-                got[resp["id"]] = resp
-        w.close()
+        # Commands 1-3 are refused by any server; queries 4 and 5 are answered by the leader, and
+        # NotLeader from a server that has stopped leading, or ReadAborted from one that stopped
+        # while a query waited (RAFT_TEST_MOVE_LEADER), sends all five again to whichever leads
+        # now. None changes anything, so sending again is safe.
+        for _ in range(10):
+            leader = await self.leader()
+            r, w = await asyncio.open_connection(*self.addrs[leader.id])
+            w.write(encode({"raft": 1, "client": True}))
+            for text in reqs:
+                w.write(len(text).to_bytes(4, "big") + text.encode())
+            await w.drain()
+            got: dict[int, Any] = {}
+            async with asyncio.timeout(5):
+                while len(got) < len(reqs):
+                    resp = await read_frame(r, 1 << 20)
+                    assert resp is not None
+                    got[resp["id"]] = resp
+            w.close()
+            if not any(g.get("error") in ("NotLeader", "ReadAborted") for g in got.values()):
+                break
+        else:
+            self.fail(f"no leader answered the queries in 10 tries: {got}")
         for i in (1, 2, 3):
             self.assertEqual(got[i]["error"], "BadRequest", got[i])
         self.assertEqual(got[4], {"id": 4, "ok": ["x\ud800y"]})  # answered as sent, not dropped
@@ -770,19 +793,10 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         c = self.client(sessions=1)
         with self.assertRaisesRegex(BadResult, "^applied, but the result nests deeper than 505 levels$"):
             await c.call({"deep": 506})
-
-        async def propose(command: Any) -> Any:
-            for _ in range(20):  # leadership may move (RAFT_TEST_MOVE_LEADER): NotLeader applies nothing
-                try:
-                    return await (await self.leader()).propose(command)
-                except NotLeader:
-                    await asyncio.sleep(0.05)
-            self.fail("no leader took the proposal")
-
         with self.assertRaisesRegex(BadResult, "nests deeper than 505"):
-            await propose({"deep": 2_000})
+            await self.propose({"deep": 2_000})
         with self.assertRaises(BadResult):
-            await propose("set")  # in process too
+            await self.propose("set")  # in process too
         before = {i: s.storage.checkpoints for i, s in self.servers.items()}
         for n in range(40):
             await c.call({"add": str(n)})

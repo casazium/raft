@@ -6046,7 +6046,40 @@ that the test fails on `ffc3a2b`. It found:
   `BadResult` (rerun here with its probe: 950 and 960 stored by all three, 965 stopped two);
 - the README's mixed-version note missing the deep snapshot from an old leader;
 - "which it always has" wrong for the surrogate check, which came later.
-All fixed. Not fixed, and older: `test_deep_or_oversized_commands_are_refused_and_stop_nothing`
+All fixed. Not fixed, and older (fixed since: "Two tests that held on to a leader"):
+`test_deep_or_oversized_commands_are_refused_and_stop_nothing`
 and `test_a_lone_surrogate_is_refused_and_stops_nothing` also fail with `RAFT_TEST_MOVE_LEADER=1`
 (checked): each assumes the leader it found once still leads, the first calling `propose` on it
 (`NotLeader`), the second sending it a raw frame that expects an answer.
+
+## Two tests that held on to a leader
+
+Dated 2026-12-14. `test_deep_or_oversized_commands_are_refused_and_stop_nothing` and
+`test_a_lone_surrogate_is_refused_and_stops_nothing` found the leader once and kept using it, so
+they failed whenever leadership moved: with `RAFT_TEST_MOVE_LEADER=1`, 3 of 3 runs each (the first
+`NotLeader` from `propose`, the second a `NotLeader` or `ReadAborted` reply to a query).
+
+- **`ClientTest.propose`**, shared with `test_a_result_too_deep_to_store_is_bad_result_and_snapshots_go_on`:
+  `Server.propose` on whichever server leads, retried on `NotLeader`, which applies nothing.
+- **The deep test** sends its raw frames and its `_client_request` checks to the leader found
+  just before them, and its accepted 64-level proposals through `propose`. Refused proposals stay
+  on the first server found: `propose` refuses a malformed command before any leader check, on any
+  server.
+- **The surrogate test** sends its five raw requests to the leader found, and all five again
+  while a query is answered `NotLeader` or `ReadAborted`; after 10 tries it fails saying so.
+  Commands 1-3 are refused by every server and queries change nothing, so sending again is safe.
+- **Measured:** 0 failures in 42 runs of the three tests across no hook and the hook at 1, 2, and
+  1 with 0, 5, 20 and 100 ms, on each Python.
+
+**Review** (one independent agent, its own copies, both Pythons). It confirmed the old tests
+failing under the hook, 0 failures in 2,700 runs of the new ones across 18 hook settings, that the
+retries fire, that requests 1-3 are refused by any server and a resend cannot apply anything, that
+`ValueError` comes before the leader check, and that mutants removing the surrogate refusal for
+commands or client ids, stripping the surrogate from query answers, or moving the 64-level cap
+either way are each caught with and without the hook. It found that with the hook at 1 the deep
+test's raw frames reached only a follower, since the leader it held had already handed over, so a
+mutant skipping the depth check on the leader alone passed; now caught with the hook at 1 and
+without it. Also: a confusing failure when the surrogate test's tries ran out, now explicit; and
+this record's predecessor left saying these tests were unfixed. One dependency it noted stands: the
+deep test relies on `propose` refusing a malformed command before checking leadership, which the
+comment at that line states.
