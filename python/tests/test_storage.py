@@ -343,6 +343,9 @@ class StorageTest(unittest.TestCase):
     # with ValueError; the rest were taken and written, "entries dict" and "entries str" adding keys
     # or characters to the log as entries (DECISIONS.md, "A record checked before it is folded").
     MALFORMED: dict[str, dict[str, Any]] = {
+        # Read back as a sync mark, so the directory would not open (and a bare count, as a mark).
+        "synced key with a log": {"synced": 5, "log": {"from": 3, "entries": [{"term": 1, "command": "x"}]}},
+        "synced key alone": {"synced": 0},
         "from float": {"termVote": {"currentTerm": 5, "votedFor": 2}, "log": {"from": 2.0, "entries": []}},
         "entries None": {"termVote": {"currentTerm": 5, "votedFor": 2}, "log": {"from": 2, "entries": None}},
         "entries missing": {"termVote": {"currentTerm": 5, "votedFor": 2}, "log": {"from": 2}},
@@ -388,7 +391,7 @@ class StorageTest(unittest.TestCase):
                 for r in base:
                     s.persist(r)
                 counts = (s.writes, s.log_bytes, s.checkpoints)
-                with self.assertRaisesRegex(ValueError, "is not|has no"):
+                with self.assertRaisesRegex(ValueError, "is not|has no|holds"):
                     s.persist(rec)
                 self.assertEqual((s.writes, s.log_bytes, s.checkpoints), counts)  # not counted or written
                 # Nor folded into the state in memory, which a checkpoint writes out whole.
@@ -402,6 +405,8 @@ class StorageTest(unittest.TestCase):
         # with a log of "xy" opened as a log of two characters, and the next persist() failed.
         bad: dict[str, Any] = {
             "state a list": [],
+            # Before, a KeyError after the log was truncated and older files removed.
+            "snapshot missing": {"currentTerm": 1, "votedFor": None, "log": []},
             "currentTerm bool": {"currentTerm": True, "votedFor": None, "log": [], "snapshot": None},
             "votedFor str": {"currentTerm": 1, "votedFor": "x", "log": [], "snapshot": None},
             "log str": {"currentTerm": 1, "votedFor": None, "log": "xy", "snapshot": None},
@@ -457,6 +462,114 @@ class StorageTest(unittest.TestCase):
             f.write(encode_frame(json.dumps({"log": {"from": 1, "entries": "xy"}}).encode()))
         with self.assertRaisesRegex(ValueError, "log entries is not a list"):
             self.open()
+
+    NOT_OBJECTS: tuple[Any, ...] = ([], [1], 3, 0, "x", "synced", None, True, 1.5)
+
+    def stored(self, kind: str, payload: Any, replace: bool = False) -> None:
+        """A directory holding one term and vote, with `payload` added to its log or written over its checkpoint."""
+        s, _ = self.open()
+        s.persist({"termVote": {"currentTerm": 1, "votedFor": 1}})
+        s.close()
+        name = [f for f in os.listdir(self.path()) if f.startswith(kind + "-")]
+        self.assertEqual(len(name), 1)
+        with open(os.path.join(self.path(), name[0]), "wb" if replace else "ab") as f:
+            f.write(encode_frame(payload if isinstance(payload, bytes) else json.dumps(payload).encode()))
+
+    def test_a_record_that_is_not_an_object_raises_and_changes_nothing(self) -> None:
+        # Before, a TypeError or AttributeError from wherever the fold first touched it.
+        s, _ = self.open()
+        s.persist({"termVote": {"currentTerm": 1, "votedFor": 1}, "log": {"from": 1, "entries": [{"term": 1, "command": "a"}]}})
+        for bad in self.NOT_OBJECTS:
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "^record is not an object: "):
+                s.persist(bad)
+        self.assertEqual((s.writes, s.checkpoints), (1, 0))
+        s.persist({"log": {"from": 2, "entries": [{"term": 1, "command": "b"}]}})  # still usable
+        s.close()
+        _, state = self.open()
+        self.assertEqual(state, {"currentTerm": 1, "votedFor": 1, "snapshot": None,
+                                 "log": [{"term": 1, "command": "a"}, {"term": 1, "command": "b"}]})
+
+    def test_a_stored_payload_that_is_not_an_object_is_refused_on_opening(self) -> None:
+        # Before: an AttributeError, a TypeError, or for a string holding "synced", a TypeError
+        # from indexing it as a sync mark.
+        for bad in self.NOT_OBJECTS:
+            with self.subTest(bad=bad):
+                shutil.rmtree(self.path(), ignore_errors=True)
+                self.stored("log", bad)
+                with self.assertRaisesRegex(ValueError, "^log-0 holds a record that is not an object: "):
+                    self.open()
+
+    def test_a_sync_mark_not_of_its_shape_is_refused_on_opening(self) -> None:
+        # Before, a string count failed comparing it with an int, and the rest opened: a float or
+        # True was taken as a count, and a record holding a "synced" key was dropped as a mark.
+        for bad in ({"synced": "x"}, {"synced": 1.5}, {"synced": True}, {"synced": None},
+                    {"synced": 5, "log": {"from": 2, "entries": [{"term": 1, "command": "x"}]}}):
+            with self.subTest(bad=bad):
+                shutil.rmtree(self.path(), ignore_errors=True)
+                self.stored("log", bad)
+                with self.assertRaisesRegex(ValueError, r"^log-0 holds a sync mark that is not \{synced: int\}: "):
+                    self.open()
+
+    def test_sync_marks_of_their_shape_are_read(self) -> None:
+        # Zero opens, and the marks sync() writes are read back. One claiming more than the file
+        # holds is the file cut short inside what was synced: refused, as before, but the message
+        # said "None at byte" for want of a damaged frame to name.
+        self.stored("log", {"synced": 0})
+        _, state = self.open()
+        self.assertEqual(state, {"currentTerm": 1, "votedFor": 1, "log": [], "snapshot": None})
+        shutil.rmtree(self.path())
+        self.stored("log", {"synced": 10 ** 6})
+        with self.assertRaisesRegex(StorageError, r"^log-0: the end of the file at byte \d+, inside the 1000000 bytes known synced$"):
+            self.open()
+        shutil.rmtree(self.path())
+        s, _ = self.open()
+        s.persist({"termVote": {"currentTerm": 2, "votedFor": None}})
+        s.sync()
+        s.persist({"log": {"from": 1, "entries": [{"term": 2, "command": "a"}]}})
+        s.sync()
+        s.close()
+        _, state = self.open()
+        self.assertEqual(state, {"currentTerm": 2, "votedFor": None, "log": [{"term": 2, "command": "a"}], "snapshot": None})
+
+    def test_a_checkpoint_not_of_its_shape_is_refused_on_opening(self) -> None:
+        # Before, an AttributeError, or a KeyError for a missing state.
+        for bad in self.NOT_OBJECTS + ({"node": 1}, {}):
+            with self.subTest(bad=bad):
+                shutil.rmtree(self.path(), ignore_errors=True)
+                self.stored("checkpoint", bad, replace=True)
+                with self.assertRaisesRegex(ValueError, "^checkpoint-0 is not an object holding a state: "):
+                    self.open()
+
+    def test_a_checkpoint_of_its_shape_opens_and_another_nodes_is_refused(self) -> None:
+        self.stored("checkpoint", {"node": 1, "state": None}, replace=True)
+        _, state = self.open()
+        self.assertEqual(state, {"currentTerm": 1, "votedFor": 1, "log": [], "snapshot": None})  # the log's record
+        for node in (2, None, True, 1.0):  # True and 1.0 were taken for node 1
+            with self.subTest(node=node):
+                shutil.rmtree(self.path())
+                self.stored("checkpoint", {"node": node, "state": None}, replace=True)
+                with self.assertRaisesRegex(StorageError, f"belongs to node {node}, not 1"):
+                    self.open()
+
+    def test_a_payload_that_json_does_not_allow_is_refused_on_opening(self) -> None:
+        # NaN and Infinity, which Python's json reads and the writer refuses: a log entry holding
+        # one was taken, and the next checkpoint could not be written. Nesting too deep to read was
+        # a RecursionError.
+        deep = b"[" * 100_000 + b"]" * 100_000
+        nan = b'{"log": {"from": 1, "entries": [{"term": 1, "command": %s}]}}'
+        cases = [("log", nan % c, "is not JSON") for c in (b"NaN", b"Infinity", b"-Infinity")]
+        cases += [("checkpoint", b'{"node": 1, "state": {"currentTerm": NaN, "votedFor": null, "log": [], "snapshot": null}}', "is not JSON"),
+                  ("log", deep, "nested too deeply"), ("checkpoint", deep, "nested too deeply")]
+        for kind, payload, why in cases:
+            with self.subTest(kind=kind, payload=payload[:40]):
+                shutil.rmtree(self.path(), ignore_errors=True)
+                self.stored(kind, payload, replace=kind == "checkpoint")
+                with self.assertRaisesRegex(ValueError, why):
+                    self.open()
+        shutil.rmtree(self.path())
+        self.stored("log", b'{"log": {"from": 1, "entries": [{"term": 1, "command": [[[1e308, -0.0, "NaN"]]]}]}}')
+        _, state = self.open()
+        self.assertEqual(state["log"], [{"term": 1, "command": [[[1e308, -0.0, "NaN"]]]}])  # type: ignore[index]
 
     def test_a_snapshot_record_with_parts_that_are_not_json_changes_nothing(self) -> None:
         # Parts outside the snapshot, including any the fold would drop, are checked as before.
@@ -551,7 +664,10 @@ class StorageTest(unittest.TestCase):
         with open(file, "rb") as f:
             good = f.read()
         for bad in (b"", good[:-1], good[:5], good + good, good + b"x", good[:-2] + b"9}",
-                    *(encode_frame(p) for p in (b"{}", b"150", b"null", b'{"promised":"150"}', b'{"promised":null}'))):
+                    *(encode_frame(p) for p in (b"{}", b"150", b"null", b'{"promised":"150"}', b'{"promised":null}',
+                                                   # Read as a number before, and NaN waited out nothing; not JSON, an exception
+                                                   # that was not StorageError.
+                                                   b'{"promised":NaN}', b'{"promised":Infinity}', b'{"promised":-Infinity}', b"{"))):
             with self.subTest(bad=bad):
                 with open(file, "wb") as f:
                     f.write(bad)

@@ -53,7 +53,7 @@ import struct
 import zlib
 from typing import Any, Callable, Optional
 
-from .types import NodeId, PersistentState, PersistRecord
+from .types import NodeId, PersistentState, PersistRecord, _check_entries, _check_record, _check_snapshot, _check_term_vote, _short
 
 _LEN = struct.Struct(">II")  # payload length, payload CRC-32
 _LEN_CRC = struct.Struct(">I")  # CRC-32 of the eight bytes before it
@@ -140,13 +140,26 @@ def _marks_from(data: bytes, pos: int) -> int:
             payload = data[pos + _HEADER_SIZE : pos + _HEADER_SIZE + length]
             if len(payload) == length and zlib.crc32(payload) == crc:
                 try:
-                    v = json.loads(payload)
+                    v = _loads(payload)
                 except ValueError:
                     v = None
                 if type(v) is dict and v.keys() == {"synced"} and type(v["synced"]) is int:
                     best = max(best, v["synced"])
         pos += 1
     return best
+
+
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
+
+
+def _loads(payload: bytes) -> Any:
+    """A stored payload, as _dumps wrote it: NaN and Infinity, which it never writes, are refused, and
+    nesting too deep to read is a ValueError, as is any other payload that is not JSON."""
+    try:
+        return json.loads(payload, parse_constant=_reject_constant)
+    except RecursionError:
+        raise ValueError("a payload nested too deeply to read") from None
 
 
 def _why(data: bytes, pos: int, why: str) -> str:
@@ -242,8 +255,10 @@ class Storage:
         payloads, _, why = read_frames(raw)
         if len(payloads) != 1 or why is not None:
             raise StorageError(f"checkpoint-{gen} is not one valid frame")
-        doc = json.loads(payloads[0])
-        if doc.get("node") != self.node_id:
+        doc = _loads(payloads[0])
+        if not (type(doc) is dict and "state" in doc):
+            raise ValueError(f"checkpoint-{gen} is not an object holding a state: {_short(doc)}")
+        if type(doc.get("node")) is not int or doc["node"] != self.node_id:  # not True for node 1
             raise StorageError(f"{self.path} belongs to node {doc.get('node')}, not {self.node_id}")
         state: Optional[PersistentState] = doc["state"]
         if state is not None:
@@ -255,15 +270,20 @@ class Storage:
             payloads, valid, why = read_frames(data)
             synced = 0
             for p in payloads:
-                v = json.loads(p)
+                v = _loads(p)
+                if type(v) is not dict:
+                    raise ValueError(f"log-{gen} holds a record that is not an object: {_short(v)}")
                 if "synced" in v:
+                    # A sync mark is {synced: int} alone, as _marks_from reads one past the end.
+                    if v.keys() != {"synced"} or type(v["synced"]) is not int:
+                        raise ValueError(f"log-{gen} holds a sync mark that is not {{synced: int}}: {_short(v)}")
                     synced = max(synced, v["synced"])
                 else:
                     state = _fold(state, v)
             if valid < len(data):
                 synced = max(synced, _marks_from(data, valid + 1))
             if valid < synced:
-                raise StorageError(f"log-{gen}: {why} at byte {valid}, inside the {synced} bytes known synced")
+                raise StorageError(f"log-{gen}: {why or 'the end of the file'} at byte {valid}, inside the {synced} bytes known synced")
             if valid < len(data):
                 self.truncated = (len(data) - valid, why or "")
                 with open(log_path, "r+b") as f:
@@ -294,8 +314,11 @@ class Storage:
         except FileNotFoundError:
             return 0
         # Damaged, it must not read as "nothing promised".
-        doc = json.loads(payloads[0]) if len(payloads) == 1 and why is None else None
-        if not isinstance(doc, dict) or type(doc.get("promised")) not in (int, float):
+        try:
+            doc = _loads(payloads[0]) if len(payloads) == 1 and why is None else None
+        except ValueError:
+            doc = None
+        if not isinstance(doc, dict) or type(doc.get("promised")) not in (int, float):  # NaN and Infinity: refused by _loads
             raise StorageError(f"{self.path}: PROMISE is damaged. It says how long this server may still have to vote for no "
                                "one else; keep it down for its last election_timeout_min_ms, then delete the file")
         promised: float = doc["promised"]
@@ -342,6 +365,8 @@ class Storage:
     def persist(self, record: PersistRecord) -> None:
         if not self._open:
             raise StorageError("storage is not open")
+        if type(record) is not dict:
+            raise ValueError(f"record is not an object: {_short(record)}")
         # Encoded before anything changes: a record that cannot be written changes nothing. A
         # snapshot record is written as the checkpoint of the state it makes, which holds its
         # snapshot whole, so that is the snapshot's one encoding: folded into a copy, the stored
@@ -463,66 +488,15 @@ def _copy_state(state: Optional[PersistentState]) -> Optional[PersistentState]:
     return {"currentTerm": state["currentTerm"], "votedFor": state["votedFor"], "log": list(state["log"]), "snapshot": state["snapshot"]}
 
 
-def _is_int(v: Any) -> bool:
-    return type(v) is int  # not bool, a subclass: True would stand for 1
-
-
-def _short(v: Any) -> str:
-    t = repr(v)
-    return t if len(t) <= 60 else t[:57] + "..."
-
-
-def _check_term_vote(tv: Any, what: str) -> None:
-    if not (type(tv) is dict and _is_int(tv.get("currentTerm")) and "votedFor" in tv
-            and (tv["votedFor"] is None or _is_int(tv["votedFor"]))):
-        raise ValueError(f"{what} is not {{currentTerm: int, votedFor: int or null}}: {_short(tv)}")
-
-
-def _check_snapshot(snap: Any) -> None:
-    if not (type(snap) is dict and _is_int(snap.get("lastIncludedIndex"))):
-        raise ValueError(f"snapshot has no integer lastIncludedIndex: {_short(snap)}")
-
-
-def _check_entries(entries: Any, what: str) -> None:
-    if type(entries) is not list:
-        raise ValueError(f"{what} is not a list: {_short(entries)}")
-    for e in entries:
-        if not (type(e) is dict and _is_int(e.get("term"))):
-            raise ValueError(f"log entry is not {{term: int, ...}}: {_short(e)}")
-
-
-def _check_record(r: PersistRecord) -> None:
-    """Raise ValueError for a record not of the shape the node gives (raft_kv.types, PersistRecord).
-
-    Checked before the fold changes anything. Before, the fold applied the term and vote, or cut the
-    log, and then failed on a float `from`, entries that were None or a missing key; and it took,
-    and wrote, a `from` of True as 1, entries given as a dict or a string (adding its keys or
-    characters to the log as entries), entries that were not dicts or had no integer term, and a
-    term or vote that was a bool, a float or a string (DECISIONS.md, "A record checked before it is
-    folded").
-    """
-    tv = r.get("termVote")
-    if tv is not None:
-        _check_term_vote(tv, "termVote")
-    snap = r.get("snapshot")
-    if snap is not None:
-        _check_snapshot(snap)
-    rl = r.get("log")
-    if rl is not None:
-        if type(rl) is not dict:
-            raise ValueError(f"log is not {{from: int, entries: [...]}}: {_short(rl)}")
-        if not _is_int(rl.get("from")):
-            raise ValueError(f"log from is not an integer: {_short(rl.get('from'))}")
-        _check_entries(rl.get("entries"), "log entries")
-
-
 def _check_state(state: Any) -> None:
     """The same check for a checkpoint's stored state, read whole on opening rather than folded."""
     if type(state) is not dict:
         raise ValueError(f"checkpoint state is not an object: {_short(state)}")
     _check_term_vote(state, "checkpoint state")
     _check_entries(state.get("log"), "checkpoint log")
-    if state.get("snapshot") is not None:
+    if "snapshot" not in state:
+        raise ValueError(f"checkpoint state has no snapshot (null for none): {_short(state)}")
+    if state["snapshot"] is not None:
         _check_snapshot(state["snapshot"])
 
 

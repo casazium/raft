@@ -52,8 +52,74 @@ def is_config_command(c: Any) -> TypeGuard[dict[str, Any]]:
     return isinstance(c, dict) and isinstance(c.get("config"), list)
 
 
+def _is_int(v: Any) -> bool:
+    return type(v) is int  # not bool, a subclass: True would stand for 1
+
+
+def _short(v: Any) -> str:
+    t = repr(v)
+    return t if len(t) <= 60 else t[:57] + "..."
+
+
+def _check_term_vote(tv: Any, what: str) -> None:
+    if not (type(tv) is dict and _is_int(tv.get("currentTerm")) and "votedFor" in tv
+            and (tv["votedFor"] is None or _is_int(tv["votedFor"]))):
+        raise ValueError(f"{what} is not {{currentTerm: int, votedFor: int or null}}: {_short(tv)}")
+
+
+def _check_snapshot(snap: Any) -> None:
+    if not (type(snap) is dict and _is_int(snap.get("lastIncludedIndex"))):
+        raise ValueError(f"snapshot has no integer lastIncludedIndex: {_short(snap)}")
+
+
+def _check_entries(entries: Any, what: str) -> None:
+    if type(entries) is not list:
+        raise ValueError(f"{what} is not a list: {_short(entries)}")
+    for e in entries:
+        if not (type(e) is dict and _is_int(e.get("term"))):
+            raise ValueError(f"log entry is not {{term: int, ...}}: {_short(e)}")
+
+
+def _check_record(r: PersistRecord) -> None:
+    """Raise ValueError for a record not of the shape the node gives (PersistRecord above).
+
+    Checked before the fold changes anything. Before, the fold applied the term and vote, or cut the
+    log, and then failed on a float `from`, entries that were None or a missing key; and it took,
+    and wrote, a `from` of True as 1, entries given as a dict or a string (adding its keys or
+    characters to the log as entries), entries that were not dicts or had no integer term, and a
+    term or vote that was a bool, a float or a string (DECISIONS.md, "A record checked before it is
+    folded").
+    A record that is not an object raises the same way, rather than a TypeError or AttributeError
+    (DECISIONS.md, "Every stored payload checked").
+    """
+    if type(r) is not dict:
+        raise ValueError(f"record is not an object: {_short(r)}")
+    if "synced" in r:
+        # Storage reads a payload with this key as a sync mark: taken here, it would be written as
+        # one and refuse to open.
+        raise ValueError(f"record holds a synced key: {_short(r)}")
+    tv = r.get("termVote")
+    if tv is not None:
+        _check_term_vote(tv, "termVote")
+    snap = r.get("snapshot")
+    if snap is not None:
+        _check_snapshot(snap)
+    rl = r.get("log")
+    if rl is not None:
+        if type(rl) is not dict:
+            raise ValueError(f"log is not {{from: int, entries: [...]}}: {_short(rl)}")
+        if not _is_int(rl.get("from")):
+            raise ValueError(f"log from is not an integer: {_short(rl.get('from'))}")
+        _check_entries(rl.get("entries"), "log entries")
+
+
 def apply_record(state: Optional[PersistentState], r: PersistRecord) -> PersistentState:
-    """Fold a record into stored state (None: nothing stored yet). Returns a new state."""
+    """Fold a record into stored state (None: nothing stored yet). Returns a new state.
+
+    A record not of the node's shape (_check_record), or that does not meet the state's log,
+    raises ValueError. The state is not checked: it is the caller's, as a fold's result or None.
+    """
+    _check_record(r)
     if state is None:
         state = {"currentTerm": 0, "votedFor": None, "log": [], "snapshot": None}
     current_term = state["currentTerm"]

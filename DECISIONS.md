@@ -5617,12 +5617,95 @@ Dated 2026-12-14. `storage._fold` promised that a record that does not meet the 
   - Refusal when opening is a ValueError, as for a record that does not meet the log or is not
     JSON; a damaged directory is a StorageError. Both stop a server from starting.
   - A log payload that is not an object (a list, a number) still fails on opening with a
-    TypeError or AttributeError, before the check.
+    TypeError or AttributeError, before the check. (Fixed since: a ValueError naming the file,
+    "Every stored payload checked".)
   - `raft_kv.types.apply_record`, the copying fold, has the same gaps, but cannot change its input,
-    and nothing applies it to stored or received data; only tests call it.
+    and nothing applies it to stored or received data; only tests call it. (Fixed since: it runs
+    the same check, "Every stored payload checked".)
 
 **Review** (an independent agent, its own copies, cases and mutants): confirmed the bug and that no
 valid record is refused. It found the bug larger than first stated (eight more shapes taken, and
 the snapshot path); checkpoint states unchecked on opening; two mutants that survived and one caught
 only by the exception's type; a message that named `from` for bad entries; and this section cited
 before it existed. All fixed.
+
+## Every stored payload checked
+
+Dated 2026-12-14. "A record checked before it is folded" left two gaps in its limits, and the review
+of this change found five more of the same kind. Each is a payload of the wrong shape that ended in
+an exception that was not ValueError or StorageError, or opened when it should not have.
+
+- **Before:**
+  - opening a log holding a payload that was not an object (a list, a number, a string, null, a
+    bool) raised TypeError or AttributeError; a string containing `synced` was indexed as a sync
+    mark, a TypeError;
+  - a sync mark of `{synced: 1.5}` or `{synced: true}` was taken as a count, and a record holding a
+    `synced` key beside a log was dropped as a mark; `{synced: "x"}` was a TypeError. `_marks_from`,
+    which reads marks past a damaged frame, already took only `{synced: int}`;
+  - a checkpoint document that was not an object raised AttributeError, and one without `state` a
+    KeyError; one whose `node` was `true` or `1.0` opened as node 1 (the review found this);
+  - a checkpoint state without a `snapshot` key passed the earlier check and raised KeyError after
+    the log's tail was truncated and older files removed (the review);
+  - `persist()` of a record that was not an object raised TypeError or AttributeError, and took a
+    record holding a `synced` key, which was written and then read back as a damaged mark: the
+    directory would not open (the review);
+  - `apply_record` took 14 of 37 malformed records (the earlier section's 26, this one's two
+    `synced` records, and nine that are not objects) and raised TypeError, AttributeError or
+    KeyError for the rest (the review counted 12 of 35 before the two were added);
+  - Python's `json` reads NaN and Infinity, which `_dumps` never writes: a log entry holding one
+    opened, and the next checkpoint could not be written; a PROMISE of NaN read as a number that
+    waited out nothing, where a damaged PROMISE must stop the server (the review). Nesting too deep
+    to read was a RecursionError (the review), and a PROMISE that was not JSON a JSONDecodeError
+    rather than the StorageError that says what to do.
+- **The fix:**
+  - The record check moved from `storage.py` to `raft_kv/types.py`. It now refuses a record that is
+    not an object or holds a `synced` key, and `apply_record` runs it first. `persist()` checks for an
+    object before anything else.
+  - When opening, each log payload must be an object, and a sync mark exactly `{synced: int}`, as
+    `_marks_from` reads one. A checkpoint must be an object holding `state`, its `node` an int (not a
+    bool), and its state must hold `snapshot`, null for none.
+  - Every stored payload is read by `_loads`, which refuses NaN and Infinity and turns a
+    RecursionError into a ValueError. A PROMISE that fails it is damaged, a StorageError, as before.
+    A first version also checked the promise with `math.isfinite`; no mutant could reach it after
+    `_loads`, so it was removed.
+  - A sync mark claiming more bytes than the file holds was refused, rightly, but the message said
+    `None at byte …` for want of a damaged frame to name. It now says `the end of the file`.
+- **What the node writes is unchanged:** `node._persist` writes only `termVote`, `snapshot` and
+  `log`; `sync()` writes `{synced: int}`; checkpoints are `{node, state}`; and nothing writes a
+  `synced` key in a record (the review traced each). The full suite passes, the power-cut test
+  included.
+- **Cost:** `persist()` gains one type check. Opening gains one per payload and a key comparison
+  per mark; `parse_constant` runs only for a constant, which nothing valid holds. Not measured: it is
+  small beside decoding the JSON. `apply_record` now walks the entries it is given; only tests call
+  it.
+- **Tests:**
+  - `StorageTest`: nine payloads that are not objects, given to `persist()` and found in a log;
+    five sync marks not of their shape, and zero and real marks read back; eleven checkpoints not of
+    their shape, a good one, and nodes 2, null, `true` and `1.0` refused; NaN, Infinity and
+    -Infinity in a log entry and a checkpoint, and deep nesting in both, refused, while 1e308, -0.0
+    and the string "NaN" are taken; the PROMISE cases NaN, Infinity, -Infinity and `{`; and two
+    `synced` records added to the earlier section's malformed set and one state missing its
+    snapshot;
+  - `ApplyRecordTest`: all of those malformed records raise ValueError and leave the state alone,
+    and records at the edges (empty, term 0, vote 0, extra keys, snapshot index 0) fold.
+  Against the old code every negative case fails or errors and the positive ones pass, apart from
+  the mark test, whose too-large mark now has a message to match.
+- **Mutants:** 18 (`tests/mutants.py`, this section), all caught: each check dropped or loosened
+  (the record's type, its `synced` key, `apply_record`'s call, `persist()`'s type check, the log
+  payload's type, a mark's keys, its int, a bool taken, a checkpoint's type, its `state`, its
+  node's type, its state's `snapshot`, NaN and Infinity taken, deep nesting uncaught, a PROMISE
+  not JSON uncaught, the end-of-file message), and two that refuse what is valid (every mark, every
+  checkpoint). Ten of the earlier section's mutants now point at `types.py`, and two older ones
+  were re-anchored to the changed lines.
+- **Limits:** a payload that is not UTF-8 or not JSON is still a ValueError from `json` that does
+  not name the file. Refusal when opening is still a ValueError for a payload's shape and a
+  StorageError for damage or the wrong node; both stop a server from starting.
+
+**Review** (an independent agent, its own copies, probes and mutants): confirmed the bug, that
+every new negative test fails on the old code, and that what the node writes passes. It found
+`persist()` taking a `synced` record that then would not open; a checkpoint state without
+`snapshot`; a checkpoint node of `true`; NaN in a log entry and in PROMISE; deep nesting; an
+overstated count in a test comment ("most" for 12 of 35, now 14 of 37); a message naming a `node` field that is
+not required; and this section cited before it existed. All fixed. Two of its own mutants survived
+and are equivalent in effect (`doc.get("state", 0) is not 0`, and taking the last mark rather than
+the largest, which agree on what `sync()` writes, since marks only grow).
