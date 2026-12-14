@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import re
 import struct
@@ -158,13 +159,38 @@ def _reject_constant(name: str) -> Any:
     raise ValueError(f"{name} is not JSON")
 
 
+def _finite(text: str) -> float:
+    v = float(text)
+    if not math.isfinite(v):
+        raise ValueError(f"{_short(text)} is out of range")
+    return v
+
+
 def _loads(payload: bytes) -> Any:
-    """A stored payload, as _dumps wrote it: NaN and Infinity, which it never writes, are refused, and
-    nesting too deep to read is a ValueError, as is any other payload that is not JSON."""
+    """A stored payload, as _dumps wrote it, or a ValueError: one that is not UTF-8 (json.loads on
+    bytes would also take UTF-16 and UTF-32, a byte-order mark and lone surrogates, none of which
+    _dumps writes), not JSON, NaN or Infinity, nesting too deep to read, or a value _dumps cannot
+    write back. Two such values are JSON: a number out of a float's range (1e400, read as
+    infinity) and a string holding an escaped lone surrogate ("\\ud800"). Either opened, and then
+    every checkpoint failed while the state held it (DECISIONS.md, "What opening reads, and where
+    it fails"). An int too long to convert is refused by json itself.
+    """
     try:
-        return json.loads(payload, parse_constant=_reject_constant)
+        text = payload.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise ValueError(f"a payload that is not UTF-8: {e.reason} at byte {e.start}") from None
+    try:
+        v = json.loads(text, parse_constant=_reject_constant, parse_float=_finite)
     except RecursionError:
         raise ValueError("a payload nested too deeply to read") from None
+    # A surrogate comes only from a \u escape, and _dumps writes none above \u001f: the full check
+    # runs only where one could be, and costs no time on what the writer wrote (+60% on every open).
+    if "\\ud" in text or "\\uD" in text:
+        try:
+            _dumps(v)
+        except ValueError as e:
+            raise ValueError(f"a payload that cannot be written back: {e}") from None
+    return v
 
 
 def _why(data: bytes, pos: int, why: str) -> str:
@@ -259,36 +285,47 @@ class Storage:
         self.checkpoint_bytes = len(raw)
         payloads, _, why = read_frames(raw)
         if len(payloads) != 1 or why is not None:
-            raise StorageError(f"checkpoint-{gen} is not one valid frame")
-        doc = _loads(payloads[0])
-        if not (type(doc) is dict and "state" in doc):
-            raise ValueError(f"checkpoint-{gen} is not an object holding a state: {_short(doc)}")
+            raise StorageError(f"{self._file('checkpoint', gen)} is not one valid frame")
+        try:
+            doc = _loads(payloads[0])
+            if not (type(doc) is dict and "state" in doc):
+                raise ValueError(f"not an object holding a state: {_short(doc)}")
+        except ValueError as e:
+            raise ValueError(f"{self._file('checkpoint', gen)}: {e}") from e
         if type(doc.get("node")) is not int or doc["node"] != self.node_id:  # not True for node 1
-            raise StorageError(f"{self.path} belongs to node {doc.get('node')}, not {self.node_id}")
+            raise StorageError(f"{self._file('checkpoint', gen)}: {self.path} belongs to node {_short(doc.get('node'))}, not {self.node_id}")
         state: Optional[PersistentState] = doc["state"]
         if state is not None:
-            _check_state(state)
+            try:
+                _check_state(state)
+            except ValueError as e:
+                raise ValueError(f"{self._file('checkpoint', gen)}: {e}") from e
         log_path = self._file("log", gen)
         if os.path.exists(log_path):
             with open(log_path, "rb") as f:
                 data = f.read()
             payloads, valid, why = read_frames(data)
             synced = 0
+            at = 0  # where the frame holding p starts
             for p in payloads:
-                v = _loads(p)
-                if type(v) is not dict:
-                    raise ValueError(f"log-{gen} holds a record that is not an object: {_short(v)}")
-                if "synced" in v:
-                    # A sync mark is {synced: int} alone, as _marks_from reads one past the end.
-                    if v.keys() != {"synced"} or type(v["synced"]) is not int:
-                        raise ValueError(f"log-{gen} holds a sync mark that is not {{synced: int}}: {_short(v)}")
-                    synced = max(synced, v["synced"])
-                else:
-                    state = _fold(state, v)
+                try:
+                    v = _loads(p)
+                    if type(v) is not dict:
+                        raise ValueError(f"a record that is not an object: {_short(v)}")
+                    if "synced" in v:
+                        # A sync mark is {synced: int} alone, as _marks_from reads one past the end.
+                        if v.keys() != {"synced"} or type(v["synced"]) is not int:
+                            raise ValueError(f"a sync mark that is not {{synced: int}}: {_short(v)}")
+                        synced = max(synced, v["synced"])
+                    else:
+                        state = _fold(state, v)
+                except ValueError as e:
+                    raise ValueError(f"{log_path}, the frame at byte {at}: {e}") from e
+                at += _HEADER_SIZE + len(p)
             if valid < len(data):
                 synced = max(synced, _marks_from(data, valid + 1))
             if valid < synced:
-                raise StorageError(f"log-{gen}: {why or 'the end of the file'} at byte {valid}, inside the {synced} bytes known synced")
+                raise StorageError(f"{log_path}: {why or 'the end of the file'} at byte {valid}, inside the {synced} bytes known synced")
             if valid < len(data):
                 self.truncated = (len(data) - valid, why or "")
                 with open(log_path, "r+b") as f:

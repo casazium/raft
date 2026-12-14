@@ -5699,7 +5699,8 @@ an exception that was not ValueError or StorageError, or opened when it should n
   checkpoint). Ten of the earlier section's mutants now point at `types.py`, and two older ones
   were re-anchored to the changed lines.
 - **Limits:** a payload that is not UTF-8 or not JSON is still a ValueError from `json` that does
-  not name the file. Refusal when opening is still a ValueError for a payload's shape and a
+  not name the file. (Fixed since: every refusal on opening names the file, and in a log
+  the frame's byte, "What opening reads, and where it fails".) Refusal when opening is still a ValueError for a payload's shape and a
   StorageError for damage or the wrong node; both stop a server from starting.
 
 **Review** (an independent agent, its own copies, probes and mutants): confirmed the bug, that
@@ -5777,3 +5778,91 @@ faults above; that the 1,000,000-level test no longer reaches `_short`; and that
 was `MAX_DEPTH`. All fixed. It also noted that the snapshot case of the mocked test fails at the
 encoding of the record's other parts, so the checkpoint's own encoding is not reached under a mock;
 its unmocked run showed that one gives ValueError too.
+
+## What opening reads, and where it fails
+
+Dated 2026-12-14. The open item from "Every stored payload checked": a payload that was not JSON
+gave `json`'s own message ("Expecting value: line 1 column 1 (char 0)"), naming no file. Measuring
+that turned up two worse things: opening read payloads the writer never writes, and took two
+values that it then could not write back.
+
+- **What opening took that the writer does not write** (reproduced on fa7afad, 3.11 and 3.15):
+  - `json.loads` given bytes guesses their encoding. A log record or checkpoint in UTF-16 or
+    UTF-32 with a byte-order mark, or UTF-8 with one, opened; so did UTF-8 bytes for a lone
+    surrogate (`\xed\xa0\x80`, decoded with `surrogatepass`). The writer writes UTF-8 only.
+  - A string holding an escaped lone surrogate (`"\ud800"`) and a number beyond a float's range
+    (`1e400`, read as infinity) are JSON. Either opened, and then every checkpoint raised
+    (`UnicodeEncodeError`, or "Out of range float values are not JSON compliant") for as long as
+    the state held it: the node could not compact its log again. A snapshot that drops the entry
+    clears it; the review showed that, so "every checkpoint after it", in the first draft, was too
+    strong.
+- **The fix**, all in `raft_kv/storage.py`:
+  - `_loads` decodes strict UTF-8 first ("a payload that is not UTF-8: invalid start byte at
+    byte 6"). A byte-order mark is then refused by `json` ("Unexpected UTF-8 BOM").
+  - Floats are parsed through a check that refuses infinity ("'1e400' is out of range"). Numbers
+    at a float's edges still open (`1e308`, `5e-324`, and `1e-400`, which reads as 0.0), as does
+    an int of 4,300 digits; `json` itself refuses a longer one.
+  - Where the text holds a `\ud` or `\uD` escape, the value must encode as the writer would
+    ("a payload that cannot be written back: ... surrogates not allowed"). The writer escapes
+    nothing above `\u001f`: checked over every code point, as strings and as keys, on 3.11 and
+    3.15 (27 escapes). So the check costs nothing on what the writer wrote, and a backslash
+    written before "ud" only makes it run.
+  - Every refusal on opening names the file by its path, and in a log the byte where the
+    refused frame starts: `<dir>/log-<gen>, the frame at byte 55: <why>`, or `<dir>/checkpoint-<gen>:
+    <why>`. That covers a payload not read, a record not of the node's shape or not meeting the
+    log, a sync mark not of its shape, a checkpoint state, the "known synced" damage and "not one
+    valid frame". The cause is kept as `__cause__`. The types stay as "A record checked before
+    it is folded" recorded: ValueError for what a payload holds, StorageError for damage.
+  - The wrong-node error names the checkpoint and shows the node with `_short`. It was the
+    node's whole repr: about 40,000 characters at 20,000 levels (with the directory's path), and on 3.15 at 100,000 levels a
+    RecursionError (the review).
+  - PROMISE and the sync marks read past a damaged log's end go through `_loads` too: a PROMISE
+    in UTF-16 is damaged, and a mark in UTF-16 is not read.
+- **Cost of opening**, median of five opens on this Mac, 3.11, the same 50,000-record log, before
+  and after: 0.189 s and 0.184 s for 7.3 MB of strings; 0.302 s and 0.310 s for 10.6 MB holding
+  ten floats a record. The first draft encoded every value again to check it, 0.178 s to 0.28 s;
+  the review proposed checking only what can fail, and that is what is here.
+- **Tests:** four new, each failing on fa7afad.
+  - Not UTF-8: six encodings, for a log and a checkpoint, each refused with its reason; five
+    byte sequences that are not UTF-8 (an invalid byte, an overlong `/`, a surrogate, a cut
+    character, a cut end) with the byte named; PROMISE in UTF-16 is damaged; two-, three- and
+    four-byte UTF-8 opens.
+  - Not written back: eight surrogate escapes (high, low, unpaired, reversed, upper case) and
+    five numbers out of range, in a log and a checkpoint, and a surrogate in a key; the edges of
+    a float, a 4,300-digit int, and escapes the writer could write back (a pair, `\u00e9`,
+    `\n`, `\"`, `\\`, `\/`, and a backslash before "ud") open, and the snapshot checkpoint
+    the bug broke is written and reopens.
+  - Names the file and the frame: four refusals (not JSON, not meeting the log, a bad term, not
+    an object) between good frames give the exact byte, and at the front give byte 0; two
+    checkpoint refusals name the checkpoint; both keep the cause.
+  - A sync mark in UTF-16 past a damaged frame is not read and the log opens, cut; the same mark
+    in UTF-8 still refuses.
+  - Changed: seven assertions in existing tests now match the named messages from their start,
+    and one regex no longer expects a prefix. The wrong-node test also checks a deep and a long
+    node are shown short.
+- **Mutants:** 22 new, all caught (UTF-8 decoded with `surrogatepass`, the guessed encoding,
+  the BOM taken, the byte's end for its start; the float check dropped or off; the surrogate
+  check skipped, or only for one case of `D`, or its error uncaught; each of the six places
+  that names a file, the cause dropped, the frame byte not advanced or without its header; the
+  node shown whole; marks past the end read with `json`). Three earlier ones were re-anchored to
+  the changed lines.
+- **Limits:**
+  - The surrogate check rests on the writer escaping nothing above `\u001f`. That is `json`'s
+    behaviour with `ensure_ascii=False`, checked on 3.11.14 and 3.15.2, not a documented
+    promise.
+  - How deep a stored payload can go is still the running Python's ("Nesting that depends on
+    the version").
+  - Opening still takes payloads the writer would have written differently (whitespace, key
+    order, duplicate keys, escapes it does not use). They write back, so they are not refused.
+
+**Review** (an independent agent, its own copies, fuzzing through the real writer on 3.11 and
+3.15): no data the writer produces is refused on opening (1,900 runs on each version: every code
+point but surrogates, random floats, -0.0, the float edges, ints to 4,300 digits, nesting, sync
+marks, PROMISE, snapshots); byte offsets right among records of mixed size; 4,000 mutated
+shapes, each a ValueError naming the file or a StorageError. It confirmed the four tests fail on
+fa7afad, the 37 mutants of the first draft and its cost. It found `1e400`, untested, with a
+surviving mutant; the cost of encoding everything again, and the narrower check; that the full
+check also took recursion margin on 3.11 (gone with it); the wrong-node message; this section
+cited before it existed; and a test comment naming a sync-mark case it did not test. All fixed.
+Its surviving mutant that skips the write-back check for marks past the end is equivalent: the
+mark's shape check refuses anything it would catch.

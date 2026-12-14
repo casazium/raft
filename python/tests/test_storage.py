@@ -5,6 +5,7 @@ import errno
 import json
 import os
 import random
+import re
 import shutil
 import tempfile
 import unittest
@@ -466,15 +467,20 @@ class StorageTest(unittest.TestCase):
 
     NOT_OBJECTS: tuple[Any, ...] = ([], [1], 3, 0, "x", "synced", None, True, 1.5)
 
-    def stored(self, kind: str, payload: Any, replace: bool = False) -> None:
-        """A directory holding one term and vote, with `payload` added to its log or written over its checkpoint."""
+    def stored(self, kind: str, payload: Any, replace: bool = False) -> str:
+        """A directory holding one term and vote, with `payload` added to its log or written over its
+        checkpoint. Returns the start of the message that names where it is: the file, and in a log
+        the frame's byte."""
         s, _ = self.open()
         s.persist({"termVote": {"currentTerm": 1, "votedFor": 1}})
         s.close()
         name = [f for f in os.listdir(self.path()) if f.startswith(kind + "-")]
         self.assertEqual(len(name), 1)
-        with open(os.path.join(self.path(), name[0]), "wb" if replace else "ab") as f:
+        file = os.path.join(self.path(), name[0])
+        at = 0 if replace else os.path.getsize(file)
+        with open(file, "wb" if replace else "ab") as f:
             f.write(encode_frame(payload if isinstance(payload, bytes) else json.dumps(payload).encode()))
+        return "^" + re.escape(file + (f", the frame at byte {at}: " if kind == "log" else ": "))
 
     def test_a_record_that_is_not_an_object_raises_and_changes_nothing(self) -> None:
         # Before, a TypeError or AttributeError from wherever the fold first touched it.
@@ -496,8 +502,8 @@ class StorageTest(unittest.TestCase):
         for bad in self.NOT_OBJECTS:
             with self.subTest(bad=bad):
                 shutil.rmtree(self.path(), ignore_errors=True)
-                self.stored("log", bad)
-                with self.assertRaisesRegex(ValueError, "^log-0 holds a record that is not an object: "):
+                where = self.stored("log", bad)
+                with self.assertRaisesRegex(ValueError, where + "a record that is not an object: "):
                     self.open()
 
     def test_a_sync_mark_not_of_its_shape_is_refused_on_opening(self) -> None:
@@ -507,8 +513,8 @@ class StorageTest(unittest.TestCase):
                     {"synced": 5, "log": {"from": 2, "entries": [{"term": 1, "command": "x"}]}}):
             with self.subTest(bad=bad):
                 shutil.rmtree(self.path(), ignore_errors=True)
-                self.stored("log", bad)
-                with self.assertRaisesRegex(ValueError, r"^log-0 holds a sync mark that is not \{synced: int\}: "):
+                where = self.stored("log", bad)
+                with self.assertRaisesRegex(ValueError, where + r"a sync mark that is not \{synced: int\}: "):
                     self.open()
 
     def test_sync_marks_of_their_shape_are_read(self) -> None:
@@ -520,7 +526,8 @@ class StorageTest(unittest.TestCase):
         self.assertEqual(state, {"currentTerm": 1, "votedFor": 1, "log": [], "snapshot": None})
         shutil.rmtree(self.path())
         self.stored("log", {"synced": 10 ** 6})
-        with self.assertRaisesRegex(StorageError, r"^log-0: the end of the file at byte \d+, inside the 1000000 bytes known synced$"):
+        log = re.escape(os.path.join(self.path(), "log-" + "0" * 20))
+        with self.assertRaisesRegex(StorageError, "^" + log + r": the end of the file at byte \d+, inside the 1000000 bytes known synced$"):
             self.open()
         shutil.rmtree(self.path())
         s, _ = self.open()
@@ -537,8 +544,8 @@ class StorageTest(unittest.TestCase):
         for bad in self.NOT_OBJECTS + ({"node": 1}, {}):
             with self.subTest(bad=bad):
                 shutil.rmtree(self.path(), ignore_errors=True)
-                self.stored("checkpoint", bad, replace=True)
-                with self.assertRaisesRegex(ValueError, "^checkpoint-0 is not an object holding a state: "):
+                where = self.stored("checkpoint", bad, replace=True)
+                with self.assertRaisesRegex(ValueError, where + "not an object holding a state: "):
                     self.open()
 
     def test_a_checkpoint_of_its_shape_opens_and_another_nodes_is_refused(self) -> None:
@@ -548,8 +555,16 @@ class StorageTest(unittest.TestCase):
         for node in (2, None, True, 1.0):  # True and 1.0 were taken for node 1
             with self.subTest(node=node):
                 shutil.rmtree(self.path())
-                self.stored("checkpoint", {"node": node, "state": None}, replace=True)
-                with self.assertRaisesRegex(StorageError, f"belongs to node {node}, not 1"):
+                where = self.stored("checkpoint", {"node": node, "state": None}, replace=True)
+                with self.assertRaisesRegex(StorageError, where + re.escape(self.path()) + f" belongs to node {node}, not 1$"):
+                    self.open()
+        # A node nested deeply, or long, is shown short: the message was its whole repr (about 40,000
+        # characters at 20,000 levels; on 3.15, at 100,000, a RecursionError building it).
+        for raw in (b"[" * 900 + b"1" + b"]" * 900, json.dumps("x" * 10_000).encode()):
+            with self.subTest(node=raw[:3]):
+                shutil.rmtree(self.path())
+                where = self.stored("checkpoint", b'{"node": %s, "state": null}' % raw, replace=True)
+                with self.assertRaisesRegex(StorageError, where + ".* belongs to node .{1,60}, not 1$"):
                     self.open()
 
     def test_a_payload_that_json_does_not_allow_is_refused_on_opening(self) -> None:
@@ -563,7 +578,7 @@ class StorageTest(unittest.TestCase):
         cases = [("log", nan % c, "is not JSON") for c in (b"NaN", b"Infinity", b"-Infinity")]
         cases += [("checkpoint", b'{"node": 1, "state": {"currentTerm": NaN, "votedFor": null, "log": [], "snapshot": null}}', "is not JSON"),
                   ("log", deep, "nested too deeply|is not an object"),
-                  ("checkpoint", deep, "nested too deeply|is not an object holding")]
+                  ("checkpoint", deep, "nested too deeply|not an object holding")]
         for kind, payload, why in cases:
             with self.subTest(kind=kind, payload=payload[:40]):
                 shutil.rmtree(self.path(), ignore_errors=True)
@@ -574,6 +589,165 @@ class StorageTest(unittest.TestCase):
         self.stored("log", b'{"log": {"from": 1, "entries": [{"term": 1, "command": [[[1e308, -0.0, "NaN"]]]}]}}')
         _, state = self.open()
         self.assertEqual(state["log"], [{"term": 1, "command": [[[1e308, -0.0, "NaN"]]]}])  # type: ignore[index]
+
+    def test_a_payload_not_in_utf8_is_refused_on_opening(self) -> None:
+        # json.loads on bytes guesses the encoding: UTF-16 and UTF-32, with or without a byte-order
+        # mark, and UTF-8 with one, all opened, and UTF-8 bytes for a lone surrogate were taken
+        # (its "surrogatepass"). The writer writes none of them.
+        rec = {"termVote": {"currentTerm": 7, "votedFor": 2}}
+        ckpt = {"node": 1, "state": {"currentTerm": 7, "votedFor": 2, "log": [], "snapshot": None}}
+        # With a byte-order mark, the mark is not UTF-8; without one, ASCII in UTF-16 or UTF-32 is
+        # ASCII and NULs, which are UTF-8, and JSON does not allow.
+        for enc, why in (("utf-16", "a payload that is not UTF-8: invalid start byte at byte 0$"),
+                         ("utf-32", "a payload that is not UTF-8: invalid start byte at byte 0$"),
+                         ("utf-16-le", "Expecting property name"), ("utf-32-le", "Expecting property name"),
+                         ("utf-16-be", "Expecting value: line 1 column 1"), ("utf-8-sig", "Unexpected UTF-8 BOM")):
+            for kind, doc in (("log", rec), ("checkpoint", ckpt)):
+                with self.subTest(enc=enc, kind=kind):
+                    shutil.rmtree(self.path(), ignore_errors=True)
+                    where = self.stored(kind, json.dumps(doc).encode(enc), replace=kind == "checkpoint")
+                    with self.assertRaisesRegex(ValueError, where + why):
+                        self.open()
+        for raw, why in ((b'{"a":"\xff"}', "invalid start byte at byte 6$"),
+                         (b'{"a":"\xc0\xaf"}', "invalid start byte at byte 6$"),  # an overlong "/"
+                         (b'{"a":"\xed\xa0\x80"}', "invalid continuation byte at byte 6$"),  # a lone surrogate
+                         (b'{"a":"\xe2\x82"}', "invalid continuation byte at byte 6$"),  # cut short
+                         (b'{"a":"x"}\xe2', "unexpected end of data at byte 9$")):
+            with self.subTest(raw=raw):
+                shutil.rmtree(self.path(), ignore_errors=True)
+                where = self.stored("log", raw)
+                with self.assertRaisesRegex(ValueError, where + "a payload that is not UTF-8: " + why):
+                    self.open()
+        # PROMISE reads through the same function: damaged, as for any other payload it cannot read.
+        shutil.rmtree(self.path())
+        s, _ = self.open()
+        s.promise(150)
+        s.close()
+        with open(os.path.join(self.path(), "PROMISE"), "wb") as f:
+            f.write(encode_frame(json.dumps({"promised": 150}).encode("utf-16")))
+        with self.assertRaisesRegex(StorageError, "PROMISE is damaged"):
+            self.open()
+        # UTF-8 beyond ASCII, as the writer writes it, still opens: two, three and four bytes.
+        shutil.rmtree(self.path())
+        self.stored("log", {"log": {"from": 1, "entries": [{"term": 1, "command": "é€😀"}]}})
+        _, state = self.open()
+        self.assertEqual(state["log"], [{"term": 1, "command": "é€😀"}])  # type: ignore[index]
+
+    def test_a_payload_that_cannot_be_written_back_is_refused_on_opening(self) -> None:
+        # An escaped lone surrogate is JSON, and json reads it into a string the writer cannot
+        # encode: it opened, and every checkpoint raised UnicodeEncodeError while the state held it.
+        for text in (r"\ud800", r"\udc00", r"\udbff", r"\ud800a", r"\ud800\ud800", r"\ude00\ud83d", r"\uD800", r"\uDfFf"):
+            for kind in ("log", "checkpoint"):
+                with self.subTest(text=text, kind=kind):
+                    shutil.rmtree(self.path(), ignore_errors=True)
+                    if kind == "log":
+                        payload = b'{"log": {"from": 1, "entries": [{"term": 1, "command": "%s"}]}}' % text.encode()
+                    else:
+                        payload = b'{"node": 1, "state": {"currentTerm": 1, "votedFor": null, "snapshot": null, "log": [{"term": 1, "command": "%s"}]}}' % text.encode()
+                    where = self.stored(kind, payload, replace=kind == "checkpoint")
+                    with self.assertRaisesRegex(ValueError, where + "a payload that cannot be written back: .*surrogates not allowed"):
+                        self.open()
+        # A number beyond a float's range is JSON, read as infinity, which the writer refuses: the
+        # same failure (the review's, reproduced on the old code).
+        for num in (b"1e400", b"-1e400", b"1E400", b"1" * 400 + b".0", b"1e99999"):
+            for kind in ("log", "checkpoint"):
+                with self.subTest(num=num[:10], kind=kind):
+                    shutil.rmtree(self.path(), ignore_errors=True)
+                    if kind == "log":
+                        payload = b'{"log": {"from": 1, "entries": [{"term": 1, "command": [%s]}]}}' % num
+                    else:
+                        payload = b'{"node": 1, "state": {"currentTerm": 1, "votedFor": null, "snapshot": null, "log": [{"term": 1, "command": %s}]}}' % num
+                    where = self.stored(kind, payload, replace=kind == "checkpoint")
+                    with self.assertRaisesRegex(ValueError, where + "'-?1.{0,60}' is out of range$"):
+                        self.open()
+        # Numbers at a float's edges, and an int as long as json reads, open as before.
+        shutil.rmtree(self.path())
+        self.stored("log", b'{"log": {"from": 1, "entries": [{"term": 1, "command": [1e308, -1.7976931348623157e308, 5e-324, 1e-400, -0.0, %s]}]}}' % (b"9" * 4300))
+        _, state = self.open()
+        self.assertEqual(state["log"][0]["command"], [1e308, -1.7976931348623157e308, 5e-324, 0.0, -0.0, int("9" * 4300)])  # type: ignore[index]
+        # In a key too.
+        shutil.rmtree(self.path())
+        where = self.stored("log", b'{"termVote": {"currentTerm": 1, "votedFor": 1}, "\\ud800": 1}')
+        with self.assertRaisesRegex(ValueError, where + "a payload that cannot be written back: "):
+            self.open()
+        # Escapes the writer could write back open, and the checkpoint the bug broke is written.
+        shutil.rmtree(self.path())
+        # A backslash before "ud" is not an escape: checked, and taken.
+        self.stored("log", b'{"log": {"from": 1, "entries": [{"term": 1, "command": "\\ud83d\\ude00\\u00e9\\n\\"\\\\\\/\\\\ud800\\\\uD800"}]}}')
+        s, state = self.open()
+        self.assertEqual(state["log"], [{"term": 1, "command": "😀é\n\"\\/\\ud800\\uD800"}])  # type: ignore[index]
+        s.persist({"snapshot": {"lastIncludedIndex": 1, "lastIncludedTerm": 1, "config": [1], "data": None}})
+        self.assertEqual(s.checkpoints, 1)
+        s.close()
+        self.assertEqual(self.open()[1]["snapshot"]["lastIncludedIndex"], 1)  # type: ignore[index]
+
+    def test_an_error_on_opening_names_the_file_and_the_frame(self) -> None:
+        # Before, it named neither ("Expecting value: line 1 column 1"), or only "log-0".
+        s, _ = self.open()
+        s.persist({"termVote": {"currentTerm": 1, "votedFor": 1}})
+        s.persist({"log": {"from": 1, "entries": [{"term": 1, "command": "a"}]}})
+        s.close()
+        log = os.path.join(self.path(), "log-" + "0" * 20)
+        ckpt = os.path.join(self.path(), "checkpoint-" + "0" * 20)
+        with open(log, "rb") as f:
+            good = f.read()
+        frames, end, _ = read_frames(good)
+        self.assertEqual((len(frames), end), (2, len(good)))
+        cases = [(b"{", "Expecting property name"),  # not JSON
+                 (b'{"log": {"from": 9, "entries": []}}', "log record from 9 does not meet the stored log$"),  # a fold that refuses it
+                 (b'{"termVote": {"currentTerm": "1", "votedFor": 1}}', "termVote is not"),
+                 (b"[]", "a record that is not an object")]
+        for payload, why in cases:
+            with self.subTest(payload=payload):
+                with open(log, "wb") as f:  # good frames before and after it: the byte is the frame's
+                    f.write(good + encode_frame(payload) + good)
+                with self.assertRaisesRegex(ValueError, "^" + re.escape(f"{log}, the frame at byte {len(good)}: ") + why) as cm:
+                    self.open()
+                self.assertIsInstance(cm.exception.__cause__, ValueError)  # what was refused, kept
+                with open(log, "wb") as f:
+                    f.write(encode_frame(payload) + good)
+                with self.assertRaisesRegex(ValueError, "^" + re.escape(f"{log}, the frame at byte 0: ")):
+                    self.open()
+        with open(log, "wb") as f:
+            f.write(good)
+        with open(ckpt, "rb") as f:
+            cgood = f.read()
+        for payload, why in ((b"{", "Expecting property name"),
+                             (b'{"node": 1, "state": {"currentTerm": 1, "votedFor": 1, "log": [], "snapshot": 3}}', "snapshot")):
+            with self.subTest(payload=payload):
+                with open(ckpt, "wb") as f:
+                    f.write(encode_frame(payload))
+                with self.assertRaisesRegex(ValueError, "^" + re.escape(ckpt + ": ") + why) as cm:
+                    self.open()
+                self.assertIsInstance(cm.exception.__cause__, ValueError)
+        with open(ckpt, "wb") as f:
+            f.write(cgood)
+        _, state = self.open()
+        self.assertEqual(state["log"], [{"term": 1, "command": "a"}])  # type: ignore[index]
+
+    def test_a_sync_mark_past_the_end_not_in_utf8_is_not_read(self) -> None:
+        # Past a damaged frame, the marks that can still be read say what was synced. One in UTF-16
+        # was read, and refused to open a log whose damage lay past what was synced.
+        s, _ = self.open()
+        s.persist({"termVote": {"currentTerm": 1, "votedFor": 1}})
+        s.close()
+        log = os.path.join(self.path(), "log-" + "0" * 20)
+        size = os.path.getsize(log)
+        for mark, opens in ((json.dumps({"synced": 10 ** 6}).encode("utf-16"), True),
+                            (b'{"synced":1000000}', False)):
+            with self.subTest(mark=mark):
+                with open(log, "r+b") as f:
+                    f.truncate(size)
+                    f.seek(size)
+                    f.write(b"\x01" * 12 + encode_frame(mark))  # a header that fails its checksum, then the mark
+                if opens:
+                    st, state = self.open()
+                    self.assertEqual(state, {"currentTerm": 1, "votedFor": 1, "log": [], "snapshot": None})
+                    self.assertEqual(st.truncated[1], "a frame header that fails its checksum")
+                    st.close()
+                else:
+                    with self.assertRaisesRegex(StorageError, "inside the 1000000 bytes known synced"):
+                        self.open()
 
     def test_an_error_shows_a_deeply_nested_payload_without_a_recursion_error(self) -> None:
         # On Python 3.15, json reads 100,000 levels and repr() cannot show them: the error for such
@@ -612,7 +786,7 @@ class StorageTest(unittest.TestCase):
         self.assertEqual((s.writes, s.checkpoints), (1, 0))
         s.close()
         with mock.patch("json.loads", side_effect=RecursionError), \
-                self.assertRaisesRegex(ValueError, "^a payload nested too deeply to read$"):
+                self.assertRaisesRegex(ValueError, "^" + re.escape(os.path.join(self.path(), "checkpoint-" + "0" * 20)) + ": a payload nested too deeply to read$"):
             self.open()
         _, state = self.open()
         self.assertEqual(state, {"currentTerm": 1, "votedFor": 1, "log": [], "snapshot": None})
@@ -799,7 +973,7 @@ class StorageTest(unittest.TestCase):
             with self.subTest(name):
                 with open(cp, "wb") as f:
                     f.write(bad)
-                with self.assertRaisesRegex(StorageError, "checkpoint-1 is not one valid frame"):
+                with self.assertRaisesRegex(StorageError, "^" + re.escape(cp) + " is not one valid frame$"):
                     self.open()
         with open(cp, "wb") as f:
             f.write(good)
