@@ -246,6 +246,8 @@ class Storage:
         if doc.get("node") != self.node_id:
             raise StorageError(f"{self.path} belongs to node {doc.get('node')}, not {self.node_id}")
         state: Optional[PersistentState] = doc["state"]
+        if state is not None:
+            _check_state(state)
         log_path = self._file("log", gen)
         if os.path.exists(log_path):
             with open(log_path, "rb") as f:
@@ -461,11 +463,76 @@ def _copy_state(state: Optional[PersistentState]) -> Optional[PersistentState]:
     return {"currentTerm": state["currentTerm"], "votedFor": state["votedFor"], "log": list(state["log"]), "snapshot": state["snapshot"]}
 
 
+def _is_int(v: Any) -> bool:
+    return type(v) is int  # not bool, a subclass: True would stand for 1
+
+
+def _short(v: Any) -> str:
+    t = repr(v)
+    return t if len(t) <= 60 else t[:57] + "..."
+
+
+def _check_term_vote(tv: Any, what: str) -> None:
+    if not (type(tv) is dict and _is_int(tv.get("currentTerm")) and "votedFor" in tv
+            and (tv["votedFor"] is None or _is_int(tv["votedFor"]))):
+        raise ValueError(f"{what} is not {{currentTerm: int, votedFor: int or null}}: {_short(tv)}")
+
+
+def _check_snapshot(snap: Any) -> None:
+    if not (type(snap) is dict and _is_int(snap.get("lastIncludedIndex"))):
+        raise ValueError(f"snapshot has no integer lastIncludedIndex: {_short(snap)}")
+
+
+def _check_entries(entries: Any, what: str) -> None:
+    if type(entries) is not list:
+        raise ValueError(f"{what} is not a list: {_short(entries)}")
+    for e in entries:
+        if not (type(e) is dict and _is_int(e.get("term"))):
+            raise ValueError(f"log entry is not {{term: int, ...}}: {_short(e)}")
+
+
+def _check_record(r: PersistRecord) -> None:
+    """Raise ValueError for a record not of the shape the node gives (raft_kv.types, PersistRecord).
+
+    Checked before the fold changes anything. Before, the fold applied the term and vote, or cut the
+    log, and then failed on a float `from`, entries that were None or a missing key; and it took,
+    and wrote, a `from` of True as 1, entries given as a dict or a string (adding its keys or
+    characters to the log as entries), entries that were not dicts or had no integer term, and a
+    term or vote that was a bool, a float or a string (DECISIONS.md, "A record checked before it is
+    folded").
+    """
+    tv = r.get("termVote")
+    if tv is not None:
+        _check_term_vote(tv, "termVote")
+    snap = r.get("snapshot")
+    if snap is not None:
+        _check_snapshot(snap)
+    rl = r.get("log")
+    if rl is not None:
+        if type(rl) is not dict:
+            raise ValueError(f"log is not {{from: int, entries: [...]}}: {_short(rl)}")
+        if not _is_int(rl.get("from")):
+            raise ValueError(f"log from is not an integer: {_short(rl.get('from'))}")
+        _check_entries(rl.get("entries"), "log entries")
+
+
+def _check_state(state: Any) -> None:
+    """The same check for a checkpoint's stored state, read whole on opening rather than folded."""
+    if type(state) is not dict:
+        raise ValueError(f"checkpoint state is not an object: {_short(state)}")
+    _check_term_vote(state, "checkpoint state")
+    _check_entries(state.get("log"), "checkpoint log")
+    if state.get("snapshot") is not None:
+        _check_snapshot(state["snapshot"])
+
+
 def _fold(state: Optional[PersistentState], r: PersistRecord) -> PersistentState:
     """raft_kv.types.apply_record, changing the log in place so a long log is not copied per record.
 
-    A record that does not meet the stored log raises ValueError and changes nothing.
+    A record not of the node's shape, or that does not meet the stored log, raises ValueError and
+    changes nothing.
     """
+    _check_record(r)
     if state is None:
         state = {"currentTerm": 0, "votedFor": None, "log": [], "snapshot": None}
     log: list[Any] = state["log"]

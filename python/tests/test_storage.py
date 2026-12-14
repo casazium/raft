@@ -338,6 +338,126 @@ class StorageTest(unittest.TestCase):
         _, state = self.open()
         self.assertEqual(state, {"currentTerm": 1, "votedFor": None, "log": [], "snapshot": snap})
 
+    # Records the node never gives. Before, the first four raised after applying the term and vote
+    # or cutting the log; "from missing" to "snapshot a list" raised and changed nothing, though not
+    # with ValueError; the rest were taken and written, "entries dict" and "entries str" adding keys
+    # or characters to the log as entries (DECISIONS.md, "A record checked before it is folded").
+    MALFORMED: dict[str, dict[str, Any]] = {
+        "from float": {"termVote": {"currentTerm": 5, "votedFor": 2}, "log": {"from": 2.0, "entries": []}},
+        "entries None": {"termVote": {"currentTerm": 5, "votedFor": 2}, "log": {"from": 2, "entries": None}},
+        "entries missing": {"termVote": {"currentTerm": 5, "votedFor": 2}, "log": {"from": 2}},
+        "votedFor missing": {"termVote": {"currentTerm": 5}},
+        "from missing": {"termVote": {"currentTerm": 5, "votedFor": 2}, "log": {"entries": []}},
+        "from bool": {"log": {"from": True, "entries": [{"term": 1, "command": "x"}]}},
+        "entries dict": {"log": {"from": 2, "entries": {"term": 1, "command": "x"}}},
+        "entries str": {"log": {"from": 2, "entries": "xy"}},
+        "from str": {"log": {"from": "2", "entries": []}},
+        "log a list": {"log": [2, []]},
+        "entry not a dict": {"log": {"from": 2, "entries": [{"term": 1, "command": "x"}, "y"]}},
+        "entry term float": {"log": {"from": 2, "entries": [{"term": 1.0, "command": "x"}]}},
+        "entry term bool": {"log": {"from": 2, "entries": [{"term": True, "command": "x"}]}},
+        "entry term missing": {"log": {"from": 2, "entries": [{"command": "x"}]}},
+        "currentTerm bool": {"termVote": {"currentTerm": True, "votedFor": 2}},
+        "currentTerm float": {"termVote": {"currentTerm": 5.0, "votedFor": 2}},
+        "votedFor str": {"termVote": {"currentTerm": 5, "votedFor": "2"}},
+        "votedFor bool": {"termVote": {"currentTerm": 5, "votedFor": False}},
+        "termVote a list": {"termVote": [5, 2]},
+        "snapshot index float": {"termVote": {"currentTerm": 5, "votedFor": 2},
+                                 "snapshot": {"lastIncludedIndex": 1.0, "lastIncludedTerm": 1, "config": [1], "data": None}},
+        "snapshot index missing": {"snapshot": {"lastIncludedTerm": 1, "config": [1], "data": None}},
+        "snapshot a list": {"snapshot": [1, 1]},
+        "snapshot index bool": {"snapshot": {"lastIncludedIndex": True, "lastIncludedTerm": 1, "config": [1], "data": None}},
+        # The snapshot path folds into a copy, so it never changed the state; but it took these.
+        "snapshot with entries str": {"snapshot": {"lastIncludedIndex": 1, "lastIncludedTerm": 1, "config": [1], "data": None},
+                                      "log": {"from": 2, "entries": "xy"}},
+        "snapshot with a bad termVote": {"termVote": {"currentTerm": 5, "votedFor": "2"},
+                                         "snapshot": {"lastIncludedIndex": 1, "lastIncludedTerm": 1, "config": [1], "data": None}},
+        "bad entry before a good one": {"log": {"from": 2, "entries": [{"command": "x"}, {"term": 1, "command": "y"}]}},
+    }
+
+    def test_a_record_not_of_the_nodes_shape_raises_and_changes_nothing(self) -> None:
+        base: list[dict[str, Any]] = [
+            {"termVote": {"currentTerm": 1, "votedFor": 1}},
+            {"log": {"from": 1, "entries": [{"term": 1, "command": "a"}, {"term": 1, "command": "b"}]}},
+        ]
+        snap = {"lastIncludedIndex": 0, "lastIncludedTerm": 0, "config": [1], "data": None}
+        for name, rec in self.MALFORMED.items():
+            with self.subTest(name):
+                shutil.rmtree(self.path(name), True)
+                s, _ = self.open(name)
+                for r in base:
+                    s.persist(r)
+                counts = (s.writes, s.log_bytes, s.checkpoints)
+                with self.assertRaisesRegex(ValueError, "is not|has no"):
+                    s.persist(rec)
+                self.assertEqual((s.writes, s.log_bytes, s.checkpoints), counts)  # not counted or written
+                # Nor folded into the state in memory, which a checkpoint writes out whole.
+                s.persist({"snapshot": snap})
+                s.close()
+                _, state = self.open(name)
+                self.assertEqual(state, fold(base + [{"snapshot": snap}]))
+
+    def test_a_checkpoint_state_not_of_the_nodes_shape_is_refused_on_opening(self) -> None:
+        # A checkpoint's state is read whole, not folded: it is checked the same way. Before, one
+        # with a log of "xy" opened as a log of two characters, and the next persist() failed.
+        bad: dict[str, Any] = {
+            "state a list": [],
+            "currentTerm bool": {"currentTerm": True, "votedFor": None, "log": [], "snapshot": None},
+            "votedFor str": {"currentTerm": 1, "votedFor": "x", "log": [], "snapshot": None},
+            "log str": {"currentTerm": 1, "votedFor": None, "log": "xy", "snapshot": None},
+            "entry without a term": {"currentTerm": 1, "votedFor": None, "log": [{"command": 1}], "snapshot": None},
+            "snapshot index float": {"currentTerm": 1, "votedFor": None, "log": [],
+                                     "snapshot": {"lastIncludedIndex": 1.5, "lastIncludedTerm": 1, "config": [1], "data": None}},
+        }
+        good = {"currentTerm": 0, "votedFor": 0, "log": [{"term": 0, "command": None, "x": 1}],
+                "snapshot": {"lastIncludedIndex": 0, "lastIncludedTerm": 0, "config": [1], "data": None}}
+        no_snapshot = {"currentTerm": 2, "votedFor": None, "log": [{"term": 2, "command": "a"}], "snapshot": None}
+        for name, state in [*bad.items(), ("good", good), ("no snapshot", no_snapshot), ("null", None)]:
+            with self.subTest(name):
+                shutil.rmtree(self.path(name), True)
+                s, _ = self.open(name)
+                s.close()
+                ckpt = [f for f in os.listdir(self.path(name)) if f.startswith("checkpoint-")]
+                self.assertEqual(len(ckpt), 1)
+                with open(os.path.join(self.path(name), ckpt[0]), "wb") as f:
+                    f.write(encode_frame(json.dumps({"node": 1, "state": state}).encode()))
+                if name in bad:
+                    with self.assertRaisesRegex(ValueError, "is not|has no"):
+                        self.open(name)
+                else:
+                    _, read = self.open(name)
+                    self.assertEqual(read, state)
+
+    def test_records_of_the_nodes_shape_at_its_edges_are_taken(self) -> None:
+        recs: list[dict[str, Any]] = [
+            {"termVote": {"currentTerm": 0, "votedFor": None}},
+            {"log": {"from": 1, "entries": []}},
+            {"termVote": {"currentTerm": 2, "votedFor": 0},
+             "log": {"from": 1, "entries": [{"term": 2, "command": None, "extra": [1.5]}, {"term": 2, "command": {"config": [1, 2]}}]}},
+            {"termVote": {"currentTerm": 3, "votedFor": 3},
+             "snapshot": {"lastIncludedIndex": 1, "lastIncludedTerm": 2, "config": [1], "data": {"k": 1.5}},
+             "log": {"from": 2, "entries": [{"term": 3, "command": "c"}]}},
+            {"log": {"from": 3, "entries": [{"term": 3, "command": "d"}]}},
+        ]
+        s, _ = self.open()
+        for r in recs:
+            s.persist(r)
+        s.close()
+        _, state = self.open()
+        self.assertEqual(state, fold(recs))
+        self.assertEqual([e["command"] for e in state["log"]], ["c", "d"])  # type: ignore[index]
+
+    def test_a_stored_record_not_of_the_nodes_shape_is_refused_on_opening(self) -> None:
+        # Nothing written by persist() can be one now, but an older version's file could hold one:
+        # it is refused rather than read back as a log holding keys or characters.
+        s, _ = self.open()
+        s.persist({"termVote": {"currentTerm": 1, "votedFor": 1}})
+        s.close()
+        with open(self.log_file(), "ab") as f:
+            f.write(encode_frame(json.dumps({"log": {"from": 1, "entries": "xy"}}).encode()))
+        with self.assertRaisesRegex(ValueError, "log entries is not a list"):
+            self.open()
+
     def test_a_snapshot_record_with_parts_that_are_not_json_changes_nothing(self) -> None:
         # Parts outside the snapshot, including any the fold would drop, are checked as before.
         s, _ = self.open()

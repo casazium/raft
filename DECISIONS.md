@@ -3977,7 +3977,7 @@ writes and syncs to its disk thread).
     mutant was removed; the check stays, as a guard no planted bug has been found to need.
 - **Not covered, and older than this:** a log record with a float `from` and a term and vote
   applies the term and vote in place before the `TypeError` from slicing; the node always gives
-  an `int`.
+  an `int`. (Fixed since, with more like it: "A record checked before it is folded".)
 - **Review** (an independent agent: a side-by-side fuzz of old and new, 1,000 trials of 30
   records, comparing exceptions, counters, state and file bytes; its own mutants and benchmark):
   identical for every valid record, down to the bytes on disk. It found the parts of a record
@@ -5567,3 +5567,62 @@ failed on CI, and doubling all of them would cost more time on every run than th
 that the stuck write could succeed, where a draft said it could not; that the untouched tests are
 not clean under load, where a draft said all passed; that two comments gave one cause for failures
 that were mixed; and two write timeouts in the hung-follower test not doubled. All fixed.
+
+## A record checked before it is folded
+
+Dated 2026-12-14. `storage._fold` promised that a record that does not meet the stored log
+"raises ValueError and changes nothing". For a record not of the shape the node gives, neither held.
+"One encoding per snapshot" recorded one case; there were many more.
+
+- **Before**, on the log path (`persist()` of a record without a snapshot):
+  - raised after applying the term and vote, or after cutting the log, so the state in memory no
+    longer matched the file until the next checkpoint wrote it out: a float `from` with a term
+    and vote, entries that were `None` or missing, a term and vote without `votedFor`;
+  - taken and written, to be read back on reopening: a `from` of `True` (as 1); entries given as a
+    dict or a string, whose keys or characters became entries; an entry that was not a dict, or
+    whose term was a float, a bool or missing; a term that was a bool or a float, or a vote that
+    was a string or a bool (the review found all but the first three);
+  - on the snapshot path, which folds into a copy, nothing changed when it raised, but a snapshot
+    with entries of `"xy"` or an entry without a term was taken and written into the checkpoint;
+  - when opening, a checkpoint's state was read whole and never checked: a log of `"xy"` opened as
+    two characters, and the next `persist()` failed.
+- **The fix:** `_check_record` runs first in `_fold`, so on `persist()` and on every record read
+  back. It raises ValueError, naming the field, for anything but a term and vote of
+  `{currentTerm: int, votedFor: int or null}`, a snapshot with an integer `lastIncludedIndex`, and a
+  log of `{from: int, entries: [{term: int, ...}]}`. A bool is not taken for an int. `_check_state`
+  checks a checkpoint's state the same way when opening; a null state is still a checkpoint with
+  nothing stored. The node's records always pass (the review traced `node._persist`; terms and
+  indexes are integers, `from` passes through `int()`, and the wire's own checks require integers).
+- **Cost:** the check is 0.3 µs for a one-entry record, against 5.4 µs for the whole `persist()`,
+  and 42 µs against 560 µs for 1,000 entries: 5 to 8% of `persist()`'s own time, which the disk's
+  work then dwarfs (the review's figures; mine, against the encoding alone, agree).
+- **Tests** (`StorageTest`):
+  - 26 records not of the node's shape, on both paths: each raises ValueError, is not counted or
+    written, and leaves the state a later checkpoint writes out unchanged. Against the old code, 15
+    were taken and 4 raised after changing the state; 7 raised without changing anything, though
+    not with ValueError. The review's cases (a bad entry before a good one, a bool snapshot index,
+    a snapshot with bad entries or a bad vote) are among the 15;
+  - valid records at the edges (term 0, vote 0 and null, an empty log record, extra keys in an
+    entry, configuration entries, a snapshot with a term, vote and log) are taken and read back;
+  - a stored record or a checkpoint state not of that shape is refused on opening; a good state,
+    one without a snapshot, and a null state open.
+- **Mutants:** 16 (`tests/mutants.py`, this section), all caught: the check skipped, or run after
+  the term and vote are applied; a bool taken as an int; each part unchecked (term and vote, the
+  vote's presence, the snapshot, the log's shape, `from`, the entries' type, the entries, an
+  entry's term); only the last entry checked; and on opening, the state unchecked, a null state
+  refused, its log or snapshot unchecked. The review's two survivors of the first version (the
+  snapshot index checked with `isinstance`; the check skipped for snapshot records, then caught
+  only by the exception's type) now fail the test on its assertions.
+- **Limits:**
+  - Refusal when opening is a ValueError, as for a record that does not meet the log or is not
+    JSON; a damaged directory is a StorageError. Both stop a server from starting.
+  - A log payload that is not an object (a list, a number) still fails on opening with a
+    TypeError or AttributeError, before the check.
+  - `raft_kv.types.apply_record`, the copying fold, has the same gaps, but cannot change its input,
+    and nothing applies it to stored or received data; only tests call it.
+
+**Review** (an independent agent, its own copies, cases and mutants): confirmed the bug and that no
+valid record is refused. It found the bug larger than first stated (eight more shapes taken, and
+the snapshot path); checkpoint states unchecked on opening; two mutants that survived and one caught
+only by the exception's type; a message that named `from` for bad entries; and this section cited
+before it existed. All fixed.
