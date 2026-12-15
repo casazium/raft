@@ -17,7 +17,7 @@ from typing import Any, Awaitable, Callable, Optional, cast
 from unittest import mock
 
 from raft_kv import RaftConfig
-from raft_kv.storage import Storage
+from raft_kv.storage import Storage, StorageError
 from raft_kv.server import INBOX_MAX, NotLeader, OutcomeUnknown, ProposalLost, ReadAborted, Server, ServerStopped, _Host
 from raft_kv.transport import Transport, encode
 from raft_kv.types import snapshot_text
@@ -249,6 +249,152 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         # The first election would wait 1-2 s (Cluster); server 1 starts it now instead.
         self.cluster.servers[1]._set_timer("election", 0)
         return self.cluster
+
+    async def test_a_server_that_lost_its_directory_is_refused_by_its_peers(self) -> None:
+        # The double vote this prevents: a follower that voted in a term, restarted with an empty
+        # directory, voted again in that term for another candidate (DECISIONS.md, "A server that
+        # lost its directory"). Its peers now take nothing from it.
+        c = await self.make()
+        leader = await c.leader(hook=False)
+        await c.propose({"k": "a", "v": 1})
+        # Each server has recorded each peer's directory id, on disk.
+        await until(lambda: all(s.storage.peers == {j: c.servers[j].storage.dir_id for j in c.ids if j != i}
+                                for i, s in c.servers.items()))
+        x = next(i for i in c.ids if i != leader.id)
+        y = next(i for i in c.ids if i not in (leader.id, x))
+        # Restarted with its own directory, x is taken back, and counts towards a majority.
+        old = c.servers[x].storage.dir_id
+        await c.stop(x)
+        await c.start(x)
+        self.assertEqual(c.servers[x].storage.dir_id, old)
+        await c.stop(y)
+        await c.propose({"k": "b", "v": 2})  # committed by the leader and x alone
+        self.assertEqual({i: s.refused_peers for i, s in c.servers.items()}, {i: {} for i in c.servers})
+        # Restarted with an empty directory, it is refused, and counts for nothing.
+        await c.stop(x)
+        shutil.rmtree(os.path.join(c.root, str(x)))
+        heard: list[Any] = []
+        taken = leader._on_message
+
+        def watched(frm: int, msg: Any) -> None:
+            if frm == x:
+                heard.append(msg)
+            taken(frm, msg)
+
+        leader._on_message = watched  # type: ignore[method-assign]
+        with self.assertLogs("raft_kv.server", logging.ERROR) as logs:
+            new = (await c.start(x)).storage.dir_id
+            await until(lambda: leader.transport.rejected >= 3)  # x dials again and again
+        self.assertNotEqual(new, old)
+        self.assertEqual(heard, [])
+        self.assertEqual(leader.refused_peers, {x: new})
+        self.assertEqual(leader.storage.peers[x], old)  # the record stands
+        self.assertEqual(len(logs.records), 1, logs.output)  # once, however often it dials
+        self.assertRegex(logs.output[0], f"refused server {x}: its data directory is not the one it had "
+                                         f"\\(id {new}, was {old}\\)")
+        with self.assertRaises((OutcomeUnknown, NotLeader)):  # no majority: x does not count
+            await leader.propose({"k": "c", "v": 3}, timeout=0.5)
+        # y, back with its directory, makes a majority again, and refuses x as well.
+        await c.start(y)
+        await c.propose({"k": "d", "v": 4})
+        await until(lambda: c.servers[y].refused_peers == {x: new})
+        self.assertNotIn(x, [i for i, s in c.servers.items() if s.view().role == "leader"])
+
+    async def test_check_peer_records_a_first_id_once_and_refuses_another(self) -> None:
+        c = await self.make()
+        s = c.servers[1]
+        await until(lambda: set(s.storage.peers) == {2, 3})  # its own peers recorded first
+        a, b, d = "a" * 32, "b" * 32, "d" * 32
+        calls: list[int] = []
+        real = s.storage.remember_peer
+
+        def slow(p: int, i: str) -> str:
+            calls.append(p)
+            time.sleep(0.05)
+            return real(p, i)
+
+        with mock.patch.object(s.storage, "remember_peer", side_effect=slow):
+            self.assertEqual(await asyncio.gather(*[s._check_peer(9, a) for _ in range(5)]), [None] * 5)
+            # Two ids racing for one peer: the first recorded is taken, the other refused.
+            first, second = await asyncio.gather(s._check_peer(12, a), s._check_peer(12, b))
+        self.assertEqual(calls, [9, 12])  # one write per peer, however many connections raced to it
+        self.assertEqual(s.storage.peers[9], a)
+        self.assertEqual(s.storage.peers[12], a)
+        self.assertIsNone(first)
+        self.assertRegex(second or "", f"^refused server 12: .*\\(id {b}, was {a}\\)")
+        # A connection cancelled while its write runs (the peer hung up) leaves the write going; a
+        # second connection with another id waits for it, and is held to the id it recorded.
+        with mock.patch.object(s.storage, "remember_peer", side_effect=slow):
+            cancelled = asyncio.ensure_future(s._check_peer(15, a))
+            await asyncio.sleep(0.01)
+            cancelled.cancel()
+            later = await s._check_peer(15, b)
+        self.assertRegex(later or "", f"^refused server 15: .*\\(id {b}, was {a}\\)")
+        self.assertEqual(s.storage.peers[15], a)
+        self.assertIsNone(await s._check_peer(10, None))  # an older server: nothing to compare
+        self.assertNotIn(10, s.storage.peers)
+        # One on record that sends no id, as after going back to code from before 2026-12-14, is
+        # taken unchecked too (DECISIONS.md: not covered).
+        self.assertIsNone(await s._check_peer(9, None))
+        with self.assertRaisesRegex(ValueError, "^not a directory id"):
+            await s._check_peer(11, "x")
+        with mock.patch.object(s.storage, "remember_peer", side_effect=OSError("disk")):
+            with self.assertRaisesRegex(OSError, "disk"):
+                await s._check_peer(11, b)
+        self.assertNotIn(11, s.storage.peers)
+        self.assertIsNone(await s._check_peer(11, b))  # checked afresh the next time
+        with mock.patch.object(s.storage, "remember_peer", side_effect=StorageError("storage is not open")):
+            self.assertEqual(await s._check_peer(13, a),
+                             "refused server 13: its directory id could not be recorded: storage is not open")
+        self.assertNotIn(13, s.storage.peers)
+        with self.assertLogs("raft_kv.server", logging.ERROR) as logs:
+            why = await s._check_peer(9, b)
+            self.assertEqual(await s._check_peer(9, b), why)
+            self.assertIsNotNone(await s._check_peer(9, d))
+        self.assertEqual(len(logs.records), 2, logs.output)  # once for each new id
+        assert why is not None
+        self.assertRegex(why, f"^refused server 9: its data directory is not the one it had \\(id {b}, was {a}\\)")
+        self.assertEqual(s.refused_peers, {9: d, 12: b, 15: b})
+        self.assertIsNone(await s._check_peer(9, a))
+        # A record being written when the server stops is on the disk when stop() returns.
+        def slower(p: int, i: str) -> str:
+            time.sleep(0.3)
+            return real(p, i)
+
+        with mock.patch.object(s.storage, "remember_peer", side_effect=slower):
+            pending = asyncio.ensure_future(s._check_peer(14, d))
+            await asyncio.sleep(0.05)
+            await c.stop(1)
+        self.assertIsNone(await pending)
+        on_disk = Storage(os.path.join(c.root, "1"), 1, "fsync")
+        on_disk.open()
+        self.assertEqual({k: on_disk.peers[k] for k in (9, 11, 14)}, {9: a, 11: b, 14: d})
+        on_disk.close()
+        # Durable: after a restart the record is the same.
+        s = await c.start(1)
+        self.assertEqual({k: s.storage.peers[k] for k in (9, 11, 14)}, {9: a, 11: b, 14: d})
+        # A write that fails while stop() waits for it does not stop the stop.
+        def failing(p: int, i: str) -> str:
+            time.sleep(0.2)
+            raise OSError("disk")
+
+        with mock.patch.object(s.storage, "remember_peer", side_effect=failing):
+            pending = asyncio.ensure_future(s._check_peer(16, d))
+            await asyncio.sleep(0.05)
+            await c.stop(1)
+        with self.assertRaisesRegex(OSError, "disk"):
+            await pending
+        self.assertFalse(s.running)
+        # A server whose storage refused to open (another node's directory) stops cleanly.
+        other = os.path.join(self.root, "foreign")
+        made = Storage(other, 2, "fsync")
+        made.open()  # leaves an IDENTITY for node 2
+        made.close()
+        bad = Server(9, {9: ("127.0.0.1", free_ports(1)[0])}, other, KV(), RaftConfig(random=random.random), sync_mode="fsync")
+        with self.assertRaisesRegex(StorageError, "belongs to node 2, not 9$"):
+            await bad.start()
+        await bad.stop()
+        self.assertIsNone(bad._peer_pool)
 
     async def converged(self, c: Cluster, want: dict[str, Any]) -> None:
         await until(lambda: all(d == want for d in c.states().values()))

@@ -646,6 +646,8 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
             ({"raft": 1, "from": 7}, None),  # not a peer
             ({"raft": 2, "from": 1}, None),  # another version
             ({"raft": 1, "from": "1"}, None),
+            ({"raft": 1, "from": 1, "dir": 7}, None),  # a directory id that is not a string
+            ({"raft": 1, "from": 1, "dir": None}, None),
             ({"raft": 1, "from": 1}, ["not", "a", "message"]),
         ):
             r, w = await asyncio.open_connection(*self.addrs[2])
@@ -655,7 +657,89 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await r.read(), b"")  # the listener hung up
             w.close()
         self.assertEqual(self.got[2], [])
-        self.assertEqual(len(self.errors), 4)
+        self.assertEqual(len(self.errors), 6)
+
+    async def fresh(self, identity: dict[int, Any], check: dict[int, Any]) -> None:
+        """Both transports made again with these identities and check_peer, set before start."""
+        for t in self.t.values():
+            await t.stop()
+        self.got = {1: [], 2: []}
+        self.t = {i: self.make(i) for i in (1, 2)}
+        for i, t in self.t.items():
+            t.identity = identity.get(i)
+            t.check_peer = check.get(i)
+            await t.start()
+
+    async def test_the_hello_carries_the_directory_id_only_when_there_is_one(self) -> None:
+        for identity, want in (("a" * 32, {"dir": "a" * 32}), (None, {})):
+            with self.subTest(identity=identity):
+                await self.t[2].stop()
+                hellos: list[Any] = []
+
+                async def listen(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+                    hellos.append(await read_frame(r, 1024))
+                    w.close()
+
+                server = await asyncio.start_server(listen, *self.addrs[2])
+                self.t[1].identity = identity
+                self.t[1].send(2, msg(0, 1))
+                await until(lambda: hellos)
+                server.close()
+                await server.wait_closed()
+                self.assertEqual(hellos[0], {"raft": 1, "from": 1, "boot": self.t[1].boot, **want})
+                self.t[2] = self.make(2)
+                await self.t[2].start()
+
+    async def test_check_peer_is_awaited_before_any_message_and_can_refuse(self) -> None:
+        seen: list[tuple[int, Any]] = []
+        gate = asyncio.Event()
+
+        async def held(frm: int, d: Any) -> Any:
+            seen.append((frm, d))
+            await gate.wait()
+            return None
+
+        await self.fresh({1: "a" * 32}, {2: held})
+        self.t[1].send(2, msg(0, 1))
+        await until(lambda: seen)
+        self.assertEqual(seen[0], (1, "a" * 32))
+        await asyncio.sleep(0.2)
+        self.assertEqual(self.got[2], [])  # nothing taken while the check is open
+        gate.set()
+        await until(lambda: self.got[2] == [(1, msg(0, 1))])
+
+        # A reason refuses the connection, every time the peer dials again; nothing is taken.
+        async def refuse(frm: int, d: Any) -> Any:
+            seen.append((frm, d))
+            return f"refused {frm} with {d}"
+
+        await self.fresh({}, {2: refuse})  # no identity: the hello has no "dir", and None is passed
+        seen.clear()
+        self.t[1].send(2, msg(1, 1))
+        await until(lambda: self.t[2].rejected >= 3)
+        self.assertEqual(self.got[2], [])
+        self.assertEqual(set(seen), {(1, None)})
+        self.assertIn("refused 1 with None", self.errors)
+
+        # A check that fails refuses the connection too, and the next dial is checked afresh.
+        fails = [OSError("disk"), ValueError("not a directory id")]
+
+        async def flaky(frm: int, d: Any) -> Any:
+            if fails:
+                raise fails.pop(0)
+            return None
+
+        await self.fresh({1: "b" * 32}, {2: flaky})
+        self.errors.clear()
+        # What was written into a refused connection is lost with it (best effort), so send until one
+        # arrives, through the connection after the two that failed.
+        def sent_and_arrived() -> bool:
+            self.t[1].send(2, msg(2, 1))
+            return (1, msg(2, 1)) in self.got[2]
+
+        await until(sent_and_arrived)
+        self.assertEqual(self.t[2].rejected, 0)  # failures are errors, not counted as refusals
+        self.assertEqual(self.errors[:2], ["inbound connection: disk", "inbound connection: not a directory id"])
 
 
 if __name__ == "__main__":

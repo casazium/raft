@@ -6083,3 +6083,93 @@ without it. Also: a confusing failure when the surrogate test's tries ran out, n
 this record's predecessor left saying these tests were unfixed. One dependency it noted stands: the
 deep test relies on `propose` refusing a malformed command before checking leadership, which the
 comment at that line states.
+
+## A server that lost its directory
+
+Dated 2026-12-14; phase 1 of `PRODUCTION_PLAN.md`. A server restarted under its id with an empty
+data directory voted again in a term it had voted in, and its peers took the vote: reproduced on
+`cc2a130` with three servers, where server 1 voted for 2 in term 1, was restarted with its
+directory deleted, and granted 3 a vote in term 1, with no peer refusing anything. The README
+warned against it; nothing stopped it.
+
+- **The server cannot tell, so its peers do.** An empty directory looks the same as a first start.
+  But a vote, like every message, travels only on the sender's own connection, after its hello
+  (`transport.py`), so a server that counted a peer's vote has heard that peer's hello first.
+- **`IDENTITY`**: 16 random bytes in hex, drawn the first time a directory is opened, older
+  directories included, and made durable before `open()` returns, so before any hello carries it.
+  Read after the state, so an error in the state is reported as that.
+- **The hello carries it** (`"dir"`), and **`PEERS`** keeps the first id each peer sent, written
+  durably (sync, rename, directory sync) before any message from that connection is taken. The
+  write runs on the event loop's default executor, off the loop; a lock makes one write per peer
+  however many connections race. A peer that sends another id is refused on every connection,
+  counted in `transport.rejected` and `Server.refused_peers`, and logged once per new id at ERROR,
+  naming both ids and the remedy (remove the id, add the machine under a new one). The record is
+  never overwritten: `remember_peer` keeps an id on record and returns it. PEERS writes run on a
+  thread of the server's own, and `stop()` waits for any in flight, so a record taken before the
+  stop is on the disk before the directory is unlocked; a write whose connection was cancelled
+  still finishes, and a second connection is held to the id it recorded. A `StorageError` from
+  the write (storage closed meanwhile) refuses the connection.
+- **Older servers** send no `"dir"` and are taken unchecked, so a mixed cluster still runs; so is
+  a peer on record that sends none, as after going back to older code. A `"dir"` that is not a
+  string refuses the connection. A string that is not 32 hex digits, from a peer not yet on
+  record, fails the check (a `ValueError`) and is not recorded; from one on record it is refused
+  as a changed id. A check that fails (the disk) refuses that connection only; the next is checked
+  afresh. `PEERS` keys are ASCII digits with no leading zero.
+- **What it does not cover, which matters most:** the server that must refuse the second vote is
+  the candidate collecting it, not the one that counted the first. A peer that never heard the
+  old id takes the new one as its first record and counts the vote. The review reproduced it
+  (`probe_late_peer.py`, rerun here on this change): servers 1 and 2 up and 3 down; 2 leads term
+  1 with 1's vote and commits `a=1`; 2 and 1 stop, 1's directory is deleted, 1 and then 3 start;
+  3 becomes leader of term 1 with 1's vote, reads `a` as missing and commits `a=2`. Two leaders in
+  one term and a committed write lost, the same as on `cc2a130`. With 3 having heard 1's old id
+  before going down, 3 refuses 1 and does not lead. So this protects only once every pair of
+  servers has been connected since each directory was made. Closing the gap needs the server
+  itself to refuse an empty directory unless the operator says it is new: no peer that is up may
+  know the old id.
+- **Also not covered:** an older copy of the same directory (a restored backup) keeps its id. Two
+  machines given one id: each peer records whichever reached it first, so peers can disagree.
+  `PEERS` damaged refuses to open; deleting it forgets every peer's id. There is no way to let a
+  refused id back in short of that.
+- **Found while building, fixed:** `IDENTITY` holding JSON `null` read as no file at all, and a new
+  id was drawn (the first test run caught it); absent and damaged are now told apart.
+- **Found in passing, not fixed:** `Storage.persist` takes a record with unknown keys, such as
+  `{"term": 3, "votedFor": 2}`, writes it, and folds it as nothing.
+- **Tests**:
+  - storage: an id drawn once and kept, a new one for a deleted directory and for a directory from
+    before `IDENTITY` (whose state opens intact); `IDENTITY`'s own sync, rename and directory sync,
+    on a directory with state, and a crash at its rename leaving no id; `IDENTITY` damaged in 18
+    ways, or another node's, refused naming the file; `PEERS` kept durably, never replaced,
+    unchanged by a failed write, damaged in 17 ways refused;
+  - transport: the hello with and without `"dir"`; `check_peer` awaited before any message (none
+    taken while it is held), a reason refusing every redial, a failing check refusing that
+    connection only; a non-string `"dir"` refused;
+  - server: every server records every peer; restarted with its directory, a follower is taken
+    back and makes a majority; with its directory deleted, it is refused by every peer, nothing
+    from it is taken, it is logged once, the record stands, and it cannot make a majority, while
+    the cluster goes on once another server returns; `_check_peer` writing once under five racing
+    connections, taking the first of two racing ids and refusing the other, holding a connection
+    to the id a cancelled one recorded, taking an older server or one on record that sends no id,
+    refusing a bad id, recovering from a failed write, refusing when storage is closed, and
+    keeping a record written during `stop()` on the disk.
+- **Mutants:** 28 in this section, all caught (`IDENTITY` not written, written in place without
+  syncs, drawn every time, `null` taken as absent, its hex not checked, another node's taken, read
+  before the state; `PEERS` damage ignored, not written, a bad id taken, kept before the write, a
+  record replaced, a key with a leading zero; the hello without `"dir"`; the check skipped, not
+  awaited, its refusal ignored; a non-string `"dir"` taken; the check or the id not wired into the
+  server; an older server recorded; one on record with no id checked; a changed id taken; the
+  refusal logged every time; a write per connection; a racing connection taking its own id; `stop()`
+  not waiting for a write; a closed storage not refused).
+
+**Review** (one independent agent, its own copies and probes, both Pythons). It confirmed that
+votes and every message are taken only on the sender's connection after its hello, that the check
+is awaited before anything is read, that writes are serialized and memory changes only after the
+durable write, the counts in this section, the 21 mutants then present, and that the new tests
+fail on `cc2a130`. It found: the safety argument wrong (above), with the double vote and lost
+write reproduced; `IDENTITY`'s durability not pinned (a mutant writing it in place survived,
+since the steps watched were the first checkpoint's); a race between two ids, a recorded peer
+sending no id, and storage closed during a write all untested; `stop()` not waiting for a write;
+`PEERS` keys read with `str.isdigit()`, which took `"007"` and a non-ASCII digit; the thread
+note in `Storage`'s docstring out of date; and the "not 32 hex digits" sentence true only for a
+peer not yet on record. All fixed except the safety gap, which this change cannot close. One
+left: the check comes before the boot handling, so a refused peer cannot make this server redial
+it, but no test pins that order (a mutant swapping them survived).

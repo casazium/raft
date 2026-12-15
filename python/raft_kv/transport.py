@@ -27,6 +27,16 @@ drops packets closes nothing either: a peer sent something it answers that stays
 whose first hello since this server started comes only after it restarted. A message larger than max_frame is dropped at the
 sender, since the receiver would refuse it.
 
+The hello also carries the id of the server's data directory ("dir", `identity`), and `check_peer`
+is awaited with it before the connection's first message is taken: a server refuses a peer that
+has sent it another id before, since that peer has lost what it persisted, its votes included, and
+could vote twice in a term (DECISIONS.md, "A server that lost its directory"). Votes and every other
+message travel only on the sender's own connection, after its hello, so a server that counted a
+peer's vote has always heard that peer's id. That protects only against servers that heard the old
+id: one that first hears from the peer after its directory was lost takes the new id, and its vote.
+A hello without "dir", from an older server, is taken unchecked; one whose "dir" is not a string is
+refused.
+
 A leader sends a snapshot in pieces (figure 13, RaftConfig.snapshot_chunk_size), the next when the
 follower answers the last, and the current piece again with every heartbeat until it does. Here an
 InstallSnapshot carrying the same piece (term, snapshot and offset) as one sent to the same peer on
@@ -158,7 +168,10 @@ class _Peer:
                 self.stale = False
                 async with asyncio.timeout(self.t.connect_timeout):
                     reader, writer = await asyncio.open_connection(*self.address)
-                writer.write(encode({"raft": HELLO_VERSION, "from": self.t.id, "boot": self.t.boot}))
+                hello: dict[str, Any] = {"raft": HELLO_VERSION, "from": self.t.id, "boot": self.t.boot}
+                if self.t.identity is not None:
+                    hello["dir"] = self.t.identity
+                writer.write(encode(hello))
                 self.connects += 1
                 opened = loop.time()
                 # The listener never writes, so a read returns only when it has closed. Without this
@@ -259,6 +272,11 @@ class Transport:
         self.rejected = 0
         self.too_large = 0
         self.snapshots_suppressed = 0  # repeats of a piece sent without its text
+        #: This server's data-directory id, sent in every hello as "dir" (None: not sent).
+        self.identity: Optional[str] = None
+        #: Awaited with a peer's id and the "dir" its hello carried (None: none) before any message
+        #: from that connection is taken; a string it returns refuses the connection, as the reason.
+        self.check_peer: Optional[Callable[[NodeId, Optional[str]], Awaitable[Optional[str]]]] = None
 
     async def start(self) -> None:
         host, port = self.addresses[self.id]
@@ -356,11 +374,18 @@ class Transport:
                 or hello.get("raft") != HELLO_VERSION
                 or type(hello.get("from")) is not int
                 or hello["from"] not in self._peers
+                or ("dir" in hello and type(hello["dir"]) is not str)
             ):
                 self.rejected += 1
                 self.on_error(f"rejected a connection with hello {hello!r}")
                 return
             frm: NodeId = hello["from"]
+            if self.check_peer is not None:
+                why = await self.check_peer(frm, hello.get("dir"))
+                if why is not None:
+                    self.rejected += 1
+                    self.on_error(why)
+                    return
             boot = hello.get("boot")
             if type(boot) is int:
                 peer = self._peers[frm]

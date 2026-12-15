@@ -7,6 +7,11 @@ Layout of a data directory, for generation N:
     log-N           frames appended after checkpoint-N was taken: a PersistRecord each, and sync marks
     PROMISE         one frame: {"promised": ms}, how long this server may have told a leader it will
                     vote for no one else (lease reads); absent until a server runs with leases on
+    IDENTITY        one frame: {"node": id, "dir": hex}, a random id drawn when the directory is
+                    first opened, which the server sends its peers in its hello
+    PEERS           one frame: {"peers": {id: hex}}, the directory id each peer has sent; a peer
+                    that sends another has lost its directory, and is refused (DECISIONS.md, "A
+                    server that lost its directory")
 
 A frame is a 4-byte big-endian payload length, a 4-byte CRC-32 of the payload, a 4-byte CRC-32 of
 those eight bytes, then the payload, which is compact UTF-8 JSON. The state at start is checkpoint-N
@@ -60,6 +65,10 @@ _LEN = struct.Struct(">II")  # payload length, payload CRC-32
 _LEN_CRC = struct.Struct(">I")  # CRC-32 of the eight bytes before it
 _HEADER_SIZE = _LEN.size + _LEN_CRC.size
 _NAME = re.compile(r"^(checkpoint|log)-(\d{20})$")
+_HEX_ID = re.compile(r"[0-9a-f]{32}")  # a directory id: 16 random bytes in hex
+_NODE_KEY = re.compile(r"0|[1-9][0-9]*")  # a node id as PEERS writes it: ASCII digits, no leading zero
+_DAMAGED = object()  # _read_one: a file that is not one valid frame of JSON
+_ABSENT = object()  # _read_one: no such file (a file holding null is damaged, not absent)
 #: The largest frame read back: a sanity bound on a length field, not a limit the node knows about.
 MAX_FRAME = 1 << 31
 
@@ -236,7 +245,8 @@ def _why(data: bytes, pos: int, why: str) -> str:
 
 class Storage:
     """One node's data directory. Not thread-safe; a server calls it from its event loop, and after
-    run_on() its disk operations run, in order, on one other thread."""
+    run_on() its disk operations run, in order, on one other thread. remember_peer() runs on a
+    third, one call at a time; it touches only PEERS and self.peers, which nothing else writes."""
 
     def __init__(self, path: str, node_id: NodeId, sync_mode: str = "full") -> None:
         if sync_mode not in SYNC_MODES:
@@ -263,6 +273,9 @@ class Storage:
         self.promised: float = 0
         #: The newest checkpoint's size in bytes, as written or read back (0 before open).
         self.checkpoint_bytes = 0
+        #: This directory's id (IDENTITY), and the directory id each peer has sent (PEERS); set by open().
+        self.dir_id = ""
+        self.peers: dict[NodeId, str] = {}
 
     @property
     def log_bytes(self) -> int:
@@ -283,7 +296,12 @@ class Storage:
             self._lock_fd = -1
             raise StorageError(f"{self.path} is in use by another process")
         try:
-            return self._open_locked()
+            state = self._open_locked()
+            # After the state, so an error in it is reported as that; before the server sends anyone
+            # its hello, which carries dir_id.
+            self.dir_id = self._read_identity()
+            self.peers = self._read_peers()
+            return state
         except BaseException:
             self.close()
             raise
@@ -402,6 +420,67 @@ class Storage:
                                "one else; keep it down for its last election_timeout_min_ms, then delete the file")
         promised: float = doc["promised"]
         return promised
+
+    # --- This directory's id, and the ids peers have sent ----------------------
+
+    def _read_one(self, name: str) -> Any:
+        """The one frame in the file `name`, decoded; _ABSENT if there is no such file, _DAMAGED if
+        it is not one valid frame of JSON."""
+        try:
+            with open(os.path.join(self.path, name), "rb") as f:
+                payloads, _, why = read_frames(f.read())
+        except FileNotFoundError:
+            return _ABSENT
+        try:
+            if len(payloads) == 1 and why is None:
+                return _loads(payloads[0])
+        except ValueError:
+            pass
+        return _DAMAGED
+
+    def _read_identity(self) -> str:
+        """This directory's id, drawn and made durable the first time it is opened (older
+        directories included): before the server sends it to anyone."""
+        doc = self._read_one("IDENTITY")
+        if doc is _ABSENT:
+            drawn = os.urandom(16).hex()
+            self._replace(os.path.join(self.path, "IDENTITY"), encode_frame(_dumps({"node": self.node_id, "dir": drawn})))
+            return drawn
+        if not (type(doc) is dict and type(doc.get("dir")) is str and _HEX_ID.fullmatch(doc["dir"])
+                and type(doc.get("node")) is int):
+            raise StorageError(f"{self.path}: IDENTITY is damaged. Its peers know this directory by the id in it: "
+                               "the directory cannot be used again under this server's id")
+        if doc["node"] != self.node_id:
+            raise StorageError(f"{self.path}: IDENTITY belongs to node {doc['node']}, not {self.node_id}")
+        dir_id: str = doc["dir"]
+        return dir_id
+
+    def _read_peers(self) -> dict[NodeId, str]:
+        doc = self._read_one("PEERS")
+        if doc is _ABSENT:
+            return {}
+        peers = doc.get("peers") if type(doc) is dict else None  # _DAMAGED is not a dict
+        if not (type(peers) is dict and all(_NODE_KEY.fullmatch(k) and type(v) is str and _HEX_ID.fullmatch(v) for k, v in peers.items())):
+            raise StorageError(f"{self.path}: PEERS is damaged. It holds the directory id each peer has sent, so a peer "
+                               "that lost its directory can be refused; deleting it forgets them")
+        return {int(k): v for k, v in peers.items()}
+
+    def remember_peer(self, peer: NodeId, dir_id: str) -> str:
+        """Record, durably, the directory id `peer` sent, unless one is on record already; return
+        the one on record. Never replaced: the first id a peer sent is the one it is held to. Not
+        through run_on(): PEERS is a file of its own, and the caller waits for it before taking any
+        message from that peer."""
+        if not self._open:
+            raise StorageError("storage is not open")
+        if not _HEX_ID.fullmatch(dir_id):
+            raise ValueError(f"not a directory id: {_short(dir_id)}")
+        if peer in self.peers:
+            return self.peers[peer]
+        peers = {**self.peers, peer: dir_id}
+        self._replace(os.path.join(self.path, "PEERS"),
+                      encode_frame(_dumps({"peers": {str(k): v for k, v in sorted(peers.items())}})))
+        self.peers = peers
+        return dir_id
 
     def promise(self, ms: float) -> None:
         """Record what this server may promise from now on, durably, before it promises any of it.

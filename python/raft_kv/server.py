@@ -57,7 +57,7 @@ from .errors import (
 from .node import NodeView, RaftConfig, RaftNode, check_config
 from .session import MAX_MS, Outcome, Sessions, StateMachine, message, valid_client_id
 from .wire import MAX_DEPTH, within_depth
-from .storage import Storage
+from .storage import Storage, StorageError
 from .transport import MAX_FRAME, Address, Transport, encode, read_frame
 from .types import LogEntry, Message, NodeId, PersistRecord, Snapshot, TimerKind, is_config_command
 
@@ -205,6 +205,13 @@ class Server:
         )
         self.node: Optional[RaftNode] = None
         self.failure: Optional[BaseException] = None
+        #: Peers refused because they came back with another data directory: id -> the id it sent.
+        self.refused_peers: dict[NodeId, str] = {}
+        self._peer_lock = asyncio.Lock()
+        # PEERS writes run on a thread of their own, off the event loop; stop() waits for them, so
+        # a record taken before the stop is on the disk before the directory is unlocked.
+        self._peer_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        self._peer_writes: set[concurrent.futures.Future[str]] = set()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._inbox: deque[Callable[[], None]] = deque()
         self._pump_scheduled = False
@@ -303,6 +310,9 @@ class Server:
         self._room.set()
         persisted = self.storage.open()
         self._durable_term = persisted["currentTerm"] if persisted else 0
+        self.transport.identity = self.storage.dir_id
+        self.transport.check_peer = self._check_peer
+        self._peer_pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix=f"raft-peers-{self.id}")
         try:
             await self._keep_promise()
         except BaseException:
@@ -346,6 +356,14 @@ class Server:
             await self.transport.stop()
         finally:
             self._fail_all(ServerStopped(f"server {self.id} stopped"))
+            for w in list(self._peer_writes):  # their connections are gone; their records are not
+                try:
+                    await asyncio.wrap_future(w)
+                except Exception:
+                    pass
+            if self._peer_pool is not None:
+                self._peer_pool.shutdown(wait=False)
+                self._peer_pool = None
             # The disk thread finishes what it was handed, as the OS would write what it holds
             # after a crash, and then closes the files, so the directory can be opened again.
             closed = self.storage.close()
@@ -780,6 +798,37 @@ class Server:
 
     def _transport_error(self, what: str) -> None:
         log.debug("server %s: %s", self.id, what)
+
+    async def _check_peer(self, peer: NodeId, dir_id: Optional[str]) -> Optional[str]:
+        """The transport's check_peer: take a peer's connection only if its data directory is the
+        one it first came with. The first id a peer sends is recorded durably (PEERS) before any
+        message from it is taken, so a vote counted here is always from a directory on record."""
+        if dir_id is None:
+            return None  # an older server's hello: nothing to compare
+        known = self.storage.peers.get(peer)
+        if known is None:
+            async with self._peer_lock:  # one write per peer, however many connections race
+                known = self.storage.peers.get(peer)
+                if known is None:
+                    assert self._peer_pool is not None
+                    w = self._peer_pool.submit(self.storage.remember_peer, peer, dir_id)
+                    self._peer_writes.add(w)
+                    w.add_done_callback(self._peer_writes.discard)
+                    try:
+                        # Shielded: a connection cancelled meanwhile (stop) leaves the write to finish.
+                        # The write keeps the id on record if one got there first, and returns it.
+                        known = await asyncio.shield(asyncio.wrap_future(w))
+                    except StorageError as e:  # closed meanwhile: refused, like any failed check
+                        return f"refused server {peer}: its directory id could not be recorded: {e}"
+        if known == dir_id:
+            return None
+        why = (f"refused server {peer}: its data directory is not the one it had (id {dir_id}, was {known}). It has "
+               f"lost what it persisted, its votes included, and could vote twice in a term. Remove {peer} from the "
+               "configuration and add the machine under a new id")
+        if self.refused_peers.get(peer) != dir_id:  # logged once; each redial after is debug
+            self.refused_peers[peer] = dir_id
+            log.error("server %s: %s", self.id, why)
+        return why
 
     # --- Remote clients -----------------------------------------------------------
 

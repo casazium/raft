@@ -315,7 +315,7 @@ class StorageTest(unittest.TestCase):
             s.persist(r)
         s.close()
         names = sorted(os.listdir(self.path()))
-        self.assertEqual(names, ["LOCK", "checkpoint-00000000000000000001", "log-00000000000000000001"])
+        self.assertEqual(names, ["IDENTITY", "LOCK", "checkpoint-00000000000000000001", "log-00000000000000000001"])
         # Crashed after the rename, before the new log existed, with a temporary file and an older
         # generation left over.
         os.unlink(os.path.join(self.path(), "log-00000000000000000001"))
@@ -1100,6 +1100,158 @@ class StorageTest(unittest.TestCase):
         s, _ = self.open()
         self.assertEqual(s.promised, 200)
         self.assertEqual([f for f in os.listdir(self.path()) if f.endswith(".tmp")], [])
+
+    def test_a_directory_gets_an_id_once_and_keeps_it(self) -> None:
+        s, _ = self.open()
+        first = s.dir_id
+        self.assertRegex(first, "^[0-9a-f]{32}$")
+        self.assertTrue(os.path.exists(os.path.join(self.path(), "IDENTITY")))
+        s.persist({"termVote": {"currentTerm": 3, "votedFor": 2}})
+        s.close()
+        s, state = self.open()
+        self.assertEqual(s.dir_id, first)  # the same directory, the same id
+        assert state is not None
+        self.assertEqual((state["currentTerm"], state["votedFor"]), (3, 2))
+        s.close()
+        other, _ = self.open("m")
+        self.assertNotEqual(other.dir_id, first)
+        # A directory from before IDENTITY: it opens as it did, its state intact, and gets an id.
+        os.unlink(os.path.join(self.path(), "IDENTITY"))
+        s, state = self.open()
+        assert state is not None
+        self.assertEqual((state["currentTerm"], state["votedFor"]), (3, 2))
+        self.assertRegex(s.dir_id, "^[0-9a-f]{32}$")
+        self.assertNotEqual(s.dir_id, first)
+        s.close()
+        # Gone with the rest of the directory: a new one, which is what its peers will notice.
+        shutil.rmtree(self.path())
+        s, state = self.open()
+        self.assertIsNone(state)
+        self.assertNotIn(s.dir_id, (first, other.dir_id))
+        self.assertEqual(s.peers, {})
+
+    def test_an_id_is_durable_before_open_returns(self) -> None:
+        # On a directory with state and no IDENTITY yet (one from before it), so the steps watched
+        # are IDENTITY's own, not a first checkpoint's.
+        s, _ = self.open()
+        s.persist({"termVote": {"currentTerm": 4, "votedFor": 1}})
+        s.close()
+        os.unlink(os.path.join(self.path(), "IDENTITY"))
+        done: list[str] = []
+        real = (storage._full_sync, os.replace)
+
+        def sync(fd: int, mode: str) -> None:
+            done.append("sync")
+            real[0](fd, mode)
+
+        def replace(a: str, b: str) -> None:
+            done.append(f"replace {os.path.basename(a)} {os.path.basename(b)}")
+            real[1](a, b)
+
+        with mock.patch.object(storage, "_full_sync", side_effect=sync), \
+                mock.patch.object(os, "replace", side_effect=replace), \
+                mock.patch.object(storage, "_sync_dir", side_effect=lambda *a: done.append("directory")):
+            s, state = self.open()
+        assert state is not None
+        self.assertEqual(state["currentTerm"], 4)
+        at = done.index("replace IDENTITY.tmp IDENTITY")
+        self.assertEqual(done[at - 1:at + 2], ["sync", "replace IDENTITY.tmp IDENTITY", "directory"])
+        s.close()
+        # A crash at IDENTITY's rename: opening fails, no id is on disk, and the next open draws one.
+        os.unlink(os.path.join(self.path(), "IDENTITY"))
+
+        def crash_identity(a: str, b: str) -> None:
+            if b.endswith("IDENTITY"):
+                raise OSError("crash")
+            real[1](a, b)
+
+        with mock.patch.object(os, "replace", side_effect=crash_identity):
+            with self.assertRaisesRegex(OSError, "crash"):
+                self.open()
+        self.assertFalse(os.path.exists(os.path.join(self.path(), "IDENTITY")))
+        s, state = self.open()  # the leftover .tmp is cleared, and an id drawn
+        assert state is not None
+        self.assertEqual(state["currentTerm"], 4)
+        self.assertRegex(s.dir_id, "^[0-9a-f]{32}$")
+        self.assertEqual([f for f in os.listdir(self.path()) if f.endswith(".tmp")], [])
+
+    def test_a_damaged_or_foreign_identity_refuses_to_open(self) -> None:
+        s, _ = self.open()
+        s.close()
+        file = os.path.join(self.path(), "IDENTITY")
+        with open(file, "rb") as f:
+            good = f.read()
+        hexid = "0" * 32
+        for bad in (b"", good[:-1], good + good, good + b"x",
+                    *(encode_frame(p.encode()) for p in ("{}", "null", "[]", '"x"', '{"node":1}', '{"dir":"' + hexid + '"}',
+                                                         '{"node":1,"dir":null}', '{"node":1,"dir":7}',
+                                                         '{"node":1,"dir":"' + "0" * 31 + '"}', '{"node":1,"dir":"' + "0" * 33 + '"}',
+                                                         '{"node":1,"dir":"' + "A" * 32 + '"}', '{"node":"1","dir":"' + hexid + '"}',
+                                                         '{"node":true,"dir":"' + hexid + '"}', "{"))):
+            with self.subTest(bad=bad):
+                with open(file, "wb") as f:
+                    f.write(bad)
+                with self.assertRaisesRegex(StorageError, "^" + re.escape(self.path()) + ": IDENTITY is damaged"):
+                    self.open()
+        with open(file, "wb") as f:
+            f.write(encode_frame(('{"node":2,"dir":"' + hexid + '"}').encode()))
+        with self.assertRaisesRegex(StorageError, "IDENTITY belongs to node 2, not 1$"):
+            self.open()
+        with open(file, "wb") as f:
+            f.write(good)
+        self.assertEqual(self.open()[0].dir_id, json.loads(read_frames(good)[0][0])["dir"])
+
+    def test_the_ids_peers_sent_are_kept_durably_and_damage_refuses_to_open(self) -> None:
+        s, _ = self.open()
+        a, b = "a" * 32, "b" * 32
+        self.assertEqual(s.peers, {})
+        done: list[str] = []
+        real = (storage._full_sync, os.replace)
+
+        def step(name: str, fn: Any) -> Any:
+            def run(*x: Any) -> None:
+                done.append(name)
+                fn(*x)
+            return run
+
+        with mock.patch.object(storage, "_full_sync", step("sync", real[0])), mock.patch.object(os, "replace", step("replace", real[1])), \
+                mock.patch.object(storage, "_sync_dir", step("directory", lambda *x: None)):
+            s.remember_peer(3, a)
+        self.assertEqual(done, ["sync", "replace", "directory"])
+        self.assertEqual(s.remember_peer(12, b), b)
+        self.assertEqual(s.remember_peer(3, b), a)  # the first stands, and is returned
+        self.assertEqual(s.remember_peer(3, a), a)
+        for bad in (b.upper(), "b" * 31, "", "x" * 32):
+            with self.assertRaisesRegex(ValueError, "^not a directory id"):
+                s.remember_peer(4, bad)
+        with mock.patch.object(os, "replace", side_effect=OSError("crash")):
+            with self.assertRaises(OSError):
+                s.remember_peer(5, a)
+        self.assertEqual(s.peers, {3: a, 12: b})  # unchanged by what failed
+        s.close()
+        with self.assertRaisesRegex(StorageError, "not open"):
+            s.remember_peer(6, a)
+        s, _ = self.open()
+        self.assertEqual(s.peers, {3: a, 12: b})
+        s.close()
+        file = os.path.join(self.path(), "PEERS")
+        with open(file, "rb") as r:
+            good = r.read()
+        self.assertEqual(json.loads(read_frames(good)[0][0]), {"peers": {"12": b, "3": a}})
+        for damaged in (b"", good[:-1], good + b"x",
+                    *(encode_frame(p.encode()) for p in ("{}", "null", "[]", '{"peers":[]}', '{"peers":{"x":"' + a + '"}}',
+                                                         '{"peers":{"-1":"' + a + '"}}', '{"peers":{"3":7}}', '{"peers":{"3":"x"}}',
+                                                         '{"peers":{"3":"' + a.upper() + '"}}', '{"peers":{"03":"' + a + '"}}',
+                                                         '{"peers":{"\u00b2":"' + a + '"}}', '{"peers":{"\u0661":"' + a + '"}}',
+                                                         '{"peers":{" 3":"' + a + '"}}', "{"))):
+            with self.subTest(damaged=damaged):
+                with open(file, "wb") as w:
+                    w.write(damaged)
+                with self.assertRaisesRegex(StorageError, "^" + re.escape(self.path()) + ": PEERS is damaged"):
+                    self.open()
+        with open(file, "wb") as w:
+            w.write(encode_frame(b'{"peers":{}}'))
+        self.assertEqual(self.open()[0].peers, {})
 
     def test_sync_mode_must_be_known(self) -> None:
         for mode in ("full", "fsync"):

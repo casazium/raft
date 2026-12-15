@@ -122,6 +122,16 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
 - **Never restart a server under its id with an empty or older data directory.** Raft assumes
   persisted state survives: such a server can vote twice in a term, and the leader will not catch
   it up. A replaced machine joins under a new id (`add_server`), and the old id is removed.
+  - An empty or replaced directory is caught only in part. Each directory gets a random id when
+    first opened (`IDENTITY`), each server sends its id when it connects, and each peer keeps the
+    first one it hears (`PEERS`). A peer refuses a server whose id has changed, logging why once,
+    and takes nothing from it, its votes included. The refusal lasts: rejoining needs a new id.
+  - But only a peer that heard the old id refuses. One that was down, or cut off from that
+    server, until after the directory was lost takes the new id as its first and counts its
+    votes, and that is enough for two leaders in one term and a committed write lost (DECISIONS.md,
+    "A server that lost its directory", reproduced with three servers). Nor is an older copy of the
+    same directory caught (a restored backup keeps its id), nor a server from before 2026-12-14,
+    or one on record that sends no id, which is taken unchecked.
 - Snapshots, commands and results go through JSON: dict keys become strings, tuples become lists.
   JSON-ready also means UTF-8 (no lone surrogate) and a depth the disk takes: nothing stored nests
   deeper than 512 levels (`raft_kv.storage.MAX_STORED_DEPTH`), which leaves 505 for a result,
