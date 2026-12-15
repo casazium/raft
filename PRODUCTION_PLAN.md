@@ -36,7 +36,8 @@ What it lacks, from the README's own "Things to know" and the code:
   and 2026-12-15: an empty directory is refused, and servers whose initial voters could each
   elect a leader stop when they meet; see phase 1.)
 - No version in the on-disk format; it has changed three times without migration (phase 6,
-  session clocks, the 512-level bound). The peer hello carries `"raft": 1` and is never bumped.
+  session clocks, the 512-level bound). (Since 2026-12-15 there is one: a checkpoint carries a
+  format number, and a newer one is refused; see phase 1.) The peer hello carries `"raft": 1` and is never bumped.
 - No metrics, health endpoint, admin CLI, backup or restore. `add_server` refuses an id whose
   address the server was not given at construction.
 - Full-disk (ENOSPC) behaviour is untested; only EIO on close is (`DECISIONS.md`, "Race paths,
@@ -64,15 +65,18 @@ Progress: a server does not start on an empty directory unless `python -m raft_k
 (`DECISIONS.md`, "A directory is made, not found"), and peers refuse a server whose directory id
 changed ("A server that lost its directory"), which catches some re-initializations. Servers
 whose initial voters could each elect a leader apart stop when they meet ("Initial voters,
-compared"). Still open: a directory initialized again under an id that ran before, seen by a
+compared"). A directory carries a format number, a newer one is refused before anything is
+changed, and the directories of a d7285c7 cluster open and move to it ("A format version").
+Still open: a directory initialized again under an id that ran before, seen by a
 peer that never heard the old id; writes such servers commit before they meet, and servers that
-predate the check; a cluster id; an older directory (restored backup); format and protocol
-versions; full disk.
+predate the check; a cluster id; an older directory (restored backup); the protocol version;
+full disk.
 
 - Stamp a **cluster id** and **node id** into the data directory at first start; refuse to start
   with a missing directory under an id that is already a member, or a directory from another
   cluster. Compare `initial_voters` in the peer hello.
-- A **format version** in every log and checkpoint file; refuse a newer one with a clear error;
+- A **format version** in every log and checkpoint file (done in the checkpoint alone, which
+  says what its generation's log is; `DECISIONS.md`, "A format version"); refuse a newer one with a clear error;
   a migration path from the current format, so existing directories keep opening.
 - Bump the **protocol version** in the hello on any incompatible change, and refuse a peer whose
   version cannot interoperate, with a log line naming both.

@@ -18,7 +18,7 @@ import unittest
 from typing import Any, Awaitable, Callable, Optional, cast
 from unittest import mock
 
-from raft_kv import RaftConfig
+from raft_kv import RaftConfig, storage
 from raft_kv.storage import Storage, StorageError
 from raft_kv.server import (INBOX_MAX, NotLeader, OutcomeUnknown, ProposalLost, ReadAborted, Server, ServerStopped,
                             VotersMismatch, _Host, disjoint_majorities)
@@ -480,6 +480,35 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         d = await self.make(3, initial_voters=[2, 1])
         self.assertEqual(d.servers[3].transport.voters, [1, 2])
         self.assertIsNone(await d.servers[3]._check_hello(9, {"voters": [1, 2, 3]}))  # overlapping: taken
+
+    async def test_a_cluster_written_by_d7285c7_starts_keeps_its_data_and_moves_to_the_format(self) -> None:
+        # tests/fixtures/dir-d7285c7: three servers' directories from that commit (format 1, no
+        # IDENTITY), started with this code; PRODUCTION_PLAN.md's phase 1 is done only when one opens.
+        c = Cluster([1, 2, 3], os.path.join(self.root, "old"), snapshot_threshold=4, lease_reads=True)
+        self.cluster = c
+        for i in c.ids:
+            shutil.copytree(os.path.join(os.path.dirname(__file__), "fixtures", "dir-d7285c7", str(i)), os.path.join(c.root, str(i)))
+            await c.start(i)
+        old = {"k0": 18, "k1": 19, "k2": 14, "k3": 15, "k4": 16, "k5": 17}
+        self.assertEqual(await c.propose({"k": "new", "v": 1}), None)
+        await until(lambda: all(cast(KV, s.state_machine).d == {**old, "new": 1} for s in c.servers.values()))
+        # Reads see the old data too, and enough new entries move every server to a checkpoint in
+        # this format.
+        leader = await c.leader()
+        self.assertEqual(await leader.read(lambda m: cast(KV, m).d["k1"]), 19)
+        for k in range(8):
+            await c.propose({"k": "new", "v": k + 2})
+        def formats() -> list[int]:
+            out = []
+            for i in c.ids:
+                d = os.path.join(c.root, str(i))
+                with open(os.path.join(d, max(f for f in os.listdir(d) if f.startswith("checkpoint-"))), "rb") as f:
+                    out.append(json.loads(storage.read_frames(f.read())[0][0]).get("format", 1))
+            return out
+        await until(lambda: formats() == [storage.FORMAT] * 3)
+        for i in c.ids:
+            self.assertTrue(os.path.exists(os.path.join(c.root, str(i), "IDENTITY")))
+            self.assertIsNone(c.servers[i].failure)
 
     async def test_on_initial_voters_until_a_snapshot_or_a_configuration_entry(self) -> None:
         # After either, a server never reads initial_voters again (node._refresh_config), so a

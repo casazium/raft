@@ -33,3 +33,12 @@ and the bugs `followerSkipsApplyWait`, `leaseAfterAbortedTransfer`, `multiServer
 
 Any change to `src/node.ts` that changes what a node does makes these stale: regenerate them from
 the TypeScript side and replay them here before merging the change.
+
+# Data directory fixtures
+
+- `dir-d7285c7/1`, `/2`, `/3`: the data directories of a three-server cluster written by commit
+  `d7285c7` (format 1: no format number, no `IDENTITY`), with leases on (`PROMISE`), a snapshot at
+  index 16 (generation 2) and entries to 21, setting `k0` to `k5`. Written on 2026-12-15 by
+  `gen_dir_d7285c7.py`, run from `git archive d7285c7 python`; its `LOCK` files removed.
+  `test_storage.py` and `test_server.py` open them with the current code (DECISIONS.md, "A
+  format version").

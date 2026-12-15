@@ -6397,3 +6397,94 @@ It found, all fixed:
 - an older server drops a long hello at debug level only (now in the README).
 
 The first two findings changed the design, from refusing to stopping on lists that can win apart.
+
+## A format version
+
+Dated 2026-12-15; phase 1 of `PRODUCTION_PLAN.md` ("A format version in every log and checkpoint
+file; refuse a newer one with a clear error; a migration path from the current format"). The
+on-disk format has changed three times with nothing in a directory to say which it was in, so a
+server could only misread a directory from another version, never refuse it.
+
+- **The number lives in the checkpoint** (`"format"` in the checkpoint frame's object;
+  `storage.FORMAT`, now 2), not in every file as the plan put it. Log-N is only ever read with
+  checkpoint-N, and `PROMISE`, `IDENTITY` and `PEERS` only beside the newest checkpoint, so one
+  number per generation says what all of them are. A header frame in each log would have added a
+  new torn-write case to the one place crashes are hardest (a log holding only a header would no
+  longer be "empty", which opening and `init` both rely on) for no information the checkpoint
+  lacks. Every future format must keep the number where this one reads it: in the newest
+  checkpoint, named `checkpoint-` and 20 digits, one frame of a JSON object.
+- **Format 1 is no number:** what d7285c7 and every commit since wrote. Format 2 differs only in
+  carrying the number, so the migration is nothing: a format-1 directory opens as it is, and its
+  next checkpoint (the next snapshot) is written in format 2. Opening does not rewrite the
+  checkpoint; it still does what it did before to a format-1 directory (truncates a torn log tail,
+  deletes older generations, draws an `IDENTITY` for one from before `IDENTITY`).
+  Directories from before d7285c7's own format changes are not covered by this (the README's
+  notes on phase 6, session clocks and the 512-level bound still hold).
+- **A newer format is refused first, changing nothing** (`Storage._check_format`). Before the
+  lock is taken (which would create `LOCK` in a directory without one) and before anything else
+  is read or judged: the checks for a lost directory (`_refusal`, whose verdicts tell an operator
+  to retire the server), `PROMISE`, the checkpoint's node and state, the `.tmp` files and empty
+  later logs opening deletes. What is safe to delete, and what a missing file means, is the newer
+  format's to say. The check only reads, and a checkpoint is replaced atomically, so it needs no
+  lock; the full read under the lock checks the format again. A checkpoint it cannot read as an
+  object is left to the locked path, which reports it as before. The message names the file, its
+  format, the formats this server opens, and that nothing in the directory was changed. A format
+  that is not a whole number from 1 (`0`, `-1`, `"2"`, `2.0`, `true`, `null`, a list, an object) is
+  refused as damage, also first.
+- **Precedence moved with it.** A checkpoint is now read before an empty later log, `.tmp` files
+  or `PROMISE` are looked at, so a directory with two faults reports another one first: a damaged
+  checkpoint before a non-empty later log, another node's checkpoint before a damaged `PROMISE`,
+  and a malformed format before a missing state. Each still reports a real fault; `.tmp` files are
+  no longer deleted beside a damaged checkpoint.
+- **What it cannot do:** servers from before this change do not read the number. Measured: the
+  previous commit's code opens a format-2 directory, which is correct today, since format 2 is
+  format 1 plus the number, but it would open a later format the same way. Only servers from this
+  change on refuse.
+- **The plan's "done when"** asks that a directory written by d7285c7 opens. `tests/fixtures/
+  dir-d7285c7` holds a whole three-server cluster written by that commit
+  (`gen_dir_d7285c7.py`, run from `git archive d7285c7 python`): a snapshot at 16, entries to 21,
+  `PROMISE`, no `IDENTITY`.
+- **Tests:**
+  - storage: init's checkpoint and a snapshot's carry `format: 2`, first; each of the fixture's
+    three directories opens with its term, snapshot, last entry and promise, draws an id, rewrites
+    none of its files, takes format 2 at the next snapshot and reopens; formats 3 and 10^30 are
+    refused with the exact message, a `.tmp` and an empty later log left in place, every byte
+    unchanged, and refused again on a second open; format 3 refused first, every byte unchanged,
+    in the fixture's shape (no `IDENTITY`, no `LOCK`), with `PEERS` but no `IDENTITY`, with a
+    damaged `PROMISE` and with no state, while an older checkpoint in format 3 beside a newest in
+    2 is not looked at; formats 1, 2 and absent open; nine malformed
+    formats are refused with the exact message and every byte unchanged; a checkpoint that is not
+    an object, or has no state, is refused as before;
+  - server: the fixture's cluster starts with this code, commits a new entry on top of the old
+    data on all three, answers a read from it, and every server reaches a checkpoint in format 2.
+- **Mutants:** 15 in this section, all caught: the number not written at init or at a snapshot,
+  `FORMAT` left at 1; a newer format taken, or one more than `FORMAT`, or the current one refused;
+  the form unchecked, `true` or `0` taken; an absent number refused; the format checked under the
+  lock or after the lost-directory checks, of the oldest checkpoint, or not at all before the
+  lock; damage raised by the first check instead of left to the locked path. Eleven mutants of
+  earlier sections ("One encoding per snapshot", "A record checked before it is folded", "Every
+  stored payload checked", "What opening reads, and where it fails") were re-anchored on the moved
+  checkpoint code, each keeping its tests; all caught.
+
+**Review** (one independent agent, its own copy and probes, both Pythons). It confirmed:
+- the fixture is d7285c7's output: regenerated from that commit, all nine files byte for byte;
+- no deletion or rewrite before a newer-format refusal across a dozen directory shapes, and
+  `init` refuses such a directory changing nothing;
+- a crash at every sync, rename and unlink of the first snapshot on each fixture directory (24
+  runs) reopens: before the rename in format 1 at snapshot 16, after it in format 2 at 21;
+- the previous commit's and d7285c7's code open format 2, and format 3 too;
+- the log-header argument (both emptiness checks test a zero size);
+- the 11 re-anchored mutants keep their intent and tests, and 4 of its own were caught;
+- both suites, mypy, and `storage.py` 100% covered.
+
+It found, all fixed:
+- the format was checked after the lock (creating `LOCK` in a directory without one) and after
+  the lost-directory checks, so a newer directory with `PEERS` and no `IDENTITY` was told to
+  retire its server; the check now comes first (`_check_format`);
+- nothing tested a newer format in a directory without `IDENTITY`, so drawing one before the
+  refusal survived as a mutant, as did reading `PROMISE` or the state first; each now meets the
+  refusal before it runs, and the shapes are tested;
+- the precedence of other faults changed without a word (now said above);
+- "opening rewrites nothing it found" was too strong, and the plan still asked for a version in
+  every log;
+- a test segment asserted nothing about the format.

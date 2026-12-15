@@ -161,6 +161,13 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
 - The log format changed in phase 6: entries are envelopes (`{"command": c}` and the session
   forms) and snapshots carry the session table. Data directories from phase 5 do not open as
   intended; there is no migration.
+- A data directory says which format it is in: a number in each checkpoint
+  (`raft_kv.storage.FORMAT`, 2 since 2026-12-15). A server refuses a directory in a newer format,
+  naming both, first: before it takes the lock or changes anything there. A directory written by d7285c7
+  (2026-12-14) or later carries no number and is format 1: it opens as it is, and takes format 2
+  at its next snapshot. Servers from before 2026-12-15 do not read the number, so they open a
+  format-2 directory (today the same as format 1) and would not refuse a later one
+  (DECISIONS.md, "A format version").
 - `sync_mode="full"` (default) uses `F_FULLFSYNC` where the OS has it (macOS); `"fsync"` is much
   faster there and does not survive the drive losing power with data in its cache.
 - The disk's writes and syncs run in order on a thread of their own (`disk_thread=True`, the

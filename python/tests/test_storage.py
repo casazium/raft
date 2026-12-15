@@ -1591,5 +1591,204 @@ class StorageTest(unittest.TestCase):
             s.sync()
 
 
+    # --- The format (DECISIONS.md, "A format version") ---------------------------
+
+    def snapshot_dir(self, name: str = "n") -> None:
+        """A directory at generation 1: a snapshot at 2, entries 3 and 4, closed."""
+        s, _ = self.open(name)
+        s.persist({"termVote": {"currentTerm": 2, "votedFor": 1},
+                   "snapshot": {"lastIncludedIndex": 2, "lastIncludedTerm": 1, "config": [1, 2, 3], "data": {"a": 1}},
+                   "log": {"from": 3, "entries": [{"term": 2, "command": "x"}, {"term": 2, "command": "y"}]}})
+        s.sync()
+        s.close()
+
+    def checkpoint(self, name: str = "n") -> tuple[str, dict[str, Any]]:
+        """The newest checkpoint's path and its object."""
+        d = self.path(name)
+        path = os.path.join(d, max(f for f in os.listdir(d) if f.startswith("checkpoint-")))
+        with open(path, "rb") as f:
+            payloads, _, why = read_frames(f.read())
+        self.assertEqual((len(payloads), why), (1, None))
+        doc = json.loads(payloads[0])
+        self.assertIsInstance(doc, dict)
+        return path, doc
+
+    def files(self, name: str = "n") -> dict[str, bytes]:
+        d = self.path(name)
+        out = {}
+        for f in sorted(os.listdir(d)):
+            with open(os.path.join(d, f), "rb") as h:
+                out[f] = h.read()
+        return out
+
+    def test_checkpoints_are_written_with_the_format(self) -> None:
+        self.assertEqual(storage.FORMAT, 2)
+        self.open()
+        _, doc = self.checkpoint()  # init's checkpoint-0
+        self.assertEqual(list(doc), ["format", "node", "state"])
+        self.assertEqual(doc["format"], 2)
+        self.snapshot_dir("m")
+        path, doc = self.checkpoint("m")
+        self.assertTrue(path.endswith("checkpoint-00000000000000000001"))
+        self.assertEqual((list(doc), doc["format"]), (["format", "node", "state"], 2))
+
+    def test_a_directory_written_by_d7285c7_opens_and_takes_the_format_at_its_next_checkpoint(self) -> None:
+        # Written by tests/fixtures/gen_dir_d7285c7.py with that commit's code: format 1, no
+        # "format", no IDENTITY, a later generation, a log of records and sync marks, PROMISE.
+        for node in (1, 2, 3):
+            name = f"old{node}"
+            shutil.copytree(os.path.join(FIX, "dir-d7285c7", str(node)), self.path(name))
+            before = self.files(name)
+            path, doc = self.checkpoint(name)
+            self.assertNotIn("format", doc)
+            s = Storage(self.path(name), node, sync_mode=SYNC)
+            self.addCleanup(s.close)
+            state = s.open()
+            assert state is not None and state["snapshot"] is not None
+            self.assertEqual(state["currentTerm"], 1)
+            self.assertEqual(state["snapshot"]["lastIncludedIndex"], 16)
+            self.assertEqual(state["snapshot"]["config"], [1, 2, 3])
+            self.assertEqual(state["snapshot"]["lastIncludedIndex"] + len(state["log"]), 21)
+            self.assertEqual(state["log"][-1]["command"], {"command": {"k": "k1", "v": 19}})
+            self.assertGreater(s.promised, 0)
+            self.assertRegex(s.dir_id, r"\A[0-9a-f]{32}\Z")  # drawn: a directory from before IDENTITY
+            # Opening rewrote nothing it had: the checkpoint stays format 1 until the next one.
+            after = self.files(name)
+            self.assertEqual(sorted(after), sorted([*before, "IDENTITY", "LOCK"]))
+            self.assertEqual({f: after[f] for f in before}, before)
+            s.persist({"snapshot": {"lastIncludedIndex": 21, "lastIncludedTerm": 1, "config": [1, 2, 3],
+                                    "data": {"d": {}, "applied": 21}}})
+            s.sync()
+            s.close()
+            path, doc = self.checkpoint(name)
+            self.assertTrue(path.endswith("checkpoint-00000000000000000003"))
+            self.assertEqual(doc["format"], 2)
+            s = Storage(self.path(name), node, sync_mode=SYNC)
+            self.addCleanup(s.close)
+            again = s.open()
+            assert again is not None and again["snapshot"] is not None
+            self.assertEqual((again["currentTerm"], again["snapshot"]["lastIncludedIndex"], again["log"]), (1, 21, []))
+            s.close()
+
+    def test_a_newer_format_is_refused_before_anything_is_deleted_or_written(self) -> None:
+        for fmt in (3, 10 ** 30):
+            name = f"f{fmt % 1000}"
+            self.snapshot_dir(name)
+            path, doc = self.checkpoint(name)
+            doc["format"] = fmt
+            doc["node"] = 7  # another node's, in that format: the format is what is reported
+            with open(path, "wb") as f:
+                f.write(encode_frame(json.dumps(doc).encode()))
+            # What an older format's opening would delete: a .tmp, and an empty log past the
+            # newest checkpoint. A newer format may mean something else by them.
+            for extra in ("checkpoint-00000000000000000002.tmp", "log-00000000000000000002"):
+                open(os.path.join(self.path(name), extra), "wb").close()
+            before = self.files(name)
+            s = Storage(self.path(name), 1, sync_mode=SYNC)
+            self.addCleanup(s.close)
+            with self.assertRaises(StorageError) as e:
+                s.open()
+            self.assertEqual(str(e.exception), f"{path} is in format {fmt}, and this server opens formats 1 to 2: a newer "
+                                               f"raft_kv wrote it. Run that version or a later one; nothing in "
+                                               f"{self.path(name)} was changed")
+            self.assertEqual(self.files(name), before)
+            self.assertFalse(s._open)
+            # And again: refused the same way.
+            with self.assertRaises(StorageError):
+                Storage(self.path(name), 1, sync_mode=SYNC).open()
+
+    def test_a_newer_format_is_refused_first_whatever_else_the_directory_holds(self) -> None:
+        # What else opening reads, and would act on or report, comes after the format: a newer
+        # format may keep it elsewhere or mean something else by it.
+        def newer(name: str, change: Any) -> None:
+            path, doc = self.checkpoint(name)
+            doc["format"] = 3
+            change(doc)
+            with open(path, "wb") as f:
+                f.write(encode_frame(json.dumps(doc).encode()))
+
+        def refused(name: str) -> None:
+            before = self.files(name)
+            with self.assertRaisesRegex(StorageError, r"is in format 3, and this server opens formats 1 to 2") as e:
+                Storage(self.path(name), 1, sync_mode=SYNC).open()
+            self.assertTrue(str(e.exception).endswith(f"nothing in {self.path(name)} was changed"))
+            self.assertEqual(self.files(name), before, name)
+
+        # The fixture's shape, in format 3: no IDENTITY to draw, no LOCK to create.
+        shutil.copytree(os.path.join(FIX, "dir-d7285c7", "1"), self.path("nolock"))
+        newer("nolock", lambda d: None)
+        self.assertNotIn("LOCK", self.files("nolock"))
+        refused("nolock")
+        # PEERS without IDENTITY: otherwise "it ran with one and lost it: remove it from the cluster".
+        self.snapshot_dir("peers")
+        os.rename(os.path.join(self.path("peers"), "IDENTITY"), os.path.join(self.path("peers"), "PEERS"))
+        newer("peers", lambda d: None)
+        refused("peers")
+        # A damaged PROMISE: otherwise its own refusal, which says to delete it.
+        self.snapshot_dir("promise")
+        with open(os.path.join(self.path("promise"), "PROMISE"), "wb") as f:
+            f.write(b"garbage")
+        newer("promise", lambda d: None)
+        refused("promise")
+        # No state: otherwise "not an object holding a state".
+        self.snapshot_dir("nostate")
+        newer("nostate", lambda d: d.pop("state"))
+        refused("nostate")
+        # An older checkpoint in format 3 beside a newest in 2 is not looked at: only the newest says.
+        self.snapshot_dir("older")
+        path, doc = self.checkpoint("older")
+        with open(path.replace("-00000000000000000001", "-00000000000000000000"), "wb") as f:
+            f.write(encode_frame(json.dumps({**doc, "format": 3}).encode()))
+        s = Storage(self.path("older"), 1, sync_mode=SYNC)
+        self.addCleanup(s.close)
+        self.assertIsNotNone(s.open())
+
+    def test_the_format_must_be_a_whole_number_from_1(self) -> None:
+        for k, fmt in enumerate([1, 2, "absent"]):
+            name = f"ok{k}"
+            self.snapshot_dir(name)
+            path, doc = self.checkpoint(name)
+            if fmt == "absent":
+                del doc["format"]
+            else:
+                doc["format"] = fmt
+            with open(path, "wb") as f:
+                f.write(encode_frame(json.dumps(doc).encode()))
+            s = Storage(self.path(name), 1, sync_mode=SYNC)
+            self.addCleanup(s.close)
+            state = s.open()
+            assert state is not None
+            self.assertEqual([e["command"] for e in state["log"]], ["x", "y"])
+            s.close()
+        bads: list[Any] = [0, -1, "2", 2.0, 1.0, True, None, [2], {}]
+        for k, bad in enumerate(bads):
+            name = f"bad{k}"
+            self.snapshot_dir(name)
+            path, doc = self.checkpoint(name)
+            doc["format"] = bad
+            with open(path, "wb") as f:
+                f.write(encode_frame(json.dumps(doc).encode()))
+            open(os.path.join(self.path(name), "x.tmp"), "wb").close()
+            before = self.files(name)
+            s = Storage(self.path(name), 1, sync_mode=SYNC)
+            self.addCleanup(s.close)
+            with self.assertRaises(StorageError) as e:
+                s.open()
+            self.assertEqual(str(e.exception), f"{path}: the format is {_short(bad)}, not a whole number from 1", bad)
+            self.assertEqual(self.files(name), before, bad)
+        # A checkpoint that is not an object is reported as such, as before.
+        self.snapshot_dir("list")
+        path, _ = self.checkpoint("list")
+        with open(path, "wb") as f:
+            f.write(encode_frame(b"[2]"))
+        with self.assertRaisesRegex(ValueError, "not an object holding a state: \\[2\\]"):
+            Storage(self.path("list"), 1, sync_mode=SYNC).open()
+        # An object in format 2 with no state: as before.
+        with open(path, "wb") as f:
+            f.write(encode_frame(b'{"format":2,"node":1}'))
+        with self.assertRaisesRegex(ValueError, "not an object holding a state"):
+            Storage(self.path("list"), 1, sync_mode=SYNC).open()
+
+
 if __name__ == "__main__":
     unittest.main()

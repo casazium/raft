@@ -3,7 +3,8 @@
 Layout of a data directory, for generation N:
 
     LOCK            held with flock while a Storage is open, so two servers cannot share a directory
-    checkpoint-N    one frame: {"node": id, "state": PersistentState or null}, written by atomic replace
+    checkpoint-N    one frame: {"format": 2, "node": id, "state": PersistentState or null}, written by
+                    atomic replace. "format" is the directory's format (FORMAT, below)
     log-N           frames appended after checkpoint-N was taken: a PersistRecord each, and sync marks
     PROMISE         one frame: {"promised": ms}, how long this server may have told a leader it will
                     vote for no one else (lease reads); absent until a server runs with leases on
@@ -14,6 +15,15 @@ Layout of a data directory, for generation N:
     PEERS           one frame: {"peers": {id: hex}}, the directory id each peer has sent; a peer
                     that sends another has lost its directory, and is refused (DECISIONS.md, "A
                     server that lost its directory")
+
+The format. Every checkpoint says which format the directory it is in was written in: "format", a
+whole number, in the checkpoint frame's object, read before anything else is (and so is every
+future format's, wherever else it changes). A checkpoint without one is format 1, what d7285c7
+and every commit after it until format 2 wrote; format 2 differs only in carrying the number. Log-N
+is read only with checkpoint-N, so the checkpoint's format is the log's too, and so are the other
+files'. Opening refuses a format newer than FORMAT first, before it takes the lock or reads
+anything else, so it creates, deletes and writes nothing; an older one opens, and its next
+checkpoint is written in FORMAT (DECISIONS.md, "A format version").
 
 A frame is a 4-byte big-endian payload length, a 4-byte CRC-32 of the payload, a 4-byte CRC-32 of
 those eight bytes, then the payload, which is compact UTF-8 JSON. The state at start is checkpoint-N
@@ -73,6 +83,9 @@ _DAMAGED = object()  # _read_one: a file that is not one valid frame of JSON
 _ABSENT = object()  # _read_one: no such file (a file holding null is damaged, not absent)
 #: The largest frame read back: a sanity bound on a length field, not a limit the node knows about.
 MAX_FRAME = 1 << 31
+#: The format this code writes, and the newest it opens (module docstring). Raise it with any change
+#: to what a directory holds that an older server would misread, and say there what changed.
+FORMAT = 2
 
 
 class StorageError(Exception):
@@ -294,6 +307,7 @@ class Storage:
         self._submit = None  # a thread an earlier open was given (run_on) may be gone
         if not os.path.isdir(self.path):
             raise StorageError(self._not_initialized())
+        self._check_format()
         self._lock()
         try:
             why = self._refusal()
@@ -311,15 +325,19 @@ class Storage:
 
     def _open_locked(self) -> Optional[PersistentState]:
         gens: dict[str, list[int]] = {"checkpoint": [], "log": []}
-        for name in os.listdir(self.path):
-            if name.endswith(".tmp"):
-                os.unlink(os.path.join(self.path, name))
-                continue
+        names = os.listdir(self.path)
+        for name in names:
             m = _NAME.match(name)
             if m:
                 gens[m.group(1)].append(int(m.group(2)))
-        self.promised = self._read_promise()
         newest = max(gens["checkpoint"], default=-1)
+        # The newest checkpoint first: a directory in a newer format is refused before anything in
+        # it is deleted or written, since what is safe to delete is that format's to say.
+        doc = self._read_checkpoint(newest) if newest >= 0 else None
+        for name in names:
+            if name.endswith(".tmp"):
+                os.unlink(os.path.join(self.path, name))
+        self.promised = self._read_promise()
         for g in gens["log"]:
             if g > newest:
                 # Created by a checkpoint whose directory sync never landed, before anything could be
@@ -328,8 +346,8 @@ class Storage:
                     what = f"checkpoint-{g}" if newest < 0 else f"checkpoint-{g} (the newest is checkpoint-{newest})"
                     raise StorageError(f"{self.path} has log-{g}, not empty, but no {what}")
                 os.unlink(self._file("log", g))
-        if newest < 0:
-            frame = encode_frame(_dumps({"node": self.node_id, "state": None}))
+        if doc is None:
+            frame = encode_frame(_dumps({"format": FORMAT, "node": self.node_id, "state": None}))
             self._gen = 0
             self._log_fd = self._new_generation(0, frame)
             self.checkpoint_bytes = len(frame)
@@ -338,26 +356,7 @@ class Storage:
             self._open = True
             return None
         gen = newest
-        with open(self._file("checkpoint", gen), "rb") as f:
-            raw = f.read()
-        self.checkpoint_bytes = len(raw)
-        payloads, _, why = read_frames(raw)
-        if len(payloads) != 1 or why is not None:
-            raise StorageError(f"{self._file('checkpoint', gen)} is not one valid frame")
-        try:
-            doc = _loads(payloads[0])
-            if not (type(doc) is dict and "state" in doc):
-                raise ValueError(f"not an object holding a state: {_short(doc)}")
-        except ValueError as e:
-            raise ValueError(f"{self._file('checkpoint', gen)}: {e}") from e
-        if type(doc.get("node")) is not int or doc["node"] != self.node_id:  # not True for node 1
-            raise StorageError(f"{self._file('checkpoint', gen)}: {self.path} belongs to node {_short(doc.get('node'))}, not {self.node_id}")
         state: Optional[PersistentState] = doc["state"]
-        if state is not None:
-            try:
-                _check_state(state)
-            except ValueError as e:
-                raise ValueError(f"{self._file('checkpoint', gen)}: {e}") from e
         log_path = self._file("log", gen)
         if os.path.exists(log_path):
             with open(log_path, "rb") as f:
@@ -404,6 +403,60 @@ class Storage:
         _sync_dir(self.path, self.sync_mode)
         self._open = True
         return _copy_state(state)
+
+    def _check_format(self) -> None:
+        """Refuse a directory whose newest checkpoint is in a format this server does not open, or
+        names none it can read. Run first, before the lock is taken (whose file it may not have) or
+        anything else is read: a newer format may keep the rest elsewhere, or mean something else
+        by it. It only reads, and a checkpoint is replaced atomically, so no lock is needed. A
+        checkpoint it cannot read as an object is left for opening to report, as before."""
+        gens = [int(m.group(2)) for n in os.listdir(self.path) if (m := _NAME.match(n)) and m.group(1) == "checkpoint"]
+        if not gens:
+            return
+        path = self._file("checkpoint", max(gens))
+        try:
+            with open(path, "rb") as f:
+                payloads, _, why = read_frames(f.read())
+            doc = _loads(payloads[0]) if len(payloads) == 1 and why is None else None
+        except (OSError, ValueError):
+            return
+        if type(doc) is dict:
+            self._format_ok(path, doc)
+
+    def _format_ok(self, path: str, doc: dict[str, Any]) -> None:
+        fmt = doc.get("format", 1)
+        if type(fmt) is not int or fmt < 1:
+            raise StorageError(f"{path}: the format is {_short(fmt)}, not a whole number from 1")
+        if fmt > FORMAT:
+            raise StorageError(f"{path} is in format {fmt}, and this server opens formats 1 to {FORMAT}: a newer "
+                               f"raft_kv wrote it. Run that version or a later one; nothing in {self.path} was changed")
+
+    def _read_checkpoint(self, gen: int) -> dict[str, Any]:
+        """checkpoint-gen's object, its format checked first, then its node and state."""
+        path = self._file("checkpoint", gen)
+        with open(path, "rb") as f:
+            raw = f.read()
+        self.checkpoint_bytes = len(raw)
+        payloads, _, why = read_frames(raw)
+        if len(payloads) != 1 or why is not None:
+            raise StorageError(f"{path} is not one valid frame")
+        try:
+            doc = _loads(payloads[0])
+            if type(doc) is not dict:
+                raise ValueError(f"not an object holding a state: {_short(doc)}")
+        except ValueError as e:
+            raise ValueError(f"{path}: {e}") from e
+        self._format_ok(path, doc)
+        if "state" not in doc:
+            raise ValueError(f"{path}: not an object holding a state: {_short(doc)}")
+        if type(doc.get("node")) is not int or doc["node"] != self.node_id:  # not True for node 1
+            raise StorageError(f"{path}: {self.path} belongs to node {_short(doc.get('node'))}, not {self.node_id}")
+        if doc["state"] is not None:
+            try:
+                _check_state(doc["state"])
+            except ValueError as e:
+                raise ValueError(f"{path}: {e}") from e
+        return doc
 
     # --- What was promised to a leader (lease reads) ---------------------------
 
@@ -617,7 +670,7 @@ class Storage:
         if "snapshot" in record:
             _dumps({k: v for k, v in record.items() if k != "snapshot"})
             state = _fold(None if self._state is None else {**self._state, "log": list(self._state["log"])}, record)
-            frame = encode_frame(_dumps({"node": self.node_id, "state": state}))
+            frame = encode_frame(_dumps({"format": FORMAT, "node": self.node_id, "state": state}))
             self.writes += 1
             self._state = state
             gen = self._gen + 1
