@@ -80,6 +80,24 @@ CLIENT_IN_FLIGHT = 128
 MAX_REQUEST_TIMEOUT = 60.0
 
 
+def disjoint_majorities(a: Sequence[NodeId], b: Sequence[NodeId]) -> bool:
+    """Whether a majority of voters `a` and a majority of voters `b` can be found with no server in
+    common: then each can elect a leader in the same term. Take the smallest majorities, each
+    from its own list's servers that the other lacks first; they are disjoint when what is left
+    for them to take from the servers both have fits. An empty list has no majority: true."""
+    sa, sb = set(a), set(b)
+    if not sa or not sb:
+        return True
+    both = sa & sb
+    need_a = max(0, len(sa) // 2 + 1 - len(sa - sb))
+    need_b = max(0, len(sb) // 2 + 1 - len(sb - sa))
+    return need_a + need_b <= len(both)
+
+
+class VotersMismatch(Exception):
+    """A peer's initial voters differ from this server's while it is still using them: it stops
+    (Server.failure), since one of the two is misconfigured and both could lead."""
+
 class _Proposal:
     def __init__(self, term: int, fut: "asyncio.Future[Any]", local: bool, copy: bool = True) -> None:
         self.term = term
@@ -207,6 +225,9 @@ class Server:
         self.failure: Optional[BaseException] = None
         #: Peers refused because they came back with another data directory: id -> the id it sent.
         self.refused_peers: dict[NodeId, str] = {}
+        #: Peers whose initial voters differ from this server's: id -> theirs, sorted. Kept, not
+        #: cleared when a peer is corrected; one whose list can win apart from this one's stopped it.
+        self.mismatched_voters: dict[NodeId, list[NodeId]] = {}
         self._peer_lock = asyncio.Lock()
         # PEERS writes run on a thread of their own, off the event loop; stop() waits for them, so
         # a record taken before the stop is on the disk before the directory is unlocked.
@@ -311,7 +332,8 @@ class Server:
         persisted = self.storage.open()
         self._durable_term = persisted["currentTerm"] if persisted else 0
         self.transport.identity = self.storage.dir_id
-        self.transport.check_peer = self._check_peer
+        self.transport.voters = sorted(self.config.initial_voters if self.config.initial_voters is not None else self.addresses)
+        self.transport.check_peer = self._check_hello
         self._peer_pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix=f"raft-peers-{self.id}")
         try:
             await self._keep_promise()
@@ -581,7 +603,10 @@ class Server:
             await self._room.wait()
 
     def _fail(self, e: BaseException) -> None:
-        log.error("server %s failed; stopping", self.id, exc_info=e)
+        if isinstance(e, VotersMismatch):  # an operator's error, not this code's: no traceback
+            log.error("server %s: %s", self.id, e)
+        else:
+            log.error("server %s failed; stopping", self.id, exc_info=e)
         self.failure = e
         self._running = False
         assert self._loop is not None
@@ -798,6 +823,31 @@ class Server:
 
     def _transport_error(self, what: str) -> None:
         log.debug("server %s: %s", self.id, what)
+
+    async def _check_hello(self, peer: NodeId, hello: dict[str, Any]) -> Optional[str]:
+        """The transport's check_peer: while this server is on its initial voters, a peer whose
+        initial voters differ is refused and stops it (VotersMismatch); then refuse a peer whose data directory
+        changed (_check_peer)."""
+        voters = hello.get("voters")
+        mine = self.transport.voters
+        if (voters is not None and mine is not None and sorted(voters) != mine and self.node is not None
+                and self.node.on_initial_voters()):
+            theirs = sorted(voters)
+            if disjoint_majorities(theirs, mine):
+                why = (f"refused server {peer}: its initial voters are {theirs}, and this server's are {mine}, so a "
+                       "majority of each can be found with no server in common, and each could elect a leader in "
+                       "the same term. initial_voters must be the same on every server. This server stops; correct "
+                       "the misconfigured servers and start them again")
+                self.mismatched_voters[peer] = theirs
+                if self.failure is None and self._running:
+                    self._fail(VotersMismatch(why))
+                return why
+            if self.mismatched_voters.get(peer) != theirs:  # every majority of the two overlaps: taken
+                self.mismatched_voters[peer] = theirs
+                log.warning("server %s: server %s's initial voters are %s, and this server's are %s. Every majority "
+                            "of the one shares a server with every majority of the other, so this is taken, but "
+                            "initial_voters must be the same on every server", self.id, peer, theirs, mine)
+        return await self._check_peer(peer, hello.get("dir"))
 
     async def _check_peer(self, peer: NodeId, dir_id: Optional[str]) -> Optional[str]:
         """The transport's check_peer: take a peer's connection only if its data directory is the

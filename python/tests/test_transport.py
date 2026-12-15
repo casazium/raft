@@ -4,8 +4,9 @@ import asyncio
 import json
 import socket
 import unittest
-from typing import Any
+from typing import Optional, Any
 
+from raft_kv import transport
 from raft_kv.transport import Transport, encode, read_frame
 
 
@@ -648,6 +649,15 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
             ({"raft": 1, "from": "1"}, None),
             ({"raft": 1, "from": 1, "dir": 7}, None),  # a directory id that is not a string
             ({"raft": 1, "from": 1, "dir": None}, None),
+            ({"raft": 1, "from": 1, "voters": None}, None),  # voters that are not a list of naturals
+            ({"raft": 1, "from": 1, "voters": "1,2"}, None),
+            ({"raft": 1, "from": 1, "voters": {"1": 2}}, None),
+            ({"raft": 1, "from": 1, "voters": [1, "2"]}, None),
+            ({"raft": 1, "from": 1, "voters": [1, -2]}, None),
+            ({"raft": 1, "from": 1, "voters": [1, True]}, None),
+            ({"raft": 1, "from": 1, "voters": [1, 2.0]}, None),
+            ({"raft": 1, "from": 1, "voters": [[1]]}, None),
+            ({"raft": 1, "from": 1, "voters": [1, 2]}, ["not", "a", "message"]),  # good voters, then a bad message
             ({"raft": 1, "from": 1}, ["not", "a", "message"]),
         ):
             r, w = await asyncio.open_connection(*self.addrs[2])
@@ -657,22 +667,25 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await r.read(), b"")  # the listener hung up
             w.close()
         self.assertEqual(self.got[2], [])
-        self.assertEqual(len(self.errors), 6)
+        self.assertEqual(len(self.errors), 15)
+        self.assertEqual(self.t[2].rejected, 13)  # the bad hellos; the two bad messages are not refusals
 
-    async def fresh(self, identity: dict[int, Any], check: dict[int, Any]) -> None:
-        """Both transports made again with these identities and check_peer, set before start."""
+    async def fresh(self, identity: dict[int, Any], check: dict[int, Any], voters: Optional[dict[int, Any]] = None) -> None:
+        """Both transports made again with these identities, voters and check_peer, set before start."""
         for t in self.t.values():
             await t.stop()
         self.got = {1: [], 2: []}
         self.t = {i: self.make(i) for i in (1, 2)}
         for i, t in self.t.items():
             t.identity = identity.get(i)
+            t.voters = (voters or {}).get(i)
             t.check_peer = check.get(i)
             await t.start()
 
-    async def test_the_hello_carries_the_directory_id_only_when_there_is_one(self) -> None:
-        for identity, want in (("a" * 32, {"dir": "a" * 32}), (None, {})):
-            with self.subTest(identity=identity):
+    async def test_the_hello_carries_the_directory_id_and_voters_only_when_there_are_some(self) -> None:
+        for identity, voters, want in (("a" * 32, None, {"dir": "a" * 32}), (None, None, {}),
+                                       (None, [0, 1, 2], {"voters": [0, 1, 2]}), ("b" * 32, [], {"dir": "b" * 32, "voters": []})):
+            with self.subTest(identity=identity, voters=voters):
                 await self.t[2].stop()
                 hellos: list[Any] = []
 
@@ -682,6 +695,7 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
 
                 server = await asyncio.start_server(listen, *self.addrs[2])
                 self.t[1].identity = identity
+                self.t[1].voters = voters
                 self.t[1].send(2, msg(0, 1))
                 await until(lambda: hellos)
                 server.close()
@@ -690,30 +704,50 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
                 self.t[2] = self.make(2)
                 await self.t[2].start()
 
+    async def test_a_hello_past_the_old_limit_is_taken_and_one_past_hello_max_is_not(self) -> None:
+        many = list(range(10_000, 10_400))  # 400 voters: about 2,800 bytes, past the 1,024 servers took before
+        self.assertGreater(len(encode({"raft": 1, "from": 1, "voters": many})), 1024)
+        await self.fresh({}, {}, {1: many})
+        self.t[1].send(2, msg(0, 1))
+        await until(lambda: self.got[2] == [(1, msg(0, 1))])
+        self.assertEqual(self.t[2].rejected, 0)
+        huge = list(range(10**12, 10**12 + 5000))  # past HELLO_MAX
+        frame = encode({"raft": 1, "from": 1, "voters": huge})
+        self.assertGreater(len(frame), transport.HELLO_MAX)
+        r, w = await asyncio.open_connection(*self.addrs[2])
+        w.write(frame)
+        await w.drain()
+        async with asyncio.timeout(5):
+            self.assertEqual(await r.read(), b"")  # the listener hung up
+        w.close()
+        said = f"bytes (limit {transport.HELLO_MAX})"
+        await until(lambda: any(e.startswith("inbound connection: frame of ") and e.endswith(said) for e in self.errors))
+        self.assertEqual(self.got[2], [(1, msg(0, 1))])
+
     async def test_check_peer_is_awaited_before_any_message_and_can_refuse(self) -> None:
         seen: list[tuple[int, Any]] = []
         gate = asyncio.Event()
 
-        async def held(frm: int, d: Any) -> Any:
-            seen.append((frm, d))
+        async def held(frm: int, hello: Any) -> Any:
+            seen.append((frm, hello))
             await gate.wait()
             return None
 
-        await self.fresh({1: "a" * 32}, {2: held})
+        await self.fresh({1: "a" * 32}, {2: held}, {1: [0, 1, 2]})  # 0 is a node id like any other
         self.t[1].send(2, msg(0, 1))
         await until(lambda: seen)
-        self.assertEqual(seen[0], (1, "a" * 32))
+        self.assertEqual(seen[0], (1, {"raft": 1, "from": 1, "boot": self.t[1].boot, "dir": "a" * 32, "voters": [0, 1, 2]}))
         await asyncio.sleep(0.2)
         self.assertEqual(self.got[2], [])  # nothing taken while the check is open
         gate.set()
         await until(lambda: self.got[2] == [(1, msg(0, 1))])
 
         # A reason refuses the connection, every time the peer dials again; nothing is taken.
-        async def refuse(frm: int, d: Any) -> Any:
-            seen.append((frm, d))
-            return f"refused {frm} with {d}"
+        async def refuse(frm: int, hello: Any) -> Any:
+            seen.append((frm, hello.get("dir")))
+            return f"refused {frm} with {hello.get('dir')}"
 
-        await self.fresh({}, {2: refuse})  # no identity: the hello has no "dir", and None is passed
+        await self.fresh({}, {2: refuse})  # no identity: the hello has no "dir"
         seen.clear()
         self.t[1].send(2, msg(1, 1))
         await until(lambda: self.t[2].rejected >= 3)
@@ -724,7 +758,7 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
         # A check that fails refuses the connection too, and the next dial is checked afresh.
         fails = [OSError("disk"), ValueError("not a directory id")]
 
-        async def flaky(frm: int, d: Any) -> Any:
+        async def flaky(frm: int, hello: Any) -> Any:
             if fails:
                 raise fails.pop(0)
             return None

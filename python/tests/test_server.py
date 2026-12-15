@@ -2,6 +2,8 @@
 
 import asyncio
 from collections import deque
+import contextlib
+import itertools
 import json
 import logging
 import math
@@ -18,7 +20,8 @@ from unittest import mock
 
 from raft_kv import RaftConfig
 from raft_kv.storage import Storage, StorageError
-from raft_kv.server import INBOX_MAX, NotLeader, OutcomeUnknown, ProposalLost, ReadAborted, Server, ServerStopped, _Host
+from raft_kv.server import (INBOX_MAX, NotLeader, OutcomeUnknown, ProposalLost, ReadAborted, Server, ServerStopped,
+                            VotersMismatch, _Host, disjoint_majorities)
 from raft_kv.transport import Transport, encode
 from raft_kv.types import snapshot_text
 
@@ -79,9 +82,11 @@ class Cluster:
         self.config = {"election_timeout_min_ms": 1000, "election_timeout_max_ms": 2000, **config}
         self.addrs = {i: ("127.0.0.1", p) for i, p in zip(ids, free_ports(len(ids)))}
         self.servers: dict[int, Server] = {}
+        #: RaftConfig settings for one server only, over self.config.
+        self.config_of: dict[int, dict[str, Any]] = {}
 
     async def start(self, i: int) -> Server:
-        cfg = RaftConfig(random=random.random, batch=True, **self.config)
+        cfg = RaftConfig(random=random.random, batch=True, **{**self.config, **self.config_of.get(i, {})})
         s = Server(i, self.addrs, ready(os.path.join(self.root, str(i)), i), KV(), cfg, sync_mode="fsync", transport_options=self.transport,
                    **self.server_options)
         await s.start()
@@ -203,6 +208,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         self.staller = asyncio.ensure_future(stall(*STALL)) if STALL else None
         self.leaders_found = 0
         self.clusters = 0
+        self.made: list[Cluster] = []  # every cluster make() built, all stopped at the end
         self.background: list["asyncio.Future[Any]"] = []
 
     async def on_leader(self, c: Cluster, leader: Server) -> None:
@@ -234,15 +240,16 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
             self.staller.cancel()
         for t in self.background:
             t.cancel()
-        if self.cluster is not None:
-            for i in list(self.cluster.servers):
-                await self.cluster.stop(i)
+        for c in self.made + ([self.cluster] if self.cluster is not None and self.cluster not in self.made else []):
+            for i in list(c.servers):
+                await c.stop(i)
         shutil.rmtree(self.root, True)
 
     async def make(self, n: int = 3, transport: Optional[dict[str, Any]] = None, server: Optional[dict[str, Any]] = None,
                    **config: Any) -> Cluster:
         self.cluster = Cluster(list(range(1, n + 1)), os.path.join(self.root, str(self.clusters)), transport, server, **config)
         self.clusters += 1
+        self.made.append(self.cluster)
         if MOVE_LEADER:
             self.cluster.on_leader = self.on_leader
         for i in self.cluster.ids:
@@ -311,6 +318,190 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         await c.propose({"k": "d", "v": 4})
         await until(lambda: c.servers[y].refused_peers == {x: new})
         self.assertNotIn(x, [i for i, s in c.servers.items() if s.view().role == "leader"])
+
+    async def test_servers_whose_initial_voters_can_win_apart_stop_and_only_one_side_commits(self) -> None:
+        # Servers 1-3 list [1,2,3] and servers 4-5 all five: {1,2} is a majority of the one and
+        # {3,4,5} of the other. Cut apart, each side elected a leader and committed (10 of 10 runs
+        # before the check, DECISIONS.md, "Initial voters, compared"). Now a server that hears a
+        # peer with such a list, while it still uses its own, stops.
+        c = Cluster([1, 2, 3, 4, 5], self.root, initial_voters=[1, 2, 3], election_timeout_min_ms=150,
+                    election_timeout_max_ms=300)
+        fast = {"election_timeout_min_ms": 60, "election_timeout_max_ms": 80}
+        c.config_of = {4: {"initial_voters": [5, 4, 3, 2, 1], **fast}, 5: {"initial_voters": [1, 2, 3, 4, 5]}}
+        self.cluster = c
+        with self.assertLogs("raft_kv.server", logging.ERROR) as logs:
+            # 3, 4 and 5 first, 4 quick to stand: without the check 4 led them, 3's vote making a
+            # majority of five. Then 1 and 2, and the cut.
+            for i in (3, 4, 5):
+                await c.start(i)
+            await asyncio.sleep(1.0)
+            # Now they stop; 1 and 2 start once they have (without the check, they never do), or
+            # they would hear a list not their own and stop too.
+            with contextlib.suppress(AssertionError):
+                await until(lambda: not any(c.servers[i].running for i in (3, 4, 5)), 3)
+            for i in (1, 2):
+                await c.start(i)
+            with contextlib.suppress(AssertionError):  # unless they heard a server still up, and stopped too
+                await until(lambda: any(s.running and s.view().role == "leader" for s in c.servers.values()), 5)
+            side = {1: 0, 2: 0, 3: 1, 4: 1, 5: 1}
+            for i, s in c.servers.items():
+                real = s.transport.send
+
+                def cut(dst: int, m: Any, real: Any = real, i: int = i) -> None:
+                    if side[dst] == side[i]:
+                        real(dst, m)
+
+                s.transport.send = cut  # type: ignore[method-assign, assignment]
+            leaders: set[tuple[int, int]] = set()
+            for _ in range(60):  # 3 s: many election timeouts
+                await asyncio.sleep(0.05)
+                leaders |= {(i, s.view().term) for i, s in c.servers.items() if s.view().role == "leader" and s.running}
+            terms = [t for _, t in leaders]
+            self.assertEqual(len(terms), len(set(terms)), leaders)  # one leader a term
+            # A leader cut off from its majority still thinks it leads, but commits nothing: of the
+            # servers that think they lead now, one at most can commit. Without the check, 4 did on
+            # {3,4,5} and 1 or 2 on {1,2}.
+            committed = []
+            for i, s in c.servers.items():
+                if s.running and s.view().role == "leader":
+                    try:
+                        await asyncio.wait_for(s.propose({"k": "a", "v": i}), 1.0)
+                        committed.append(i)
+                    except (asyncio.TimeoutError, NotLeader, ProposalLost, OutcomeUnknown, ServerStopped):
+                        pass
+            self.assertLessEqual(len(committed), 1, committed)
+        # Every server that stopped stopped for this; 4 and 5 never led. Which stop depends on who
+        # heard whom before stopping: commonly 3, 4 and 5, and 1 and 2, hearing only each other,
+        # run on [1,2,3]; sometimes 5 outlives 3 and 4 and stops 1 and 2 as they come up.
+        stopped = {i for i, s in c.servers.items() if not s.running}
+        self.assertTrue(stopped)
+        for i in stopped:
+            self.assertIsInstance(c.servers[i].failure, VotersMismatch)
+        for i in set(c.ids) - stopped:
+            self.assertIsNone(c.servers[i].failure)
+        self.assertEqual({i for i, _ in leaders} & {4, 5}, set())
+        if {1, 2}.isdisjoint(stopped):
+            self.assertEqual(committed, [next(i for i in (1, 2) if c.servers[i].view().role == "leader")])
+        else:
+            self.assertEqual(committed, [])
+        said = "\n".join(logs.output)
+        self.assertIn("its initial voters are [1, 2, 3, 4, 5], and this server's are [1, 2, 3], so a majority of each "
+                      "can be found with no server in common", said)
+        self.assertIn("This server stops; correct the misconfigured servers and start them again", said)
+        self.assertNotIn("Traceback", said)  # an operator's error: said plainly
+        # Nothing of a refused peer's is recorded.
+        self.assertNotIn(4, c.servers[3].storage.peers)
+
+    async def test_initial_voters_that_differ_by_one_are_taken_with_a_warning(self) -> None:
+        # Every majority of [1,2,3] shares a server with every majority of [1,2,3,4]: Raft's own
+        # one-at-a-time membership changes rest on it, and HEAD ran such a cluster. So it runs.
+        c = Cluster([1, 2, 3, 4], self.root, initial_voters=[1, 2, 3], election_timeout_min_ms=150,
+                    election_timeout_max_ms=300)
+        c.config_of = {3: {"initial_voters": [1, 2, 3, 4]}}
+        self.cluster = c
+        with self.assertLogs("raft_kv.server", logging.WARNING) as logs:
+            for i in (1, 2, 3):
+                await c.start(i)
+            await c.propose({"k": "a", "v": 1})
+            await until(lambda: 3 in c.servers[1].mismatched_voters and 1 in c.servers[3].mismatched_voters)
+        self.assertTrue(all(s.failure is None and s.running for s in c.servers.values()))
+        self.assertEqual(c.servers[1].mismatched_voters, {3: [1, 2, 3, 4]})
+        self.assertEqual(c.servers[3].mismatched_voters, {1: [1, 2, 3], 2: [1, 2, 3]})
+        warned = [r for r in logs.records if "shares a server with every majority" in r.getMessage()]
+        self.assertEqual(len(warned), 4, logs.output)  # once per server and peer: 1, 2 of 3; 3 of 1, 2
+        self.assertTrue(all(r.levelno == logging.WARNING for r in warned))
+
+    def test_disjoint_majorities_agrees_with_trying_every_pair(self) -> None:
+        def brute(a: list[int], b: list[int]) -> bool:
+            if not a or not b:
+                return True
+            return any(not set(x) & set(y) for x in itertools.combinations(a, len(a) // 2 + 1)
+                       for y in itertools.combinations(b, len(b) // 2 + 1))
+
+        lists = [list(c) for n in range(0, 7) for c in itertools.combinations(range(6), n)]
+        for a in lists:
+            for b in lists:
+                self.assertEqual(disjoint_majorities(a, b), brute(a, b), (a, b))
+        # The cases the docs name.
+        self.assertFalse(disjoint_majorities([1, 2, 3], [1, 2, 3, 4]))
+        self.assertFalse(disjoint_majorities([1, 2], [1, 2, 3]))
+        self.assertTrue(disjoint_majorities([1], [1, 2, 3, 4, 5]))
+        self.assertTrue(disjoint_majorities([1, 2, 3], [1, 2, 3, 4, 5]))
+        self.assertFalse(disjoint_majorities([3, 1, 2], [1, 2, 3]))  # order does not matter
+        self.assertFalse(disjoint_majorities([1, 1, 2, 3], [1, 2, 3]))  # nor repeats
+
+    async def test_check_hello_compares_voters_only_on_the_first_configuration(self) -> None:
+        c = await self.make()
+        s = c.servers[1]
+        await until(lambda: set(s.storage.peers) == {2, 3})
+        self.assertEqual(s.transport.voters, [1, 2, 3])
+        a, b = "a" * 32, "b" * 32
+        # The same voters in any order, or none (an older server): on to the directory check.
+        self.assertIsNone(await s._check_hello(9, {"voters": [3, 1, 2], "dir": a}))
+        self.assertEqual(s.storage.peers[9], a)
+        self.assertIsNone(await s._check_hello(9, {"dir": a}))
+        self.assertIsNotNone(await s._check_hello(9, {"voters": [1, 2, 3], "dir": b}))  # the directory still checked
+        self.assertIsNone(await s._check_hello(10, {}))
+        self.assertEqual(s.mismatched_voters, {})
+        # Different but always overlapping: taken, the directory checked, warned once per list.
+        with self.assertLogs("raft_kv.server", logging.WARNING) as logs:
+            self.assertIsNone(await s._check_hello(11, {"voters": [1, 2], "dir": a}))
+            self.assertIsNone(await s._check_hello(11, {"voters": [2, 1]}))
+            self.assertIsNotNone(await s._check_hello(11, {"voters": [1, 2], "dir": b}))
+            self.assertIsNone(await s._check_hello(11, {"voters": [1, 2, 3, 4]}))
+        self.assertEqual([r.levelno for r in logs.records if "shares a server" in r.getMessage()], [logging.WARNING] * 2)
+        self.assertEqual(len(logs.records), 3, logs.output)  # and the directory refusal's ERROR
+        self.assertEqual(s.storage.peers[11], a)
+        # Past its first configuration, a server compares nothing: initial_voters no longer matters to it.
+        with mock.patch.object(s.node, "on_initial_voters", return_value=False):
+            with self.assertNoLogs("raft_kv.server", logging.WARNING):
+                self.assertIsNone(await s._check_hello(12, {"voters": [7]}))
+        self.assertTrue(s.running)
+        # Majorities that can be disjoint: refused, nothing recorded, and the server stops.
+        with self.assertLogs("raft_kv.server", logging.ERROR) as logs:
+            why = await s._check_hello(13, {"voters": [1, 2, 3, 4, 5], "dir": a})
+            await until(lambda: not s.running)
+        assert why is not None
+        self.assertEqual(why, "refused server 13: its initial voters are [1, 2, 3, 4, 5], and this server's are "
+                              "[1, 2, 3], so a majority of each can be found with no server in common, and each could "
+                              "elect a leader in the same term. initial_voters must be the same on every server. This "
+                              "server stops; correct the misconfigured servers and start them again")
+        self.assertNotIn(13, s.storage.peers)
+        self.assertIsInstance(s.failure, VotersMismatch)
+        self.assertEqual(str(s.failure), why)
+        self.assertEqual(s.mismatched_voters[13], [1, 2, 3, 4, 5])
+        self.assertEqual(logs.output, [f"ERROR:raft_kv.server:server 1: {why}"])  # no traceback
+        # Once stopped, a second such peer is refused without failing it again.
+        first = s.failure
+        self.assertEqual(await s._check_hello(14, {"voters": []}), why.replace("13", "14").replace(
+            "[1, 2, 3, 4, 5], and", "[], and"))
+        self.assertIs(s.failure, first)
+        # A server whose voters are not all of its addresses sends and compares its own list.
+        d = await self.make(3, initial_voters=[2, 1])
+        self.assertEqual(d.servers[3].transport.voters, [1, 2])
+        self.assertIsNone(await d.servers[3]._check_hello(9, {"voters": [1, 2, 3]}))  # overlapping: taken
+
+    async def test_on_initial_voters_until_a_snapshot_or_a_configuration_entry(self) -> None:
+        # After either, a server never reads initial_voters again (node._refresh_config), so a
+        # difference in them is harmless and is not compared.
+        c = await self.make(snapshot_threshold=3)
+        leader = await c.leader()
+        self.assertTrue(all(s.node is not None and s.node.on_initial_voters() for s in c.servers.values()))
+        for k in range(8):
+            await leader.propose({"k": "a", "v": k})
+        await until(lambda: leader.view().snapshot_index > 0)
+        self.assertEqual(leader.view().voters, (1, 2, 3))  # no configuration entry: a snapshot alone
+        assert leader.node is not None
+        self.assertFalse(leader.node.on_initial_voters())
+        d = await self.make(snapshot_threshold=1000)
+        leader = await d.leader()
+        await leader.propose({"k": "a", "v": 1})
+        self.assertTrue(all(s.node is not None and s.node.on_initial_voters() for s in d.servers.values()))
+        other = next(i for i in (1, 2, 3) if i != leader.id)
+        await leader.change_config([i for i in (1, 2, 3) if i != other])  # remove a follower
+        assert leader.node is not None
+        self.assertEqual(leader.view().snapshot_index, 0)  # a configuration entry alone
+        self.assertFalse(leader.node.on_initial_voters())
 
     async def test_check_peer_records_a_first_id_once_and_refuses_another(self) -> None:
         c = await self.make()

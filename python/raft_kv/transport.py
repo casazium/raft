@@ -40,6 +40,14 @@ times an operator initializes one again.
 A hello without "dir", from an older server, is taken unchecked; one whose "dir" is not a string is
 refused.
 
+The hello carries the server's initial voters too ("voters", sorted), for check_peer to compare:
+initial_voters must be the same on every server, and with two whose majorities can be disjoint,
+each side could lead in the same term (Server._check_hello; DECISIONS.md, "Initial voters,
+compared"). A hello without "voters" is taken unchecked; one whose "voters" is not a list of
+natural numbers is refused. A hello may be up to HELLO_MAX bytes; servers before 2026-12-15 take
+1024, so a mixed cluster needs voters short enough to fit (ids 1 to about 250, or about 50
+sixteen-digit ones), and an older server drops a longer hello saying so only at debug level.
+
 A leader sends a snapshot in pieces (figure 13, RaftConfig.snapshot_chunk_size), the next when the
 follower answers the last, and the current piece again with every heartbeat until it does. Here an
 InstallSnapshot carrying the same piece (term, snapshot and offset) as one sent to the same peer on
@@ -77,6 +85,9 @@ _LEN = struct.Struct(">I")
 #: stepped down, or a vote for a candidate that lost, would otherwise look like a dead path.
 _ANSWERED = frozenset(("AppendEntries", "InstallSnapshot", "RequestVote", "ReadIndex"))
 HELLO_VERSION = 1
+# The largest hello taken. Servers before 2026-12-15 take 1024 bytes, which a hello with many
+# voters, or voters with long ids, can pass: see the module docstring.
+HELLO_MAX = 65536
 #: Default bound on one frame. An InstallSnapshot carries one piece of a snapshot (Server checks
 #: that a piece fits), so a snapshot's size is not bounded by this.
 MAX_FRAME = 64 << 20
@@ -174,6 +185,8 @@ class _Peer:
                 hello: dict[str, Any] = {"raft": HELLO_VERSION, "from": self.t.id, "boot": self.t.boot}
                 if self.t.identity is not None:
                     hello["dir"] = self.t.identity
+                if self.t.voters is not None:
+                    hello["voters"] = self.t.voters
                 writer.write(encode(hello))
                 self.connects += 1
                 opened = loop.time()
@@ -277,9 +290,12 @@ class Transport:
         self.snapshots_suppressed = 0  # repeats of a piece sent without its text
         #: This server's data-directory id, sent in every hello as "dir" (None: not sent).
         self.identity: Optional[str] = None
-        #: Awaited with a peer's id and the "dir" its hello carried (None: none) before any message
-        #: from that connection is taken; a string it returns refuses the connection, as the reason.
-        self.check_peer: Optional[Callable[[NodeId, Optional[str]], Awaitable[Optional[str]]]] = None
+        #: This server's initial voters, sorted, sent in every hello as "voters" (None: not sent).
+        self.voters: Optional[list[NodeId]] = None
+        #: Awaited with a peer's id and its hello (checked for form: "dir" a string, "voters" a list
+        #: of natural numbers, when present) before any message from that connection is taken; a
+        #: string it returns refuses the connection, as the reason.
+        self.check_peer: Optional[Callable[[NodeId, dict[str, Any]], Awaitable[Optional[str]]]] = None
 
     async def start(self) -> None:
         host, port = self.addresses[self.id]
@@ -368,7 +384,7 @@ class Transport:
         self._inbound.add(task)
         try:
             async with asyncio.timeout(self.connect_timeout):
-                hello = await read_frame(reader, 1024)
+                hello = await read_frame(reader, HELLO_MAX)
             if isinstance(hello, dict) and hello == {"raft": HELLO_VERSION, "client": True} and self.on_client is not None:
                 await self.on_client(reader, writer)
                 return
@@ -378,13 +394,15 @@ class Transport:
                 or type(hello.get("from")) is not int
                 or hello["from"] not in self._peers
                 or ("dir" in hello and type(hello["dir"]) is not str)
+                or ("voters" in hello and not (type(hello["voters"]) is list
+                                               and all(type(v) is int and v >= 0 for v in hello["voters"])))
             ):
                 self.rejected += 1
                 self.on_error(f"rejected a connection with hello {hello!r}")
                 return
             frm: NodeId = hello["from"]
             if self.check_peer is not None:
-                why = await self.check_peer(frm, hello.get("dir"))
+                why = await self.check_peer(frm, hello)
                 if why is not None:
                     self.rejected += 1
                     self.on_error(why)

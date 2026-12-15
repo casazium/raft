@@ -32,7 +32,9 @@ What it lacks, from the README's own "Things to know" and the code:
   must arrive within `connect_timeout`, but after it a read has no deadline, so a client that
   sends part of a frame holds its connection and buffer indefinitely.
 - Nothing stops a server restarted under its id with an empty or older data directory, which can
-  vote twice in a term. `initial_voters` "is not compared" across servers.
+  vote twice in a term. `initial_voters` "is not compared" across servers. (Since 2026-12-14
+  and 2026-12-15: an empty directory is refused, and servers whose initial voters could each
+  elect a leader stop when they meet; see phase 1.)
 - No version in the on-disk format; it has changed three times without migration (phase 6,
   session clocks, the 512-level bound). The peer hello carries `"raft": 1` and is never bumped.
 - No metrics, health endpoint, admin CLI, backup or restore. `add_server` refuses an id whose
@@ -60,10 +62,12 @@ and edge-case tests, mutants, an independent review, a `DECISIONS.md` section.
 
 Progress: a server does not start on an empty directory unless `python -m raft_kv init` made it
 (`DECISIONS.md`, "A directory is made, not found"), and peers refuse a server whose directory id
-changed ("A server that lost its directory"), which catches some re-initializations. Still open:
-a directory initialized again under an id that ran before, seen by a peer that never heard the
-old id; an older directory (restored backup); `initial_voters`; format and protocol versions; full
-disk.
+changed ("A server that lost its directory"), which catches some re-initializations. Servers
+whose initial voters could each elect a leader apart stop when they meet ("Initial voters,
+compared"). Still open: a directory initialized again under an id that ran before, seen by a
+peer that never heard the old id; writes such servers commit before they meet, and servers that
+predate the check; a cluster id; an older directory (restored backup); format and protocol
+versions; full disk.
 
 - Stamp a **cluster id** and **node id** into the data directory at first start; refuse to start
   with a missing directory under an id that is already a member, or a directory from another

@@ -185,7 +185,18 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
 - A `RaftConfig` that cannot work, or is not safe, raises `ValueError` when the `Server` is made, or
   when it starts if a first voter has no address. The heartbeat must be shorter than the minimum
   election timeout; on slow links leave more room than that. `initial_voters` must be the
-  same on every server, and is not compared. With `lease_reads`, servers may differ in that, in
+  same on every server (in any order); left out, it is every address, so the addresses must
+  agree too. Servers compare their lists when they connect, while they still use them (before a
+  snapshot or a membership change). If a majority of one list and a majority of the other can be
+  found with no server in common, both could lead in the same term: each server that sees it
+  refuses the peer, logs why at ERROR and stops (`Server.failure` is a `VotersMismatch`); correct
+  the lists and start them again. Lists that differ but always overlap, such as one server added
+  to the addresses to replace a machine, are taken with a warning. What this cannot undo: writes
+  either side committed before the two met (cut off from the start, or started apart). What it
+  cannot see: servers from before 2026-12-15, which send no list, and two sides that have both
+  taken a snapshot by the time they meet (DECISIONS.md, "Initial voters, compared"). A hello may be up to 64 KiB; servers before 2026-12-15 take 1 KiB, enough for voters
+  numbered 1 to about 250, or about 50 sixteen-digit ids, and drop a longer one, logging it only
+  at debug level. With `lease_reads`, servers may differ in that, in
   their timeouts and in `max_clock_drift`. A server restarted with leases newly off, or with a
   shorter minimum timeout, waits out its old one before it starts, since a leader may still count
   on it: `start()` takes that much longer, once. It knows the old one from its data directory

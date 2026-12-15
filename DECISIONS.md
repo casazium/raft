@@ -6291,3 +6291,109 @@ It found, all fixed:
 
 The fixes moved the checkpoint into `init` and replaced the "IDENTITY or any data file" rule
 with the rules above.
+
+## Initial voters, compared
+
+Dated 2026-12-15; phase 1 of `PRODUCTION_PLAN.md` ("Compare `initial_voters` in the peer hello").
+`RaftConfig.initial_voters` decides who may vote until the first snapshot or membership change,
+and nothing compared it between servers. Reproduced on the parent commit (`voters5.py`): servers
+1-3 list `[1,2,3]`, servers 4 and 5 list all five, and the network is cut `{1,2} | {3,4,5}`.
+`{1,2}` is a majority of the first list and `{3,4,5}` of the second, so each side elected a leader
+and committed, in 10 of 10 runs. With no cut at all, a server listing only itself beside four
+listing all five, or two listing `[1,2]` beside three listing all five, had two servers commit in
+5 of 8 runs (the review counted 8 of 16).
+
+- **The hello carries the list** (`"voters"`, sorted; `transport.voters`), set before the transport
+  starts, so no hello goes out without it. `check_peer` now receives the whole hello. A `voters`
+  that is not a list of natural numbers is refused like any bad hello; a hello without one, from an
+  older server, is taken.
+- **Compared only while it matters** (`RaftNode.on_initial_voters`): a server with no snapshot and
+  no configuration entry. After either, it never reads `initial_voters` again
+  (`_refresh_config`), so a difference is harmless and is not compared.
+- **Only lists that can win apart stop anything** (`disjoint_majorities`): if a majority of one
+  list and a majority of the other can be found with no server in common, both could lead in the
+  same term. Taking the smallest majorities, each first from its own list's servers the other lacks,
+  they are disjoint exactly when what remains for them fits in the servers both have; checked
+  against trying every pair of majorities for all 3,969 pairs of lists drawn from six servers.
+  Lists that always overlap, such as `[1,2,3]` and `[1,2,3,4]` (the overlap Raft's one-at-a-time
+  membership changes rest on), are taken with a warning, once per peer and list.
+- **A server that sees lists that can win apart stops** (`VotersMismatch` in `Server.failure`,
+  logged once at ERROR with both lists and the remedy, no traceback) and refuses the peer, taking
+  nothing from it and recording nothing of it. Stopping, not just refusing, matters: a refusal is a
+  permanent partition, so two groups that can each win alone and refuse each other become two
+  clusters on the same addresses every time.
+- **Why stopping replaced refusing.** The first version refused any differing peer and kept
+  running. The review showed it made things worse in three ways, each reproduced:
+  - the two groups above split in every run instead of some (8 of 8 here, 16 of 16 in the review,
+    against 5 of 8 before);
+  - with `initial_voters` left out (every address), replacing a machine under a new id means adding
+    an address, which changed the list: a restarted survivor was refused and the cluster stopped
+    committing (`replace.py`), where before it committed;
+  - lists that differ by one server, safe under Raft, were refused.
+
+  Choosing to stop was the operator's call (2026-12-15), over logging only, refusing only on the
+  first configuration, or dropping the check: it gives up a misconfigured cluster's availability
+  for not having two leaders.
+- **Measured on this change:**
+  - the cut above: 0 of 10 runs with two leaders at once;
+  - eight configurations with no cut, twice each (`groups.py`): at most one server committed in
+    every run; the five-server one above commits nothing, since every server sees the other list
+    and stops;
+  - replacing a machine with `initial_voters` left out (`replace.py`): commits, as before the check,
+    with a snapshot taken and without one;
+  - a cluster whose ids include 0 elects and commits.
+- **Not covered:**
+  - writes committed before the servers meet: server 1 listing `[1]` started alone and committed;
+    when 2-5 (listing all five) started, 1 stopped and they ran without its write (`late.py`);
+  - two sides that have both taken a snapshot by the time they meet;
+  - servers from before this change, whose hello carries no list.
+- **The hello limit** rose from 1,024 bytes to `HELLO_MAX`, 64 KiB, since a list of long ids does
+  not fit 1,024. Older servers still take 1,024 and drop a longer hello, logging it only at debug
+  level: measured, 1,024 bytes fits ids 1 to 258 or 53 sixteen-digit ids with a 32-hex directory id
+  and the largest boot number.
+- **Tests:**
+  - transport: eight bad `voters` forms refused, and good voters followed by a bad message; the
+    hello carries `dir` and `voters` only when set, ids from 0; a hello past 1,024 bytes taken and
+    one past `HELLO_MAX` refused;
+  - server, five processes in one loop: the configuration above, started 3-5 first, then 1-2, then
+    cut. One leader a term, at most one commit, 4 and 5 never lead, every stopped server stopped
+    for this and said so without a traceback (20 of 20 passing; with the comparison off, 4 of 4
+    failing with two commits);
+  - server: lists differing by one run, warned once per server and peer;
+  - `disjoint_majorities` against brute force over every pair of lists from six servers;
+  - `_check_hello` directly: same lists in any order and none taken and the directory still
+    checked; overlapping lists warned once; nothing compared past the first configuration; a
+    disjoint list refused with the exact message, nothing recorded, the server stopped once;
+  - `on_initial_voters` true until a snapshot alone, and until a configuration entry alone.
+
+  The cluster test builds its own `Cluster`, so `RAFT_TEST_MOVE_LEADER` does not reach it.
+- **Found while building, fixed:** two of these tests build a second cluster, and the harness
+  stopped only the last one, leaving the first's listening sockets open (5 more `ResourceWarning`s
+  in the suite). `make()` now keeps every cluster it builds and teardown stops them all; the
+  suite's warnings are back to the parent commit's count.
+- **Mutants:** 32 in this section, all caught: the list not sent, its form unchecked or loosened
+  (not a list, booleans, negatives, 0 refused); the old or no hello limit; `check_peer` given only
+  the directory; the list not set, taken from the addresses, unsorted, compared unsorted, or not
+  compared; compared past the first configuration, or never; a snapshot or a configuration entry
+  ignored; any difference stopping, or none; the majority off by one, the other's servers not taken
+  first, no room to spare, an empty list overlapping; the server not stopped, stopped twice, the
+  peer taken or recorded; the warning every time or nothing recorded; a traceback; the directory
+  not checked after. `check_peer_not_awaited`, `check_peer_not_wired` and `hello_without_dir` in
+  earlier sections were re-anchored.
+
+**Review** (one independent agent, its own copy and probes, both Pythons), of the first version.
+It confirmed the refusal is complete between two new servers (the listener never writes, and
+`check_peer` is awaited before any message), that malformed and deeply nested 64 KiB hellos crash
+nothing on either Python, the 1,024-byte figures, the suites and 100% coverage of the two files.
+
+It found, all fixed:
+- a renamed test still named by an older mutant, which made the full mutant run exit 2;
+- refusing broke replacing a machine under the default list, and refused safe differences;
+- the uncovered case was stated as "a server listing only itself", where it is any two groups that
+  can each win, and refusing made that split certain;
+- a planted `v > 0` for `v >= 0` survived: no test sent id 0;
+- `mismatched_voters` is never cleared (now documented; a stopped server needs none);
+- the cluster test ignores `RAFT_TEST_MOVE_LEADER` (now said above);
+- an older server drops a long hello at debug level only (now in the README).
+
+The first two findings changed the design, from refusing to stopping on lists that can win apart.

@@ -120,7 +120,8 @@ class RaftConfig:
 def check_config(config: RaftConfig, cluster: Sequence[NodeId]) -> None:
     """Refuse a configuration that cannot work or is not safe, saying which setting (src/node.ts
     checkConfig; DECISIONS.md, "Settings that cannot work"). Settings that must agree between
-    servers are not compared: one server sees only its own."""
+    servers are not compared here: one server sees only its own. (The Python server compares
+    initial_voters in the peer hello while it uses them: DECISIONS.md, "Initial voters, compared".)"""
 
     def need(ok: bool, name: str, rule: str, value: Any) -> None:
         if not ok:
@@ -368,6 +369,11 @@ class RaftNode:
         if self._lease_revoked and not self._bugs.get("transferKeepsLease"):
             return False
         return self._host.now() < self._lease_expiry()
+
+    def on_initial_voters(self) -> bool:
+        """True while the configuration in use is initial_voters: no snapshot, and no
+        configuration entry in the log (Python only: the server compares it with its peers')."""
+        return self._snapshot is None and self._config_index == 0
 
     def view(self) -> NodeView:
         c = self._catch_up
