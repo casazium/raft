@@ -10,3 +10,4 @@ python/dist/
 python/.venv/
 python/.coverage
 python/htmlcov/
+CLAUDE.local.md
