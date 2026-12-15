@@ -286,8 +286,22 @@ class ProcessTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(sum(map(len, acked.values())), 100)
                 for i in list(c.procs):
                     await c.power_cut(i)
+                refused = 0
                 for i in c.ids:
-                    await c.start_server(i)
+                    try:
+                        await c.start_server(i)
+                    except RuntimeError:
+                        # With syncs planted away, a cut after a checkpoint leaves IDENTITY and no
+                        # checkpoint, and the server refuses to start rather than start empty
+                        # (DECISIONS.md, "A directory is made, not found"): the bug caught there.
+                        self.assertTrue(skip_sync)
+                        with open(os.path.join(c.root, f"stderr-{i}.log")) as f:
+                            self.assertIn(f"has an IDENTITY but no checkpoint: the data of server {i} is gone", f.read())
+                        refused += 1
+                if refused:
+                    await cl.close()
+                    self.clients.remove(cl)
+                    continue
                 await c.wait_leader()
                 lost = 0
                 for k in ("a", "b"):

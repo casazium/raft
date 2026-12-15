@@ -58,12 +58,12 @@ and edge-case tests, mutants, an independent review, a `DECISIONS.md` section.
 
 ### Phase 1: rails against operator error
 
-Progress: peers refuse a server whose directory id changed (`DECISIONS.md`, "A server that lost
-its directory"). That covers only peers that heard the old id: a peer that first hears from the
-server after its directory was lost takes its vote, and a double vote with a lost write was
-reproduced through it. Closing that needs the server itself to refuse an empty directory unless
-the operator says it is new (open decision). Still to do as well: an older directory (restored
-backup), `initial_voters`, format and protocol versions, full disk.
+Progress: a server does not start on an empty directory unless `python -m raft_kv init` made it
+(`DECISIONS.md`, "A directory is made, not found"), and peers refuse a server whose directory id
+changed ("A server that lost its directory"), which catches some re-initializations. Still open:
+a directory initialized again under an id that ran before, seen by a peer that never heard the
+old id; an older directory (restored backup); `initial_voters`; format and protocol versions; full
+disk.
 
 - Stamp a **cluster id** and **node id** into the data directory at first start; refuse to start
   with a missing directory under an id that is already a member, or a directory from another

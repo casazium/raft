@@ -34,6 +34,9 @@ could vote twice in a term (DECISIONS.md, "A server that lost its directory"). V
 message travel only on the sender's own connection, after its hello, so a server that counted a
 peer's vote has always heard that peer's id. That protects only against servers that heard the old
 id: one that first hears from the peer after its directory was lost takes the new id, and its vote.
+The main guard is that a server does not start on an empty directory unless an operator
+initialized it (DECISIONS.md, "A directory is made, not found"); this one catches some of the
+times an operator initializes one again.
 A hello without "dir", from an older server, is taken unchecked; one whose "dir" is not a string is
 refused.
 

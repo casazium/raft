@@ -18,6 +18,7 @@ from raft_kv.errors import BadRequest, BadResult, CommandFailed, NotLeader, Outc
 from raft_kv.server import Server, _encode_response
 from raft_kv.transport import encode, read_frame
 
+from .dirs import ready
 from .test_server import MOVE_LEADER, move_leader
 from .test_transport import free_ports, until
 
@@ -410,7 +411,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         shutil.rmtree(self.root, True)
 
     async def start(self, i: int, **kw: Any) -> Server:
-        s = Server(i, self.addrs, os.path.join(self.root, str(i)), Tokens(), RaftConfig(random=random.random, batch=True),
+        s = Server(i, self.addrs, ready(os.path.join(self.root, str(i)), i), Tokens(), RaftConfig(random=random.random, batch=True),
                    sync_mode="fsync", transport_options={"backoff_max": 0.05}, **kw)
         await s.start()
         self.servers[i] = s

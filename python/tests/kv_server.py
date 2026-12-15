@@ -23,6 +23,7 @@ import time
 from typing import Any, Callable
 
 from raft_kv import RaftConfig
+from raft_kv.storage import StorageError, init_directory
 from raft_kv.server import Server
 
 
@@ -211,6 +212,12 @@ async def main(spec: dict[str, Any]) -> None:
         server.config = RaftConfig(random=random.random, batch=True, planted_bugs={b: True for b in bugs}, **tuning)
     if spec.get("journal"):
         journal_syncs(spec["journal"])
+    # Provisioned on first start, as an operator would with python -m raft_kv init: after the
+    # journal starts, so a power cut keeps IDENTITY as synced, and before any planted sync bug.
+    try:
+        init_directory(spec["dir"], spec["id"], spec.get("sync_mode", "full"))
+    except StorageError:
+        pass  # initialized already: a restart
     trace = trace_to(spec["trace"]) if spec.get("trace") else None
     if spec.get("sync_delay_ms"):
         # A slower disk: each log sync waits this much longer, so effects released before their

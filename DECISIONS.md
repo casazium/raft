@@ -6093,14 +6093,18 @@ directory deleted, and granted 3 a vote in term 1, with no peer refusing anythin
 warned against it; nothing stopped it.
 
 - **The server cannot tell, so its peers do.** An empty directory looks the same as a first start.
+  (Fixed since, in "A directory is made, not found": the server now refuses an empty directory
+  unless an operator initialized it, and this check is the second layer.)
   But a vote, like every message, travels only on the sender's own connection, after its hello
   (`transport.py`), so a server that counted a peer's vote has heard that peer's hello first.
 - **`IDENTITY`**: 16 random bytes in hex, drawn the first time a directory is opened, older
   directories included, and made durable before `open()` returns, so before any hello carries it.
+  (Since "A directory is made, not found": drawn by `init`, after the first checkpoint; only a
+  directory from before `IDENTITY` gets one on opening.)
   Read after the state, so an error in the state is reported as that.
 - **The hello carries it** (`"dir"`), and **`PEERS`** keeps the first id each peer sent, written
   durably (sync, rename, directory sync) before any message from that connection is taken. The
-  write runs on the event loop's default executor, off the loop; a lock makes one write per peer
+  write runs off the event loop; a lock makes one write per peer
   however many connections race. A peer that sends another id is refused on every connection,
   counted in `transport.rejected` and `Server.refused_peers`, and logged once per new id at ERROR,
   naming both ids and the remedy (remove the id, add the machine under a new one). The record is
@@ -6125,7 +6129,8 @@ warned against it; nothing stopped it.
   before going down, 3 refuses 1 and does not lead. So this protects only once every pair of
   servers has been connected since each directory was made. Closing the gap needs the server
   itself to refuse an empty directory unless the operator says it is new: no peer that is up may
-  know the old id.
+  know the old id. (Done since, in "A directory is made, not found". Still open: a directory
+  initialized again under an id that ran before.)
 - **Also not covered:** an older copy of the same directory (a restored backup) keeps its id. Two
   machines given one id: each peer records whichever reached it first, so peers can disagree.
   `PEERS` damaged refuses to open; deleting it forgets every peer's id. There is no way to let a
@@ -6173,3 +6178,116 @@ note in `Storage`'s docstring out of date; and the "not 32 hex digits" sentence 
 peer not yet on record. All fixed except the safety gap, which this change cannot close. One
 left: the check comes before the boot handling, so a refused peer cannot make this server redial
 it, but no test pins that order (a mutant swapping them survived).
+
+## A directory is made, not found
+
+Dated 2026-12-14; phase 1 of `PRODUCTION_PLAN.md`, closing the gap "A server that lost its
+directory" left. There, a server whose directory was deleted started on an empty one and voted
+again in a term it had voted in; peers refused it only if they had heard its old id, and the
+review reproduced two leaders in term 1 and a committed `a=1` lost when one had not. Rerun on this
+change (`late2.py`, the same scenario): server 1 refuses to start, "is not initialized … If it ran
+before and lost this directory, do not: remove 1 from the cluster". Only if it is initialized
+again anyway does the old result return: 3 leads term 1 with 1's vote and commits `a=2`.
+
+- **An empty directory cannot be told from a lost one, so the operator says which.** `python -m
+  raft_kv init DIR ID` (`Storage.init`, `init_directory`) makes a data directory for a server that
+  has never run: its first checkpoint, then `IDENTITY`, each durable before the next, and the
+  directories it creates synced into their parents. Run once when the server is provisioned,
+  like a database's `initdb`, never on every start.
+- **What `open()` refuses** (`Storage._refusal`). A directory holds data when it has a checkpoint:
+  every open and `init` makes one before anything else, so a log alone is not data.
+  - A missing directory (no longer created by `open`), and a path that is a file.
+  - Neither `IDENTITY` nor a checkpoint: "not initialized", naming the `init` command for a server
+    that never ran and the remedy for one that did.
+  - `IDENTITY` without a checkpoint: its data is gone. Since `init` writes `IDENTITY` after the
+    checkpoint, no crash leaves this.
+  - `PEERS` without `IDENTITY`: it ran with an id and lost it, and its peers would take a fresh one
+    for a new directory.
+  - Data with neither `IDENTITY` nor `PEERS` is a directory from before `IDENTITY`, and opens as
+    it did, drawing an id.
+- **What `init` refuses, changing nothing:** a directory with `IDENTITY` ("initialized already"),
+  and one holding anything but what an interrupted `init` leaves (`_leftover`: the lock, `.tmp`
+  files, an empty log made before its checkpoint landed), naming up to three of the files. Two
+  inits at once: one takes the lock, and the other is refused.
+- **The command line** exits 0 and prints the directory id; 1 with the reason on a refusal or an
+  `OSError`; 2 on bad arguments (a negative id included, since ids go on the wire as natural
+  numbers). `--sync-mode` is passed on, `full` by default.
+- **Harnesses:** `tests/dirs.py`'s `ready()` initializes where an operator would, before a first
+  start, and passes over a directory that is initialized already. `tests/kv_server.py` does the same,
+  after the sync journal starts, so a power cut keeps what `init` synced, and before any planted
+  sync bug. Tests that delete a directory and start again so model an operator initializing it
+  again, which only peers catch.
+- **A planted bug now caught earlier:** in the process test that cuts power to every server with
+  syncs planted away, a cut after a checkpoint used to leave a server that started empty, and the
+  test caught the lost writes. Now it leaves `IDENTITY` and no checkpoint, and the server refuses
+  to start, naming the loss. The test takes either, requiring one (first seen failing on both
+  Pythons in the full run, then 3 of 3 passing).
+- **Not covered:**
+  - a directory initialized again under an id that ran before, seen by a peer that never heard
+    the old id (the reproduced result above);
+  - an older copy of the same directory (a restored backup keeps its id);
+  - a copy of an initialized directory that never ran, such as an image built after `init`:
+    every copy is the same server, and nothing local can tell.
+- **Tests:**
+  - storage: refused, making nothing but the lock and releasing it, for:
+    - a missing directory, an empty one, and a file;
+    - only a lock, `PROMISE`, a leftover, or a log;
+    - near-miss names: a short or long number, a non-ASCII digit, a trailing newline;
+    - `IDENTITY` alone or with `PEERS`, a log or `PROMISE`; `PEERS` alone;
+    - a real directory with its checkpoints deleted, and one with `PEERS` and its `IDENTITY`
+      deleted.
+  - storage, continued:
+    - an older directory opens with its state;
+    - `init` makes the checkpoint, then `IDENTITY`, and creates parents;
+    - `init` refuses a directory in use, an initialized one, one with data, someone else's files
+      (deleting no `.tmp` among them), a full log, an empty checkpoint, or a subdirectory;
+    - `init` clears leftovers, syncs new parents top down, and makes `checkpoint-0` durable
+      before `IDENTITY`;
+    - a crash at every sync, rename and directory sync of `init` leaves a directory that either
+      opens or takes `init` again.
+  - command line: success and its output, node 0; twice, under another id, into a full directory;
+    an `OSError` reported; nine bad argument lists refused before anything is made; the sync mode
+    passed on; and `python -m raft_kv` run as a process;
+  - server: the lost-directory test now first checks that the server refuses to start on the
+    empty directory and makes nothing, then re-initializes it to show the peer check.
+- **Found while building, fixed:** a crash while `init` made its checkpoint left an empty log, and
+  `init` refused that directory forever. Found by a test of the crash before the checkpoint
+  landed, not by reasoning; the crash-at-every-step test was added for that reason.
+- **Mutants:** 34 in this section, all caught:
+  - the refusal skipped; a missing directory made; any data file taken as data;
+  - `IDENTITY` without data, `PEERS` alone, or data and `PEERS` without `IDENTITY` taken;
+  - old data refused; names matched before a newline or with other digits; a file called
+    uninitialized; the "do not" dropped from the message;
+  - `init` run twice, into a full directory, counting its lock or `.tmp` files or an empty log,
+    taking a full log or any name, naming every file, sweeping before refusing;
+  - `init` without a checkpoint, without `IDENTITY`, or with `IDENTITY` first, written in place, keeping the lock,
+    without or bottom-up parent syncs, not making the directory;
+  - the command line taking a negative id, refusing node 0, raising `OSError`, exiting 0 on
+    failure, dropping the sync mode or the exit code.
+
+  `identity_written_in_place` and `identity_not_written` in the previous section were re-anchored, since `init` writes
+  `IDENTITY` the same way.
+
+**Review** (one independent agent, its own copy and probes, both Pythons). It confirmed:
+- every missing, empty and data-less state it tried is refused, and the refusal makes nothing;
+- no crash at any step of `init` or of the first open locks out an initialized server;
+- one success in each of 50 rounds of four concurrent inits;
+- `ready()` hides no failure (with it re-raising, only the intended case fails);
+- the 20 mutants then present all caught, and 7 of its own 9;
+- the suites green on both Pythons, `storage.py` 100% covered.
+
+It found, all fixed:
+- this section did not exist yet, while the previous one still said the gap was open;
+- a directory that kept `IDENTITY` and lost its data opened as a new server under its old id,
+  which no peer can catch;
+- `init` deleted every `.tmp` in a directory it then refused, such as a mistyped path into
+  someone's documents;
+- a directory that had `PEERS` and lost `IDENTITY` was given a fresh id;
+- `init` did not sync the parent directories it created;
+- an empty log alone opened as a new server, and its test asserted nothing when it opened;
+- the name pattern matched before a trailing newline;
+- the README overstated what `init` refuses;
+- a test comment described what the server now refuses.
+
+The fixes moved the checkpoint into `init` and replaced the "IDENTITY or any data file" rule
+with the rules above.

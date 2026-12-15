@@ -15,6 +15,7 @@ from .cluster import TAIL_KINDS, cut_to_journal, damage_tail
 from .fileid import ident_path
 from .kv_server import journal_syncs
 from .test_storage import fold, record_runs, seed_record
+from .dirs import ready
 
 #: Trials of the torn-tail test (RAFT_TORN_TRIALS to change).
 TORN_TRIALS = int(os.environ.get("RAFT_TORN_TRIALS", "400"))
@@ -152,7 +153,7 @@ class TornTailTest(unittest.TestCase):
         data, journal = os.path.join(self.root, f"d{n}"), os.path.join(self.root, f"j{n}.jsonl")
         restore = journal_syncs(journal)
         try:
-            st = Storage(data, 1, "fsync")
+            st = Storage(ready(data, 1), 1, "fsync")
             st.open()
             durable = 0
             for k, r in enumerate(records):
@@ -171,7 +172,7 @@ class TornTailTest(unittest.TestCase):
         self.assertTrue(prefixes, f"trial {n}: not a prefix holding the {durable} synced records; tails {kinds}")
         # The log is usable after the cut: a record written and synced now comes back after it.
         extra = {"termVote": {"currentTerm": 10_000 + n, "votedFor": None}}
-        st = Storage(data, 1, "fsync")
+        st = Storage(ready(data, 1), 1, "fsync")
         st.open()
         st.persist(extra)
         st.sync()
@@ -197,7 +198,7 @@ class TornTailTest(unittest.TestCase):
 
 
 def open_storage(d: str) -> tuple[Optional[dict[str, Any]], str]:
-    st = Storage(d, 1, "fsync")
+    st = Storage(ready(d, 1), 1, "fsync")
     try:
         return st.open(), st.truncated[1] if st.truncated[0] else ""
     finally:
@@ -238,7 +239,7 @@ class CheckpointCrashTest(unittest.TestCase):
         restore = journal_syncs(journal)
         crashed, calls = False, 0
         try:
-            st = Storage(data, 1, "fsync")
+            st = Storage(ready(data, 1), 1, "fsync")
             st.open()
             for r in before:
                 st.persist(r)
@@ -276,7 +277,7 @@ class CheckpointCrashTest(unittest.TestCase):
             extra: list[dict[str, Any]] = []
             if restart:
                 extra = [{"termVote": {"currentTerm": 7, "votedFor": None}}]
-                st = Storage(data, 1, "fsync")
+                st = Storage(ready(data, 1), 1, "fsync")
                 try:
                     st.open()
                     st.persist(extra[0])
@@ -286,7 +287,7 @@ class CheckpointCrashTest(unittest.TestCase):
         finally:
             restore()
         cut_to_journal(data, journal, rnd)
-        st = Storage(data, 1, "fsync")
+        st = Storage(ready(data, 1), 1, "fsync")
         try:
             state = st.open()
             # Usable afterwards: a further checkpoint works, and a record synced after it comes back.
@@ -297,7 +298,7 @@ class CheckpointCrashTest(unittest.TestCase):
             st.close()
         prefixes = [k for k in range(durable, len(records) + 1) if fold(records[:k] + extra) == state]
         self.assertTrue(prefixes, f"crash at call {crash_at}: not a prefix holding the {durable} synced records")
-        st = Storage(data, 1, "fsync")
+        st = Storage(ready(data, 1), 1, "fsync")
         try:
             self.assertEqual((st.open() or {}).get("currentTerm"), 9)
         finally:
@@ -333,6 +334,7 @@ class CheckpointCrashTest(unittest.TestCase):
             def crash(path: str, mode: str) -> None:
                 raise _Crash()
 
+            ready(d, 1)  # before the crash is planted: it is the first open that is cut short
             storage._sync_dir = crash
             st = Storage(d, 1, "fsync")
             try:
@@ -341,7 +343,7 @@ class CheckpointCrashTest(unittest.TestCase):
             finally:
                 storage._sync_dir = real
                 st.close()
-            st = Storage(d, 1, "fsync")
+            st = Storage(ready(d, 1), 1, "fsync")
             try:
                 st.open()
                 st.persist({"termVote": {"currentTerm": 7, "votedFor": None}})
@@ -351,7 +353,7 @@ class CheckpointCrashTest(unittest.TestCase):
         finally:
             restore()
         cut_to_journal(d, journal, None)
-        st = Storage(d, 1, "fsync")
+        st = Storage(ready(d, 1), 1, "fsync")
         try:
             self.assertEqual((st.open() or {}).get("currentTerm"), 7)
         finally:
@@ -359,7 +361,7 @@ class CheckpointCrashTest(unittest.TestCase):
 
     def test_a_checkpoint_makes_two_syncs(self) -> None:
         import fcntl
-        st = Storage(os.path.join(self.root, "d"), 1, "full")
+        st = Storage(ready(os.path.join(self.root, "d"), 1), 1, "full")
         self.addCleanup(st.close)
         st.open()
         st.persist({"termVote": {"currentTerm": 1, "votedFor": None}, "log": {"from": 1, "entries": [{"term": 1, "command": None}] * 3}})
@@ -384,14 +386,14 @@ class CheckpointCrashTest(unittest.TestCase):
 
     def test_an_empty_log_past_the_newest_checkpoint_is_deleted_and_a_written_one_refused(self) -> None:
         d = os.path.join(self.root, "d")
-        st = Storage(d, 1, "fsync")
+        st = Storage(ready(d, 1), 1, "fsync")
         st.open()
         st.persist({"termVote": {"currentTerm": 3, "votedFor": 1}})
         st.sync()
         st.close()
         orphan = os.path.join(d, "log-00000000000000000001")
         open(orphan, "wb").close()  # a checkpoint's new log, its directory sync never landed
-        st = Storage(d, 1, "fsync")
+        st = Storage(ready(d, 1), 1, "fsync")
         state = st.open()
         self.assertEqual(state, fold([{"termVote": {"currentTerm": 3, "votedFor": 1}}]))
         self.assertFalse(os.path.exists(orphan))
@@ -401,7 +403,7 @@ class CheckpointCrashTest(unittest.TestCase):
         orphan2 = os.path.join(d, "log-00000000000000000002")
         with open(orphan2, "wb") as f:
             f.write(b"x")
-        st = Storage(d, 1, "fsync")
+        st = Storage(ready(d, 1), 1, "fsync")
         with self.assertRaisesRegex(StorageError, "log-2, not empty"):
             st.open()
         st.close()
@@ -410,7 +412,7 @@ class CheckpointCrashTest(unittest.TestCase):
         os.mkdir(e)
         with open(os.path.join(e, "log-00000000000000000000"), "wb") as f:
             f.write(b"x")
-        st = Storage(e, 1, "fsync")
+        st = Storage(ready(e, 1), 1, "fsync")
         with self.assertRaises(StorageError):
             st.open()
         st.close()
@@ -419,7 +421,7 @@ class CheckpointCrashTest(unittest.TestCase):
         d, journal = os.path.join(self.root, "d"), os.path.join(self.root, "j.jsonl")
         restore = journal_syncs(journal)  # from the start: the cut keeps only what the journal saw synced
         try:
-            st = Storage(d, 1, "fsync")
+            st = Storage(ready(d, 1), 1, "fsync")
             st.open()
             st.persist({"snapshot": {"lastIncludedIndex": 0, "lastIncludedTerm": 0, "config": [1], "data": {}}})
             st.close()
@@ -429,7 +431,7 @@ class CheckpointCrashTest(unittest.TestCase):
                 os.fsync(fd)
             finally:
                 os.close(fd)
-            st = Storage(d, 1, "fsync")
+            st = Storage(ready(d, 1), 1, "fsync")
             st.open()
             st.persist({"termVote": {"currentTerm": 4, "votedFor": None}})
             st.sync()
@@ -437,7 +439,7 @@ class CheckpointCrashTest(unittest.TestCase):
         finally:
             restore()
         cut_to_journal(d, journal, None)
-        st = Storage(d, 1, "fsync")
+        st = Storage(ready(d, 1), 1, "fsync")
         try:
             self.assertEqual((st.open() or {}).get("currentTerm"), 4)
         finally:
@@ -445,7 +447,7 @@ class CheckpointCrashTest(unittest.TestCase):
 
     def test_an_old_generation_that_comes_back_is_ignored_and_deleted(self) -> None:
         d = os.path.join(self.root, "d")
-        st = Storage(d, 1, "fsync")
+        st = Storage(ready(d, 1), 1, "fsync")
         st.open()
         first: dict[str, Any] = {"termVote": {"currentTerm": 3, "votedFor": 1}}
         st.persist(first)
@@ -461,7 +463,7 @@ class CheckpointCrashTest(unittest.TestCase):
         for n, data in old.items():  # the deletions were not synced, and a crash undid them
             with open(os.path.join(d, n), "wb") as f:
                 f.write(data)
-        st = Storage(d, 1, "fsync")
+        st = Storage(ready(d, 1), 1, "fsync")
         try:
             self.assertEqual(st.open(), fold([first, snap, later]))
         finally:

@@ -7,8 +7,10 @@ Layout of a data directory, for generation N:
     log-N           frames appended after checkpoint-N was taken: a PersistRecord each, and sync marks
     PROMISE         one frame: {"promised": ms}, how long this server may have told a leader it will
                     vote for no one else (lease reads); absent until a server runs with leases on
-    IDENTITY        one frame: {"node": id, "dir": hex}, a random id drawn when the directory is
-                    first opened, which the server sends its peers in its hello
+    IDENTITY        one frame: {"node": id, "dir": hex}, a random id drawn by init_directory()
+                    after the first checkpoint, which the server sends its peers in its hello. A
+                    directory with neither IDENTITY nor a checkpoint does not open, nor one with
+                    only one of them (DECISIONS.md, "A directory is made, not found")
     PEERS           one frame: {"peers": {id: hex}}, the directory id each peer has sent; a peer
                     that sends another has lost its directory, and is refused (DECISIONS.md, "A
                     server that lost its directory")
@@ -64,7 +66,7 @@ from .types import NodeId, PersistentState, PersistRecord, _check_entries, _chec
 _LEN = struct.Struct(">II")  # payload length, payload CRC-32
 _LEN_CRC = struct.Struct(">I")  # CRC-32 of the eight bytes before it
 _HEADER_SIZE = _LEN.size + _LEN_CRC.size
-_NAME = re.compile(r"^(checkpoint|log)-(\d{20})$")
+_NAME = re.compile(r"(checkpoint|log)-([0-9]{20})\Z")
 _HEX_ID = re.compile(r"[0-9a-f]{32}")  # a directory id: 16 random bytes in hex
 _NODE_KEY = re.compile(r"0|[1-9][0-9]*")  # a node id as PEERS writes it: ASCII digits, no leading zero
 _DAMAGED = object()  # _read_one: a file that is not one valid frame of JSON
@@ -285,17 +287,18 @@ class Storage:
     # --- Opening ---------------------------------------------------------------
 
     def open(self) -> Optional[PersistentState]:
-        """Lock the directory and read back the stored state (None: nothing stored yet)."""
+        """Lock the directory and read back the stored state (None: nothing stored yet). Refuses a
+        directory that init_directory() did not make and that holds no data, since it cannot be
+        told from one whose data was lost, and one that has lost its data or its IDENTITY
+        (_refusal)."""
         self._submit = None  # a thread an earlier open was given (run_on) may be gone
-        os.makedirs(self.path, exist_ok=True)
-        self._lock_fd = os.open(os.path.join(self.path, "LOCK"), os.O_RDWR | os.O_CREAT, 0o644)
+        if not os.path.isdir(self.path):
+            raise StorageError(self._not_initialized())
+        self._lock()
         try:
-            fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            os.close(self._lock_fd)
-            self._lock_fd = -1
-            raise StorageError(f"{self.path} is in use by another process")
-        try:
+            why = self._refusal()
+            if why is not None:
+                raise StorageError(why)
             state = self._open_locked()
             # After the state, so an error in it is reported as that; before the server sends anyone
             # its hello, which carries dir_id.
@@ -438,9 +441,88 @@ class Storage:
             pass
         return _DAMAGED
 
+    def _lock(self) -> None:
+        self._lock_fd = os.open(os.path.join(self.path, "LOCK"), os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(self._lock_fd)
+            self._lock_fd = -1
+            raise StorageError(f"{self.path} is in use by another process")
+
+    def _refusal(self) -> Optional[str]:
+        """Why this directory must not open, or None. A directory holds data if it has a
+        checkpoint (every open and init makes one before anything else); IDENTITY is written by
+        init_directory() after its checkpoint, so each without the other means something was lost,
+        except data with neither IDENTITY nor PEERS, which is a directory from before IDENTITY."""
+        names = os.listdir(self.path)
+        data = any((m := _NAME.match(n)) and m.group(1) == "checkpoint" for n in names)
+        if "IDENTITY" in names:
+            if data:
+                return None
+            return (f"{self.path} has an IDENTITY but no checkpoint: the data of server {self.node_id} is gone. "
+                    f"{self._remedy()}")
+        if not data:
+            if "PEERS" in names:
+                return f"{self.path} has PEERS but no IDENTITY and no checkpoint: its data is gone. {self._remedy()}"
+            return self._not_initialized()
+        if "PEERS" in names:
+            return (f"{self.path} has data and PEERS but no IDENTITY, so it ran with one and lost it: its peers "
+                    f"would take it for a new directory. Restore IDENTITY, or {self._remedy()[0].lower()}{self._remedy()[1:]}")
+        return None
+
+    def _leftover(self, name: str) -> bool:
+        """What an init that crashed leaves, and the open it runs clears: the lock, .tmp files,
+        and an empty log made before its checkpoint landed (module docstring)."""
+        if name == "LOCK" or name.endswith(".tmp"):
+            return True
+        m, p = _NAME.match(name), os.path.join(self.path, name)
+        return bool(m and m.group(1) == "log" and os.path.isfile(p) and os.path.getsize(p) == 0)
+
+    def _remedy(self) -> str:
+        return (f"Do not initialize it again under this id: remove {self.node_id} from the cluster and add the "
+                f"machine under a new id")
+
+    def _not_initialized(self) -> str:
+        if os.path.exists(self.path) and not os.path.isdir(self.path):
+            return f"{self.path} is not a directory"
+        return (f"{self.path} is not initialized: it has no IDENTITY and no data. If server {self.node_id} has never run, "
+                f"initialize it once (python -m raft_kv init {self.path} {self.node_id}). If it ran before and lost this "
+                f"directory, do not: remove {self.node_id} from the cluster and add the machine under a new id")
+
+    def init(self) -> str:
+        """Make this a data directory for a server that has never run: its first checkpoint, then
+        its id in IDENTITY, each durable before the next. Refuses, changing nothing, a directory
+        holding anything but what an interrupted init leaves (_leftover): an initialized one, a
+        server's data, or someone else's files. Returns the id."""
+        made: list[str] = []
+        d = os.path.abspath(self.path)
+        while not os.path.exists(d):
+            made.append(d)
+            d = os.path.dirname(d)
+        os.makedirs(self.path, exist_ok=True)
+        for m in reversed(made):  # each new directory's entry, in the directory above it
+            _sync_dir(os.path.dirname(m), self.sync_mode)
+        self._lock()
+        try:
+            names = os.listdir(self.path)
+            if "IDENTITY" in names:
+                raise StorageError(f"{self.path} is initialized already: not initializing it again")
+            held = sorted(n for n in names if not self._leftover(n))
+            if held:
+                raise StorageError(f"{self.path} is not empty ({', '.join(held[:3])}{', …' if len(held) > 3 else ''}): "
+                                   "not initializing it")
+            self._open_locked()  # clears the .tmp files and makes checkpoint-0, durably
+            drawn = os.urandom(16).hex()
+            self._replace(os.path.join(self.path, "IDENTITY"), encode_frame(_dumps({"node": self.node_id, "dir": drawn})))
+            return drawn
+        finally:
+            self.close()
+
     def _read_identity(self) -> str:
-        """This directory's id, drawn and made durable the first time it is opened (older
-        directories included): before the server sends it to anyone."""
+        """This directory's id: from IDENTITY, or for a directory from before IDENTITY existed (one
+        open() let through only because it holds data), drawn and made durable now, before the
+        server sends it to anyone."""
         doc = self._read_one("IDENTITY")
         if doc is _ABSENT:
             drawn = os.urandom(16).hex()
@@ -688,3 +770,10 @@ def _fold(state: Optional[PersistentState], r: PersistRecord) -> PersistentState
         del log[keep:]
         log.extend(rl["entries"])
     return state
+
+
+def init_directory(path: str, node_id: NodeId, sync_mode: str = "full") -> str:
+    """Make `path` the data directory of server `node_id`, which must never have run: once, when
+    the server is provisioned, never on every start. Returns the directory's id. See
+    Storage.init()."""
+    return Storage(path, node_id, sync_mode).init()

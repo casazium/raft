@@ -20,6 +20,7 @@ from raft_kv.transport import encode
 from raft_kv.server import INBOX_MAX, NotLeader, OutcomeUnknown, ReadAborted, Server, ServerStopped, _query
 
 from .test_server import KV, Cluster
+from .dirs import ready
 from .test_transport import free_ports, until
 
 
@@ -36,7 +37,7 @@ class ServerPathsTest(unittest.IsolatedAsyncioTestCase):
     def server(self, i: int = 1, addrs: Any = None, **kw: Any) -> Server:
         addrs = addrs or {1: ("127.0.0.1", free_ports(1)[0])}
         cfg = kw.pop("config", None) or RaftConfig(random=random.random, batch=True, election_timeout_min_ms=50, election_timeout_max_ms=100, heartbeat_interval_ms=20)
-        s = Server(i, addrs, os.path.join(self.root, f"{i}-{len(self.servers)}" if kw.pop("fresh", False) else str(i)),
+        s = Server(i, addrs, ready(os.path.join(self.root, f"{i}-{len(self.servers)}" if kw.pop("fresh", False) else str(i)), i),
                    KV(), cfg, sync_mode="fsync", **kw)
         self.servers.append(s)
         return s
@@ -70,7 +71,7 @@ class ServerPathsTest(unittest.IsolatedAsyncioTestCase):
                 busy.bind(("127.0.0.1", 0))
                 busy.listen()
                 port = busy.getsockname()[1]
-                where = os.path.join(self.root, f"d-{disk_thread}")
+                where = ready(os.path.join(self.root, f"d-{disk_thread}"), 1)
                 s = Server(1, {1: ("127.0.0.1", port)}, where, KV(), RaftConfig(random=random.random, batch=True),
                            sync_mode="fsync", disk_thread=disk_thread)
                 with self.assertRaises(OSError):
@@ -298,7 +299,7 @@ class ServerPathsTest(unittest.IsolatedAsyncioTestCase):
         # guard for a caller that drops one still waiting.
         from raft_kv.server import _PendingRead
 
-        s = Server(1, {1: ("127.0.0.1", 1)}, os.path.join(self.root, "unit"), KV())
+        s = Server(1, {1: ("127.0.0.1", 1)}, ready(os.path.join(self.root, "unit"), 1), KV())
         loop = asyncio.get_running_loop()
         mine, theirs, done = loop.create_future(), loop.create_future(), loop.create_future()
         done.set_result("answered")
@@ -364,7 +365,7 @@ class LoopClosedTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root, True)
 
     def started_sync(self) -> tuple[Server, asyncio.AbstractEventLoop, "concurrent.futures.Future[None]"]:
-        s = Server(1, {1: ("127.0.0.1", 1)}, os.path.join(self.root, "unit"), KV())
+        s = Server(1, {1: ("127.0.0.1", 1)}, ready(os.path.join(self.root, "unit"), 1), KV())
         loop = asyncio.new_event_loop()
         self.addCleanup(loop.close)
         f: "concurrent.futures.Future[None]" = concurrent.futures.Future()

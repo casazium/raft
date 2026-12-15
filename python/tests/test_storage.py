@@ -2,6 +2,7 @@
 
 import concurrent.futures
 import errno
+import fcntl
 import json
 import os
 import random
@@ -63,6 +64,8 @@ class StorageTest(unittest.TestCase):
         return os.path.join(self.dir, name)
 
     def open(self, name: str = "n", node: int = 1) -> tuple[Storage, Optional[dict[str, Any]]]:
+        if not os.path.exists(self.path(name)):  # made as an operator would, the first time
+            storage.init_directory(self.path(name), node, SYNC)
         s = Storage(self.path(name), node, sync_mode=SYNC)
         self.addCleanup(s.close)
         return s, s.open()
@@ -1123,7 +1126,8 @@ class StorageTest(unittest.TestCase):
         self.assertRegex(s.dir_id, "^[0-9a-f]{32}$")
         self.assertNotEqual(s.dir_id, first)
         s.close()
-        # Gone with the rest of the directory: a new one, which is what its peers will notice.
+        # Gone with the rest of the directory and initialized again (the helper does what an operator
+        # must not): a new id, which is what its peers will notice.
         shutil.rmtree(self.path())
         s, state = self.open()
         self.assertIsNone(state)
@@ -1174,6 +1178,270 @@ class StorageTest(unittest.TestCase):
         self.assertEqual(state["currentTerm"], 4)
         self.assertRegex(s.dir_id, "^[0-9a-f]{32}$")
         self.assertEqual([f for f in os.listdir(self.path()) if f.endswith(".tmp")], [])
+
+    def test_a_directory_that_was_not_initialized_or_lost_its_data_does_not_open(self) -> None:
+        def refused(path: str, says: str, node: int = 1) -> str:
+            before = sorted(os.listdir(path)) if os.path.isdir(path) else None
+            st = Storage(path, node, sync_mode=SYNC)
+            with self.assertRaises(StorageError) as e:
+                st.open()
+            st.close()  # nothing held: closing again is harmless
+            if before is not None:  # nothing made but the lock, and the lock let go
+                self.assertEqual(sorted(set(os.listdir(path)) - {"LOCK"}), [n for n in before if n != "LOCK"])
+                fd = os.open(os.path.join(path, "LOCK"), os.O_RDWR)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(fd)
+            msg = str(e.exception)
+            self.assertTrue(msg.startswith(f"{path} {says}"), msg)
+            return msg
+
+        def holding(name: str, *files: str) -> str:
+            d = self.path(name)
+            os.makedirs(d)
+            for f in files:
+                with open(os.path.join(d, f), "wb") as fh:
+                    fh.write(b"{}")
+            return d
+
+        LOG = "log-" + "0" * 20
+        not_init = "is not initialized: it has no IDENTITY and no data."
+        # Missing: refused, and not made (an open no longer creates the directory).
+        missing = os.path.join(self.path("gone"), "deeper")
+        msg = refused(missing, not_init)
+        self.assertIn(f"python -m raft_kv init {missing} 1)", msg)
+        self.assertIn("do not: remove 1 from the cluster", msg)
+        self.assertFalse(os.path.exists(self.path("gone")))
+        # Empty, or holding only what is not data: a lock, a leftover, near-miss names, a log alone.
+        msg = refused(holding("e"), not_init, 7)
+        self.assertIn("python -m raft_kv init", msg)
+        self.assertIn("remove 7 from the cluster", msg)
+        empty: list[tuple[str, ...]] = [("LOCK",), ("PROMISE",), ("IDENTITY.tmp",), ("checkpoint-1",), ("checkpoint-000000000000000000001",),
+                      ("checkpoint-0000000000000000000\u0661",), ("checkpoint-00000000000000000000\n",), (LOG,),
+                                         ("log-00000000000000000007",)]
+        for files in empty:
+            with self.subTest(files=files):
+                refused(holding(f"n{len(os.listdir(self.dir))}", *files), not_init)
+        # A file is not a directory.
+        plain = self.path("file")
+        with open(plain, "w") as fh:
+            fh.write("x")
+        refused(plain, "is not a directory")
+        # Lost: IDENTITY without a checkpoint (init writes it after one), or PEERS without IDENTITY.
+        lost: list[tuple[str, ...]] = [("IDENTITY",), ("IDENTITY", "PEERS"), ("IDENTITY", LOG), ("IDENTITY", "PROMISE")]
+        for files in lost:
+            with self.subTest(files=files):
+                msg = refused(holding(f"n{len(os.listdir(self.dir))}", *files), "has an IDENTITY but no checkpoint: the data of server 1 is gone. ")
+                self.assertTrue(msg.endswith("remove 1 from the cluster and add the machine under a new id"), msg)
+        refused(holding("p", "PEERS"), "has PEERS but no IDENTITY and no checkpoint: its data is gone. Do not initialize")
+        # A real directory that lost files.
+        s, _ = self.open("ran")
+        s.persist({"termVote": {"currentTerm": 4, "votedFor": 2}})
+        s.close()
+        for n in os.listdir(self.path("ran")):
+            if n.startswith("checkpoint-"):
+                os.unlink(os.path.join(self.path("ran"), n))
+        refused(self.path("ran"), "has an IDENTITY but no checkpoint")
+        s, _ = self.open("ran2")
+        s.remember_peer(2, "a" * 32)
+        s.close()
+        os.unlink(os.path.join(self.path("ran2"), "IDENTITY"))
+        refused(self.path("ran2"), "has data and PEERS but no IDENTITY, so it ran with one and lost it")
+        # Data from before IDENTITY (a checkpoint, no PEERS) opens as it did, and gets an id.
+        s, _ = self.open("old")
+        s.persist({"termVote": {"currentTerm": 2, "votedFor": None}})
+        s.close()
+        os.unlink(os.path.join(self.path("old"), "IDENTITY"))
+        st = Storage(self.path("old"), 1, sync_mode=SYNC)
+        state = st.open()
+        assert state is not None
+        self.assertEqual(state["currentTerm"], 2)
+        self.assertRegex(st.dir_id, "^[0-9a-f]{32}$")
+        st.close()
+
+    def test_init_makes_a_checkpoint_then_an_id_once_and_only_in_an_empty_directory(self) -> None:
+        d = os.path.join(self.path("a"), "nested")  # made, parents included
+        made = storage.init_directory(d, 3, SYNC)
+        self.assertRegex(made, "^[0-9a-f]{32}$")
+        self.assertEqual(sorted(os.listdir(d)), ["IDENTITY", "LOCK", "checkpoint-00000000000000000000", "log-00000000000000000000"])
+        with open(os.path.join(d, "IDENTITY"), "rb") as f:
+            self.assertEqual(json.loads(read_frames(f.read())[0][0]), {"node": 3, "dir": made})
+        st = Storage(d, 3, sync_mode=SYNC)
+        self.assertIsNone(st.open())  # nothing stored yet
+        self.assertEqual(st.dir_id, made)
+        with self.assertRaisesRegex(StorageError, f"^{re.escape(d)} is in use by another process$"):
+            storage.init_directory(d, 3, SYNC)
+        st.persist({"termVote": {"currentTerm": 1, "votedFor": 3}})
+        st.close()
+        # Never again: initialized, then holding data, the id unchanged either way.
+        with self.assertRaisesRegex(StorageError, f"^{re.escape(d)} is initialized already: not initializing it again$"):
+            storage.init_directory(d, 3, SYNC)
+        os.unlink(os.path.join(d, "IDENTITY"))
+        with self.assertRaisesRegex(StorageError, f"^{re.escape(d)} is not empty \\(checkpoint-0+, log-0+\\): not initializing it$"):
+            storage.init_directory(d, 3, SYNC)
+        self.assertFalse(os.path.exists(os.path.join(d, "IDENTITY")))
+        # Someone else's files: named, three at most, and nothing deleted, .tmp files included.
+        e = self.path("b")
+        os.makedirs(e)
+        for n in ("photos", "a.txt", "draft.tmp", "a.txt.tmp"):
+            open(os.path.join(e, n), "w").close()
+        with self.assertRaisesRegex(StorageError, r" is not empty \(a\.txt, photos\): not initializing it$"):
+            storage.init_directory(e, 1, SYNC)
+        self.assertEqual(sorted(os.listdir(e)), ["LOCK", "a.txt", "a.txt.tmp", "draft.tmp", "photos"])
+        for n in ("b", "c"):
+            open(os.path.join(e, n), "w").close()
+        with self.assertRaisesRegex(StorageError, r" is not empty \(a\.txt, b, c, …\): not initializing it$"):
+            storage.init_directory(e, 1, SYNC)
+        fd = os.open(os.path.join(e, "LOCK"), os.O_RDWR)  # a refused init lets the lock go
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+        g = self.path("g")
+        os.makedirs(g)
+        with open(os.path.join(g, "log-00000000000000000000"), "wb") as fh:
+            fh.write(b"x")
+        with self.assertRaisesRegex(StorageError, r" is not empty \(log-0{20}\)"):
+            storage.init_directory(g, 1, SYNC)
+        h = self.path("h")  # an empty checkpoint is not a leftover: checkpoints land by rename
+        os.makedirs(h)
+        open(os.path.join(h, "checkpoint-00000000000000000000"), "w").close()
+        with self.assertRaisesRegex(StorageError, r" is not empty \(checkpoint-0{20}\)"):
+            storage.init_directory(h, 1, SYNC)
+        os.makedirs(os.path.join(g, "log-00000000000000000001"))  # a directory under a log's name
+        with self.assertRaisesRegex(StorageError, r" is not empty \(log-0{20}, log-0{19}1\)"):
+            storage.init_directory(g, 1, SYNC)
+        os.makedirs(os.path.join(self.path("c"), "sub"))  # a directory inside counts too
+        with self.assertRaisesRegex(StorageError, r" is not empty \(sub\)"):
+            storage.init_directory(self.path("c"), 1, SYNC)
+        # LOCK and leftover .tmp files alone are not content: the .tmp files are cleared.
+        left = self.path("f")
+        os.makedirs(left)
+        for n in ("LOCK", "IDENTITY.tmp", "x.tmp"):
+            open(os.path.join(left, n), "w").close()
+        storage.init_directory(left, 1, SYNC)
+        self.assertEqual(sorted(os.listdir(left)), ["IDENTITY", "LOCK", "checkpoint-00000000000000000000", "log-00000000000000000000"])
+        with self.assertRaises(FileExistsError):  # a file in the way: the command line reports it
+            storage.init_directory(os.path.join(left, "IDENTITY"), 1, SYNC)
+
+    def test_init_is_durable_before_it_returns_and_a_crash_leaves_a_directory_that_opens_or_is_refused(self) -> None:
+        d = os.path.join(self.path("top"), "mid", "n")
+        done: list[str] = []
+        real = (storage._full_sync, os.replace)
+
+        def sync(fd: int, mode: str) -> None:
+            done.append("sync")
+            real[0](fd, mode)
+
+        def replace(a: str, b: str) -> None:
+            done.append(f"replace {os.path.basename(a)} {os.path.basename(b)}")
+            real[1](a, b)
+
+        def sync_dir(path: str, mode: str) -> None:
+            done.append(f"directory {os.path.relpath(path, self.dir)}")
+
+        with mock.patch.object(storage, "_full_sync", side_effect=sync), \
+                mock.patch.object(os, "replace", side_effect=replace), \
+                mock.patch.object(storage, "_sync_dir", side_effect=sync_dir):
+            storage.init_directory(d, 1, SYNC)
+        # The new directories' entries first, top down; then checkpoint-0; IDENTITY last.
+        self.assertEqual(done[:3], ["directory .", "directory top", "directory top/mid"])
+        at = done.index("replace IDENTITY.tmp IDENTITY")
+        self.assertEqual(done[at - 1:], ["sync", "replace IDENTITY.tmp IDENTITY", "directory top/mid/n"])
+        self.assertLess(done.index("replace checkpoint-00000000000000000000.tmp checkpoint-00000000000000000000"), at)
+        self.assertIn("directory top/mid/n", done[3:at])  # checkpoint-0 durable before IDENTITY is written
+        # An existing parent is not synced again for nothing.
+        done.clear()
+        with mock.patch.object(storage, "_sync_dir", side_effect=sync_dir):
+            storage.init_directory(self.path("solo"), 1, SYNC)
+        self.assertEqual(done[0], "directory .")
+        self.assertNotIn("directory top", done)
+
+        # A crash at IDENTITY's rename: a checkpoint and no IDENTITY, a server that never ran. It
+        # opens as one from before IDENTITY would, with an id of its own; init again is refused.
+        e = self.path("crash")
+
+        def crash_identity(a: str, b: str) -> None:
+            if b.endswith("IDENTITY"):
+                raise OSError("crash")
+            real[1](a, b)
+
+        with mock.patch.object(os, "replace", side_effect=crash_identity):
+            with self.assertRaisesRegex(OSError, "crash"):
+                storage.init_directory(e, 1, SYNC)
+        self.assertNotIn("IDENTITY", os.listdir(e))
+        with self.assertRaisesRegex(StorageError, "is not empty"):
+            storage.init_directory(e, 1, SYNC)
+        st = Storage(e, 1, sync_mode=SYNC)
+        self.assertIsNone(st.open())
+        self.assertRegex(st.dir_id, "^[0-9a-f]{32}$")
+        st.close()
+        # A crash before checkpoint-0 lands (its log made, empty): still not initialized, and init
+        # again clears the log and works. A log with anything in it is not a leftover.
+        f = self.path("early")
+
+        def crash_checkpoint(a: str, b: str) -> None:
+            raise OSError("crash")
+
+        with mock.patch.object(os, "replace", side_effect=crash_checkpoint):
+            with self.assertRaisesRegex(OSError, "crash"):
+                storage.init_directory(f, 1, SYNC)
+        with self.assertRaisesRegex(StorageError, "is not initialized"):
+            Storage(f, 1, sync_mode=SYNC).open()
+        self.assertIn("log-00000000000000000000", os.listdir(f))
+        made = storage.init_directory(f, 1, SYNC)  # the leftovers cleared
+        st = Storage(f, 1, sync_mode=SYNC)
+        st.open()
+        self.assertEqual(st.dir_id, made)
+        self.assertEqual([n for n in os.listdir(f) if n.endswith(".tmp")], [])
+        st.close()
+
+    def test_a_crash_at_any_step_of_init_leaves_a_directory_that_opens_or_takes_init_again(self) -> None:
+        # Never a directory locked out: each sync, rename and directory sync of init in turn.
+        real = (storage._full_sync, storage._sync_dir, os.replace)
+        outcomes: set[str] = set()
+        k = 0
+        while True:
+            d = os.path.join(self.path(f"c{k}"), "n")
+            calls = [0]
+
+            def step(fn: Any) -> Any:
+                def wrapped(*a: Any) -> Any:
+                    calls[0] += 1
+                    if calls[0] == k + 1:
+                        raise OSError("crash")
+                    return fn(*a)
+                return wrapped
+
+            with mock.patch.object(storage, "_full_sync", side_effect=step(real[0])), \
+                    mock.patch.object(storage, "_sync_dir", side_effect=step(real[1])), \
+                    mock.patch.object(os, "replace", side_effect=step(real[2])):
+                try:
+                    storage.init_directory(d, 1, SYNC)
+                except OSError:
+                    crashed = True
+                else:
+                    crashed = False
+            if not crashed:
+                break
+            st = Storage(d, 1, sync_mode=SYNC)
+            try:
+                st.open()
+                outcomes.add("opens")
+                self.assertRegex(st.dir_id, "^[0-9a-f]{32}$")
+            except StorageError as e:
+                self.assertIn("is not initialized", str(e), f"crash at step {k}")
+                made = storage.init_directory(d, 1, SYNC)
+                st = Storage(d, 1, sync_mode=SYNC)
+                st.open()
+                self.assertEqual(st.dir_id, made)
+                outcomes.add("init again")
+            finally:
+                st.close()
+            k += 1
+        self.assertGreaterEqual(k, 7)  # 2 parents, checkpoint-0's sync, rename and directory, IDENTITY's
+        self.assertEqual(outcomes, {"opens", "init again"})
 
     def test_a_damaged_or_foreign_identity_refuses_to_open(self) -> None:
         s, _ = self.open()
@@ -1312,6 +1580,7 @@ class StorageTest(unittest.TestCase):
         self.assertEqual(state["snapshot"], snap)  # type: ignore[index]
 
     def test_sync_and_persist_on_storage_that_is_not_open_are_refused(self) -> None:
+        storage.init_directory(self.path(), 1, SYNC)
         s = Storage(self.path(), 1, sync_mode=SYNC)
         with self.assertRaisesRegex(StorageError, "storage is not open"):
             s.sync()

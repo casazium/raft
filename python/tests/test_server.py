@@ -22,6 +22,7 @@ from raft_kv.server import INBOX_MAX, NotLeader, OutcomeUnknown, ProposalLost, R
 from raft_kv.transport import Transport, encode
 from raft_kv.types import snapshot_text
 
+from .dirs import ready
 from .test_transport import free_ports, until, until_moving
 
 logging.getLogger("raft_kv.server").setLevel(logging.CRITICAL)
@@ -81,7 +82,7 @@ class Cluster:
 
     async def start(self, i: int) -> Server:
         cfg = RaftConfig(random=random.random, batch=True, **self.config)
-        s = Server(i, self.addrs, os.path.join(self.root, str(i)), KV(), cfg, sync_mode="fsync", transport_options=self.transport,
+        s = Server(i, self.addrs, ready(os.path.join(self.root, str(i)), i), KV(), cfg, sync_mode="fsync", transport_options=self.transport,
                    **self.server_options)
         await s.start()
         self.servers[i] = s
@@ -270,9 +271,20 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         await c.stop(y)
         await c.propose({"k": "b", "v": 2})  # committed by the leader and x alone
         self.assertEqual({i: s.refused_peers for i, s in c.servers.items()}, {i: {} for i in c.servers})
-        # Restarted with an empty directory, it is refused, and counts for nothing.
+        # Its directory lost, x does not start on an empty one (DECISIONS.md, "A directory is made,
+        # not found"), and makes nothing in its place.
         await c.stop(x)
         shutil.rmtree(os.path.join(c.root, str(x)))
+        bare = Server(x, c.addrs, os.path.join(c.root, str(x)), KV(), RaftConfig(random=random.random, batch=True, **c.config),
+                      sync_mode="fsync")
+        with self.assertRaisesRegex(StorageError, "is not initialized: it has no IDENTITY and no data. .* If it ran before "
+                                                  f"and lost this directory, do not: remove {x} from the cluster"):
+            await bare.start()
+        self.assertFalse(bare.running)
+        await bare.stop()
+        self.assertFalse(os.path.exists(os.path.join(c.root, str(x))))
+        # Initialized again by an operator who should not have, it is refused by the peers that
+        # knew it, and counts for nothing.
         heard: list[Any] = []
         taken = leader._on_message
 
@@ -387,9 +399,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(s.running)
         # A server whose storage refused to open (another node's directory) stops cleanly.
         other = os.path.join(self.root, "foreign")
-        made = Storage(other, 2, "fsync")
-        made.open()  # leaves an IDENTITY for node 2
-        made.close()
+        ready(other, 2)  # an IDENTITY for node 2
         bad = Server(9, {9: ("127.0.0.1", free_ports(1)[0])}, other, KV(), RaftConfig(random=random.random), sync_mode="fsync")
         with self.assertRaisesRegex(StorageError, "belongs to node 2, not 9$"):
             await bad.start()
@@ -473,7 +483,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
 
     def test_a_piece_that_cannot_fit_a_frame_is_refused_at_construction(self) -> None:
         with self.assertRaisesRegex(ValueError, "does not fit max_frame"):
-            Server(1, {1: ("127.0.0.1", 1)}, os.path.join(self.root, "x"), KV(),
+            Server(1, {1: ("127.0.0.1", 1)}, ready(os.path.join(self.root, "x"), 1), KV(),
                    RaftConfig(random=random.random, snapshot_chunk_size=64 << 10), transport_options={"max_frame": 128 << 10})
 
     async def test_a_whole_cluster_restart_keeps_every_acknowledged_write(self) -> None:
@@ -862,13 +872,13 @@ class LeasePromiseTest(unittest.IsolatedAsyncioTestCase):
     def server(self, min_ms: float, leases: bool = True, drift: float = 0) -> Server:
         cfg = RaftConfig(random=random.random, batch=True, lease_reads=leases, election_timeout_min_ms=cast(int, min_ms),
                          election_timeout_max_ms=5000, heartbeat_interval_ms=20, max_clock_drift=drift)
-        return Server(1, {1: ("127.0.0.1", self.port)}, os.path.join(self.root, "1"), KV(), cfg, sync_mode="fsync")
+        return Server(1, {1: ("127.0.0.1", self.port)}, ready(os.path.join(self.root, "1"), 1), KV(), cfg, sync_mode="fsync")
 
     async def asyncSetUp(self) -> None:
         self.port = free_ports(1)[0]
 
     def on_disk(self) -> float:
-        st = Storage(os.path.join(self.root, "1"), 1, "fsync")
+        st = Storage(ready(os.path.join(self.root, "1"), 1), 1, "fsync")
         try:
             st.open()
             return st.promised
@@ -962,7 +972,7 @@ class LeasePromiseTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(OSError):
             await s.start()
         self.assertEqual(self.on_disk(), 60)
-        st = Storage(os.path.join(self.root, "1"), 1, "fsync")  # meanwhile another run, with a longer timeout
+        st = Storage(ready(os.path.join(self.root, "1"), 1), 1, "fsync")  # meanwhile another run, with a longer timeout
         st.open()
         st.promise(1500)
         st.close()
@@ -1146,7 +1156,7 @@ class SnapshotExpansionTest(unittest.IsolatedAsyncioTestCase):
 
     def server(self, threshold: int = 32, **kw: Any) -> Server:
         cfg = RaftConfig(random=random.random, snapshot_threshold=threshold)
-        s = Server(1, {1: ("127.0.0.1", 1)}, os.path.join(self.root, f"s{len(os.listdir(self.root))}"), KV(), cfg, **kw)
+        s = Server(1, {1: ("127.0.0.1", 1)}, ready(os.path.join(self.root, f"s{len(os.listdir(self.root))}"), 1), KV(), cfg, **kw)
         s.storage.open()
         self.addCleanup(s.storage.close)
         return s
@@ -1244,7 +1254,7 @@ class SnapshotExpansionTest(unittest.IsolatedAsyncioTestCase):
         self.apply(s, 100)
         self.assertEqual(s.config.snapshot_threshold, 32)
         cfg = RaftConfig(random=random.random)
-        t = Server(1, {1: ("127.0.0.1", 1)}, os.path.join(self.root, "t"), KV(), cfg)
+        t = Server(1, {1: ("127.0.0.1", 1)}, ready(os.path.join(self.root, "t"), 1), KV(), cfg)
         t.storage.open()
         self.addCleanup(t.storage.close)
         t.storage.persist({"snapshot": {"lastIncludedIndex": 0, "lastIncludedTerm": 0, "config": [1], "data": {"d": "q" * 3000}}})
@@ -1944,7 +1954,7 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
         # future already done: settling it would raise InvalidStateError, which _synced takes
         # as a failure and stops the server. In the full suite this was reached only by timing,
         # so CI's coverage of it varied (DECISIONS.md, "Coverage that varied by timing").
-        s = Server(1, {1: ("127.0.0.1", 1)}, os.path.join(self.root, "unit"), KV())
+        s = Server(1, {1: ("127.0.0.1", 1)}, ready(os.path.join(self.root, "unit"), 1), KV())
         loop = asyncio.get_running_loop()
         gone, kept, failed = loop.create_future(), loop.create_future(), loop.create_future()
         s._sync_asked = 1  # one sync asked for and not done: answers wait for it
@@ -1968,7 +1978,7 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
         # (DECISIONS.md, "Coverage that varied by timing").
         from raft_kv.server import _Proposal
 
-        s = Server(1, {1: ("127.0.0.1", 1)}, os.path.join(self.root, "unit"), KV())
+        s = Server(1, {1: ("127.0.0.1", 1)}, ready(os.path.join(self.root, "unit"), 1), KV())
         loop = asyncio.get_running_loop()
         mine, theirs = loop.create_future(), loop.create_future()
         a, b = _Proposal(1, mine, True), _Proposal(2, theirs, True)
@@ -1983,7 +1993,7 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
 
     def test_past_the_limit_every_message_sent_at_once_is_withheld_and_not_before(self) -> None:
         # Each kind that goes at once, at the limit and just past it, with the loop's clock set.
-        s = Server(1, {1: ("127.0.0.1", 1), 2: ("127.0.0.1", 2)}, os.path.join(self.root, "unit"), KV(),
+        s = Server(1, {1: ("127.0.0.1", 1), 2: ("127.0.0.1", 2)}, ready(os.path.join(self.root, "unit"), 1), KV(),
                    copy_limit=1.0)
         clock = mock.Mock()
         s._loop = clock
@@ -2014,12 +2024,12 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((len(sent), s.sends_withheld), (5, 3))
 
     def test_copy_limit_must_be_a_positive_number_or_none(self) -> None:
-        self.assertEqual(Server(1, {1: ("127.0.0.1", 1)}, os.path.join(self.root, "default"), KV()).copy_limit, 5.0)
+        self.assertEqual(Server(1, {1: ("127.0.0.1", 1)}, ready(os.path.join(self.root, "default"), 1), KV()).copy_limit, 5.0)
         for n, bad in enumerate((0, -1, float("nan"), float("inf"), True, "5")):
             with self.assertRaises(ValueError, msg=repr(bad)):
-                Server(1, {1: ("127.0.0.1", 1)}, os.path.join(self.root, f"bad{n}"), KV(), copy_limit=bad)  # type: ignore[arg-type]
+                Server(1, {1: ("127.0.0.1", 1)}, ready(os.path.join(self.root, f"bad{n}"), 1), KV(), copy_limit=bad)  # type: ignore[arg-type]
         for n, good in enumerate((None, 0.5, 5)):
-            self.assertEqual(Server(1, {1: ("127.0.0.1", 1)}, os.path.join(self.root, f"good{n}"), KV(),
+            self.assertEqual(Server(1, {1: ("127.0.0.1", 1)}, ready(os.path.join(self.root, f"good{n}"), 1), KV(),
                                     copy_limit=good).copy_limit, good)
 
     async def quick(self, n: int) -> Cluster:

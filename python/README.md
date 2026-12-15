@@ -71,6 +71,7 @@ class Counter:                                   # deterministic; JSON-ready sna
     def query(self, q): return self.n            # optional: answers remote clients' reads
 
 addresses = {1: ("10.0.0.1", 7001), 2: ("10.0.0.2", 7001), 3: ("10.0.0.3", 7001)}
+# Once, when server 1 is provisioned, never on every start: python -m raft_kv init /var/lib/raft/1 1
 server = Server(1, addresses, "/var/lib/raft/1", Counter())
 await server.start()
 
@@ -122,16 +123,24 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
 - **Never restart a server under its id with an empty or older data directory.** Raft assumes
   persisted state survives: such a server can vote twice in a term, and the leader will not catch
   it up. A replaced machine joins under a new id (`add_server`), and the old id is removed.
-  - An empty or replaced directory is caught only in part. Each directory gets a random id when
-    first opened (`IDENTITY`), each server sends its id when it connects, and each peer keeps the
-    first one it hears (`PEERS`). A peer refuses a server whose id has changed, logging why once,
-    and takes nothing from it, its votes included. The refusal lasts: rejoining needs a new id.
-  - But only a peer that heard the old id refuses. One that was down, or cut off from that
-    server, until after the directory was lost takes the new id as its first and counts its
-    votes, and that is enough for two leaders in one term and a committed write lost (DECISIONS.md,
-    "A server that lost its directory", reproduced with three servers). Nor is an older copy of the
-    same directory caught (a restored backup keeps its id), nor a server from before 2026-12-14,
-    or one on record that sends no id, which is taken unchecked.
+  - A server does not start on a directory that holds no data unless `python -m raft_kv init DIR
+    ID` made it: an empty directory cannot be told from one whose data was lost. Run `init` once,
+    when the server is provisioned, and never again under that id. It refuses, changing nothing, a
+    directory holding anything but what an interrupted `init` leaves. A server also refuses a
+    directory that kept its `IDENTITY` but lost its checkpoints, or kept `PEERS` but lost
+    `IDENTITY`. Directories with data from before 2026-12-14 keep opening.
+  - As a second layer, each directory has a random id (`IDENTITY`), each server sends its id when
+    it connects, and each peer keeps the first one it hears (`PEERS`). A peer refuses a server
+    whose id has changed, logging why once, and takes nothing from it, its votes included. The
+    refusal lasts: rejoining needs a new id.
+  - Not caught: a directory initialized again under an id that ran before is refused only by
+    peers that heard the old id. One that was down, or cut off from that server, until after
+    takes the new id as its first and counts its votes, which is enough for two leaders in one
+    term and a committed write lost (DECISIONS.md, "A server that lost its directory", reproduced
+    with three servers). Nor is an older copy of the same directory caught (a restored backup
+    keeps its id), nor a copy of an initialized directory that never ran (an image built after
+    `init`: every copy is the same server), nor a server from before 2026-12-14, or one on record
+    that sends no id, which is taken unchecked.
 - Snapshots, commands and results go through JSON: dict keys become strings, tuples become lists.
   JSON-ready also means UTF-8 (no lone surrogate) and a depth the disk takes: nothing stored nests
   deeper than 512 levels (`raft_kv.storage.MAX_STORED_DEPTH`), which leaves 505 for a result,
