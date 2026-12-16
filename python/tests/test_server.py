@@ -2253,14 +2253,89 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
                                     copy_limit=good).copy_limit, good)
 
     async def quick(self, n: int) -> Cluster:
-        """n servers whose check-quorum window (election_timeout_min) is 150 ms, as by default."""
+        """n servers whose check-quorum window (election_timeout_min) is 150 ms, as by default, led by
+        server 1."""
         self.cluster = c = Cluster(list(range(1, n + 1)), self.root, election_timeout_min_ms=150,
                                    election_timeout_max_ms=300)
         for i in c.ids:
             await c.start(i)
-        c.servers[1]._set_timer("election", 0)
-        await until(lambda: c.servers[1].view().role == "leader")
+        s1 = c.servers[1]
+        s1._set_timer("election", 0)
+        # Server 1 stands first, but another can lead before it does: on a slow runner, starting the
+        # servers can outlast a 150-300 ms timeout, and one may have won term 1 already (CI, Linux
+        # 3.15, 2026-12-15; inferred, not traced), or another's timeout can fire during server 1's
+        # election. So whoever leads hands leadership to server 1, as the tests using this assume.
+        # A transfer gives up after election_timeout_max_ms (node.py), so 1 s is enough to wait.
+        for _ in range(5):
+            leader = await c.leader(hook=False)
+            if leader is s1:
+                break
+            if await leader.transfer_leadership(1):
+                with contextlib.suppress(AssertionError):
+                    await until(lambda: s1.view().role == "leader", 1.0)
+            else:  # refused: no leader to transfer from just now
+                await asyncio.sleep(0.1)
+            if s1.view().role == "leader":
+                break
+        self.assertEqual(s1.view().role, "leader", {i: (x.view().role, x.view().term) for i, x in c.servers.items()})
         return c
+
+    def another_leads_first(self) -> Any:
+        """Patch Cluster.start so that, once the last server is up, server 2 is elected before
+        quick() fires server 1's election: what a slow start can do."""
+        real_start = Cluster.start
+
+        async def start(c: Cluster, i: int) -> Server:
+            s = await real_start(c, i)
+            if i == c.ids[-1]:
+                c.servers[2]._set_timer("election", 0)
+                await until(lambda: c.servers[2].view().role == "leader")
+            return s
+
+        return mock.patch.object(Cluster, "start", start)
+
+    def counting_transfers(self, refuse_first: int = 0) -> tuple[Any, list[tuple[int, int, bool]]]:
+        """Patch Server.transfer_leadership to record (from, to, accepted); the first `refuse_first`
+        calls are refused without reaching the node."""
+        calls: list[tuple[int, int, bool]] = []
+        real = Server.transfer_leadership
+
+        async def transfer(srv: Server, target: int) -> bool:
+            ok = False if len(calls) < refuse_first else await real(srv, target)
+            calls.append((srv.id, target, ok))
+            return ok
+
+        return mock.patch.object(Server, "transfer_leadership", transfer), calls
+
+    async def test_quick_hands_the_lead_to_server_1_when_another_won_during_startup(self) -> None:
+        # Server 2 leads term 1 before quick() fires server 1's election, which then changes
+        # nothing (the old quick() timed out waiting). Server 2 hands over.
+        patch, calls = self.counting_transfers()
+        with self.another_leads_first(), patch:
+            c = await self.quick(5)
+        self.assertEqual(calls[0], (2, 1, True))
+        self.assertTrue(all(dst == 1 for _, dst, _ in calls), calls)
+        s1 = c.servers[1]
+        self.assertEqual((s1.view().role, s1.view().term), ("leader", 2))
+        self.assertEqual([i for i, x in c.servers.items() if x.view().role == "leader" and x.view().term == 2], [1])
+        self.assertIsNone(await s1.propose({"k": "a", "v": 1}))  # and it leads: a write commits
+
+    async def test_quick_tries_again_when_a_transfer_is_refused(self) -> None:
+        patch, calls = self.counting_transfers(refuse_first=2)
+        with self.another_leads_first(), patch:
+            c = await self.quick(5)
+        self.assertEqual([ok for _, _, ok in calls], [False, False, True])
+        self.assertEqual(c.servers[1].view().role, "leader")
+
+    async def test_quick_fails_plainly_when_server_1_never_leads(self) -> None:
+        patch, calls = self.counting_transfers(refuse_first=99)
+        with self.another_leads_first(), patch:
+            with self.assertRaisesRegex(AssertionError, r"'follower'") as e:
+                await self.quick(3)
+        self.assertEqual(len(calls), 5, calls)  # five tries, then the failure names every role
+        # Every server's role and term, whatever elections during the tries did (server 2 in term 3
+        # seen once), server 1 not leading.
+        self.assertRegex(str(e.exception), r"\{1: \('(follower|candidate)', \d+\), 2: \('\w+', \d+\), 3: \('\w+', \d+\)\}")
 
     async def test_the_silence_before_a_redial_follows_the_election_timeout(self) -> None:
         c = await self.make(1)  # election timeouts of 1-2 s here

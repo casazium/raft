@@ -4243,7 +4243,8 @@ else, is inferred: its log shows only the timeout, and the load then was other p
   per core. Their timers are short: elections at 150 to 300 ms, and one test asserts that no
   election happens for 1 s. A loop starved that hard is expected to miss them as the protocol
   should, which a longer deadline would not cure, so they are left as they are. That
-  expectation is untested, since none was traced.
+  expectation is untested, since none was traced. (Fixed since, for the first of them: its setup
+  assumed server 1 won the first election; see "Server 1 leads, whoever wins first".)
 
 ## Race paths, reached directly
 
@@ -6488,3 +6489,62 @@ It found, all fixed:
 - "opening rewrites nothing it found" was too strong, and the plan still asked for a version in
   every log;
 - a test segment asserted nothing about the format.
+
+## Server 1 leads, whoever wins first
+
+Dated 2026-12-15. CI's Linux 3.15 job failed on `3682101`, a commit that changed only `CLAUDE.md`
+and `.gitignore`: `test_a_follower_sends_no_copy_in_a_term_not_on_its_disk` timed out in its
+setup, `BackgroundSyncTest.quick()`, waiting for server 1 to lead. It was the first of the five
+tests "A catch-up test paced by the machine" listed as failing under heavy load, untraced.
+
+- **The cause, inferred, not traced.** `quick()` starts its servers at 150-300 ms election
+  timeouts, then fires server 1's election, and waited for server 1 alone to lead. If another
+  server leads first, server 1 never does. Two ways, both reproduced:
+  - **A slow start** (the review's finding, and the likelier one in CI, whose log shows asyncio's
+    slow-callback warning, 0.101 s, inside `quick(5)` 5 s before the timeout): starting the servers
+    outlasts a timeout, and another server has won term 1 before server 1's election is fired,
+    which then changes nothing. The event loop blocked 0.12 s after each start: the old `quick()`
+    passed 0 of 6 (the review) and 1 of 4 (here); this one 4 of 4, server 1 leading term 2 each
+    time.
+  - **A slow election:** server 1's messages held for 0.5 s from its start, so another's timeout
+    fires during its election: the old `quick()` timed out 5 of 5.
+  
+  Plain CPU load did not reproduce it: the review ran the five callers 15 times each under 28
+  busy loops on the old code, with no failure.
+- **The fix, in the test harness only.** `quick()` takes whichever server leads and, if it is not
+  server 1, hands leadership to it (`transfer_leadership`), waiting up to 1 s (a transfer gives up
+  after `election_timeout_max_ms`), or 0.1 s after a refusal, up to five times, then asserts that
+  server 1 leads, naming every server's role and term if not. The tests using it assume server 1
+  leads; the transfer leaves a higher term and a no-op entry, which none of them depends on (the
+  review read each). The server is unchanged.
+- **Tests,** each forcing its case rather than waiting for a race:
+  - server 2 elected once every server is up, before `quick()` fires server 1's election: server
+    2 hands over first time, server 1 leads term 2 alone and commits a write;
+  - the same, with the first two transfers refused: three calls, the third accepted;
+  - every transfer refused: five calls, then a failure naming every server's role and term. Its
+    first version also required server 2 in term 1, and failed 1 time in 60: elections during the
+    refused tries had reached term 3. It now requires only that server 1 is not leading.
+  
+  In its final form, the three passed 40 runs of 40 on 3.11 and 30 of 30 on 3.15. Before that,
+  with the callers: one batch of 8 runs (seven of the eight tests, one caller missed) failed once,
+  not captured, likely that assertion; all eight then passed 56 runs of 56 on 3.11.
+- **Mutants:** 6 in this section, each caught 3 of 3 runs, and caught again after the last test
+  change: `quick()` waiting for server 1 alone, as
+  before (so the startup test fails on the old code); never transferring; giving up after one try
+  or after four; failing without naming the roles; not checking at the end. They mutate the test
+  harness (`tests/test_server.py`), as earlier sections' do `tests/local_ci.py` and
+  `tests/test_transport.py`.
+
+**Review** (one independent agent, its own copy and probes, both Pythons), of the first version,
+which waited 2 s per try and was tested only by holding server 1's messages. It confirmed the fix
+held under load (0 of 15 failures on each Python, 28 busy loops), that exactly five tests call
+`quick()` and still test what they say, and that its own mutants (no wait, a transfer to server 2,
+a short wait) were caught.
+
+It found, all fixed:
+- the stated cause was a guess, and the CI log pointed to a slow start instead; both are now
+  forced by tests, and the cause is marked inferred;
+- the first test did not always need a second transfer, so a mutant giving up after one try
+  survived 2 of 3 runs, while this section claimed every run needed two and every mutant was caught
+  3 of 3; the refusal is now forced;
+- the 2 s wait outlasted a transfer's own 300 ms limit, and a refused transfer was retried at once.
