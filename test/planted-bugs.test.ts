@@ -133,12 +133,13 @@ test('readStaleAcks serves a stale read', () => {
   // seeds with PreVote and CheckQuorum off it is caught 4 times (417, 852, 2036, 9665); PreVote
   // alone, once (5552); CheckQuorum alone and both, none. Why CheckQuorum: see the next test.
   // With pipelining, both off: once in 10,000 (5972); with shared read rounds too, once (5107);
-  // since a gap is held only from a leader already matched, 5 of 50,000 (15333 first).
+  // since a gap is held only from a leader already matched, 5 of 50,000 (15333 first); since a
+  // snapshot is kept from its first piece, 4 of 40,000 (10916 first).
   // None traced.
   const classic = { preVote: false, checkQuorum: false } as const;
-  const r = soak(15333, { ...classic, plantedBugs: { readStaleAcks: true } });
+  const r = soak(10916, { ...classic, plantedBugs: { readStaleAcks: true } });
   assert.match(r.violation ?? '', /read freshness:/);
-  assert.equal(soak(15333, classic).violation, null, 'the same seed is clean without the bug');
+  assert.equal(soak(10916, classic).violation, null, 'the same seed is clean without the bug');
 });
 
 /**

@@ -12,7 +12,9 @@ and `readJoinsSentRound` were written again: the simulator's clients now cancel 
 on, which changes what a leader does in every profile. Catchup seed 20 still pins
 `CATCH_UP_PATIENCE`. For "Refused reads told" (on top of `c998920`), the follower and lease profiles
 and the bugs `followerSkipsApplyWait`, `leaseAfterAbortedTransfer`, `multiServerChange`,
-`readIdsRestart` and `snapshotDropsConfig` were written again the same day.
+`readIdsRestart` and `snapshotDropsConfig` were written again the same day. On 2026-12-21, for "A
+snapshot kept from its first piece" (on top of `8f645d3`), every profile but sparse, and the bug
+`leaseAfterAbortedTransfer`.
 
 - `profile-<name>-seed1.jsonl.gz`: seed 1 of each fault profile, from
   `npm run record -- --seeds 20 --out DIR` (the file `DIR/<name>/1.jsonl.gz`). Every node

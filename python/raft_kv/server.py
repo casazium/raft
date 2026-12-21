@@ -201,8 +201,6 @@ class Server:
         self.sends_withheld = 0
         self.min_snapshot_threshold = cfg.snapshot_threshold
         self._since_snapshot = 0  # entries applied since the last snapshot taken or restored
-        self._snapshots_held = 0  # InstallSnapshots held for a sync: no new snapshot meanwhile
-        self._paused_threshold = 0  # config.snapshot_threshold while they are
         max_frame = (transport_options or {}).get("max_frame", MAX_FRAME)
         # A snapshot piece is ASCII JSON text, which JSON-encodes to at most 2 bytes a character
         # (a quote or backslash gains a backslash), plus the message's other fields.
@@ -714,24 +712,12 @@ class Server:
     def _set_snapshot_threshold(self) -> None:
         """After an entry is applied: snapshot (at the node's next check) once the log's bytes reach
         snapshot_expansion times the checkpoint's, and not before."""
-        if self.snapshot_expansion is None or self.min_snapshot_threshold <= 0 or self._snapshots_held:
+        if self.snapshot_expansion is None or self.min_snapshot_threshold <= 0:
             return
         if self.storage.log_bytes >= self.snapshot_expansion * self.storage.checkpoint_bytes:
             self.config.snapshot_threshold = max(self.min_snapshot_threshold, self._since_snapshot)
         else:
             self.config.snapshot_threshold = sys.maxsize
-
-    def _pause_compaction(self) -> None:
-        if self._snapshots_held == 0:
-            self._paused_threshold = self.config.snapshot_threshold
-            self.config.snapshot_threshold = sys.maxsize
-        self._snapshots_held += 1
-
-    def _resume_compaction(self) -> None:
-        self._snapshots_held -= 1
-        if self._snapshots_held == 0:
-            self.config.snapshot_threshold = self._paused_threshold
-            self._set_snapshot_threshold()
 
     def _read_ready(self, token: int) -> None:
         r = self._reads.pop(token, None)
@@ -1152,16 +1138,8 @@ class _Host:
                 s.transport.send(to, msg)
                 return
             # A snapshot is committed state: its receiver takes it as such, so one past what
-            # finished syncs cover waits for them, as an answer would. Meanwhile the leader takes
-            # no newer one: until a server answers a snapshot's first piece the node sends it the
-            # newest, and a newer one each wait would leave it at the first piece for ever.
-            s._pause_compaction()
-
-            def send() -> None:
-                s._resume_compaction()
-                s.transport.send(to, msg)
-
-            s._hold(send)
+            # finished syncs cover waits for them, as an answer would.
+            s._hold(lambda: s.transport.send(to, msg))
             return
         if kind in ("AppendEntriesReply", "InstallSnapshotReply"):
             return self._send_reply(to, msg)

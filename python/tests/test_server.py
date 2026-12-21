@@ -1891,9 +1891,10 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("x", s2.state_machine.d)  # type: ignore[attr-defined]
 
     async def test_a_learner_catches_up_while_the_leader_compacts_during_slow_syncs(self) -> None:
-        # The node sends a server the newest snapshot until it answers the first piece. Held for a
+        # The node sent a server the newest snapshot until it answered the first piece. Held for a
         # sync, that piece's answer came back after the leader had taken a newer one, every time:
-        # the learner stayed at the first piece and its catch-up was abandoned (3 of 3).
+        # the learner stayed at the first piece and its catch-up was abandoned (3 of 3). It keeps
+        # the one it began with now (tests/test_first_piece.py).
         #
         # What is checked is that it takes a whole snapshot, not that it is promoted: a round must
         # end within election_timeout_min for that. Under load (CI, macOS, 3.15; here with 28 busy

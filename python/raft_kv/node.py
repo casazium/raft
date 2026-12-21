@@ -303,7 +303,9 @@ class RaftNode:
         # of later sends add nothing, and a resend for each would repeat the backlog.
         self._backed_to: dict[NodeId, int] = {}
         # Figure 13: for each server being sent a snapshot, which one, its text, and where its next
-        # piece starts. A transfer under way keeps its snapshot when a newer one is taken.
+        # piece starts. A transfer keeps its snapshot when a newer one is taken, from its first piece
+        # on; it is dropped, so that the next takes the newest, when the server starts over or has
+        # not been heard from for a while (_check_quorum, which counts the checks in "silent").
         self._snapshot_sent: dict[NodeId, dict[str, Any]] = {}
         self._early: dict[int, Message] = {}
         self._early_term = 0
@@ -932,12 +934,14 @@ class RaftNode:
         assert current is not None
         sent = self._snapshot_sent.get(peer)
         if sent is not None and sent["offset"] >= len(sent["text"]):
-            sent["offset"] = 0
-        # A transfer under way keeps its snapshot; one not yet started takes the newest.
-        if sent is None or (sent["snapshot"] is not current and sent["offset"] == 0):
+            sent = None
+        # Kept from its first piece on, though nothing has answered that yet: an answer about a
+        # snapshot since replaced moves nothing, so a leader that took one more often than a round
+        # trip would send first pieces for ever (DECISIONS.md, "A snapshot kept from its first piece").
+        if sent is None:
             if self._snapshot_text_cache is None or self._snapshot_text_cache[0] is not current:
                 self._snapshot_text_cache = (current, snapshot_text(current["data"]))
-            sent = {"snapshot": current, "text": self._snapshot_text_cache[1], "offset": 0}
+            sent = {"snapshot": current, "text": self._snapshot_text_cache[1], "offset": 0, "silent": 0}
             self._snapshot_sent[peer] = sent
         snap, text, offset = sent["snapshot"], sent["text"], sent["offset"]
         size = self._config.snapshot_chunk_size
@@ -1036,7 +1040,8 @@ class RaftNode:
         # Send again only on news: a reply that moves nothing (a repeat, or an answer to a
         # heartbeat's copy) would otherwise start another chain of sends, one more per heartbeat.
         sent = self._snapshot_sent.get(frm)
-        moved = sent is not None and sent["snapshot"]["lastIncludedIndex"] == m["lastIncludedIndex"] and m["offset"] != sent["offset"]
+        named = sent is not None and sent["snapshot"]["lastIncludedIndex"] == m["lastIncludedIndex"]
+        moved = sent is not None and named and m["offset"] != sent["offset"]
         if sent is not None and moved:
             if m["offset"] > sent["offset"] and self._catch_up is not None and self._catch_up.id == frm:
                 self._catch_up.pieces = True
@@ -1047,8 +1052,8 @@ class RaftNode:
         if match > before:
             self._backed_to.pop(frm, None)
         self._next_index[frm] = max(self._next_index.get(frm, 1), match + 1)
-        if sent is not None and match >= sent["snapshot"]["lastIncludedIndex"]:
-            del self._snapshot_sent[frm]
+        if sent is not None and (match >= sent["snapshot"]["lastIncludedIndex"] or (named and m["offset"] == 0)):
+            del self._snapshot_sent[frm]  # installed, or the server has none of it: the newest next
         self._advance_commit_index()
         nxt = self._next_index.get(frm, 1)
         if nxt <= self._last_log_index() and (nxt > self._snap_index or moved or match > before):
@@ -1287,6 +1292,14 @@ class RaftNode:
         for p in self._peers():
             if p in self._recent_active:
                 heard += 1
+        # A first piece to a server not heard from for CATCH_UP_PATIENCE checks in a row: it may be
+        # down for long, so the next one is of the newest snapshot. One check was too few: the host
+        # may hold the piece for this server's own disk, longer than a check, and a leader that then
+        # replaced it ignored the answer (DECISIONS.md, "A snapshot kept from its first piece").
+        for p, sent in list(self._snapshot_sent.items()):
+            sent["silent"] = 0 if p in self._recent_active else sent["silent"] + 1
+            if sent["offset"] == 0 and sent["silent"] >= CATCH_UP_PATIENCE:
+                del self._snapshot_sent[p]
         if not self._bugs.get("checkQuorumNeverResets"):
             self._recent_active.clear()
         if heard < self._majority():

@@ -312,10 +312,12 @@ export class RaftNode {
   private backedTo = new Map<NodeId, number>();
   /**
    * Figure 13: for each server being sent a snapshot, which one, its text, and where its next piece
-   * starts. A transfer under way keeps its snapshot when a newer one is taken, or a server slower to
-   * receive one than the leader is to compact would start over for ever.
+   * starts. A transfer keeps its snapshot when a newer one is taken, from its first piece on, or a
+   * server slower to receive one than the leader is to compact would start over for ever. It is
+   * dropped, so that the next takes the newest, when the server starts over or has not been heard
+   * from for a while (checkQuorum, which counts the checks in `silent`).
    */
-  private snapshotSent = new Map<NodeId, { snapshot: Snapshot; text: string; offset: number }>();
+  private snapshotSent = new Map<NodeId, { snapshot: Snapshot; text: string; offset: number; silent: number }>();
   /**
    * Pipelining: AppendEntries that arrived before the entries they follow, keyed by prevLogIndex,
    * held until the log reaches them (dissertation 10.2.2). Only from the leader of `earlyTerm`.
@@ -970,11 +972,13 @@ export class RaftNode {
   private sendSnapshotPiece(peer: NodeId): void {
     const current = this.snapshot as Snapshot;
     let sent = this.snapshotSent.get(peer);
-    if (sent && sent.offset >= sent.text.length) sent.offset = 0;
-    // A transfer under way keeps its snapshot; one not yet started takes the newest.
-    if (!sent || (sent.snapshot !== current && sent.offset === 0)) {
+    if (sent && sent.offset >= sent.text.length) sent = undefined;
+    // Kept from its first piece on, though nothing has answered that yet: an answer about a snapshot
+    // since replaced moves nothing, so a leader that took one more often than a round trip would
+    // send first pieces for ever (DECISIONS.md, "A snapshot kept from its first piece").
+    if (!sent) {
       if (this.snapshotTextCache?.snapshot !== current) this.snapshotTextCache = { snapshot: current, text: snapshotText(current.data) };
-      sent = { snapshot: current, text: this.snapshotTextCache.text, offset: 0 };
+      sent = { snapshot: current, text: this.snapshotTextCache.text, offset: 0, silent: 0 };
       this.snapshotSent.set(peer, sent);
     }
     const { snapshot: snap, text, offset } = sent;
@@ -1225,7 +1229,8 @@ export class RaftNode {
     // Send again only on news: a reply that moves nothing (a repeat, or an answer to a heartbeat's
     // copy) would otherwise start another chain of sends, one more with every heartbeat.
     const sent = this.snapshotSent.get(from);
-    const moved = sent !== undefined && sent.snapshot.lastIncludedIndex === m.lastIncludedIndex && m.offset !== sent.offset;
+    const named = sent !== undefined && sent.snapshot.lastIncludedIndex === m.lastIncludedIndex;
+    const moved = named && m.offset !== sent.offset;
     if (moved) {
       if (m.offset > sent.offset && this.catchUp?.id === from) this.catchUp.pieces = true;
       sent.offset = m.offset;
@@ -1235,7 +1240,8 @@ export class RaftNode {
     this.matchIndex.set(from, match);
     if (match > before) this.backedTo.delete(from);
     this.nextIndex.set(from, Math.max(this.nextIndex.get(from) ?? 1, match + 1));
-    if (sent && match >= sent.snapshot.lastIncludedIndex) this.snapshotSent.delete(from);
+    // Installed, or the server has none of it: the newest next.
+    if (sent && (match >= sent.snapshot.lastIncludedIndex || (named && m.offset === 0))) this.snapshotSent.delete(from);
     this.advanceCommitIndex();
     const next = this.nextIndex.get(from) ?? 1;
     if (next <= this.lastLogIndex() && (next > this.snapIndex || moved || match > before)) this.sendAppendEntries(from);
@@ -1511,6 +1517,14 @@ export class RaftNode {
     if (this.role !== 'leader') return;
     let heard = this.isVoter(this.id) ? 1 : 0;
     for (const p of this.peers()) if (this.recentActive.has(p)) heard++;
+    // A first piece to a server not heard from for CATCH_UP_PATIENCE checks in a row: it may be down
+    // for long, so the next one is of the newest snapshot. One check was too few: the host may hold
+    // the piece for this server's own disk, longer than a check, and a leader that then replaced it
+    // ignored the answer (DECISIONS.md, "A snapshot kept from its first piece").
+    for (const [p, sent] of this.snapshotSent) {
+      sent.silent = this.recentActive.has(p) ? 0 : sent.silent + 1;
+      if (sent.offset === 0 && sent.silent >= CATCH_UP_PATIENCE) this.snapshotSent.delete(p);
+    }
     if (!this.bugs.checkQuorumNeverResets) this.recentActive.clear();
     if (heard < this.majority()) return this.stepDown();
     this.host.setTimer('quorum', this.config.electionTimeoutMinMs);

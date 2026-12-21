@@ -2861,7 +2861,9 @@ why, and moves every disk operation off the event loop.
     compaction in every wait. Fixed in the server, since `node.py` replays recordings of the
     TypeScript node: while a snapshot is held, the leader takes no new one
     (`config.snapshot_threshold` is set past reach, and restored when the last held snapshot
-    goes). The same runs then promoted the learner in 0.20-0.25 s, 3 of 3.
+    goes). The same runs then promoted the learner in 0.20-0.25 s, 3 of 3. (Replaced since: the
+    node keeps a snapshot from its first piece, and the server no longer stops taking new ones;
+    "A snapshot kept from its first piece".)
   - The same review found a mutation that sent a snapshot exactly one entry past the safe commit
     at once and passed every test, and four comments that overstated what is held.
   - Five tests, together failing against six mutations:
@@ -4338,7 +4340,8 @@ node by hand with a 10-character chunk size and a snapshot every three entries:
   snapshot (`matchIndex` 4), the next transfer takes the newest, index 7, from offset 0.
 - **A transfer not yet under way takes the newest:** with only the first piece sent and no
   reply that moved it, a newer snapshot replaces the old one, and the heartbeat sends the newest
-  from offset 0.
+  from offset 0. (Changed since: only once the server has been silent for ten quorum checks, or has none of it; "A snapshot
+  kept from its first piece".)
 
 Mutants (`tests/mutants.py`, this section), each caught 5 of 5 (`--runs 5`):
 
@@ -6864,6 +6867,7 @@ with nothing answered lost, and found the fault below.
   pieces, is not caught up: with snapshots every 4 entries in pieces of 100 characters and 8, 32 or 128
   writers, the catch-up was aborted after 11 s, with the second fix and without it, and with batching
   on it took under half a second. With the default settings it was caught up at once. Not traced yet.
+  (Fixed since: "A snapshot kept from its first piece".)
 - **The cost of batching off:** a sync for every proposal, and now one more at each snapshot.
 
 **Tests** (`tests/test_placing.py`): one server with batching off and on, each sync mode, and the disk
@@ -6876,3 +6880,85 @@ off, and by four proposals at once; reads asking for no sync of their own; and a
 `7ebef0f` the first four, the change to one server and the snapshots fail, with batching off only.
 
 **Mutants:** 13 in this section, and one re-anchored (`change_after_caller_gave_up`).
+
+## A snapshot kept from its first piece
+
+Dated 2026-12-21. Found by the review of "Applied before it was placed", which saw it with batching off
+and one voter. Neither is needed. Measured on `8f645d3`, with a snapshot every 4 entries in pieces of
+100 characters, election timeouts from 1 s, and a server added while clients write:
+
+| voters | batching | writers | a piece's answer | before | now |
+|---|---|---|---|---|---|
+| 1 | off | 8 | at once | given up after 11 s | caught up in under 0.1 s |
+| 1 | off | 32, syncs of 50 ms | at once | given up after 11 s | 0.1 s |
+| 1 | on | 32 | at once | 0.1 s | under 0.1 s |
+| 1 | on | 32 | 5 ms late | given up after 11 s | 0.5 s |
+| 1 | on | 32 | 20 ms late | given up after 11 s | 1.9 s |
+| 3 | on | 32, syncs of 5 ms | 20 ms late | given up after 11 s | 1.9 s |
+
+"Caught up" here is a whole snapshot installed. It is a race, so not every setup lost it every time. At
+the default election timeouts, from 150 ms, a server is given up after 1.65 s instead: with answers 20 ms
+late, 3 of 3 runs before and 0 of 3 now, with one voter and with three. With the default snapshot
+settings, whose snapshots were one piece here, it was caught up at once, before and after.
+
+**The cause.** Until a server had answered a snapshot's first piece, the leader replaced that
+snapshot with each newer one. The answer names the snapshot it is about, and one about a snapshot since
+replaced moves nothing. So a leader that took snapshots more often than a round trip ignored
+nearly every answer: in one run, 74,936 pieces sent and 74,924 answers to a snapshot already replaced.
+With batching off a round trip in one process is long enough, since each proposal is a turn of its own.
+
+**The fix**, in both languages: a transfer keeps its snapshot from its first piece on, not from the first
+answer. Replacing it was worth something only for a server that is down, which would otherwise come back
+to an old snapshot and then need another. So the leader drops a transfer still at its first piece once
+`CATCH_UP_PATIENCE` (10) quorum checks in a row have not heard from that server, and any transfer whose
+server answers that it holds none of it; the next piece is then of the newest. Rejected:
+
+- **Never replacing it:** simpler, but a server down for a day would be sent a day-old snapshot first.
+- **Taking an answer about a replaced snapshot:** the leader would have to keep every snapshot it had
+  begun to send, whole.
+- **Taking no new snapshot while a first piece is out:** the log would grow for as long as a server was down.
+
+**The server's own answer to this is gone.** It took no new snapshot while one was held for a sync ("Disk
+I/O off the event loop"), which hid the same fault for one cause of delay.
+
+**The review** (one fresh agent, its own copy) found that this was not safe as first written, when a
+single silent check dropped the transfer. A snapshot newer than the last finished sync is held for the
+leader's own disk; with syncs longer than a check, the server had been sent nothing, and the leader took that
+for silence. With 128 writers, the default timeouts and syncs of 0.3 or 0.5 s, the new server was given up in
+10 of 10 runs, where the parent caught it up in 10 of 10. With ten checks, 3 of 3 at each, in the parent's
+times (0.97 and 1.6 s). It also found a snapshot of one piece that its receiver cannot read sent again for
+ever (its answer moves nothing, and it is not silent), hence "holds none of it"; a branch no test covered;
+and three wrong statements here and in the fixtures' README.
+
+**The simulator:** seeds 1 to 1,500 of each of the eight profiles, before and after: no violation, every
+run settled. In the catchup profile 1,646 servers were promoted and 207 given up on before, 1,648 and 205
+now. The first default seed that catches `readStaleAcks` with PreVote and CheckQuorum off moved from 15333 to
+10916 (4 of 40,000), not traced. Ten recordings were stale and were made again.
+
+**What it does not cover:**
+
+- **Its cost:** a server cut off for less than ten checks can come back to an older snapshot, then need
+  another. The simulator installed 4 to 8% more snapshots in seven profiles (none more in sparse), and sent
+  at most 0.2% more messages.
+- **CheckQuorum off:** there are no quorum checks, so a first piece's snapshot is kept, in memory too, until
+  its server answers, however long it is down.
+- **Syncs of 1 s or more at the default timeouts:** a new server is given up on after 1.65 s, as before.
+- **Long round trips are only slow.** At the default timeouts, with answers 0.4 s late the snapshot (90 pieces) took
+  23 s; 1 s late, it was still coming after 25 s and had not been given up on. Before, both were.
+- **A server slower than the writes:** it installs a snapshot, and each round after that must still end
+  within an election timeout for it to be promoted ("Catching up new servers").
+
+**Tests.** In both languages (`test/paths.test.ts`, `tests/test_snapshot_pieces.py`): a snapshot kept from
+its first piece; kept through nine silent checks, and hearing from its server starting the count again;
+the newest at the tenth; a transfer past its first piece kept through silence; the newest to a server
+that starts over (the same again if there is no newer one), to one that answers a first piece with
+nothing held, and after a snapshot sent whole and not installed. `tests/test_first_piece.py` adds a server
+to real clusters under load: three ways in which answers come too late, and a leader whose syncs outlast
+two quorum checks. On `8f645d3` the first of the three fails every time and the others most times; the
+last fails there because the leader takes no newer snapshot, and with a single silent check because the
+server is given up. Two older tests now let the server go silent before the switch they are about,
+and a simulator test cuts its leader off for longer and watches the first restore only.
+
+**Mutants:** 11 in each language in this section. Those of older sections whose code moved were re-anchored,
+with their intent and tests. `no_compaction_pause` and `compaction_pause_never_lifted` went with the
+code they changed.

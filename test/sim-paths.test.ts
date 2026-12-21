@@ -249,6 +249,7 @@ test('a snapshot that covers a deposed leader\'s waiting writes drops them: no a
   let before: number[] = [];
   let through = 0;
   sim.nodes[l]!['host'].restore = (snap) => {
+    sim.nodes[l]!['host'].restore = restore; // the first only: a newer snapshot may follow
     waiting.set(late + 1, { op, client });
     client.waiting = { node: l, index: late + 1 };
     waiting.set(snap.lastIncludedIndex, { op, client: null });
@@ -260,7 +261,9 @@ test('a snapshot that covers a deposed leader\'s waiting writes drops them: no a
     assert.equal(client.waiting, null, 'the client is free to try again');
     waiting.clear();
   };
-  sim.runFor(1_000);
+  // Longer than ten quorum checks: until then the new leader keeps the snapshot it first sent, which
+  // ends just past those writes.
+  sim.runFor(2_500);
   sim.network.heal();
   sim.runFor(1_000);
   assert.ok(before.includes(late) && through > late, `restored through ${through} over ${before}`);

@@ -287,14 +287,100 @@ class PiecesTest(unittest.TestCase):
         reply(n, 2, len(old), match=4)  # installed: the server now needs what comes after index 4
         self.assertEqual(to2(), [(7, 4, 0, new[:10])])  # inside the newer snapshot, so that one, from 0
 
-    def test_a_transfer_not_yet_under_way_takes_the_newest_snapshot(self) -> None:
-        # Only the first piece has gone, and no reply has moved it: nothing is lost by switching.
+    def test_a_transfer_keeps_its_snapshot_from_its_first_piece_on(self) -> None:
+        # The answer to a first piece names its snapshot, and one about a snapshot since replaced
+        # moves nothing: a leader that took one more often than a round trip would never get past the first.
+        h = Compacting()
+        n = compacting_leader(h)
+        old = snapshot_text(BIG)
+        n.on_message(2, {"type": "AppendEntriesReply", "term": 4, "success": False, "matchIndex": 2, "round": 0})
+        compact(n)
+        n.on_timer("quorum")  # server 2 has been heard from
+        h.sent.clear()
+        n.on_timer("heartbeat")
+        self.assertEqual(to2(h), [(4, 3, 0, old[:10])])
+        h.sent.clear()
+        reply(n, 2, 10)
+        self.assertEqual(to2(h), [(4, 3, 10, old[10:20])])
+
+    def test_a_first_piece_is_kept_through_nine_silent_checks_and_hearing_from_its_server_starts_the_count_again(self) -> None:
+        # The host may hold the piece for the leader's own disk, longer than one check.
+        h = Compacting()
+        n = compacting_leader(h)
+
+        def following() -> int:
+            h.sent.clear()
+            n.on_timer("heartbeat")
+            return to2(h)[0][0]
+
+        n.on_message(2, {"type": "AppendEntriesReply", "term": 4, "success": False, "matchIndex": 2, "round": 0})
+        compact(n)
+        silent(n, 9)
+        self.assertEqual(following(), 4)
+        # A held answer's copy: contact, about no snapshot.
+        n.on_message(2, {"type": "InstallSnapshotReply", "term": 4, "matchIndex": 0, "lastIncludedIndex": 0, "offset": 0, "round": 0})
+        silent(n, 9)
+        self.assertEqual(following(), 4)
+        n.on_message(1, {"type": "AppendEntriesReply", "term": 4, "success": True, "matchIndex": 6, "round": 0})
+        n.on_timer("quorum")  # the tenth
+        self.assertEqual(following(), 7)
+
+    def test_a_server_that_answers_a_first_piece_with_nothing_held_is_sent_the_newest_next(self) -> None:
+        # One piece, whole, that it could not read: it is heard from, and its answer moves nothing.
+        h = Compacting()
+        n = compacting_leader(h)
+        n.on_message(2, {"type": "AppendEntriesReply", "term": 4, "success": False, "matchIndex": 2, "round": 0})
+        compact(n)
+        h.sent.clear()
+        reply(n, 2, 0)
+        self.assertEqual(to2(h), [])  # not at once: that would be a loop
+        n.on_timer("heartbeat")
+        self.assertEqual(to2(h), [(7, 4, 0, snapshot_text(NEWER)[:10])])
+
+    def test_a_snapshot_sent_whole_and_not_installed_is_followed_by_the_newest(self) -> None:
+        h = Compacting()
+        n = compacting_leader(h)
+        n.on_message(2, {"type": "AppendEntriesReply", "term": 4, "success": False, "matchIndex": 2, "round": 0})
+        compact(n)
+        h.sent.clear()
+        reply(n, 2, len(snapshot_text(BIG)))  # all of it held, matchIndex still 0
+        self.assertEqual(to2(h), [(7, 4, 0, snapshot_text(NEWER)[:10])])
+
+    def test_a_transfer_under_way_keeps_its_snapshot_though_its_server_goes_silent(self) -> None:
+        h = Compacting()
+        n = compacting_leader(h)
+        n.on_message(2, {"type": "AppendEntriesReply", "term": 4, "success": False, "matchIndex": 2, "round": 0})
+        reply(n, 2, 10)
+        compact(n)
+        silent(n)
+        h.sent.clear()
+        n.on_timer("heartbeat")
+        self.assertEqual(to2(h), [(4, 3, 10, snapshot_text(BIG)[10:20])])
+
+    def test_a_server_that_starts_a_snapshot_over_is_sent_the_newest(self) -> None:
+        # It lost what it had (a restart). Nothing is lost by switching.
+        h = Compacting()
+        n = compacting_leader(h)
+        n.on_message(2, {"type": "AppendEntriesReply", "term": 4, "success": False, "matchIndex": 2, "round": 0})
+        reply(n, 2, 10)
+        h.sent.clear()
+        reply(n, 2, 0)
+        self.assertEqual(to2(h), [(4, 3, 0, snapshot_text(BIG)[:10])])  # no newer one: the same again
+        reply(n, 2, 10)
+        compact(n)
+        h.sent.clear()
+        reply(n, 2, 0)
+        self.assertEqual(to2(h), [(7, 4, 0, snapshot_text(NEWER)[:10])])
+
+    def test_a_first_piece_to_a_server_gone_silent_is_of_the_newest_snapshot(self) -> None:
+        # It may be down for long: nothing is lost by switching.
         h = Compacting()
         n = compacting_leader(h)
         new = snapshot_text(NEWER)
         n.on_message(2, {"type": "AppendEntriesReply", "term": 4, "success": False, "matchIndex": 2, "round": 0})
         self.assertEqual(n._snapshot_sent[2]["offset"], 0)
         compact(n)
+        silent(n)
         h.sent.clear()
         n.on_timer("heartbeat")
         self.assertEqual([(m["lastIncludedIndex"], m["lastIncludedTerm"], m["offset"], m["data"]) for to, m in h.sent
@@ -393,7 +479,8 @@ class PiecesTest(unittest.TestCase):
         n.on_timer("heartbeat")  # no answer from server 2: rewound to 1, so the snapshot through 4
         self.assertEqual(to2(h)[-1][:3], (4, 3, 0))
         compact(n)
-        n.on_timer("heartbeat")  # still at offset 0, so it switches to the snapshot through 7
+        silent(n)
+        n.on_timer("heartbeat")  # nothing heard from server 2, so it switches to the snapshot through 7
         self.assertEqual(to2(h)[-1], (7, 4, 0, fresh[:10]))
         n.on_message(2, {"type": "InstallSnapshotReply", "term": 4, "matchIndex": 0, "lastIncludedIndex": 7, "offset": 10, "round": 0})
         h.sent.clear()
@@ -462,12 +549,13 @@ class PiecesTest(unittest.TestCase):
         self.assertEqual(pieces(2), [(7, 0, [0, 1, 2])])
 
     def test_a_late_reply_about_the_snapshot_a_transfer_left_behind_moves_nothing(self) -> None:
-        # The transfer switched to the newer snapshot before any reply came; an answer about the old
+        # The transfer switched to the newer snapshot, with server 2 silent; an answer about the old
         # one's offset 10 must not be taken as progress through the newer one's text.
         h = Compacting()
         n = compacting_leader(h)
         n.on_message(2, {"type": "AppendEntriesReply", "term": 4, "success": False, "matchIndex": 2, "round": 0})
         compact(n)
+        silent(n)
         n.on_timer("heartbeat")  # switches: the newest from 0
         h.sent.clear()
         reply(n, 2, 10)  # lastIncludedIndex 4: the snapshot this transfer no longer sends
@@ -564,6 +652,14 @@ def compacting_leader(h: Recorder, cluster: Optional[list[int]] = None) -> RaftN
     snap = n.snapshot_info()
     assert n.view().commit_index == 6 and snap is not None and snap["lastIncludedIndex"] == 4
     return n
+
+
+def silent(n: RaftNode, checks: int = CATCH_UP_PATIENCE) -> None:
+    """Quorum checks that hear from server 1 and not from server 2, after one that clears what was heard."""
+    for _ in range(checks + 1):
+        n.on_message(1, {"type": "AppendEntriesReply", "term": 4, "success": True, "matchIndex": 6, "round": 0})
+        n.on_timer("quorum")
+    assert n.view().role == "leader"
 
 
 def compact(n: RaftNode) -> None:

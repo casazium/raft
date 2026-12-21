@@ -155,12 +155,105 @@ test('a transfer under way keeps its snapshot when the leader compacts', () => {
   assert.deepEqual(to2(r), [[7, 4, 0, fresh.slice(0, 10)]]); // inside the newer snapshot, so that one, from 0
 });
 
-test('a transfer not yet under way takes the newest snapshot', () => {
-  // Only the first piece has gone, and no reply has moved it: nothing is lost by switching.
+/** Quorum checks that hear from server 1 and not from server 2, after one that clears what was heard. */
+function silent(n: RaftNode, checks = 10): void {
+  for (let i = 0; i <= checks; i++) {
+    n.onMessage(1, { type: 'AppendEntriesReply', term: 4, success: true, matchIndex: 6, round: 0, prevLogIndex: 5 });
+    n.onTimer('quorum');
+  }
+  assert.equal(n.view().role, 'leader');
+}
+
+test('a transfer keeps its snapshot from its first piece on', () => {
+  // The answer to a first piece names its snapshot, and one about a snapshot since replaced moves
+  // nothing: a leader that took one more often than a round trip would never get past the first.
+  const { n, r } = compactingLeader();
+  const old = snapshotText(BIG);
+  behind(n);
+  compact(n);
+  n.onTimer('quorum'); // server 2 has been heard from
+  r.sent.length = 0;
+  n.onTimer('heartbeat');
+  assert.deepEqual(to2(r), [[4, 3, 0, old.slice(0, 10)]]);
+  r.sent.length = 0;
+  pieceReply(n, 10);
+  assert.deepEqual(to2(r), [[4, 3, 10, old.slice(10, 20)]]);
+});
+
+test('a first piece is kept through nine silent checks, and hearing from its server starts the count again', () => {
+  // The host may hold the piece for the leader's own disk, longer than one check.
+  const { n, r } = compactingLeader();
+  const next = () => {
+    r.sent.length = 0;
+    n.onTimer('heartbeat');
+    return to2(r)[0]?.[0];
+  };
+  behind(n);
+  compact(n);
+  silent(n, 9);
+  assert.equal(next(), 4);
+  n.onMessage(2, { type: 'InstallSnapshotReply', term: 4, matchIndex: 0, lastIncludedIndex: 0, offset: 0, round: 0 }); // contact only
+  silent(n, 9);
+  assert.equal(next(), 4);
+  n.onMessage(1, { type: 'AppendEntriesReply', term: 4, success: true, matchIndex: 6, round: 0, prevLogIndex: 5 });
+  n.onTimer('quorum'); // the tenth
+  assert.equal(next(), 7);
+});
+
+test('a server that answers a first piece with nothing held is sent the newest next', () => {
+  // One piece, whole, that it could not read: it is heard from, and its answer moves nothing.
+  const { n, r } = compactingLeader();
+  behind(n);
+  compact(n);
+  r.sent.length = 0;
+  pieceReply(n, 0);
+  assert.deepEqual(to2(r), []); // not at once: that would be a loop
+  n.onTimer('heartbeat');
+  assert.deepEqual(to2(r), [[7, 4, 0, snapshotText(NEWER).slice(0, 10)]]);
+});
+
+test('a snapshot sent whole and not installed is followed by the newest', () => {
+  const { n, r } = compactingLeader();
+  behind(n);
+  compact(n);
+  r.sent.length = 0;
+  pieceReply(n, snapshotText(BIG).length); // all of it held, matchIndex still 0
+  assert.deepEqual(to2(r), [[7, 4, 0, snapshotText(NEWER).slice(0, 10)]]);
+});
+
+test('a transfer under way keeps its snapshot though its server goes silent', () => {
+  const { n, r } = compactingLeader();
+  behind(n);
+  pieceReply(n, 10);
+  compact(n);
+  silent(n);
+  r.sent.length = 0;
+  n.onTimer('heartbeat');
+  assert.deepEqual(to2(r), [[4, 3, 10, snapshotText(BIG).slice(10, 20)]]);
+});
+
+test('a server that starts a snapshot over is sent the newest', () => {
+  // It lost what it had (a restart). Nothing is lost by switching.
+  const { n, r } = compactingLeader();
+  behind(n);
+  pieceReply(n, 10);
+  r.sent.length = 0;
+  pieceReply(n, 0);
+  assert.deepEqual(to2(r), [[4, 3, 0, snapshotText(BIG).slice(0, 10)]]); // no newer one: the same again
+  pieceReply(n, 10);
+  compact(n);
+  r.sent.length = 0;
+  pieceReply(n, 0);
+  assert.deepEqual(to2(r), [[7, 4, 0, snapshotText(NEWER).slice(0, 10)]]);
+});
+
+test('a first piece to a server gone silent is of the newest snapshot', () => {
+  // It may be down for long: nothing is lost by switching.
   const { n, r } = compactingLeader();
   behind(n);
   assert.equal(n['snapshotSent'].get(2)?.offset, 0);
   compact(n);
+  silent(n);
   r.sent.length = 0;
   n.onTimer('heartbeat');
   assert.deepEqual(to2(r), [[7, 4, 0, snapshotText(NEWER).slice(0, 10)]]);
@@ -264,7 +357,8 @@ test('a late answer about an older snapshot, from a server that held it already,
   n.onTimer('heartbeat'); // no answer from server 2: rewound to 1, so the snapshot through 4
   assert.deepEqual(to2(r).at(-1)?.slice(0, 3), [4, 3, 0]);
   compact(n);
-  n.onTimer('heartbeat'); // still at offset 0, so it switches to the snapshot through 7
+  silent(n);
+  n.onTimer('heartbeat'); // nothing heard from server 2, so it switches to the snapshot through 7
   assert.deepEqual(to2(r).at(-1), [7, 4, 0, fresh.slice(0, 10)]);
   n.onMessage(2, { type: 'InstallSnapshotReply', term: 4, matchIndex: 0, lastIncludedIndex: 7, offset: 10, round: 0 });
   r.sent.length = 0;
@@ -332,11 +426,12 @@ test('a piece names its own snapshot\'s configuration, not the newest one\'s', (
 });
 
 test('a late reply about the snapshot a transfer left behind moves nothing', () => {
-  // The transfer switched to the newer snapshot before any reply came; an answer about the old
+  // The transfer switched to the newer snapshot, with server 2 silent; an answer about the old
   // one's offset 10 must not be taken as progress through the newer one's text.
   const { n, r } = compactingLeader();
   behind(n);
   compact(n);
+  silent(n);
   n.onTimer('heartbeat'); // switches: the newest from 0
   r.sent.length = 0;
   pieceReply(n, 10); // lastIncludedIndex 4: the snapshot this transfer no longer sends
