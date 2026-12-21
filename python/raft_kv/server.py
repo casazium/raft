@@ -78,8 +78,9 @@ INBOX_MAX = 1024
 #: Remote clients: requests worked on at once per connection, and the longest timeout one may ask for.
 CLIENT_IN_FLIGHT = 128
 MAX_REQUEST_TIMEOUT = 60.0
-#: Seconds between two log lines about one peer's cluster name, however often it changes.
-CLUSTER_LOG_EVERY = 60.0
+#: Seconds between two log lines about one peer's cluster name, or its protocol version, however
+#: often it changes; and between two about clients of another version.
+PEER_LOG_EVERY = 60.0
 
 
 def disjoint_majorities(a: Sequence[NodeId], b: Sequence[NodeId]) -> bool:
@@ -233,9 +234,11 @@ class Server:
         #: Peers whose hello named another cluster, or (None) none though this server has a name: id
         #: -> what it named last. The first are refused.
         self.other_clusters: dict[NodeId, Optional[str]] = {}
-        # What was last logged about each such peer, and when: ((what it named,), or () once it has
-        # been right since; loop time).
-        self._cluster_said: dict[NodeId, tuple[tuple[Optional[str], ...], float]] = {}
+        #: Peers refused because they speak another version of the protocol: id -> the last it named.
+        self.other_versions: dict[NodeId, int] = {}
+        # What was last logged about each such peer (None: any client), and when: ("cluster" or
+        # "version", id) -> ((what it named,), or () once it has been right since; loop time).
+        self._said: dict[tuple[str, Optional[NodeId]], tuple[tuple[Any, ...], float]] = {}
         #: Peers whose initial voters differ from this server's: id -> theirs, sorted. Kept, not
         #: cleared when a peer is corrected; one whose list can win apart from this one's stopped it.
         self.mismatched_voters: dict[NodeId, list[NodeId]] = {}
@@ -348,6 +351,7 @@ class Server:
         self.transport.cluster = self.storage.cluster
         self.transport.voters = sorted(self.config.initial_voters if self.config.initial_voters is not None else self.addresses)
         self.transport.check_peer = self._check_hello
+        self.transport.on_version = self._other_version
         self._peer_pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix=f"raft-peers-{self.id}")
         try:
             await self._keep_promise()
@@ -846,6 +850,8 @@ class Server:
         recorded, or the server that belongs at that id could not come after it. Then, while this
         server is on its initial voters, a peer whose initial voters differ is refused and stops it
         (VotersMismatch); then a peer whose data directory changed is refused (_check_peer)."""
+        self.other_versions.pop(peer, None)  # the transport refuses another version before this
+        self._unsay("version", peer)
         why = self._check_cluster(peer, hello.get("cluster"))
         if why is not None:
             return why
@@ -870,26 +876,52 @@ class Server:
                             "initial_voters must be the same on every server", self.id, peer, theirs, mine)
         return await self._check_peer(peer, hello.get("dir"))
 
+    def _say(self, about: str, peer: Optional[NodeId], what: Any) -> bool:
+        """Whether to log now that `peer` named `what`: not what was logged last, unless it has been
+        right since (_unsay), and no sooner than PEER_LOG_EVERY after that."""
+        last, at = self._said.get((about, peer), ((), float("-inf")))
+        assert self._loop is not None
+        now = self._loop.time()
+        if last == (what,) or now - at < PEER_LOG_EVERY:
+            return False
+        self._said[about, peer] = ((what,), now)
+        return True
+
+    def _unsay(self, about: str, peer: Optional[NodeId]) -> None:
+        last, at = self._said.get((about, peer), ((), 0.0))
+        if last:
+            self._said[about, peer] = ((), at)
+
+    def _other_version(self, peer: Optional[NodeId], version: int, address: Any) -> None:
+        """The transport's on_version: say why a peer or a client was refused. This server hears
+        nothing from such a peer, and refused in silence it would only look like a quiet one."""
+        if peer is None:
+            self._unsay("version", None)  # each may be another client: only the time counts
+            if self._say("version", None, version):
+                log.warning("server %s: refused a client at %s: it speaks protocol version %s, and this server version "
+                            "%s. The older of the two must be upgraded", self.id, address[0] if address else "an unknown address",
+                            _short(version), self.transport.version)
+            return
+        self.other_versions[peer] = version
+        if self._say("version", peer, version):
+            log.error("server %s: refused server %s: it speaks protocol version %s, and this server version %s. Neither "
+                      "takes part with the other until both run releases that speak the same one", self.id, peer,
+                      _short(version), self.transport.version)
+
     def _check_cluster(self, peer: NodeId, theirs: Optional[str]) -> Optional[str]:
         """Refuse a peer whose cluster has another name than this server's. One of the two without a
         name is taken, so a running cluster can be named a server at a time; this logs a warning of
         it. Each is logged once while it lasts, and a peer that keeps changing its name at most once
-        in CLUSTER_LOG_EVERY seconds: each redial after is at debug level."""
+        in PEER_LOG_EVERY seconds: each redial after is at debug level."""
         mine = self.transport.cluster
-        last, at = self._cluster_said.get(peer, ((), float("-inf")))
         if mine is None or theirs == mine:
             self.other_clusters.pop(peer, None)
-            if last:
-                self._cluster_said[peer] = ((), at)
+            self._unsay("cluster", peer)
             return None
         if theirs is not None:
             theirs = theirs[:65]  # one longer than any name is still another, and is not kept whole
         self.other_clusters[peer] = theirs
-        assert self._loop is not None
-        now = self._loop.time()
-        say = last != (theirs,) and now - at >= CLUSTER_LOG_EVERY
-        if say:
-            self._cluster_said[peer] = ((theirs,), now)
+        say = self._say("cluster", peer, theirs)
         if theirs is None:
             if say:
                 log.warning("server %s: server %s names no cluster, and this server is in %s. It is taken, unchecked: "

@@ -292,7 +292,7 @@ class ClusterNameServerTest(unittest.IsolatedAsyncioTestCase):
                 for theirs in ({"cluster": f"c{k}"}, {"cluster": "orders"}, {}):
                     self.assertEqual(await s._check_hello(9, theirs) is None, theirs.get("cluster") in (None, "orders"))
             self.assertEqual([r.getMessage()[:52] for r in logs.records], ["server 1: refused server 9: it is in cluster 'c0', a"])
-            at += server.CLUSTER_LOG_EVERY - 0.1
+            at += server.PEER_LOG_EVERY - 0.1
             await s._check_hello(9, {"cluster": "billing"})
             self.assertEqual(len(logs.records), 1)
             at += 0.1  # what was not said for that is said once the time has passed

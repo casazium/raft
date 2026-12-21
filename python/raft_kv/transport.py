@@ -49,7 +49,7 @@ natural numbers is refused. A hello may be up to HELLO_MAX bytes; servers before
 sixteen-digit ones; with the longest cluster name, below, 1 to about 235, or 48), and an older server drops a longer hello saying so only at debug level.
 
 And the name of the server's cluster ("cluster"), if it has one, which check_peer compares before
-anything else: a server of another cluster is refused (DECISIONS.md, "A cluster's name"). A hello
+the rest: a server of another cluster is refused (DECISIONS.md, "A cluster's name"). A hello
 without it is taken; one whose "cluster" is not a string is refused.
 
 A leader sends a snapshot in pieces (figure 13, RaftConfig.snapshot_chunk_size), the next when the
@@ -61,6 +61,11 @@ text as nothing new and asks for the same offset again; the whole piece goes aga
 snapshot_resend. Dropped instead, as it was, a server taking a snapshot heard nothing from the leader
 for snapshot_resend, longer than an election timeout, and its answers were the leader's only contact
 with it: with its syncs slow and a majority depending on it, the leader stepped down within 0.3 s.
+
+"raft" is the version of the protocol the sender speaks (HELLO_VERSION), and it is looked at first,
+since a hello of another version may mean something else by the rest. A peer or client that speaks
+another is refused and given to on_version, so that the server says so (DECISIONS.md, "The
+protocol's version").
 
 Remote clients (raft_kv.client) connect to the same port with the hello {"raft": 1, "client": true};
 such a connection is handed to on_client, which reads requests and writes responses on it.
@@ -80,7 +85,7 @@ import struct
 from collections import deque
 from typing import Any, Awaitable, Callable, Optional
 
-from .types import Message, NodeId
+from .types import Message, NodeId, _short
 from .wire import check_message
 
 _LEN = struct.Struct(">I")
@@ -88,6 +93,12 @@ _LEN = struct.Struct(">I")
 #: or a TimeoutNow is answered by nothing, and a follower's last reply to a leader that has since
 #: stepped down, or a vote for a candidate that lost, would otherwise look like a dead path.
 _ANSWERED = frozenset(("AppendEntries", "InstallSnapshot", "RequestVote", "ReadIndex"))
+#: The version of the protocol: the hellos, the messages (raft_kv.wire), the log entries they carry,
+#: and the client's requests and their answers. Raise it with any change after which the old and the
+#: new, servers or clients, would refuse what the other sends or read it otherwise, in either
+#: direction. A server takes its own version only, so raising it cuts off old clients too. It says
+#: nothing of entries already in a log: those must go on being applied as they were. Changes older than
+#: 2026-12-21 did not raise it (DECISIONS.md, "The protocol's version").
 HELLO_VERSION = 1
 # The largest hello taken. Servers before 2026-12-15 take 1024 bytes, which a hello with many
 # voters, or voters with long ids, can pass: see the module docstring.
@@ -186,7 +197,7 @@ class _Peer:
                 self.stale = False
                 async with asyncio.timeout(self.t.connect_timeout):
                     reader, writer = await asyncio.open_connection(*self.address)
-                hello: dict[str, Any] = {"raft": HELLO_VERSION, "from": self.t.id, "boot": self.t.boot}
+                hello: dict[str, Any] = {"raft": self.t.version, "from": self.t.id, "boot": self.t.boot}
                 if self.t.identity is not None:
                     hello["dir"] = self.t.identity
                 if self.t.voters is not None:
@@ -300,6 +311,12 @@ class Transport:
         self.voters: Optional[list[NodeId]] = None
         #: The name of this server's cluster, sent in every hello as "cluster" (None: not sent).
         self.cluster: Optional[str] = None
+        #: The version of the protocol this server speaks, and the only one it takes.
+        self.version = HELLO_VERSION
+        #: Called with a peer's id, or None for a client, the protocol version its hello named, when
+        #: that is not this server's, and the address it came from. The connection is refused
+        #: whatever it does.
+        self.on_version: Optional[Callable[[Optional[NodeId], int, Any], None]] = None
         #: Awaited with a peer's id and its hello (checked for form: "dir" and "cluster" strings,
         #: "voters" a list of natural numbers, when present) before any message from that connection is taken; a
         #: string it returns refuses the connection, as the reason.
@@ -393,12 +410,21 @@ class Transport:
         try:
             async with asyncio.timeout(self.connect_timeout):
                 hello = await read_frame(reader, HELLO_MAX)
-            if isinstance(hello, dict) and hello == {"raft": HELLO_VERSION, "client": True} and self.on_client is not None:
+            version = hello.get("raft") if isinstance(hello, dict) else None
+            if isinstance(hello, dict) and type(version) is int and version != self.version:
+                known = type(hello.get("from")) is int and hello["from"] in self._peers
+                if self.on_version is not None and (known or hello.get("client") is True):
+                    self.on_version(hello["from"] if known else None, version, writer.get_extra_info("peername"))
+                self.rejected += 1
+                self.on_error(f"rejected a connection of protocol version {_short(version)}: {_short(hello)}")
+                return
+            if (type(version) is int and hello == {"raft": version, "client": True} and hello["client"] is True
+                    and self.on_client is not None):
                 await self.on_client(reader, writer)
                 return
             if (
                 not isinstance(hello, dict)
-                or hello.get("raft") != HELLO_VERSION
+                or type(version) is not int
                 or type(hello.get("from")) is not int
                 or hello["from"] not in self._peers
                 or ("dir" in hello and type(hello["dir"]) is not str)

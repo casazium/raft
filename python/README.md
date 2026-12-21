@@ -228,6 +228,13 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   on it: `start()` takes that much longer, once. It knows the old one from its data directory
   (`PROMISE`), which earlier versions neither write nor update: if the last run
   was one of those with leases on, keep the server down for that run's timeout first.
+- Servers and clients say which version of the protocol they speak (`raft_kv.transport.HELLO_VERSION`,
+  1), and a server takes only its own. It refuses a peer of another before reading anything else
+  from it, and logs both versions at ERROR; neither stops. It refuses such a client too, with a
+  warning at most once a minute; the client sees closed connections until its timeout. The changes
+  before 2026-12-21 that old and new servers do not always work together across (the next item, and
+  above, deep nesting, session clocks and a hello over 1 KiB) did not raise the version, so
+  those mixtures are not refused (DECISIONS.md, "The protocol's version").
 - Do not mix versions from before and after 2026-12-12 while `lease_reads` is on: the older closes
   the connection at the newer's answers, which carry a new field, and the cluster can stop
   committing. Turn leases off first, or stop every server.

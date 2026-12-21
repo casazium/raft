@@ -646,6 +646,10 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
         for hello, then in (
             ({"raft": 1, "from": 7}, None),  # not a peer
             ({"raft": 2, "from": 1}, None),  # another version
+            ({"raft": True, "from": 1}, None),  # versions that are not numbers, though equal to one
+            ({"raft": 1.0, "from": 1}, None),
+            ({"raft": "1", "from": 1}, None),
+            ({"from": 1}, None),
             ({"raft": 1, "from": "1"}, None),
             ({"raft": 1, "from": 1, "dir": 7}, None),  # a directory id that is not a string
             ({"raft": 1, "from": 1, "dir": None}, None),
@@ -669,8 +673,8 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await r.read(), b"")  # the listener hung up
             w.close()
         self.assertEqual(self.got[2], [])
-        self.assertEqual(len(self.errors), 17)
-        self.assertEqual(self.t[2].rejected, 15)  # the bad hellos; the two bad messages are not refusals
+        self.assertEqual(len(self.errors), 21)
+        self.assertEqual(self.t[2].rejected, 19)  # the bad hellos; the two bad messages are not refusals
 
     async def fresh(self, identity: dict[int, Any], check: dict[int, Any], voters: Optional[dict[int, Any]] = None) -> None:
         """Both transports made again with these identities, voters and check_peer, set before start."""

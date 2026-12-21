@@ -6718,7 +6718,7 @@ The design:
   (`VotersMismatch`), and before its directory's id is recorded, or the server that belongs at that
   id would be refused after it. Neither stops: unlike differing initial voters, nothing here can go
   wrong once it is refused, and a stray must not be able to halt a cluster. Each side logs why at
-  ERROR, once while it lasts, and for one peer at most once a minute (`CLUSTER_LOG_EVERY`) however its
+  ERROR, once while it lasts, and for one peer at most once a minute (`CLUSTER_LOG_EVERY`, since renamed `PEER_LOG_EVERY`) however its
   name changes; of the name it keeps at most 65 characters.
 - **A name is optional,** and a peer without one is taken, so that a running cluster can be named one
   server at a time. A named server logs a warning of each such peer.
@@ -6746,3 +6746,67 @@ The design:
     warned of once; one that keeps changing its name logged once a while; a server without one takes any.
 - **Mutants:** 38 in this section. Twelve of earlier sections were re-anchored, each keeping its
   intent and tests.
+
+## The protocol's version
+
+Dated 2026-12-21; phase 1 of `PRODUCTION_PLAN.md` ("Bump the protocol version in the hello on any
+incompatible change, and refuse a peer whose version cannot interoperate, with a log line naming
+both"). The hello has carried `"raft": 1` from the start, and a hello with another number was already
+refused. What was missing, measured on `800b3e5`:
+
+- **Nobody is told.** Of three servers, one was made to send version 2 (only the number was changed, so it
+  still took what the others sent, where a real one would not). The other two refused each of its
+  connections and committed without it, in silence at the default log level (3 of 3 runs): the
+  refusal was logged at debug. A client sending version 2 saw its connections closed until its timeout.
+- **The number was never raised.** At least five changes had old and new servers refuse, or read
+  otherwise, some of what the other sends: snapshots in pieces (2026-12-05), `at` and `idle` in session
+  entries (2026-12-06), `promise` in answers with leases on (2026-12-12), results nested past 505
+  levels (2026-12-14) and a hello over 1,024 bytes (2026-12-15). Run here, servers of `fe8ad53~1`
+  beside today's, 12 s each: with leases off, one old and two new, or two old and one new, committed
+  as usual; with leases on, the old closed the new's connections at `unknown field promise`, 8 or 9 times a peer, saying so at debug.
+
+The design:
+
+- **The version stays 1.** Raising it now would refuse servers that do work with today's (leases off,
+  shallow results, a short hello), and every client from before it.
+- **When it is raised:** with any change after which the old and the new, servers or clients, would
+  refuse what the other sends or read it otherwise, in either direction: in the hellos, the messages,
+  the log entries they carry, or the client's requests and their answers. So a check made stricter
+  counts. A field in a server's hello that older servers ignore (`dir`, `voters`, `cluster`) does not; a
+  client's hello is taken whole, so any field added there does. A server takes its own version only,
+  and servers and clients share the number, so raising it for the servers cuts off old clients too.
+  A change that must roll out one server at a time needs a release that takes both versions first,
+  and one that sends the new after it; nothing here does that yet.
+- **What raising it does not solve:** entries already in the log. Upgraded together, one server may have
+  applied an entry with the old code and another apply it with the new, so old entries must go on being
+  applied as they were (as those without `at` are), whatever the version.
+- **A test asks for the decision:** it holds every message's fields as written in version 1, each with
+  the name of its check, so a change to them fails until someone writes them down again, beside the
+  rule. It does not see a change inside a check, a field whose meaning changed, nor the hellos, log
+  entries, snapshots or client requests.
+- **The version is looked at first,** before the hello's form, cluster, voters or directory, which
+  another version may define otherwise. It must be an integer: `true` and `1.0` equal 1 in Python, and were
+  taken, from servers and clients.
+- **What is said:** at ERROR, both versions, once while it lasts and at most once a minute for one peer
+  (`PEER_LOG_EVERY`, shared with the cluster's name). Both servers dial, so each says so.
+  `Server.other_versions` holds such peers. Neither stops: nothing can go wrong between servers that take
+  nothing from each other. A client is refused with a warning that
+  gives its address, at most one a minute for all of them.
+- **What it does not cover:** servers from before this log nothing above debug level, though a newer one
+  beside them does; the five changes above, whose mixtures still meet as version 1; an upgrade
+  one server at a time across a raise, during which neither side may have a majority; a refused
+  client, which is not told why (phase 2 rebuilds that path); and a stray that names a peer's id
+  and keeps changing its version, which can hold back that peer's own line for a minute.
+- **The review** (one fresh agent, its own copy) found no way for a message to be taken from a server
+  of another version. It found that a client's version was still compared by `==`, that the warning
+  about a client gave no address, that the rule looked in one direction only, and that this section
+  counted three past changes and called every one since 2026-12-12 compatible. All are fixed here.
+  It ran this code beside `d7285c7` and `800b3e5`, servers and clients, and they worked together.
+- **Tests** (`tests/test_protocol_version.py`, and four more bad hellos in `test_transport`): a server of
+  another version refused by both others and refusing both, logged once each, taken again once its
+  version is right; nothing else in its hello judged; a version that keeps changing, one of 401
+  digits, versions that are not integers and ids that are not peers; a client refused, said once a
+  minute, and giving up in its time; a client's hello that only
+  equals the right one; a transport used without `on_version`; the messages of version 1.
+- **Mutants:** 23 in this section. Five of "A cluster's name" were re-anchored, since the limit on the
+  log is now shared, each keeping its intent and tests.
