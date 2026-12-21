@@ -257,6 +257,8 @@ class Server:
         # Per log index, every proposal placed there still waiting: a leader that lost its entry and
         # later led again can place a second one at the same index, and either may commit.
         self._proposals: dict[int, list[_Proposal]] = {}
+        # While an entry is being placed (_place): what was applied meanwhile, by index.
+        self._applied_placing: Optional[dict[int, tuple[Optional[LogEntry], Outcome]]] = None
         self._reads: dict[int, _PendingRead] = {}
         # Every future a client call is waiting on, so stop() can fail them all.
         self._waiting: set[asyncio.Future[Any]] = set()
@@ -495,12 +497,7 @@ class Server:
         def go() -> None:
             if fut.done():  # the caller gave up before the inbox reached this: propose nothing
                 return
-            node = self._node()
-            placed = node.propose(entry)
-            if placed is None:
-                fut.set_exception(self._not_leader())
-                return
-            self._track(placed, fut, local, copy)
+            self._place(lambda node: node.propose(entry), fut, local, copy)
 
         self._enqueue(go)
         return await self._wait(fut, timeout, OutcomeUnknown, lambda: self._drop_proposal(fut))
@@ -538,11 +535,7 @@ class Server:
         def go() -> None:
             if fut.done():
                 return
-            placed = self._node().change_config(list(voters))
-            if placed is None:
-                fut.set_exception(self._not_leader())
-                return
-            self._track(placed, fut)
+            self._place(lambda node: node.change_config(list(voters)), fut)
 
         self._enqueue(go)
         await self._wait(fut, timeout, OutcomeUnknown, lambda: self._drop_proposal(fut))
@@ -582,6 +575,11 @@ class Server:
                 n += 1
             if self.config.batch and node.batch_pending():
                 node.end_batch()
+            if self._held and self._held[-1][0] > self._sync_asked:
+                # Held for a sync nobody has asked for. With batching off the node takes a snapshot
+                # after its last sync, and one that is a majority alone then has nothing to send that
+                # would need another: the answers waited for the next proposal, or their timeouts.
+                self._request_sync()
             self.batches += 1
             self._after_batch()
         except Exception as e:
@@ -609,6 +607,26 @@ class Server:
                 del self._reads[token]
                 if not r.fut.done():
                     r.fut.set_exception(ReadAborted(f"term or role changed (now term {v.term}, {v.role})"))
+
+    def _place(self, propose: Callable[[RaftNode], Optional[dict[str, int]]], fut: "asyncio.Future[Any]",
+               local: bool = False, copy: bool = True) -> None:
+        """Have the node place an entry, and answer `fut` when its index applies. That can be before
+        the node returns: with RaftConfig.batch off, a server that is a majority alone commits and
+        applies the entry inside the call that places it. So what applies during the call is kept
+        until the entry's index is known (DECISIONS.md, "Applied before it was placed")."""
+        applied: dict[int, tuple[Optional[LogEntry], Outcome]] = {}
+        self._applied_placing = applied
+        try:
+            placed = propose(self._node())
+        finally:
+            self._applied_placing = None
+        if placed is None:
+            fut.set_exception(self._not_leader())
+            return
+        if placed["index"] in applied:
+            self._answer(_Proposal(placed["term"], fut, local, copy), placed["index"], *applied[placed["index"]])
+        else:
+            self._track(placed, fut, local, copy)
 
     def _track(self, placed: dict[str, int], fut: "asyncio.Future[Any]", local: bool = False, copy: bool = True) -> None:
         # Decided only when the index applies: an entry this server no longer holds may still be
@@ -664,17 +682,22 @@ class Server:
             out = self.sessions.apply(_json_copy(cmd))  # a copy: the log's entry must not change
         self._since_snapshot += 1
         self._set_snapshot_threshold()
+        if self._applied_placing is not None:
+            self._applied_placing[index] = (entry, out)
         for p in self._proposals.pop(index, []):
-            if p.fut.done():
-                continue
-            if entry is None or entry["term"] != p.term:
-                self._after_sync(p.fut, exc=ProposalLost(f"index {index} went to {'no entry' if entry is None else 'an entry of term ' + str(entry['term'])}"))
-            elif out.error is None:
-                self._after_sync(p.fut, _json_copy(out.result) if p.copy else out.result)
-            elif p.local and out.exc is not None:
-                self._after_sync(p.fut, exc=out.exc)
-            else:
-                self._after_sync(p.fut, exc=BY_KIND.get(out.error[0], CommandFailed)(out.error[1]))
+            if not p.fut.done():
+                self._answer(p, index, entry, out)
+
+    def _answer(self, p: _Proposal, index: int, entry: Optional[LogEntry], out: Outcome) -> None:
+        """Answer a proposal placed at `index`, where `entry` was applied with outcome `out`."""
+        if entry is None or entry["term"] != p.term:
+            self._after_sync(p.fut, exc=ProposalLost(f"index {index} went to {'no entry' if entry is None else 'an entry of term ' + str(entry['term'])}"))
+        elif out.error is None:
+            self._after_sync(p.fut, _json_copy(out.result) if p.copy else out.result)
+        elif p.local and out.exc is not None:
+            self._after_sync(p.fut, exc=out.exc)
+        else:
+            self._after_sync(p.fut, exc=BY_KIND.get(out.error[0], CommandFailed)(out.error[1]))
 
     def _snapshot(self) -> Any:
         self._since_snapshot = 0

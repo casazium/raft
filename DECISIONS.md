@@ -6810,3 +6810,69 @@ The design:
   equals the right one; a transport used without `on_version`; the messages of version 1.
 - **Mutants:** 23 in this section. Five of "A cluster's name" were re-anchored, since the limit on the
   log is now shared, each keeping its intent and tests.
+
+## Applied before it was placed
+
+Dated 2026-12-21. Found by the review of "The protocol's version"; older than it. Measured on `7ebef0f`,
+with `RaftConfig.batch` off, which is what a `RaftConfig` that does not say has (`Server`'s own
+default, given no config, turns it on):
+
+- **One server:** every `propose()` was applied, then raised `OutcomeUnknown` at its timeout, with either
+  sync mode. A command that failed did the same, in place of its error. Every `Client.call` raised it
+  too, its command never sent: the client registers a session first, got no answer, and tried
+  again, each try applied as another session (5 in a call of 9 s).
+- **Two servers changed to one:** `change_config` itself timed out though it took effect, and every
+  proposal after it.
+- **At a snapshot, reads too:** the first read after one raised `ReadAborted` at its timeout, unless a
+  proposal came first. Other reads answered: their token is on record before the node is asked.
+- With three servers, or batching on, all answered.
+
+**The causes** are two. A server that is a majority alone commits an entry as soon as it has appended it, and
+with batching off does so, and applies it, inside `node.propose()` or `node.change_config()`. The server
+recorded whom to answer after that call returned the entry's index, so `_apply` found nobody. With
+batching on, the commit waits for `end_batch()`, after the record.
+
+The second: an answer is held until the disk has all it may rest on, which is the next sync if
+anything was written since the last was asked for. With batching off the node takes a snapshot, and
+writes it, after its last sync. A server with others to send to soon asks for another; one alone
+asked for none until the next proposal.
+
+**The fix**, for the first (`Server._place`): while the node places an entry, the server keeps what is applied, by index;
+when the call returns, an entry already applied is answered from that, and any other is recorded
+as before. The answer still goes through `_after_sync`, so it waits for the disk like every other. The
+index is looked up, not taken to be the only one: a change to a sole voter commits the entries that
+waited before it in the same call. For the second (`Server._pump`): when the inbox has been worked through
+and something is held for a sync nobody has asked for, the server asks. With batching on that does not
+come up, since `end_batch()` syncs last. Rejected:
+
+- **Recording first, at the index the entry will get:** the server would have to work out the node's
+  next index, a second copy of the node's own rule.
+- **Turning batching on in `Server` whatever the config says:** the option would then do nothing, and a
+  caller who set it off would not know.
+
+The node is unchanged but for a docstring, so the TypeScript node is too; it has no server.
+
+**The review** (one fresh agent, its own copy) found the second cause: with only the first fixed, each
+proposal that took a snapshot still timed out, 46 of 1,500 with small values and 5 of 200 with 4,000-byte
+ones, and so did a read after it. Now 0 of each, with either sync mode and with the disk thread off. It
+corrected what this section said of clients and reads, cut the power of one server 12 times a mode
+with nothing answered lost, and found the fault below.
+
+**What it does not cover:**
+
+- **A server added to one voter with batching off, under load,** when its snapshot takes several
+  pieces, is not caught up: with snapshots every 4 entries in pieces of 100 characters and 8, 32 or 128
+  writers, the catch-up was aborted after 11 s, with the second fix and without it, and with batching
+  on it took under half a second. With the default settings it was caught up at once. Not traced yet.
+- **The cost of batching off:** a sync for every proposal, and now one more at each snapshot.
+
+**Tests** (`tests/test_placing.py`): one server with batching off and on, each sync mode, and the disk
+thread off: results, the application's own exception, and 50 proposals at once, each with its own
+answer; the result a copy; a remote client answered, with one session registered; an answer held
+while the disk is busy; a refused change and a node that raises, with nothing left behind; a
+cluster changed from two servers to one, answering the change and the two entries that waited
+before it; proposals and reads across snapshots, with batching off and on and the disk thread on and
+off, and by four proposals at once; reads asking for no sync of their own; and an entry that cannot commit, still timing out. On
+`7ebef0f` the first four, the change to one server and the snapshots fail, with batching off only.
+
+**Mutants:** 13 in this section, and one re-anchored (`change_after_caller_gave_up`).

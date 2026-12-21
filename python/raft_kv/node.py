@@ -418,7 +418,8 @@ class RaftNode:
             self._host.set_timer("contact", self._config.election_timeout_min_ms)
 
     def propose(self, command: Any) -> Optional[dict[str, int]]:
-        """Client request: where the command was placed, {"index", "term"}, or None if not leader."""
+        """Client request: where the command was placed, {"index", "term"}, or None if not leader. A
+        sole voter with config.batch off commits and applies it before this returns."""
         if self._role != "leader" or self._transfer_target is not None:
             return None
         self._log.append({"term": self._current_term, "command": command})

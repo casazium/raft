@@ -86,7 +86,7 @@ class Cluster:
         self.config_of: dict[int, dict[str, Any]] = {}
 
     async def start(self, i: int) -> Server:
-        cfg = RaftConfig(random=random.random, batch=True, **{**self.config, **self.config_of.get(i, {})})
+        cfg = RaftConfig(random=random.random, **{"batch": True, **self.config, **self.config_of.get(i, {})})
         s = Server(i, self.addrs, ready(os.path.join(self.root, str(i)), i), KV(), cfg, sync_mode="fsync", transport_options=self.transport,
                    **self.server_options)
         await s.start()

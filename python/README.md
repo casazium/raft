@@ -208,6 +208,8 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
 - No authentication or encryption, between servers or from clients: run them on a network only
   they and trusted clients can reach. A client cannot evict a session that is in use, but it can
   fill the session table and keep it full, and then nobody else can open one (`SessionLimit`).
+- `Server` batches its disk syncs and messages when given no `RaftConfig`; one you pass has `batch` off
+  unless you set `batch=True`.
 - A `RaftConfig` that cannot work, or is not safe, raises `ValueError` when the `Server` is made, or
   when it starts if a first voter has no address. The heartbeat must be shorter than the minimum
   election timeout; on slow links leave more room than that. `initial_voters` must be the
