@@ -17,7 +17,8 @@ Queries need no session: a read changes nothing, so it is simply retried.
 
 Where to send: the server that last answered, or that a NotLeader answer named; otherwise the next
 address in turn, also after a server let an attempt time out (it may be a leader cut off from its
-majority, still answering but unable to commit). The addresses are the servers' own, as in Server(addresses=...).
+majority, still answering but unable to commit). The addresses are where the servers take clients: their
+client_addresses if they were given them, otherwise their own, as in Server(addresses=...).
 """
 
 from __future__ import annotations

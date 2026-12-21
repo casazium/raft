@@ -813,10 +813,10 @@ class Storage:
     # queue that one thread works through in order. The file then ends up as if every call had
     # written in turn, while the caller does not wait for the disk.
 
-    def run_on(self, submit: Callable[[Callable[[], None]], Any]) -> None:
+    def run_on(self, submit: Optional[Callable[[Callable[[], None]], Any]]) -> None:
         """From now on, hand every disk operation to submit, which must run them one at a time in
         the order given (a one-thread executor's submit). sync() and close() then return what
-        submit returned for their operation; it finishes once the disk has done it."""
+        submit returned for their operation; it finishes once the disk has done it. None: inline again."""
         self._submit = submit
 
     def _io(self, op: Callable[[], None]) -> Any:

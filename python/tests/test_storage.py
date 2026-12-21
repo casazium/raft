@@ -75,6 +75,19 @@ class StorageTest(unittest.TestCase):
         self.assertEqual(len(logs), 1)
         return os.path.join(self.path(name), logs[0])
 
+    def test_opened_again_it_forgets_the_thread_it_was_given(self) -> None:
+        """A thread given with run_on may be gone when the Storage is opened again (DECISIONS.md, "A
+        port for clients": a Server now forgets it itself after a failed start, which hid this)."""
+        s, _ = self.open()
+        pool = concurrent.futures.ThreadPoolExecutor(1)
+        s.run_on(pool.submit)
+        s.close().result()
+        pool.shutdown(wait=True)
+        s.open()
+        s.promise(7)  # on this thread: given to the dead pool it would raise
+        s.close()
+        self.assertEqual(self.open()[0].promised, 7)
+
     def test_empty_directory_reads_back_nothing(self) -> None:
         s, state = self.open()
         self.assertIsNone(state)

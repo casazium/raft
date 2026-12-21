@@ -86,7 +86,13 @@ await server.propose({"add": 2})
 await server.read(lambda sm: sm.n)
 ```
 
-Clients use the servers' own port. A `call` goes out in a session (dissertation 6.3): the client
+Clients use the servers' own port, unless the servers are given ports for clients:
+`Server(..., client_addresses={1: ("203.0.113.1", 7101), ...})`, the same map on every server, with an
+address for each server apart from its peer address. Then clients connect there alone, and the peer
+port refuses them, so the peer addresses can be on a network only the servers reach; a client is
+given these addresses (`Client(list(client_addresses.values()))`), and a server that does not lead
+names the leader's. Without them, anyone who reaches the port can claim to be a peer: one forged
+message deposed a leader (DECISIONS.md, "A port for clients"). A `call` goes out in a session (dissertation 6.3): the client
 registers one, the cluster hands out its id from a counter in the log, and the client numbers its
 commands and resends each with the same number until a server answers. The session table is part
 of the replicated state, so a command that reaches the log twice is applied once and the repeat
@@ -215,7 +221,8 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   peer that answers nothing for twice the longest election timeout (at least 1 s), as across a
   path that drops packets, is dialed again (DECISIONS.md, "A path that drops packets").
 - No authentication or encryption, between servers or from clients: run them on a network only
-  they and trusted clients can reach. A client cannot evict a session that is in use, but it can
+  they and trusted clients can reach, or give the servers client ports and keep the peer ports on a
+  network only they reach. A client cannot evict a session that is in use, but it can
   fill the session table and keep it full, and then nobody else can open one (`SessionLimit`).
 - `Server` batches its disk syncs and messages when given no `RaftConfig`; one you pass has `batch` off
   unless you set `batch=True`.

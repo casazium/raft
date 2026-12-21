@@ -7106,3 +7106,62 @@ stopped in six more power-cut runs (about 960 cuts, 3 and 5 servers, varied sett
 told, hence the claim kept per run. With it, 16 of 16 copies that led were caught in its script. It also found the process exit still
 held by a hung disk, now under Not covered. A test now shows what a new run is told. It found no healthy server stopped: by reading every send, and in 10 process runs with about
 860 power cuts, over batching, leases, transfers and membership changes.
+
+## A port for clients
+
+Dated 2026-12-21; phase 2a of `PRODUCTION_PLAN.md`, its first item. Peers and clients shared one port, told
+apart only by their hello, so whoever could reach a server as a client could reach it as a peer, and claim
+any peer's id.
+
+**Measured on `40c1316`:** three servers, 1 leading term 1. A stranger dialed 1's port, sent the hello
+`{"raft": 1, "from": 2, "boot": 1}` and one AppendEntries of term 6 from "leader 2": 1 stepped down and took 2
+for its leader in term 6, 3 times of 3.
+
+- **`Server(client_addresses={id: address})`**, the same on every server, each a port apart from every peer
+  address. Refused otherwise, and so is a map that names other servers than `addresses`, gives two servers one
+  address, or gives one a wildcard host (`0.0.0.0`, `::`, empty) or a port that is not 1 to 65535. The server listens there too. The client
+  port takes a client's hello and nothing else. The peer port then refuses a client's hello. Anything refused
+  is closed and counted (`Transport.rejected`), and logged at debug level.
+- **A server that does not lead names the leader's client address**, or none if the map has none for it, so
+  clients find the leader without ever learning a peer address. `Client` is unchanged: it is given the client addresses.
+- **Another protocol version on the client port** is said as a client's, never as a peer's, whatever id
+  its hello names.
+- **Optional.** Without it, a server is as it was: clients on the peer port. Its value is in the network: the peer
+  ports on one only the servers reach (or, with phase 2b, behind mutual TLS).
+- **Found in passing, fixed:** `stop()` after a `start()` that failed to listen (a port in use) raised
+  `RuntimeError: cannot schedule new futures after shutdown` (reproduced on `40c1316` with the peer port taken): it
+  handed the storage's close to the disk thread the failed start had shut down. A taken client port fails the
+  start the same way, and lets go of the peer port and the directory.
+
+**Review.** One independent review, in its own copy, confirmed the first claims (nothing on the client port
+reaches peer handling; a client on the peer port refused; redirects to client addresses; no change without them)
+and found, each checked here before fixing:
+- **A failed start could hang.** The peer port took connections before the client port was bound. A peer that
+  dialed in that gap, with the client port then failing to bind, kept the failed `start()` waiting on its
+  connection: on 3.15 the reviewer's probe, rerun here, gave `start raised TimeoutError after 20.00s`. Both
+  listeners are now bound before either serves (`start_serving=False`); a test makes the peer dial in the gap.
+- **Addresses that are no address.** `0.0.0.0` next to a peer address on `127.0.0.1` bound the same port on macOS,
+  and named a wildcard to clients; port 0 bound a random port and named port 0. Both are refused now, with ids
+  that differ from `addresses` and one address for two servers.
+- The server's module docstring still said clients use the servers' port; a failed start left the PEERS
+  thread's pool to `stop()`; both fixed.
+
+**Not covered:** that the map is the same on every server: one that differs sends clients to the wrong place, and
+nothing says so. A host given in two spellings of one interface (`localhost` and `127.0.0.1`) is not compared, but
+fails to bind. The command line (`python -m raft_kv`) and the process harness (`tests/kv_server.py`) have no client
+port. The peer port itself is as open as before to whoever reaches it, the forged peer included:
+that is for the network, and for phase 2b's mutual TLS. Nothing limits clients yet (connections, buffers, frame
+sizes, deadlines: the rest of 2a). The process tests' clients still use the peer port.
+
+**Tests** (`tests/test_client_port.py`, 9): the forged peer refused on the client port, the leader still in its term, and
+taken on the peer port; the same without client ports, taken as before; a client sent from a follower's client port to the
+leader's; a client on the peer port refused while the peers replicate; another version on the client port said as a
+client's, and peer and malformed hellos refused there; where the client ports must be; a taken client port failing the
+start and letting everything go (the peer port, the directory, every thread), a peer that dials between the two
+listens taken by neither, then a start, and the port closed by the stop; a leader with no client address named without one.
+
+**Mutants:** 18 in this section, all caught. Two of "The protocol's version" (`client_version_equal_to_one_taken`,
+`float_id_known`) were re-anchored to the moved lines. `stale_disk_thread_after_reopening` (in an older section) survived:
+the server now forgets the disk thread itself after a failed start, which hid what the storage does on opening again.
+It now also names a storage test that gives a Storage a thread, shuts the thread down and opens the Storage again
+(`test_opened_again_it_forgets_the_thread_it_was_given`), and is caught. All 797 Python mutants caught.

@@ -19,7 +19,7 @@ connections stop reading until the inbox drains below it, so a server that is be
 messages in the sockets rather than in memory, and its timers are not stuck behind a long queue.
 
 Client calls: propose, read and the membership calls, for code in the same process; and remote
-clients (raft_kv.client) on the same port as the servers, which say so in their hello and then send
+clients (raft_kv.client), on the servers' own port or on their client_addresses, which say so in their hello and then send
 requests with ids and get one response each, in any order:
 
     {"id": n, "op": "register"}                            -> ok: the new session's id, handed out by the log,
@@ -165,9 +165,27 @@ class Server:
         disk_thread: bool = True,
         copy_limit: Optional[float] = 5.0,
         cluster: Optional[str] = None,
+        client_addresses: Optional[dict[NodeId, Address]] = None,
     ) -> None:
         self.id = id
         self.addresses = dict(addresses)
+        if client_addresses is not None:
+            if id not in client_addresses:
+                raise ValueError(f"client_addresses has no address for this server, {id}")
+            if set(client_addresses) != set(self.addresses):
+                raise ValueError(f"client_addresses must name the same servers as addresses, {sorted(self.addresses)}")
+            for i, a in client_addresses.items():
+                # Named to clients by a server that does not lead: a wildcard or a port the system picks is no address.
+                if not (type(a[1]) is int and 0 < a[1] < 65536) or str(a[0]) in ("", "0.0.0.0", "::"):
+                    raise ValueError(f"client address of {i}, {tuple(a)}, is not one a client can be sent to")
+            if len({tuple(a) for a in client_addresses.values()}) < len(client_addresses):
+                raise ValueError("two servers given one client address")
+            shared = {i for i, a in client_addresses.items() if tuple(a) in {tuple(x) for x in self.addresses.values()}}
+            if shared:
+                raise ValueError(f"client_addresses of {sorted(shared)} are peer addresses: a client port is a port of its own")
+        #: Where each server takes clients, apart from its peers (DECISIONS.md, "A port for clients"); a
+        #: NotLeader names the leader's. None: clients use the peer addresses.
+        self.client_addresses = None if client_addresses is None else {i: (str(a[0]), int(a[1])) for i, a in client_addresses.items()}
         self.state_machine = state_machine
         self.sessions = Sessions(state_machine)
         if max_sessions < 1:
@@ -236,7 +254,9 @@ class Server:
         silence = max(1.0, 2 * cfg.election_timeout_max_ms / 1000)
         self.transport = Transport(
             id, self.addresses, self._on_message, on_error=self._transport_error, flow=self._flow,
-            on_client=self._serve_client, **{"silence": silence, **(transport_options or {})}
+            on_client=self._serve_client,
+            client_address=None if self.client_addresses is None else self.client_addresses[id],
+            **{"silence": silence, **(transport_options or {})}
         )
         self.node: Optional[RaftNode] = None
         self.failure: Optional[BaseException] = None
@@ -386,6 +406,7 @@ class Server:
             await self._keep_promise()
         except BaseException:
             self.storage.close()
+            self._drop_peer_pool()
             raise
         if self.disk_thread:
             self._disk = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix=f"raft-disk-{self.id}")
@@ -399,12 +420,21 @@ class Server:
             self.storage.close()
             if self._disk is not None:
                 self._disk.shutdown(wait=True)  # runs the close, so the directory can be opened again
+                self._disk = None
+                self.storage.run_on(None)  # a stop() after this closes nothing more, and must not submit to it
+            self._drop_peer_pool()
             raise
         self._running = True
         if self.storage.truncated[0]:
             log.warning("server %s: cut %d bytes off the log's tail (%s)", self.id, *self.storage.truncated)
         self._heard_timer = self._loop.call_later(HEARD_EVERY, self._keep_heard)
         self._enqueue(self.node.start)
+
+    def _drop_peer_pool(self) -> None:
+        """Let the PEERS thread go: after a failed start, or at stop (which may run first, during the start)."""
+        if self._peer_pool is not None:
+            self._peer_pool.shutdown(wait=False)
+            self._peer_pool = None
 
     async def stop(self) -> None:
         """Stop: no more inputs, sockets and storage closed, pending calls fail with ServerStopped.
@@ -442,9 +472,7 @@ class Server:
                         await _finished(self._heard_write)
                 except TimeoutError:
                     pass
-            if self._peer_pool is not None:
-                self._peer_pool.shutdown(wait=False)
-                self._peer_pool = None
+            self._drop_peer_pool()
             # The disk thread finishes what it was handed, as the OS would write what it holds
             # after a crash, and then closes the files, so the directory can be opened again.
             closed = self.storage.close()
@@ -1194,7 +1222,8 @@ class Server:
 
     def _not_leader(self) -> NotLeader:
         leader = self._node().view().leader_id
-        return NotLeader(leader, self.addresses.get(leader) if leader is not None else None)
+        where = self.addresses if self.client_addresses is None else self.client_addresses
+        return NotLeader(leader, where.get(leader) if leader is not None else None)
 
     async def _wait(self, fut: "asyncio.Future[Any]", timeout: Optional[float], on_timeout: type, drop: Callable[[], None]) -> Any:
         try:

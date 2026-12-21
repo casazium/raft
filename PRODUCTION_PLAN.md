@@ -25,7 +25,8 @@ What it lacks, from the README's own "Things to know" and the code:
   the port can fill the session table so nobody else can open a session.
 - Clients and peers share one port (`transport.py` `_accept` tells them apart by the hello), so
   the port clients reach is the port the cluster runs on; a peer is identified only by the id it
-  claims in its hello.
+  claims in its hello. (Since 2026-12-21 clients can be given a port of their own, which takes no
+  peer; see phase 2a.)
 - Client resources are bounded per connection, not per server: a client frame may be up to
   `max_frame`, 64 MiB by default (`transport.py:69`), with 128 requests in flight per connection
   (`CLIENT_IN_FLIGHT`, `server.py:79`), and nothing limits the number of connections. The hello
@@ -75,7 +76,8 @@ that has heard it hold more ("An older copy of a directory").
 Still open: a directory initialized again under an id that ran before, seen by a
 peer that never heard the old id; writes such servers commit before they meet, and servers that
 predate the check; clusters not given names; an older directory
-(restored backup) while every peer that knows is down.
+(restored backup) while every peer that knows is down. None of these can be caught by the servers alone:
+where nothing that is up holds the evidence, only the operator can. Phase 1's done criteria are met.
 
 - Stamp a **cluster id** and **node id** into the data directory at first start; refuse to start
   with a missing directory under an id that is already a member, or a directory from another
@@ -100,6 +102,7 @@ The largest phase, in four parts, each landing on its own.
 **2a. Separate the client listener and bound its resources.**
 - A **client port** apart from the peer port, so peers can sit on a private network or behind
   mutual TLS while clients reach only the client port. The peer port refuses the client hello.
+  (Done, optional: `client_addresses`; `DECISIONS.md`, "A port for clients".)
 - Limits per server: open client connections, total bytes buffered for clients, requests in
   flight. Limits per connection: a client frame size far below the peer `max_frame` (commands
   are already capped at `max_command_bytes`, 512 KiB), a deadline for each frame once begun, and

@@ -72,8 +72,13 @@ since a hello of another version may mean something else by the rest. A peer or 
 another is refused and given to on_version, so that the server says so (DECISIONS.md, "The
 protocol's version").
 
-Remote clients (raft_kv.client) connect to the same port with the hello {"raft": 1, "client": true};
-such a connection is handed to on_client, which reads requests and writes responses on it.
+Remote clients (raft_kv.client) connect with the hello {"raft": 1, "client": true}; such a connection
+is handed to on_client, which reads requests and writes responses on it. They connect to the peer
+port, unless the server is given a client port of its own (client_address): then they connect there
+alone, the peer port refuses a client's hello, and the client port refuses anything but a client's.
+Peers can then sit on a network clients cannot reach. On a shared port, anyone who can reach it can
+claim to be a peer: one message of a later term, claiming to be from server 2, deposed a leader
+(DECISIONS.md, "A port for clients").
 
 Incoming messages are checked against the message shapes (raft_kv.wire) before they are handed on; a
 connection that sends anything else is closed. When `flow` is given, the reader awaits it after
@@ -298,9 +303,13 @@ class Transport:
         on_client: Optional[Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]] = None,
         snapshot_resend: float = 1.0,
         silence: Optional[float] = 1.0,
+        client_address: Optional[Address] = None,
     ) -> None:
         if id not in addresses:
             raise ValueError(f"no address for this server, {id}")
+        #: Where clients connect, apart from peers (None: to the peer port).
+        self.client_address = client_address
+        self._client_server: Optional[asyncio.base_events.Server] = None
         self.id = id
         self.addresses = dict(addresses)
         self.on_message = on_message
@@ -354,7 +363,20 @@ class Transport:
 
     async def start(self) -> None:
         host, port = self.addresses[self.id]
-        self._server = await asyncio.start_server(self._accept, host, port)
+        # Both bound before either takes a connection: a peer taken while the client port then failed
+        # to bind kept the failed start waiting on it, on 3.12+ for as long as it stayed connected.
+        self._server = await asyncio.start_server(self._accept, host, port, start_serving=False)
+        if self.client_address is not None:
+            try:
+                self._client_server = await asyncio.start_server(self._accept_client, *self.client_address,
+                                                                 start_serving=False)
+            except BaseException:
+                self._server.close()
+                await self._server.wait_closed()
+                self._server = None
+                raise
+            await self._client_server.start_serving()
+        await self._server.start_serving()
         for p in self._peers.values():
             p.task = asyncio.create_task(p.run(), name=f"raft-dial-{self.id}-{p.id}")
         if self.silence is not None:
@@ -414,23 +436,28 @@ class Transport:
         # in _inbound to be cancelled; _stopping makes it close as soon as it runs. Without that it
         # reads on, and on 3.12+ wait_closed() waits for every accepted connection: stop() hangs.
         self._stopping = True
-        if self._server is not None:
-            self._server.close()
+        for listener in (self._server, self._client_server):
+            if listener is not None:
+                listener.close()
         tasks = [p.task for p in self._peers.values() if p.task is not None] + list(self._inbound)
         if self._watcher is not None:
             tasks.append(self._watcher)
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        if self._server is not None:
-            await self._server.wait_closed()
-            self._server = None
+        for listener in (self._server, self._client_server):
+            if listener is not None:
+                await listener.wait_closed()
+        self._server = self._client_server = None
 
     @property
     def dropped(self) -> int:
         return sum(p.dropped for p in self._peers.values())
 
-    async def _accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    async def _accept_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await self._accept(reader, writer, client_port=True)
+
+    async def _accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, client_port: bool = False) -> None:
         task = asyncio.current_task()
         assert task is not None
         if self._stopping:
@@ -442,15 +469,20 @@ class Transport:
                 hello = await read_frame(reader, HELLO_MAX)
             version = hello.get("raft") if isinstance(hello, dict) else None
             if isinstance(hello, dict) and type(version) is int and version != self.version:
-                known = type(hello.get("from")) is int and hello["from"] in self._peers
+                known = not client_port and type(hello.get("from")) is int and hello["from"] in self._peers
                 if self.on_version is not None and (known or hello.get("client") is True):
                     self.on_version(hello["from"] if known else None, version, writer.get_extra_info("peername"))
                 self.rejected += 1
                 self.on_error(f"rejected a connection of protocol version {_short(version)}: {_short(hello)}")
                 return
-            if (type(version) is int and hello == {"raft": version, "client": True} and hello["client"] is True
-                    and self.on_client is not None):
+            client = type(version) is int and hello == {"raft": version, "client": True} and hello["client"] is True
+            if client and self.on_client is not None and (client_port or self.client_address is None):
                 await self.on_client(reader, writer)
+                return
+            if client_port or client:
+                self.rejected += 1
+                self.on_error(f"refused on the {'client' if client_port else 'peer'} port a hello of "
+                              f"{'another kind' if client_port else 'a client'}: {_short(hello)}")
                 return
             if (
                 not isinstance(hello, dict)
