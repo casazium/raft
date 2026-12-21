@@ -571,8 +571,11 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "^not a directory id"):
             await s._check_peer(11, "x")
         with mock.patch.object(s.storage, "remember_peer", side_effect=OSError("disk")):
-            with self.assertRaisesRegex(OSError, "disk"):
-                await s._check_peer(11, b)
+            with self.assertLogs("raft_kv.server", logging.ERROR) as said:
+                for _ in range(2):  # refused each time, and said once
+                    self.assertEqual(await s._check_peer(11, b),
+                                     "refused server 11: its directory id could not be recorded: disk")
+            self.assertEqual(len(said.records), 1, said.output)
         self.assertNotIn(11, s.storage.peers)
         self.assertIsNone(await s._check_peer(11, b))  # checked afresh the next time
         with mock.patch.object(s.storage, "remember_peer", side_effect=StorageError("storage is not open")):
@@ -610,12 +613,12 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
             time.sleep(0.2)
             raise OSError("disk")
 
-        with mock.patch.object(s.storage, "remember_peer", side_effect=failing):
+        with mock.patch.object(s.storage, "remember_peer", side_effect=failing), \
+                self.assertNoLogs("raft_kv.server", logging.ERROR):  # it is stopping: nothing to tell
             pending = asyncio.ensure_future(s._check_peer(16, d))
             await asyncio.sleep(0.05)
             await c.stop(1)
-        with self.assertRaisesRegex(OSError, "disk"):
-            await pending
+            self.assertEqual(await pending, "refused server 16: its directory id could not be recorded: disk")
         self.assertFalse(s.running)
         # A server whose storage refused to open (another node's directory) stops cleanly.
         other = os.path.join(self.root, "foreign")

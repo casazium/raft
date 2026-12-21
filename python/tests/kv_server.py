@@ -23,7 +23,7 @@ import time
 from typing import Any, Callable
 
 from raft_kv import RaftConfig
-from raft_kv.storage import StorageError, init_directory
+from raft_kv.storage import DiskFull, StorageError, init_directory
 from raft_kv.server import Server
 
 
@@ -216,6 +216,8 @@ async def main(spec: dict[str, Any]) -> None:
     # journal starts, so a power cut keeps IDENTITY as synced, and before any planted sync bug.
     try:
         init_directory(spec["dir"], spec["id"], spec.get("sync_mode", "full"))
+    except DiskFull:
+        raise
     except StorageError:
         pass  # initialized already: a restart
     trace = trace_to(spec["trace"]) if spec.get("trace") else None

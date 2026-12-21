@@ -170,6 +170,12 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   (DECISIONS.md, "A format version").
 - `sync_mode="full"` (default) uses `F_FULLFSYNC` where the OS has it (macOS); `"fsync"` is much
   faster there and does not survive the drive losing power with data in its cache.
+- A server whose disk fills stops: `Server.failure` is a `raft_kv.storage.DiskFull`, and one line at
+  ERROR names the directory. It answers for nothing that is not on the disk, so nothing it answered
+  is lost; the others go on without it if they are a majority. Make room and start it again; on
+  a disk still full it may open, and stops at its next write. One case does not stop it:
+  with no room to record a peer's directory id it refuses that peer, says so once at ERROR, and
+  tries again each time the peer connects (DECISIONS.md, "A full disk").
 - The disk's writes and syncs run in order on a thread of their own (`disk_thread=True`, the
   default), so a slow sync does not stop the event loop; what rests on a sync (replies,
   answers, a leader's snapshot past what its disk has) waits for it. A held reply to the leader

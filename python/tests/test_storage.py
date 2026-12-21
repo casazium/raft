@@ -1544,7 +1544,7 @@ class StorageTest(unittest.TestCase):
 
         def refuse(fd: int, op: int, *a: Any) -> int:
             calls.append("fcntl")
-            raise OSError(45, "Operation not supported")
+            raise OSError(errno.ENOTSUP, "Operation not supported")
 
         with mock.patch.object(fcntl, "F_FULLFSYNC", 51, create=True), \
                 mock.patch.object(fcntl, "fcntl", refuse), \

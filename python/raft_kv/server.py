@@ -57,7 +57,7 @@ from .errors import (
 from .node import NodeView, RaftConfig, RaftNode, check_config
 from .session import MAX_MS, Outcome, Sessions, StateMachine, message, valid_client_id
 from .wire import MAX_DEPTH, within_depth
-from .storage import Storage, StorageError
+from .storage import DiskFull, Storage, StorageError
 from .transport import MAX_FRAME, Address, Transport, encode, read_frame
 from .types import LogEntry, Message, NodeId, PersistRecord, Snapshot, TimerKind, is_config_command
 
@@ -228,6 +228,8 @@ class Server:
         #: Peers whose initial voters differ from this server's: id -> theirs, sorted. Kept, not
         #: cleared when a peer is corrected; one whose list can win apart from this one's stopped it.
         self.mismatched_voters: dict[NodeId, list[NodeId]] = {}
+        # Peers whose directory id could not be written to PEERS, until it is: each logged once.
+        self._unrecorded: set[NodeId] = set()
         self._peer_lock = asyncio.Lock()
         # PEERS writes run on a thread of their own, off the event loop; stop() waits for them, so
         # a record taken before the stop is on the disk before the directory is unlocked.
@@ -605,6 +607,8 @@ class Server:
     def _fail(self, e: BaseException) -> None:
         if isinstance(e, VotersMismatch):  # an operator's error, not this code's: no traceback
             log.error("server %s: %s", self.id, e)
+        elif isinstance(e, DiskFull):  # nor is this
+            log.error("server %s: %s. This server stops; make room on that disk and start it again", self.id, e)
         else:
             log.error("server %s failed; stopping", self.id, exc_info=e)
         self.failure = e
@@ -852,7 +856,9 @@ class Server:
     async def _check_peer(self, peer: NodeId, dir_id: Optional[str]) -> Optional[str]:
         """The transport's check_peer: take a peer's connection only if its data directory is the
         one it first came with. The first id a peer sends is recorded durably (PEERS) before any
-        message from it is taken, so a vote counted here is always from a directory on record."""
+        message from it is taken, so a vote counted here is always from a directory on record. If it
+        cannot be (a full disk), the connection is refused, and the peer's next one tries again, so
+        this server hears it once the disk has room."""
         if dir_id is None:
             return None  # an older server's hello: nothing to compare
         known = self.storage.peers.get(peer)
@@ -868,8 +874,15 @@ class Server:
                         # Shielded: a connection cancelled meanwhile (stop) leaves the write to finish.
                         # The write keeps the id on record if one got there first, and returns it.
                         known = await asyncio.shield(asyncio.wrap_future(w))
-                    except StorageError as e:  # closed meanwhile: refused, like any failed check
-                        return f"refused server {peer}: its directory id could not be recorded: {e}"
+                    except (StorageError, OSError) as e:  # closed meanwhile, or the disk
+                        why = f"refused server {peer}: its directory id could not be recorded: {e}"
+                        # Said once: until this works, this server hears nothing from that peer,
+                        # and refused by all of them it would only look like a quiet one.
+                        if self._running and peer not in self._unrecorded:
+                            self._unrecorded.add(peer)
+                            log.error("server %s: %s. Tried again each time it connects", self.id, why)
+                        return why
+                    self._unrecorded.discard(peer)
         if known == dir_id:
             return None
         why = (f"refused server {peer}: its data directory is not the one it had (id {dir_id}, was {known}). It has "

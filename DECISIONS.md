@@ -6119,7 +6119,7 @@ warned against it; nothing stopped it.
   a peer on record that sends none, as after going back to older code. A `"dir"` that is not a
   string refuses the connection. A string that is not 32 hex digits, from a peer not yet on
   record, fails the check (a `ValueError`) and is not recorded; from one on record it is refused
-  as a changed id. A check that fails (the disk) refuses that connection only; the next is checked
+  as a changed id. A check that fails (the disk; since "A full disk", said once at ERROR) refuses that connection only; the next is checked
   afresh. `PEERS` keys are ASCII digits with no leading zero.
 - **What it does not cover, which matters most:** the server that must refuse the second vote is
   the candidate collecting it, not the one that counted the first. A peer that never heard the
@@ -6571,3 +6571,115 @@ changed. Its `json.dumps` writes an empty dict subclass through `items()`, as it
   `within_depth_empty_subclass_asked` ("A depth every version reads"), which planted what is now the
   code, is gone; three others of that section were re-anchored and are caught.
 - 431 tests pass on 3.11.14 and on 3.15.3 (1 skipped on each).
+
+## A full disk
+
+Dated 2026-12-21; phase 1 of `PRODUCTION_PLAN.md` ("a test that fills the disk; the server stops
+writing cleanly and says why, rather than corrupting a frame"). Measured first, on `c1121a2`, with
+20 MB HFS+ and APFS volumes filled for real:
+
+- **What already held.** Storage written until `ENOSPC`, with 100- and 9,000-byte commands, in
+  both sync modes, on both file systems (8 runs): every synced record opened again, on the volume
+  still full and with room made, and it wrote again. HFS+ cut the last write short, leaving part
+  of a frame for opening to truncate; APFS refused it whole. Three servers with one's volume filling
+  under load (6 runs, leader and follower): that server stopped, and the other two took 4,000
+  writes, the longest wait 0.61 s.
+- **What did not:**
+  1. **A failed flush reported as done.** `_full_sync` took any error from `F_FULLFSYNC` to mean
+     the file system does not support it, and asked `fsync` instead. With `EIO` or `ENOSPC` from
+     the one and success from the other, `sync()` returned, and a vote or an entry was answered for
+     that the disk had just said it did not have. Shown by injecting the error; no real volume
+     gave one.
+  2. **A server deaf without a word.** With no room to record a peer's directory id (`PEERS`), the
+     check raised an `OSError`, which the transport reported at debug level. On a full HFS+ volume a
+     server ran 3 s with `running` true, `failure` None and nothing logged, having taken nothing
+     from either peer.
+  3. **Written past a torn frame.** Without `run_on()`, a write that failed did not stop the next.
+     With room made in between, the later record was synced with a mark covering the torn bytes, and
+     the directory never opened again. A `Server` stops at the first failure, so this needed a caller
+     of `Storage` itself.
+  4. **It did not say why.** The server's error was a traceback ending in "an earlier disk operation
+     failed: OSError(28, 'No space left on device')", naming no directory.
+  5. **What was read back was taken as on the disk** (the review's finding, and the worst). Opening
+     returned every whole record it could read, and the node takes all it is given as durable: it
+     answers for it with nothing left to sync. A record past the last sync mark may be in the OS's
+     cache alone, because its flush failed, or the disk filled, or the process was killed before
+     it. On a real full APFS volume, a follower that had stopped without answering for entry 18
+     acknowledged it after a restart, with no sync of the log (the review, 3 of 3). A power cut
+     then loses an entry or a vote that was answered for (reasoned; no power was cut).
+
+- **The change:**
+  - `F_FULLFSYNC` falls back to `fsync` only on `ENOTSUP`, `EOPNOTSUPP`, `ENOTTY` and `EINVAL`. A
+    file system that says "not supported" some other way now fails at `init`, loudly, and
+    `sync_mode="fsync"` is the way round it.
+  - `DiskFull`, a `StorageError`, for `ENOSPC` and `EDQUOT` from any of storage's writes, naming the
+    data directory. The server stops with it as `failure` and one line at ERROR, no traceback.
+  - **What opening gives back, it makes durable first** (`Storage._settle`): the log from the last
+    sync mark on, if any record is there, is written again in place and flushed before `open()`
+    returns. Written again, because after a flush that failed the next may skip those bytes and say
+    yes, which is what point 1 was about; in place, not cut off first, because the last sync's
+    mark may be all that is missing, and its records answered for. The bytes are the same, so a
+    crash part way changes nothing. The last mark is always written again with it, flushed at once
+    only if a record or a cut tail is: nobody waits for a mark, so a failed flush can leave it off
+    the disk, and a later mark would then claim the hole. An ordinary open costs one small write
+    more, and no flush.
+    On a disk still full, a file system that writes every byte somewhere new could refuse this,
+    and the open is then a `DiskFull`; on real full HFS+ and APFS volumes a 9 KB record was settled.
+  - After any failed operation, inline as on the disk's thread, `Storage` writes nothing until an
+    `open()` has taken the lock again; each later call fails with the first one's reason.
+  - A peer whose id cannot be recorded is refused as before, and the next connection tries again,
+    so the server recovers by itself once there is room. It is now said at ERROR, once per peer
+    until it works. Stopping instead was considered: the log's next write stops the server anyway,
+    and "A server that lost its directory" had settled that a failed check refuses one connection.
+- **What it does not cover:** room is not watched, so nothing warns before the disk fills (phase 3's
+  metrics). A checkpoint is written beside the one it replaces, so a server can stop for want of room
+  for it with the log still able to grow. A failed one leaves its `.tmp`, holding the room it took,
+  until the next open. `init` that runs out of room after its first checkpoint refuses to run again
+  ("is not empty"), as after a crash there: the directory opens as it is. A directory sync or a
+  rename that failed is only synced again by the next open. Which errors SMB, NFS or FUSE give for an
+  `F_FULLFSYNC` they do not support was not checked.
+- **Tests** (`tests/test_full_disk.py`; `SmallDisk` stands in for `os` in `raft_kv.storage`, with a
+  number of bytes of room):
+  - storage: the room swept over every byte a run of entries, syncs and a snapshot writes, inline,
+    and every seventh on a thread and with no room for names: always a `DiskFull` naming the
+    directory, on a thread one failed write and none after it, everything synced opening on the
+    full disk (or, where overwriting needs room, a `DiskFull` until there is some), and the run
+    finished with room. `init` the same: run again it makes the directory, unless its first
+    checkpoint had landed, and then the directory opens as it is. The inline case above; `EDQUOT`
+    and `EIO`; ten errors from `F_FULLFSYNC` and four from `fsync`; `PROMISE`, `PEERS`, a directory from before
+    `IDENTITY`, and the command line;
+  - `ForgetfulDisk`, which knows which bytes a flush took and, as Linux does, does not try again
+    those of one that failed: each of five flushes failed, or none, every record opening gives back
+    is on it. An open with nothing unsynced flushes nothing but the directory, one that cuts
+    a torn tail flushes the log too, and a flush
+    that fails while opening fails the open. After a failed flush, in an open that cut a torn tail
+    or in a sync with nothing new, no later mark covers bytes the disk does not have. A refused `open()` does not let a failed `Storage` write on;
+  - servers: a leader's disk, a follower's, and a leader's written inline fill under load; the
+    others take every write, the one line is as it should be, and with room the server catches up.
+    Peers that cannot be recorded are each said once, and heard with no restart once there is room.
+    With no room for its promise a server does not start, and then does;
+  - on macOS, real HFS+ and APFS volumes made with `hdiutil` and filled (skipped if it cannot).
+  - The first 14 all fail on `c1121a2` (with a `DiskFull` added there so that they load), and the
+    review's cases failed before their fixes.
+- **Mutants:** 34 in this section, all caught. Five of earlier sections were re-anchored, each keeping
+  its intent and tests; all caught.
+
+**Review** (one independent agent, its own copies and probes, both Pythons, real volumes of seven
+file systems). It confirmed the first four points, that no running server answers for a write that
+failed, that the 14 tests fail on the parent, and that `F_FULLFSYNC` works on ExFAT, FAT, UDF, HFS+
+and APFS. It found, all fixed unless said:
+- point 5, older than this change, which made "nothing it answered for is lost" false after a restart.
+  The sweep had even accepted the unsynced record on reopening without asking where it was;
+- `open()` forgot a failure before it had the lock, so a refused open let a failed `Storage` write on;
+- `tests/kv_server.py` took a `DiskFull` from `init` for "initialized already";
+- an `fsync` error swallowed was caught by no test, nor was a flush error outside those listed;
+- the wrapper on storage's methods took no keyword arguments (reasoned);
+- one count wrong in "An empty subclass, asked";
+- not fixed, older: `init` on ExFAT refuses its own directory, for the `._LOCK` macOS makes there.
+
+Asked again about the fix for point 5, it confirmed that on real volumes, and found by a model of
+random writes, failed flushes, kills, power cuts and reopenings that the last mark could be left off
+the disk: an open that cut a torn tail after it, whose flush failed, and an open after that which
+found nothing to settle. The next mark then claimed the hole, and a power cut lost an answered
+record or left a directory that did not open (at most 6 of 5,000 trials, none with 4 KB pages). Its
+fix, writing the mark again at every open, is the one here.

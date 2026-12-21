@@ -58,18 +58,25 @@ crash cut off, and the log is truncated there, whatever follows: unsynced writes
 order, leaving a hole with later data intact. What the bytes cannot tell apart: damage to the
 records of the last sync, when its mark never reached the disk, looks like a torn write, and those
 records are dropped.
+
+What is read back is made durable before open() returns: records past the last sync mark are
+written again in place and synced (_settle), since they may be in the OS's cache alone, and the node
+answers for all it is given (DECISIONS.md, "A full disk").
 """
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import fcntl
+import functools
 import json
 import math
 import os
 import re
 import struct
 import zlib
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional, TypeVar, cast
 
 from .types import NodeId, PersistentState, PersistRecord, _check_entries, _check_record, _check_snapshot, _check_term_vote, _short
 
@@ -90,6 +97,36 @@ FORMAT = 2
 
 class StorageError(Exception):
     """The data directory cannot be used: corrupt, locked, or another node's."""
+
+
+class DiskFull(StorageError):
+    """A write failed because the disk, or this user's quota on it, has no room. What was synced
+    before it is safe, and the directory opens again (DECISIONS.md, "A full disk")."""
+
+
+@contextlib.contextmanager
+def _writing(path: str) -> Iterator[None]:
+    """Raise a write's no-room error as a DiskFull naming the data directory: the OSError of a
+    write(2) says neither which file nor which directory."""
+    try:
+        yield
+    except OSError as e:
+        if e.errno not in (errno.ENOSPC, errno.EDQUOT):
+            raise
+        raise DiskFull(f"the disk holding {path} is full ({e.strerror}); what was synced there is safe") from e
+
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+def _says_full(f: _F) -> _F:
+    """A Storage method, run under _writing."""
+    @functools.wraps(f)
+    def g(self: "Storage", *a: Any, **k: Any) -> Any:
+        with _writing(self.path):
+            return f(self, *a, **k)
+
+    return cast(_F, g)
 
 
 def encode_frame(payload: bytes) -> bytes:
@@ -148,13 +185,20 @@ def _dumps(v: Any) -> bytes:
 SYNC_MODES = ("full", "fsync")
 
 
+#: What F_FULLFSYNC fails with where it is not supported, and fsync is used instead. Any other error
+#: (EIO, ENOSPC) is a flush that failed, and must not be asked again of fsync, which may then say yes
+#: of data that never reached the disk: a vote or an entry would be answered for and not be there.
+_NO_FULLFSYNC = frozenset((errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOTTY, errno.EINVAL))
+
+
 def _full_sync(fd: int, mode: str = "full") -> None:
     if mode == "full" and hasattr(fcntl, "F_FULLFSYNC"):
         try:
             fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
             return
-        except OSError:
-            pass  # not supported by this file system: fall back to fsync
+        except OSError as e:
+            if e.errno not in _NO_FULLFSYNC:
+                raise
     os.fsync(fd)
 
 
@@ -299,16 +343,19 @@ class Storage:
 
     # --- Opening ---------------------------------------------------------------
 
+    @_says_full
     def open(self) -> Optional[PersistentState]:
         """Lock the directory and read back the stored state (None: nothing stored yet). Refuses a
         directory that init_directory() did not make and that holds no data, since it cannot be
         told from one whose data was lost, and one that has lost its data or its IDENTITY
         (_refusal)."""
-        self._submit = None  # a thread an earlier open was given (run_on) may be gone
         if not os.path.isdir(self.path):
             raise StorageError(self._not_initialized())
         self._check_format()
         self._lock()
+        # Under the lock, so not while an earlier open of this Storage still holds the directory.
+        self._submit = None  # a thread that open was given (run_on) may be gone
+        self._broken = None  # what it could not write, this one reads back without
         try:
             why = self._refusal()
             if why is not None:
@@ -364,6 +411,7 @@ class Storage:
             payloads, valid, why = read_frames(data)
             synced = 0
             at = 0  # where the frame holding p starts
+            records = 0  # where the last record ends
             for p in payloads:
                 try:
                     v = _loads(p)
@@ -379,15 +427,16 @@ class Storage:
                 except ValueError as e:
                     raise ValueError(f"{log_path}, the frame at byte {at}: {e}") from e
                 at += _HEADER_SIZE + len(p)
+                if "synced" not in v:
+                    records = at
             if valid < len(data):
                 synced = max(synced, _marks_from(data, valid + 1))
             if valid < synced:
                 raise StorageError(f"{log_path}: {why or 'the end of the file'} at byte {valid}, inside the {synced} bytes known synced")
             if valid < len(data):
                 self.truncated = (len(data) - valid, why or "")
-                with open(log_path, "r+b") as f:
-                    f.truncate(valid)
-                    _full_sync(f.fileno(), self.sync_mode)
+            if synced < len(data):
+                self._settle(log_path, data[:valid], synced, valid < len(data) or synced < records)
             self._log_fd = self._open_log(gen, create=False)
             self._size = valid
         else:
@@ -403,6 +452,24 @@ class Storage:
         _sync_dir(self.path, self.sync_mode)
         self._open = True
         return _copy_state(state)
+
+    def _settle(self, log_path: str, data: bytes, synced: int, flush: bool) -> None:
+        """Cut the log to `data`, what was read of it, and make that durable from byte `synced` on.
+        The records past the last sync mark may be in the OS's cache alone, and the node takes all it
+        is given as on the disk: it answers for them without another sync. They are written again,
+        in place, not only flushed: after a flush that failed, the next may not try the same bytes,
+        and say yes. The bytes are the same, so a crash part way changes nothing. With `flush` false,
+        nothing was cut and only a sync mark is written again: it can wait for the next sync, but
+        must go with it, or a mark after it would claim bytes the disk does not have."""
+        fd = os.open(log_path, os.O_WRONLY)
+        try:
+            os.ftruncate(fd, len(data))
+            os.lseek(fd, synced, os.SEEK_SET)
+            _write_all(fd, data[synced:])
+            if flush:
+                _full_sync(fd, self.sync_mode)
+        finally:
+            os.close(fd)
 
     def _check_format(self) -> None:
         """Refuse a directory whose newest checkpoint is in a format this server does not open, or
@@ -543,6 +610,7 @@ class Storage:
                 f"initialize it once (python -m raft_kv init {self.path} {self.node_id}). If it ran before and lost this "
                 f"directory, do not: remove {self.node_id} from the cluster and add the machine under a new id")
 
+    @_says_full
     def init(self) -> str:
         """Make this a data directory for a server that has never run: its first checkpoint, then
         its id in IDENTITY, each durable before the next. Refuses, changing nothing, a directory
@@ -600,6 +668,7 @@ class Storage:
                                "that lost its directory can be refused; deleting it forgets them")
         return {int(k): v for k, v in peers.items()}
 
+    @_says_full
     def remember_peer(self, peer: NodeId, dir_id: str) -> str:
         """Record, durably, the directory id `peer` sent, unless one is on record already; return
         the one on record. Never replaced: the first id a peer sent is the one it is held to. Not
@@ -617,6 +686,7 @@ class Storage:
         self.peers = peers
         return dir_id
 
+    @_says_full
     def promise(self, ms: float) -> None:
         """Record what this server may promise from now on, durably, before it promises any of it.
         Inline: a server calls it while starting, before run_on()."""
@@ -635,24 +705,28 @@ class Storage:
     def run_on(self, submit: Callable[[Callable[[], None]], Any]) -> None:
         """From now on, hand every disk operation to submit, which must run them one at a time in
         the order given (a one-thread executor's submit). sync() and close() then return what
-        submit returned for their operation; it finishes once the disk has done it. After an
-        operation fails, every later one fails too, rather than write past a gap."""
+        submit returned for their operation; it finishes once the disk has done it."""
         self._submit = submit
 
     def _io(self, op: Callable[[], None]) -> Any:
-        if self._submit is None:
-            op()
-            return None
-
+        """Do op, inline or through submit. After one fails, every later one fails too, writing
+        nothing, until the directory is opened again: a write cut short leaves part of a frame, and
+        frames synced after it could not be read back."""
         def guarded() -> None:
             if self._broken is not None:
-                raise StorageError(f"an earlier disk operation failed: {self._broken!r}")
+                if isinstance(self._broken, DiskFull):
+                    raise DiskFull(str(self._broken)) from self._broken
+                raise StorageError(f"{self.path}: an earlier disk operation failed: {self._broken!r}") from self._broken
             try:
-                op()
+                with _writing(self.path):
+                    op()
             except BaseException as e:
                 self._broken = e
                 raise
 
+        if self._submit is None:
+            guarded()
+            return None
         return self._submit(guarded)
 
     def persist(self, record: PersistRecord) -> None:
