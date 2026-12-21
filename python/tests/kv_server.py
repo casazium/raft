@@ -79,7 +79,13 @@ def journal_syncs(path: str) -> Callable[[], None]:
         st = os.fstat(fd)
         if stat.S_ISDIR(st.st_mode):
             d = dir_path(fd)
-            write({"dir": d, "names": {n: ident_path(os.path.join(d, n)) for n in os.listdir(d)}})
+            names = {}
+            for n in os.listdir(d):
+                try:
+                    names[n] = ident_path(os.path.join(d, n))
+                except FileNotFoundError:
+                    pass  # another thread renamed or deleted it meanwhile (HEARD.tmp, say)
+            write({"dir": d, "names": names})
         else:
             write({"file": ident_fd(fd), "size": st.st_size})
 
@@ -220,6 +226,10 @@ async def main(spec: dict[str, Any]) -> None:
         raise
     except StorageError:
         pass  # initialized already: a restart
+    if spec.get("heard_every"):
+        from raft_kv import server as module
+
+        module.HEARD_EVERY = spec["heard_every"]
     trace = trace_to(spec["trace"]) if spec.get("trace") else None
     if spec.get("sync_delay_ms"):
         # A slower disk: each log sync waits this much longer, so effects released before their

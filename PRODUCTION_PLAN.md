@@ -70,10 +70,12 @@ changed, and the directories of a d7285c7 cluster open and move to it ("A format
 server whose disk fills stops, says why, and loses nothing it answered for ("A full disk"). A
 cluster can be given a name, and servers and directories of one with another name are refused
 ("A cluster's name"). A server of another protocol version is refused, and both versions logged
-("The protocol's version").
+("The protocol's version"). A server on an older copy of its directory stops when it meets a peer
+that has heard it hold more ("An older copy of a directory").
 Still open: a directory initialized again under an id that ran before, seen by a
 peer that never heard the old id; writes such servers commit before they meet, and servers that
-predate the check; clusters not given names; an older directory (restored backup).
+predate the check; clusters not given names; an older directory
+(restored backup) while every peer that knows is down.
 
 - Stamp a **cluster id** and **node id** into the data directory at first start; refuse to start
   with a missing directory under an id that is already a member, or a directory from another

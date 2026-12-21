@@ -285,6 +285,9 @@ class ProcCluster:
         spec = {"id": i, "addresses": addresses, "dir": os.path.join(self.root, str(i)),
                 "sync_mode": self.sync_mode, "planted_bugs": self.planted_bugs,
                 "journal": self.journal(i), "skip_sync": self.skip_sync, "sync_delay_ms": self.sync_delay_ms,
+                # Often, so a server restarted here knows what its peers held, and one that a power cut left
+                # with less than it ever said, or that said more than it held, stops (OldDirectory).
+                "heard_every": 0.2,
                 "max_sessions": self.max_sessions, "session_idle": self.session_idle}
         if i in self.clocks:
             spec["clock"] = {"offset": self.clocks[i][0], "drift": self.clocks[i][1], "epoch": self.epoch}

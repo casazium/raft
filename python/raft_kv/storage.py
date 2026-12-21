@@ -17,6 +17,11 @@ Layout of a data directory, for generation N:
     PEERS           one frame: {"peers": {id: hex}}, the directory id each peer has sent; a peer
                     that sends another has lost its directory, and is refused (DECISIONS.md, "A
                     server that lost its directory")
+    HEARD           one frame: {"heard": {id: [dir, term, last, vote]}}, the most each peer has said
+                    its directory dir holds
+                    (raft_kv.heard), up to a minute old; absent until a peer is heard from
+    OLD             one frame: {"why": text}: a peer showed this directory to be an older copy of
+                    itself, and it does not open again (DECISIONS.md, "An older copy of a directory")
 
 The format. Every checkpoint says which format the directory it is in was written in: "format", a
 whole number, in the checkpoint frame's object, read before anything else is (and so is every
@@ -80,6 +85,7 @@ import struct
 import zlib
 from typing import Any, Callable, Iterator, Optional, TypeVar, cast
 
+from .heard import Heard
 from .types import NodeId, PersistentState, PersistRecord, _check_entries, _check_record, _check_snapshot, _check_term_vote, _short
 
 _LEN = struct.Struct(">II")  # payload length, payload CRC-32
@@ -186,6 +192,10 @@ def _dumps(v: Any) -> bytes:
 #: fsync(2) alone, which on macOS may leave data in the drive's cache. Measured here, 2026-12-04,
 #: 100-byte appends on the internal SSD: 4.7 ms per F_FULLFSYNC, 0.02 ms per fsync.
 SYNC_MODES = ("full", "fsync")
+
+#: What to do with a directory found to be an older copy of itself.
+OLD_REMEDY = ("If the directory it was copied from is still there, start the server on that one. If not, remove the server from "
+              "the cluster and add the machine under a new id, on a new directory")
 
 
 #: What F_FULLFSYNC fails with where it is not supported, and fsync is used instead. Any other error
@@ -307,8 +317,9 @@ def _why(data: bytes, pos: int, why: str) -> str:
 
 class Storage:
     """One node's data directory. Not thread-safe; a server calls it from its event loop, and after
-    run_on() its disk operations run, in order, on one other thread. remember_peer() runs on a
-    third, one call at a time; it touches only PEERS and self.peers, which nothing else writes."""
+    run_on() its disk operations run, in order, on one other thread. remember_peer(), remember_heard()
+    and mark_old() run on a third, one call at a time; they touch only PEERS, HEARD, OLD, self.peers
+    and self.heard, which nothing else writes."""
 
     def __init__(self, path: str, node_id: NodeId, sync_mode: str = "full", cluster: Optional[str] = None) -> None:
         if sync_mode not in SYNC_MODES:
@@ -343,6 +354,8 @@ class Storage:
         #: The name of the cluster this directory belongs to (IDENTITY), or None; set by open().
         self.cluster: Optional[str] = None
         self.peers: dict[NodeId, str] = {}
+        #: The directory each peer spoke of, and the most it has said that holds, as in HEARD; set by open().
+        self.heard: dict[NodeId, tuple[str, Heard]] = {}
 
     @property
     def log_bytes(self) -> int:
@@ -373,6 +386,7 @@ class Storage:
             # its hello, which carries dir_id.
             self.dir_id = self._read_identity()
             self.peers = self._read_peers()
+            self.heard = self._read_heard()
             return state
         except BaseException:
             self.close()
@@ -584,6 +598,10 @@ class Storage:
         init_directory() after its checkpoint, so each without the other means something was lost,
         except data with neither IDENTITY nor PEERS, which is a directory from before IDENTITY."""
         names = os.listdir(self.path)
+        if "OLD" in names:
+            doc = self._read_one("OLD")
+            why = f": {doc['why']}" if type(doc) is dict and type(doc.get("why")) is str else ""
+            return f"{self.path} was found to be an older copy of server {self.node_id}'s directory{why}. {OLD_REMEDY}"
         data = any((m := _NAME.match(n)) and m.group(1) == "checkpoint" for n in names)
         if "IDENTITY" in names:
             if data:
@@ -746,6 +764,38 @@ class Storage:
                       encode_frame(_dumps({"peers": {str(k): v for k, v in sorted(peers.items())}})))
         self.peers = peers
         return dir_id
+
+    def _read_heard(self) -> dict[NodeId, tuple[str, Heard]]:
+        doc = self._read_one("HEARD")
+        if doc is _ABSENT:
+            return {}
+        heard = doc.get("heard") if type(doc) is dict else None
+
+        def nat(v: Any) -> bool:
+            return type(v) is int and v >= 0
+
+        if not (type(heard) is dict and all(_NODE_KEY.fullmatch(k) and type(v) is list and len(v) == 4 and type(v[0]) is str
+                                            and _HEX_ID.fullmatch(v[0]) and nat(v[1]) and nat(v[2]) and (v[3] is None or nat(v[3])) for k, v in heard.items())):
+            raise StorageError(f"{self.path}: HEARD is damaged. It holds what each peer has said it holds, so a peer started "
+                               "on an older copy of its directory can be told; deleting it forgets that")
+        return {int(k): (v[0], Heard(*v[1:])) for k, v in heard.items()}
+
+    @_says_full
+    def remember_heard(self, heard: dict[NodeId, tuple[str, Heard]]) -> None:
+        """Record, durably, the most each peer has said it holds, in place of what was on record.
+        Not through run_on(): HEARD is a file of its own."""
+        if not self._open:
+            raise StorageError("storage is not open")
+        self._replace(os.path.join(self.path, "HEARD"),
+                      encode_frame(_dumps({"heard": {str(k): [d, *h] for k, (d, h) in sorted(heard.items())}})))
+        self.heard = heard
+
+    @_says_full
+    def mark_old(self, why: str) -> None:
+        """Mark this directory, durably, as an older copy of itself: it does not open again."""
+        if not self._open:
+            raise StorageError("storage is not open")
+        self._replace(os.path.join(self.path, "OLD"), encode_frame(_dumps({"why": why})))
 
     @_says_full
     def promise(self, ms: float) -> None:

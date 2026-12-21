@@ -45,12 +45,17 @@ initial_voters must be the same on every server, and with two whose majorities c
 each side could lead in the same term (Server._check_hello; DECISIONS.md, "Initial voters,
 compared"). A hello without "voters" is taken unchecked; one whose "voters" is not a list of
 natural numbers is refused. A hello may be up to HELLO_MAX bytes; servers before 2026-12-15 take
-1024, so a mixed cluster needs voters short enough to fit (ids 1 to about 250, or about 50
-sixteen-digit ones; with the longest cluster name, below, 1 to about 235, or 48), and an older server drops a longer hello saying so only at debug level.
+1024, so a mixed cluster needs voters short enough to fit (ids 1 to about 230, or about 45
+sixteen-digit ones; with the longest cluster name, below, 1 to about 210, or 40), and an older server drops a longer hello saying so only at debug level.
 
 And the name of the server's cluster ("cluster"), if it has one, which check_peer compares before
 the rest: a server of another cluster is refused (DECISIONS.md, "A cluster's name"). A hello
 without it is taken; one whose "cluster" is not a string is refused.
+
+And what the sender has heard the server it dials hold ("heard": {"dir", "term", "last", "vote"},
+raft_kv.heard), so that one started on an older copy of its directory finds out from the first peer
+that knows, before that peer asks it for anything (Server._check_hello). A hello without it is taken;
+one whose "heard" has another form is refused.
 
 A leader sends a snapshot in pieces (figure 13, RaftConfig.snapshot_chunk_size), the next when the
 follower answers the last, and the current piece again with every heartbeat until it does. Here an
@@ -155,6 +160,8 @@ class _Peer:
         # to it is to be dropped and dialed again: the peer restarted since it was made.
         self.boot: Optional[int] = None
         self.stale = False
+        #: Heard to have started, since the last dial of it began.
+        self.up = False
         # When this server first wrote to the peer since it last heard from it (loop time), or None:
         # Transport._watch redials a peer that has not answered for `silence` seconds.
         self.unanswered: Optional[float] = None
@@ -194,6 +201,7 @@ class _Peer:
             try:
                 # asyncio.timeout, not wait_for: 3.11's wait_for drops a cancellation that arrives as
                 # the connection completes, and stop() then waits on this task forever.
+                self.up = False
                 self.stale = False
                 async with asyncio.timeout(self.t.connect_timeout):
                     reader, writer = await asyncio.open_connection(*self.address)
@@ -204,6 +212,9 @@ class _Peer:
                     hello["voters"] = self.t.voters
                 if self.t.cluster is not None:
                     hello["cluster"] = self.t.cluster
+                heard = self.t.heard_of(self.id) if self.t.heard_of is not None else None
+                if heard is not None:
+                    hello["heard"] = heard
                 writer.write(encode(hello))
                 self.connects += 1
                 opened = loop.time()
@@ -246,8 +257,25 @@ class _Peer:
             # second, as it was when every connect reset the wait.
             if opened and loop.time() - opened >= self.t.backoff_max:
                 backoff = self.t.backoff_min
-            await asyncio.sleep(backoff)
-            backoff = min(backoff * 2, self.t.backoff_max)
+            await self.pause(backoff)
+            backoff = self.t.backoff_min if self.up else min(backoff * 2, self.t.backoff_max)
+
+    async def pause(self, seconds: float) -> None:
+        """Wait to dial again, but no longer once this peer is heard to have started: it is up, and
+        may be on an older copy of its directory, which this server's hello tells it. Slept
+        out, up to backoff_max, the hello came after such a copy had voted."""
+        try:
+            async with asyncio.timeout(seconds):
+                while not self.up:
+                    self.wake.clear()
+                    await self.wake.wait()
+        except TimeoutError:
+            pass
+
+
+def _heard_ok(v: Any) -> bool:
+    return (type(v) is dict and type(v.get("dir")) is str and all(type(v.get(k)) is int and v[k] >= 0 for k in ("term", "last"))
+            and (v.get("vote") is None or type(v["vote"]) is int and v["vote"] >= 0))
 
 
 class Transport:
@@ -311,6 +339,8 @@ class Transport:
         self.voters: Optional[list[NodeId]] = None
         #: The name of this server's cluster, sent in every hello as "cluster" (None: not sent).
         self.cluster: Optional[str] = None
+        #: What this server has heard a peer hold, for the hello that dials it as "heard" (None: not sent).
+        self.heard_of: Optional[Callable[[NodeId], Optional[dict[str, Any]]]] = None
         #: The version of the protocol this server speaks, and the only one it takes.
         self.version = HELLO_VERSION
         #: Called with a peer's id, or None for a client, the protocol version its hello named, when
@@ -318,7 +348,7 @@ class Transport:
         #: whatever it does.
         self.on_version: Optional[Callable[[Optional[NodeId], int, Any], None]] = None
         #: Awaited with a peer's id and its hello (checked for form: "dir" and "cluster" strings,
-        #: "voters" a list of natural numbers, when present) before any message from that connection is taken; a
+        #: "voters" a list of natural numbers, "heard" as _heard_ok says, when present) before any message from that connection is taken; a
         #: string it returns refuses the connection, as the reason.
         self.check_peer: Optional[Callable[[NodeId, dict[str, Any]], Awaitable[Optional[str]]]] = None
 
@@ -431,6 +461,7 @@ class Transport:
                 or ("cluster" in hello and type(hello["cluster"]) is not str)
                 or ("voters" in hello and not (type(hello["voters"]) is list
                                                and all(type(v) is int and v >= 0 for v in hello["voters"])))
+                or ("heard" in hello and not _heard_ok(hello["heard"]))
             ):
                 self.rejected += 1
                 self.on_error(f"rejected a connection with hello {hello!r}")
@@ -445,8 +476,12 @@ class Transport:
             boot = hello.get("boot")
             if type(boot) is int:
                 peer = self._peers[frm]
+                if boot != peer.boot:
+                    peer.up = True  # dialed again without waiting (pause)
                 if peer.boot is not None and boot != peer.boot:
                     peer.redial()
+                else:
+                    peer.wake.set()
                 peer.boot = boot
             mine = self._inbound_from.setdefault(frm, {})
             if type(boot) is int:

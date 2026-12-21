@@ -54,10 +54,11 @@ from .errors import (
     BY_KIND, BadRequest, BadResult, CommandFailed, NotLeader, OutcomeUnknown, ProposalLost, QueryFailed, RaftError,
     ReadAborted, ServerStopped, SessionExpired, SessionLimit, StaleCommand,
 )
+from .heard import Heard, heard_in, lost, most
 from .node import NodeView, RaftConfig, RaftNode, check_config
 from .session import MAX_MS, Outcome, Sessions, StateMachine, message, valid_client_id
 from .wire import MAX_DEPTH, within_depth
-from .storage import DiskFull, Storage, StorageError
+from .storage import OLD_REMEDY, DiskFull, Storage, StorageError
 from .transport import MAX_FRAME, Address, Transport, encode, read_frame
 from .types import LogEntry, Message, NodeId, PersistRecord, Snapshot, TimerKind, _short, is_config_command
 
@@ -81,6 +82,12 @@ MAX_REQUEST_TIMEOUT = 60.0
 #: Seconds between two log lines about one peer's cluster name, or its protocol version, however
 #: often it changes; and between two about clients of another version.
 PEER_LOG_EVERY = 60.0
+#: Seconds between writes of what the peers have said they hold (HEARD), when it has changed.
+HEARD_EVERY = 60.0
+#: The longest stop() waits for the last of those writes: a hung disk must not hold it up for them.
+HEARD_WAIT = 2.0
+#: In how many terms what each peer was told is remembered.
+TOLD_TERMS = 1000
 
 
 def disjoint_majorities(a: Sequence[NodeId], b: Sequence[NodeId]) -> bool:
@@ -100,6 +107,12 @@ def disjoint_majorities(a: Sequence[NodeId], b: Sequence[NodeId]) -> bool:
 class VotersMismatch(Exception):
     """A peer's initial voters differ from this server's while it is still using them: it stops
     (Server.failure), since one of the two is misconfigured and both could lead."""
+
+class OldDirectory(Exception):
+    """This server's data directory is an older copy of itself, a restored backup say: a peer has heard
+    it hold more. It has forgotten votes or entries it gave its word for, and stops
+    (Server.failure); the directory does not open again."""
+
 
 class _Proposal:
     def __init__(self, term: int, fut: "asyncio.Future[Any]", local: bool, copy: bool = True) -> None:
@@ -240,13 +253,27 @@ class Server:
         #: Peers whose initial voters differ from this server's: id -> theirs, sorted. Kept, not
         #: cleared when a peer is corrected; one whose list can win apart from this one's stopped it.
         self.mismatched_voters: dict[NodeId, list[NodeId]] = {}
+        # The most each peer has said its directory holds, with that directory's id (raft_kv.heard); the
+        # last write of it to HEARD; and whether writing it is failing: said once.
+        self._heard: dict[NodeId, tuple[str, Heard]] = {}
+        # Each peer's boot number, as its last hello taken gave it, and what had been heard of it then.
+        self._boots: dict[NodeId, int] = {}
+        self._claims: dict[NodeId, Optional[tuple[str, Heard]]] = {}
+        self._heard_write: Optional[concurrent.futures.Future[None]] = None
+        self._heard_failing = False
+        self._heard_timer: Optional[asyncio.TimerHandle] = None
+        # What this server's directory held when it was opened, and the most it has told each peer since,
+        # by term: more than these, heard by a peer, is from a later copy (_check_heard). Terms up to
+        # _opened's are not compared once dropped.
+        self._opened = Heard(0)
+        self._told: dict[NodeId, dict[int, Heard]] = {}
         # Peers whose directory id could not be written to PEERS, until it is: each logged once.
         self._unrecorded: set[NodeId] = set()
         self._peer_lock = asyncio.Lock()
         # PEERS writes run on a thread of their own, off the event loop; stop() waits for them, so
         # a record taken before the stop is on the disk before the directory is unlocked.
         self._peer_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
-        self._peer_writes: set[concurrent.futures.Future[str]] = set()
+        self._peer_writes: set[concurrent.futures.Future[Any]] = set()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._inbox: deque[Callable[[], None]] = deque()
         self._pump_scheduled = False
@@ -352,6 +379,8 @@ class Server:
         self.transport.voters = sorted(self.config.initial_voters if self.config.initial_voters is not None else self.addresses)
         self.transport.check_peer = self._check_hello
         self.transport.on_version = self._other_version
+        self._heard = dict(self.storage.heard)
+        self.transport.heard_of = self._heard_of
         self._peer_pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix=f"raft-peers-{self.id}")
         try:
             await self._keep_promise()
@@ -363,6 +392,8 @@ class Server:
             self.storage.run_on(self._disk.submit)
         try:
             self.node = RaftNode(self.id, sorted(self.addresses), _Host(self), self.config, persisted)
+            v = self.node.view()
+            self._opened = Heard(v.term, v.last_log_index, v.voted_for)
             await self.transport.start()
         except BaseException:
             self.storage.close()
@@ -372,6 +403,7 @@ class Server:
         self._running = True
         if self.storage.truncated[0]:
             log.warning("server %s: cut %d bytes off the log's tail (%s)", self.id, *self.storage.truncated)
+        self._heard_timer = self._loop.call_later(HEARD_EVERY, self._keep_heard)
         self._enqueue(self.node.start)
 
     async def stop(self) -> None:
@@ -390,16 +422,25 @@ class Server:
         for h in self._timers.values():
             h.cancel()
         self._timers.clear()
+        if self._heard_timer is not None:
+            self._heard_timer.cancel()
         self._inbox.clear()
         self._held.clear()  # a crash would lose them too; their callers fail below
         try:
             await self.transport.stop()
         finally:
             self._fail_all(ServerStopped(f"server {self.id} stopped"))
+            self._write_heard(last=True)
             for w in list(self._peer_writes):  # their connections are gone; their records are not
                 try:
                     await asyncio.wrap_future(w)
                 except Exception:
+                    pass
+            if self._heard_write is not None:  # worth a short wait only: without it, what was heard is older
+                try:
+                    async with asyncio.timeout(HEARD_WAIT):
+                        await _finished(self._heard_write)
+                except TimeoutError:
                     pass
             if self._peer_pool is not None:
                 self._peer_pool.shutdown(wait=False)
@@ -637,7 +678,7 @@ class Server:
             await self._room.wait()
 
     def _fail(self, e: BaseException) -> None:
-        if isinstance(e, VotersMismatch):  # an operator's error, not this code's: no traceback
+        if isinstance(e, (VotersMismatch, OldDirectory)):  # an operator's error, not this code's: no traceback
             log.error("server %s: %s", self.id, e)
         elif isinstance(e, DiskFull):  # nor is this
             log.error("server %s: %s. This server stops; make room on that disk and start it again", self.id, e)
@@ -656,7 +697,28 @@ class Server:
     # --- What the host does -----------------------------------------------------
 
     def _on_message(self, frm: NodeId, msg: Message) -> None:
+        d = self.storage.peers.get(frm)
+        h = heard_in(self.id, frm, msg) if d is not None else None
+        if h is not None and d is not None:
+            had = self._heard.get(frm)
+            if had is None or had[0] != d:
+                self._heard[frm] = (d, h)
+            elif h != had[1]:
+                self._heard[frm] = (d, most(had[1], h))
         self._enqueue(lambda: self._node().on_message(frm, msg))
+
+    def _tell(self, to: NodeId, msg: Message) -> None:
+        """Send msg, keeping the most this server has told `to` it holds."""
+        h = heard_in(to, self.id, msg)
+        if h is not None:
+            told = self._told.setdefault(to, {})
+            told[h.term] = most(told.get(h.term), h)
+            if len(told) > TOLD_TERMS:
+                first = min(told)
+                del told[first]
+                if first >= self._opened.term:  # what was heard up to that term can no longer be judged
+                    self._opened = Heard(first + 1)
+        self.transport.send(to, msg)
 
     def _set_timer(self, kind: TimerKind, ms: int) -> None:
         old = self._timers.pop(kind, None)
@@ -858,7 +920,8 @@ class Server:
         are compared, or a stray server could stop this one, and before its directory's id is
         recorded, or the server that belongs at that id could not come after it. Then, while this
         server is on its initial voters, a peer whose initial voters differ is refused and stops it
-        (VotersMismatch); then a peer whose data directory changed is refused (_check_peer)."""
+        (VotersMismatch); then this server stops if the peer has heard it hold more than it does
+        (OldDirectory); then a peer whose data directory changed is refused (_check_peer)."""
         self.other_versions.pop(peer, None)  # the transport refuses another version before this
         self._unsay("version", peer)
         why = self._check_cluster(peer, hello.get("cluster"))
@@ -883,7 +946,73 @@ class Server:
                 log.warning("server %s: server %s's initial voters are %s, and this server's are %s. Every majority "
                             "of the one shares a server with every majority of the other, so this is taken, but "
                             "initial_voters must be the same on every server", self.id, peer, theirs, mine)
-        return await self._check_peer(peer, hello.get("dir"))
+        why = self._check_heard(peer, hello.get("heard"))
+        if why is not None:
+            return why
+        why = await self._check_peer(peer, hello.get("dir"))
+        boot = hello.get("boot")
+        if why is None and type(boot) is int and self._boots.get(peer) != boot:
+            # A new run of the peer, maybe on a copy: what was heard of the runs before is what it is
+            # told, until it starts again. Its own messages, of a later term, would otherwise
+            # replace that before this server's hello to it is made.
+            self._boots[peer] = boot
+            self._claims[peer] = self._heard.get(peer)
+        return why
+
+    def _check_heard(self, peer: NodeId, heard: Optional[dict[str, Any]]) -> Optional[str]:
+        """Stop this server if `peer` has heard its directory hold more than it did when it was opened, or
+        has said since: it is an older copy (raft_kv.heard), and could vote again in a term it voted
+        in, or help elect a leader without entries it confirmed. What a peer heard counts only from this directory, by its id. The
+        hello comes before anything else on its connection, so nothing `peer` asks of an older copy
+        is answered."""
+        if heard is None or heard["dir"] != self.storage.dir_id:
+            return None
+        less = lost(Heard(heard["term"], heard["last"], heard.get("vote")), self._opened, self._told.get(peer, {}).get(heard["term"]))
+        if less is None:
+            return None
+        why = (f"this data directory ({self.storage.path}) is an older copy of server {self.id}'s, a restored backup say. "
+               f"Server {peer} heard from it since: {less}. It has forgotten votes or entries it gave its word for, and "
+               "with it a majority could lose a confirmed write")
+        if self.failure is None and self._running:
+            self._fail(OldDirectory(f"{why}. This server stops, and does not start on this directory again. {OLD_REMEDY}"))
+            assert self._peer_pool is not None
+            w = self._peer_pool.submit(self.storage.mark_old, f"server {peer} heard from it since: {less}")
+            self._peer_writes.add(w)  # stop() waits for it
+            w.add_done_callback(self._marked)
+        return why
+
+    def _marked(self, w: "concurrent.futures.Future[None]") -> None:
+        self._peer_writes.discard(w)
+        if w.exception() is not None:
+            log.error("server %s: could not mark %s as an older copy, so it would start again: %s", self.id, self.storage.path, w.exception())
+
+    def _heard_of(self, peer: NodeId) -> Optional[dict[str, Any]]:
+        """The transport's heard_of: what this server heard `peer`'s runs before this one hold, and of
+        which directory; before it has heard that peer start, all it has heard of it."""
+        had = self._claims[peer] if peer in self._claims else self._heard.get(peer)
+        return None if had is None else {"dir": had[0], **had[1]._asdict()}
+
+    def _keep_heard(self) -> None:
+        """Every HEARD_EVERY seconds, what was heard goes to the disk if it has changed: a peer can come
+        back on an older copy after this server too has restarted."""
+        assert self._loop is not None
+        self._heard_timer = self._loop.call_later(HEARD_EVERY, self._keep_heard)
+        self._write_heard()
+
+    def _write_heard(self, last: bool = False) -> None:
+        if self._heard == self.storage.heard or self._peer_pool is None:
+            return
+        if self._heard_write is not None and not self._heard_write.done() and not last:
+            return  # still at the one before, on a slow disk
+        self._heard_write = w = self._peer_pool.submit(self.storage.remember_heard, dict(self._heard))
+        w.add_done_callback(self._wrote_heard)
+
+    def _wrote_heard(self, w: "concurrent.futures.Future[None]") -> None:
+        e = w.exception()
+        if e is not None and not self._heard_failing:
+            log.warning("server %s: could not record what its peers hold, so after a restart it could not tell one that it is on "
+                        "an older copy of its directory: %s. Tried again every %g s", self.id, e, HEARD_EVERY)
+        self._heard_failing = e is not None
 
     def _say(self, about: str, peer: Optional[NodeId], what: Any) -> bool:
         """Whether to log now that `peer` named `what`: not what was logged last, unless it has been
@@ -1135,15 +1264,15 @@ class _Host:
             if kind == "AppendEntries" and pending and msg["leaderCommit"] > s._safe_commit:
                 msg = {**msg, "leaderCommit": s._safe_commit}
             if not (kind == "InstallSnapshot" and pending and msg["lastIncludedIndex"] > s._safe_commit):
-                s.transport.send(to, msg)
+                s._tell(to, msg)
                 return
             # A snapshot is committed state: its receiver takes it as such, so one past what
             # finished syncs cover waits for them, as an answer would.
-            s._hold(lambda: s.transport.send(to, msg))
+            s._hold(lambda: s._tell(to, msg))
             return
         if kind in ("AppendEntriesReply", "InstallSnapshotReply"):
             return self._send_reply(to, msg)
-        s._hold(lambda: s.transport.send(to, msg))
+        s._hold(lambda: s._tell(to, msg))
 
     def _send_reply(self, to: NodeId, msg: Message) -> None:
         """A follower's answer waits for the syncs it rests on, and a sync can outlast a leader's
@@ -1181,7 +1310,7 @@ class _Host:
             if (snapshot or msg["success"]) and msg["term"] >= s._acked[0]:
                 s._acked = (msg["term"], max(msg["matchIndex"], s._acked[1] if s._acked[0] == msg["term"] else 0))
             s._reply_out = loop.time()
-            s.transport.send(to, msg)
+            s._tell(to, msg)
 
         held = bool(s._held) or s._dirty or s._sync_asked > s._sync_done
         if held and s._disk_hung():
@@ -1192,9 +1321,9 @@ class _Host:
             s._reply_out = loop.time()
             s.early_acks += 1
             if snapshot:
-                s.transport.send(to, {**msg, "matchIndex": match, "lastIncludedIndex": 0, "offset": 0})
+                s._tell(to, {**msg, "matchIndex": match, "lastIncludedIndex": 0, "offset": 0})
             else:
-                s.transport.send(to, {**msg, "success": True, "matchIndex": match, "prevLogIndex": match})
+                s._tell(to, {**msg, "success": True, "matchIndex": match, "prevLogIndex": match})
         s._hold(send)
 
     def now(self) -> float:
@@ -1225,6 +1354,14 @@ class _Host:
 
     def read_refused(self, token: int) -> None:
         self._s._read_refused(token)
+
+
+async def _finished(w: "concurrent.futures.Future[Any]") -> None:
+    """Return once w is done, however it ended. Cancelling this leaves w to finish."""
+    try:
+        await asyncio.shield(asyncio.wrap_future(w))
+    except Exception:
+        pass
 
 
 def _query(sm: Any, q: Any) -> Any:

@@ -6136,7 +6136,8 @@ warned against it; nothing stopped it.
   itself to refuse an empty directory unless the operator says it is new: no peer that is up may
   know the old id. (Done since, in "A directory is made, not found". Still open: a directory
   initialized again under an id that ran before.)
-- **Also not covered:** an older copy of the same directory (a restored backup) keeps its id. Two
+- **Also not covered:** an older copy of the same directory (a restored backup) keeps its id (caught since by
+  a peer that heard it hold more: "An older copy of a directory"). Two
   machines given one id: each peer records whichever reached it first, so peers can disagree.
   `PEERS` damaged refuses to open; deleting it forgets every peer's id. There is no way to let a
   refused id back in short of that.
@@ -6230,7 +6231,8 @@ again anyway does the old result return: 3 leads term 1 with 1's vote and commit
 - **Not covered:**
   - a directory initialized again under an id that ran before, seen by a peer that never heard
     the old id (the reproduced result above);
-  - an older copy of the same directory (a restored backup keeps its id);
+  - an older copy of the same directory (a restored backup keeps its id; caught since by a peer that heard
+    it hold more, "An older copy of a directory");
   - a copy of an initialized directory that never ran, such as an image built after `init`:
     every copy is the same server, and nothing local can tell.
 - **Tests:**
@@ -7000,3 +7002,107 @@ leads, whoever wins first") exists to have server 2 elected before `quick()` ask
   can lose the lead before it hands over, or server 1 win by its own push, or lose the lead before the write that
   follows (`NotLeader`). Seen 11 times in 2,973 runs in the busiest batch. Not looked for: the same single push of a
   timer in other tests, some of which wait for the server they push.
+
+## An older copy of a directory
+
+Dated 2026-12-21; phase 1 of `PRODUCTION_PLAN.md`. A server started on a backup of its own directory has
+the right id, so every check so far took it, and it has forgotten votes and entries it gave its word for.
+
+**Measured on `4070590`** (three servers, 3 down, 2 leading; 1's directory copied while it ran; `a=1` confirmed by
+1 and 2; 1 stopped and started on the copy):
+
+- with 2 down and 3 up, 3 led with 1's vote, read `a` as missing and went on committing; when 2 came back it
+  dropped its `a=1` too. A confirmed write lost on every server, and nothing logged;
+- with 2, still leading, up: 2 took 1 to hold `a=1`, so never sent it again. 1 stayed one entry short
+  and applied nothing, writes needing it timed out, and nothing was logged. When 2 then stopped and 3 started, `a=1` was
+  gone as above.
+
+**The change.** A server sends nothing that says what it holds before that is on its disk, and what the
+disk holds never goes back: its term only grows; in one term it votes once; and in one term its log only
+grows past what it confirmed, since all it takes comes from that term's one leader. So each message is a floor
+under its sender's directory: a term, and in it a last index and a vote (`raft_kv/heard.py`).
+
+- **Heard:** the term of every message but a pre-vote and its answer (they name a term nobody is in yet); the
+  match index of an answer that accepted; the commit index a leader announces, or its snapshot's index (its
+  entries may not be on its own disk yet); a vote granted, and a candidate's or leader's vote for itself.
+- **Told in the hello.** A server dialing a peer says the most it heard that peer's earlier runs hold, and of which
+  directory, by its id (`"heard"`). What the peer says in the run it is in now is kept apart: as soon as a copy that
+  leads is heard from, its own messages, of a later term, would replace what it is to be told (the review's second round).
+  A run is known by the boot number in its hello. The hello comes before any message on its connection.
+- **Judged by what was said.** The peer keeps what its directory held when it opened it, and the most it has told each
+  other server since, by term. A server that has heard more heard it from a later copy, so the peer stops
+  (`OldDirectory`), logging why once at ERROR. So since a copy was started, **no server gets a vote or an answer
+  from it after telling it of something it lost**, whatever term it has reached meanwhile. A leader waiting on such a server no
+  longer waits in silence. What was told is kept for 1,000 terms.
+- **The peer stops itself**, rather than being refused: refused by one, it could still make a majority with
+  another that knows nothing.
+- **It stays stopped.** It marks its directory (`OLD`), which then does not open, so that it does not start again once
+  those that know are down.
+- **Dialed at once.** A server that failed to reach a peer waited up to 1 s (`backoff_max`) to try again, though the peer had
+  come up and dialed it meanwhile. It now dials as soon as it hears that the peer started.
+- **What was heard is kept** in a file of its own, `HEARD`, with the directory id it was heard of. It is written when the server stops,
+  and once a minute if it changed, on the thread that writes `PEERS`. So a cluster that went down whole still catches one
+  server restored. After a crash up to the last minute can be missing. A write that fails is warned of once and tried
+  again; `stop()` waits 2 s at most for the last one.
+- **Older releases:** one ignores `"heard"`, and one that sends none is taken as before. No format or protocol version
+  changes. An older release also ignores `OLD`, and opens a marked directory. The hello is about 90 bytes longer, so a
+  server from before 2026-12-15, which takes 1,024, hears one with ids 1 to 233 (47 sixteen-digit ids), or 214 (42) with
+  the longest cluster name.
+- **Cost:** about 1.6 µs for a message received and 0.8 µs for one sent, and a small file replaced once a minute (two
+  syncs) while anything changes.
+
+**Rejected:** counting starts, since a copy made while the server runs, as a filesystem snapshot is, belongs to the same start
+as what came after it; and recording the directory's inode, which catches a copied file with nobody up, but not a
+volume's snapshot, and refuses a directory honestly moved to another disk.
+
+**Not covered:**
+
+- every peer that heard it hold more is down or cut off, as in the first measurement: `a=1` is still lost. Nothing in the
+  copy itself says it is old. Once such a peer is back, the copy stops and says so, but the write may be gone;
+- a server that never heard a run of the copy's start, because it was itself down then and has started since: it
+  tells what it has heard of that run alone, which that run has said;
+- the process exit on a hung disk: `stop()` returns, but the last write of `HEARD`, on its thread, is waited for when the
+  process exits;
+- a copy that reached a later term and was then restarted: it opens in that term, and cannot judge what was heard before;
+- a peer that knows and is up, but whose hello comes after another's request for a vote: both dial at once when the copy
+  starts, and a server votes at once unless it has `lease_reads`. Not seen in the 48 runs below, on one machine; a slow link to
+  that peer would make it likelier;
+- a peer that crashed within a minute of hearing it, and a copy made in that minute;
+- a leader's own last commit, until its next message announces it;
+- a peer from before this change, which says nothing;
+- a whole cluster restored: each server is checked only against the others' equally old `HEARD`. Copies made at
+  different moments can stop some servers, rightly, since writes between those moments may be lost;
+- a copy that voted before it was caught: the original directory is then behind what the peers heard, and is
+  stopped too. Rightly, but then only a new id is left.
+
+**Tests** (`tests/test_old_directory.py`): what each kind of message shows, and does not; two things heard
+combined in either order; what counts as lost; `HEARD` and `OLD` durable, and damaged; the hello with and without `"heard"`, and
+12 bad forms refused; the wait to dial ended by the peer's start and by nothing else. On real servers: the
+confirmed write above, kept; the same with every dialer in a 30 s wait; a copy from an earlier term, found by a leader and
+by a follower alone; one that had reached a later term; a vote alone forgotten; the cluster down whole; the same directory
+moved, taken back with nothing logged; another directory's or cluster's word ignored; a new run told what the runs before it said, not what it says itself; a leader's commit its own disk lacks
+not announced; `HEARD` written only on change, and not waited for on a hung disk; and 25 stops and starts under writes with nobody
+taken for a copy. The process tests now write `HEARD` every 0.2 s, so their power cuts, which take what was not synced, would stop a
+server that had said more than its disk held.
+
+**Mutants:** 61 in this section. Those of older sections whose code moved were re-anchored, with their intent and tests.
+
+**Review** (one independent agent, its own copy and probes). It found the first version's central claim false, twice.
+
+- **The peer that knew came too late.** With the defaults and server 2 up throughout, `a=1` was lost in 17 of 30 runs: 2 was
+  waiting out its 1 s, and the copy voted within 0.3 s. These tests had not shown it, since their clusters wait 0.05 s at
+  most. With the dial at once, 0 of 48, and the copy stopped in all 48.
+- **A later term hid the copy.** It was compared with what it held at that moment, so once it had voted in a later term nobody could
+  tell. Hence the comparison with what it held when opened and has said since.
+
+It also found `HEARD` not tied to a directory, so that a new directory could be stopped for good (after an operator deleted a
+`PEERS`); `stop()` waiting on a hung disk for `HEARD`; the random stop test unable to show what its comment claimed; six planted bugs
+not caught, of which the mark not waited for and the timer not cancelled are now mutants; the process harness failing when `HEARD.tmp`
+was renamed under it; and four of the gaps above.
+
+Its second round, on the redesign: both fixed (0 of 48 lost, and the copy that reached a later term caught), no healthy server
+stopped in six more power-cut runs (about 960 cuts, 3 and 5 servers, varied settings), and no dialing storms (a peer refused is dialed
+9 times in 5 s). But a copy that led was caught after a partition healed in only 9 of 24 runs: its own messages replaced what it was to be
+told, hence the claim kept per run. With it, 16 of 16 copies that led were caught in its script. It also found the process exit still
+held by a hung disk, now under Not covered. A test now shows what a new run is told. It found no healthy server stopped: by reading every send, and in 10 process runs with about
+860 power cuts, over batching, leases, transfers and membership changes.

@@ -599,6 +599,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(s.storage, "remember_peer", side_effect=slower):
             pending = asyncio.ensure_future(s._check_peer(14, d))
             await asyncio.sleep(0.05)
+            s._heard = dict(s.storage.heard)  # no write of HEARD, whose wait would cover for this one's
             await c.stop(1)
         self.assertIsNone(await pending)
         on_disk = Storage(os.path.join(c.root, "1"), 1, "fsync")

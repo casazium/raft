@@ -134,6 +134,16 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
     it connects, and each peer keeps the first one it hears (`PEERS`). A peer refuses a server
     whose id has changed, logging why once, and takes nothing from it, its votes included. The
     refusal lasts: rejoining needs a new id.
+  - A server started on an older copy of its directory, a restored backup, has forgotten votes or
+    entries it confirmed. Each server tells a peer it connects to the most it has heard that peer's
+    directory hold (its term, log and vote), and one that never held that much stops, says why at ERROR
+    (`Server.failure` is an `OldDirectory`) and does not start on that directory again. Use the
+    directory it last ran on, or remove the server and add the machine under a new id. This needs one
+    peer that knows to be up: if every one is down or cut off, the old copy is taken, and a
+    confirmed write can be lost (DECISIONS.md, "An older copy of a directory"). Peers keep what they
+    heard in `HEARD`, written once a minute and when they stop, so after a crash one can have
+    forgotten the last minute. Restoring every server from backups made at different moments can stop
+    some of them for the same reason.
   - Give each cluster a name of its own, the same on all its servers (`init --cluster NAME`).
     Servers of two clusters then refuse each other, logging why at ERROR; neither stops. With
     `Server(cluster=NAME)`, a server also refuses to start on a directory that has another name, or
@@ -150,8 +160,7 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
     peers that heard the old id. One that was down, or cut off from that server, until after
     takes the new id as its first and counts its votes, which is enough for two leaders in one
     term and a committed write lost (DECISIONS.md, "A server that lost its directory", reproduced
-    with three servers). Nor is an older copy of the same directory caught (a restored backup
-    keeps its id), nor a copy of an initialized directory that never ran (an image built after
+    with three servers). Nor is a copy of an initialized directory that never ran (an image built after
     `init`: every copy is the same server), nor a server from before 2026-12-14, or one on record
     that sends no id, which is taken unchecked.
 - Snapshots, commands and results go through JSON: dict keys become strings, tuples become lists.
@@ -223,7 +232,7 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   either side committed before the two met (cut off from the start, or started apart). What it
   cannot see: servers from before 2026-12-15, which send no list, and two sides that have both
   taken a snapshot by the time they meet (DECISIONS.md, "Initial voters, compared"). A hello may be up to 64 KiB; servers before 2026-12-15 take 1 KiB, enough for voters
-  numbered 1 to about 235, or 48 sixteen-digit ids, beside the longest cluster name, and drop a longer one, logging it only
+  numbered 1 to about 210, or 40 sixteen-digit ids, beside the longest cluster name, and drop a longer one, logging it only
   at debug level. With `lease_reads`, servers may differ in that, in
   their timeouts and in `max_clock_drift`. A server restarted with leases newly off, or with a
   shorter minimum timeout, waits out its old one before it starts, since a leader may still count
