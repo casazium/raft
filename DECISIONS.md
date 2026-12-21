@@ -6529,6 +6529,8 @@ tests "A catch-up test paced by the machine" listed as failing under heavy load,
     first version also required server 2 in term 1, and failed 1 time in 60: elections during the
     refused tries had reached term 3. It now requires only that server 1 is not leading.
   
+  (Since found to time out when another server than 2 led first: "Server 2 leads first, whoever is ready".)
+
   In its final form, the three passed 40 runs of 40 on 3.11 and 30 of 30 on 3.15. Before that,
   with the callers: one batch of 8 runs (seven of the eight tests, one caller missed) failed once,
   not captured, likely that assertion; all eight then passed 56 runs of 56 on 3.11.
@@ -6938,7 +6940,8 @@ now. The first default seed that catches `readStaleAcks` with PreVote and CheckQ
 **What it does not cover:**
 
 - **Its cost:** a server cut off for less than ten checks can come back to an older snapshot, then need
-  another. The simulator installed 4 to 8% more snapshots in seven profiles (none more in sparse), and sent
+  another: at worst about twice the pieces. In a test's cluster made to do so, server 3 took 200 to 980 pieces
+  of an older snapshot before the 1,450 of the newest, and 0 to 30% longer. The simulator installed 4 to 8% more snapshots in seven profiles (none more in sparse), and sent
   at most 0.2% more messages.
 - **CheckQuorum off:** there are no quorum checks, so a first piece's snapshot is kept, in memory too, until
   its server answers, however long it is down.
@@ -6962,3 +6965,38 @@ and a simulator test cuts its leader off for longer and watches the first restor
 **Mutants:** 11 in each language in this section. Those of older sections whose code moved were re-anchored,
 with their intent and tests. `no_compaction_pause` and `compaction_pause_never_lifted` went with the
 code they changed.
+
+## Server 2 leads first, whoever is ready
+
+Dated 2026-12-21. CI's Linux 3.15 job failed on `4070590`: `test_quick_tries_again_when_a_transfer_is_refused`
+timed out in its setup, waiting for server 2 to lead. That setup (`another_leads_first`, from "Server 1
+leads, whoever wins first") exists to have server 2 elected before `quick()` asks server 1 to stand.
+
+- **The cause, traced.** Once every server was up it ran out server 2's election timer, once, and waited 5 s for it
+  to lead. Another server's own timer (150-300 ms) could run out first. That server then led on, and server 2
+  had no reason to stand again. With 20 copies of the test running at once here, all 81 timeouts had another server
+  leading and the other four following it: server 1 in 43, one of 3, 4 and 5 in 38.
+- **Not caused by `4070590`.** With 16 copies at once, 26 of about 1,230 runs failed on its parent, `8f645d3`,
+  and 3 of about 1,460 on it, at the same line.
+- **The fix, in the test harness only.** While that setup is in force, no other server's election timer runs, but
+  for one run out at once after server 2 has led: `quick()`'s own push of server 1, which must change nothing
+  because server 2 leads and the rest follow it. Rejected: waiting longer, which would not help, since the other leads on.
+- **Test:** every other server's timer run out again and again before server 2 is waited for; server 2 still leads
+  first.
+- **Also changed:** the test that server 2 hands over required server 1 to lead term 2 exactly. On a loaded machine
+  the term could be 3 (the review: 22 of 748 runs before, 1 of 1,635 with the fix). It now requires term 2 or later,
+  and server 1 the only leader of its term.
+- **Review** (one fresh agent, its own copy). It reproduced the cause: 41 of 1,304 runs on `4070590`, another server
+  leading in all 40 it could see. It found that the first version dropped `quick()`'s push of server 1 too, so
+  three older tests no longer tested that it changes nothing; the exact term; and a test that only pushed server 3.
+- **Mutants:** 4 in this section: the other servers' timers left running, as before; server 3 let stand in
+  place of 2; server 4 let stand too; and a push let through before server 2 leads.
+- **After,** each version by turns with 18 copies at once, on a machine also busy with other work: 66 of 827 runs of
+  two of these tests failed on `4070590`, 3 of 1,194 with the reviewed version, and 1 of 1,183 with this one.
+- **Also fixed:** `test_a_follower_read_waits_for_the_snapshot_it_was_answered_from` failed once here on 3.15, its
+  read out of time at 10 s. Not reproduced in about 190 runs of each version. A read that must wait for the
+  whole snapshot took 1.4 s, and 3 to 4 s with 16 copies running, so its limits are now 60 s. The likely cause, not traced.
+- **Not covered:** on a loaded machine a server's contact with its leader can lapse at any point in 150 ms, so server 2
+  can lose the lead before it hands over, or server 1 win by its own push, or lose the lead before the write that
+  follows (`NotLeader`). Seen 11 times in 2,973 runs in the busiest batch. Not looked for: the same single push of a
+  timer in other tests, some of which wait for the server they push.

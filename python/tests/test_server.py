@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
-from typing import Any, Awaitable, Callable, Optional, cast
+from typing import Any, Awaitable, Callable, Iterator, Optional, cast
 from unittest import mock
 
 from raft_kv import RaftConfig, storage
@@ -1771,9 +1771,12 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
             i += 1
         s3 = await c.start(3)
         await until(lambda: s3.view().leader_id == 1)
-        r = asyncio.ensure_future(s3.read(lambda sm: sm.d.get("key0"), timeout=10))
+        # Usually entries queued while it was down bring server 3 most of the way. When they do not, it
+        # takes the whole snapshot, about 1,450 pieces one after another: 1.4 s on an idle machine, 3 to 4 s
+        # with 16 copies running, and 10 s was too short once (3.15, 2026-12-21).
+        r = asyncio.ensure_future(s3.read(lambda sm: sm.d.get("key0"), timeout=60))
         try:
-            await until(lambda: blocked.is_set(), 10)
+            await until(lambda: blocked.is_set(), 60)
             await asyncio.sleep(0.3)
             self.assertFalse(r.done(), "a follower read was answered from a snapshot still on its way to the disk")
         finally:
@@ -2284,19 +2287,30 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(s1.view().role, "leader", {i: (x.view().role, x.view().term) for i, x in c.servers.items()})
         return c
 
-    def another_leads_first(self) -> Any:
-        """Patch Cluster.start so that, once the last server is up, server 2 is elected before
-        quick() fires server 1's election: what a slow start can do."""
-        real_start = Cluster.start
+    @contextlib.contextmanager
+    def another_leads_first(self) -> Iterator[None]:
+        """Server 2 is elected once every server is up, before quick() fires server 1's election: what
+        a slow start can do. Meanwhile no other server's election timer runs: another that won first
+        led on, and the wait for server 2 timed out (CI, Linux 3.15, 2026-12-21). A timer run out at
+        once is let through when all follow server 2: quick()'s own push of server 1."""
+        real_start, real_set_timer = Cluster.start, Server._set_timer
+        led: list[bool] = []
+
+        def set_timer(srv: Server, kind: Any, ms: int) -> None:
+            if srv.id == 2 or kind != "election" or (led and ms == 0):
+                real_set_timer(srv, kind, ms)
 
         async def start(c: Cluster, i: int) -> Server:
             s = await real_start(c, i)
             if i == c.ids[-1]:
                 c.servers[2]._set_timer("election", 0)
-                await until(lambda: c.servers[2].view().role == "leader")
+                # Leading, and followed: a server yet to hear from it would still vote for server 1.
+                await until(lambda: c.servers[2].view().role == "leader" and all(x.view().leader_id == 2 for x in c.servers.values()))
+                led.append(True)
             return s
 
-        return mock.patch.object(Cluster, "start", start)
+        with mock.patch.object(Cluster, "start", start), mock.patch.object(Server, "_set_timer", set_timer):
+            yield
 
     def counting_transfers(self, refuse_first: int = 0) -> tuple[Any, list[tuple[int, int, bool]]]:
         """Patch Server.transfer_leadership to record (from, to, accepted); the first `refuse_first`
@@ -2320,15 +2334,40 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[0], (2, 1, True))
         self.assertTrue(all(dst == 1 for _, dst, _ in calls), calls)
         s1 = c.servers[1]
-        self.assertEqual((s1.view().role, s1.view().term), ("leader", 2))
-        self.assertEqual([i for i, x in c.servers.items() if x.view().role == "leader" and x.view().term == 2], [1])
+        term = s1.view().term  # 2, or later if a loaded machine cost someone an election
+        self.assertEqual(s1.view().role, "leader")
+        self.assertGreaterEqual(term, 2)
+        self.assertEqual([i for i, x in c.servers.items() if x.view().role == "leader" and x.view().term == term], [1])
         self.assertIsNone(await s1.propose({"k": "a", "v": 1}))  # and it leads: a write commits
+
+    async def test_server_2_leads_first_though_another_would_stand_before_it(self) -> None:
+        # Once all are up, every other server's timer is set to run out at once, again and again for up
+        # to 1 s (a server refuses its vote for a while after it starts): left to stand, one leads.
+        real_start = Cluster.start
+
+        async def start(c: Cluster, i: int) -> Server:
+            s = await real_start(c, i)
+            if i == c.ids[-1]:
+                for _ in range(20):
+                    for other in (1, 3, 4, 5):
+                        c.servers[other]._set_timer("election", 0)
+                        await asyncio.sleep(0.0125)
+                        if c.servers[other].view().role == "leader":
+                            return s
+            return s
+
+        patch, calls = self.counting_transfers()
+        with mock.patch.object(Cluster, "start", start), self.another_leads_first(), patch:
+            c = await self.quick(5)
+        self.assertEqual(calls[0][:2], (2, 1), calls)
+        self.assertEqual(c.servers[1].view().role, "leader")
 
     async def test_quick_tries_again_when_a_transfer_is_refused(self) -> None:
         patch, calls = self.counting_transfers(refuse_first=2)
         with self.another_leads_first(), patch:
             c = await self.quick(5)
-        self.assertEqual([ok for _, _, ok in calls], [False, False, True])
+        oks = [ok for _, _, ok in calls]  # on a loaded machine the node may refuse one more itself
+        self.assertEqual((oks[:2], oks[-1]), ([False, False], True), calls)
         self.assertEqual(c.servers[1].view().role, "leader")
 
     async def test_quick_fails_plainly_when_server_1_never_leads(self) -> None:
@@ -2337,8 +2376,7 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(AssertionError, r"'follower'") as e:
                 await self.quick(3)
         self.assertEqual(len(calls), 5, calls)  # five tries, then the failure names every role
-        # Every server's role and term, whatever elections during the tries did (server 2 in term 3
-        # seen once), server 1 not leading.
+        # Every server's role and term, whatever elections during the tries did, server 1 not leading.
         self.assertRegex(str(e.exception), r"\{1: \('(follower|candidate)', \d+\), 2: \('\w+', \d+\), 3: \('\w+', \d+\)\}")
 
     async def test_the_silence_before_a_redial_follows_the_election_timeout(self) -> None:
