@@ -118,8 +118,8 @@ def _within(v: Any, limit: int) -> bool:
     for _ in range(limit):
         if not level:
             return True
-        level = [y for x in level for y in (x.values() if type(x) is dict else [v for _, v in x.items()] if isinstance(x, dict) and x
-                 else () if isinstance(x, dict) else x)
+        level = [y for x in level for y in (x.values() if type(x) is dict else [v for _, v in x.items()] if isinstance(x, dict)
+                 else x)
                  if isinstance(y, _CONTAINERS)]  # as wire.within_depth reads children
     return not level
 

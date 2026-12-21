@@ -920,11 +920,17 @@ class StorageTest(unittest.TestCase):
             """json writes a dict subclass through items(), which this one overrides (the second review)."""
             def items(self) -> Any:
                 return [("k", [[[1]]])]
-        values += [D(k=1), [D(k=[[[[1]]]])], D()]
+        values += [D(k=1), [D(k=[[[[1]]]])]]
         for v in values:
             as_json = json.loads(json.dumps(v))
             for limit in (-1, 0, 1, 2, 3, 4, 5, 8, 64, 65):
                 self.assertEqual(wire.within_depth(v, limit), before(as_json, limit), (v if len(str(v)) < 80 else "...", limit))
+        # An empty one: 3.15.3's json asks its items() too, and 3.11's writes {}. Counted as asked on
+        # every version, so never under what any of them writes.
+        for v, levels in ((D(), 4), ([D()], 5), ({"a": (D(),)}, 6)):
+            self.assertTrue(before(json.loads(json.dumps(v)), levels))
+            for walk in (wire.within_depth, storage._within):
+                self.assertEqual((walk(v, levels), walk(v, levels - 1)), (True, False), (v, walk))
         self.assertEqual((wire.within_depth(b"[[", 0), wire.within_depth({1, 2}, 0)), (True, True))  # not json's containers
         self.assertTrue(wire.within_depth(self.nest(100_000), 100_000))  # still iterative
         self.assertFalse(wire.within_depth(self.nest(100_000), 99_999))

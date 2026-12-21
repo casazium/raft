@@ -5994,7 +5994,8 @@ reproduced on `ffc3a2b`.
   - Changed: the wrong-node test's deep node is 500 levels, from 900, under the bound.
 - **Mutants:** 26 in this section, all caught (the bound skipped either way, the count skipping the
   walk or counting one bracket, one level more, each walk ending true or counting dict keys or
-  ignoring tuples, subclasses or `items()`, keeping every reference, asking an empty subclass;
+  ignoring tuples, subclasses or `items()`, keeping every reference, asking an empty subclass
+  (since "An empty subclass, asked", that is the code, and not asking it is the mutant);
   the result check skipped, one over, after `json`, or its constant moved).
 
 **Reviews** (two independent agents, their own copies and probes, on 3.11 and 3.15). The first
@@ -6548,3 +6549,25 @@ It found, all fixed:
   survived 2 of 3 runs, while this section claimed every run needed two and every mutant was caught
   3 of 3; the refusal is now forced;
 - the 2 s wait outlasted a transfer's own 300 ms limit, and a refused transfer was retried at once.
+
+## An empty subclass, asked
+
+Dated 2026-12-21. Python 3.15.3 (installed here 2026-12-17) failed
+`test_within_depth_counts_levels_as_json_writes_them` on `c1121a2`, with nothing in the repository
+changed. Its `json.dumps` writes an empty dict subclass through `items()`, as it does a full one;
+3.11.14 writes `{}` without asking. Measured with a subclass whose `items()` gives
+`[("a", [1])]`: empty, it is `{}` on 3.11.14 and `{"a": [1]}` on 3.15.3.
+
+- **What it broke:** `within_depth`, and storage's own walk `_within`, counted an empty subclass as
+  one level, as 3.11 writes it. On 3.15.3 a command holding one whose `items()` nests deep would
+  pass the cap of 64 and be written deeper. Only code in the server's own process can pass such an
+  object: what comes off the wire is exact dicts and lists.
+- **The fix:** both walks ask every dict subclass its `items()`, empty or not, on every version. On
+  3.11 that can count levels json does not write, for such an object alone, and refuse it: too
+  strict, never too lax.
+- **Tests:** an empty subclass, alone and inside a list, a dict and a tuple, is counted as its
+  `items()` nest by both walks, and never as less than what the running json wrote.
+- **Mutants:** 2 in this section, both caught: each walk not asking an empty one. The mutant
+  `within_depth_empty_subclass_asked` ("A depth every version reads"), which planted what is now the
+  code, is gone; three others of that section were re-anchored and are caught.
+- 431 tests pass on 3.11.14 and on 3.15.3 (1 skipped on each).

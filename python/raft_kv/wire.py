@@ -97,10 +97,11 @@ def within_depth(v: Any, limit: int = MAX_DEPTH) -> bool:
         if not level:
             return True
         # A container's children as json reads them: a dict subclass's through items(), which it
-        # may override, unless empty (json writes {} without asking). Written out, not called: a
-        # call per container cost a quarter to a half more.
-        level = list({id(y): y for x in level for y in (x.values() if type(x) is dict else [v for _, v in x.items()] if isinstance(x, dict) and x
-                      else () if isinstance(x, dict) else x)
+        # may override. An empty one's too: 3.15.3's json asks it, where 3.11's writes {} without
+        # asking (DECISIONS.md, "An empty subclass, asked"). Written out, not called: a call per
+        # container cost a quarter to a half more.
+        level = list({id(y): y for x in level for y in (x.values() if type(x) is dict else [v for _, v in x.items()] if isinstance(x, dict)
+                      else x)
                       if isinstance(y, _CONTAINERS)}.values())
     return not level
 
