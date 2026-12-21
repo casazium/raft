@@ -6683,3 +6683,66 @@ the disk: an open that cut a torn tail after it, whose flush failed, and an open
 found nothing to settle. The next mark then claimed the hole, and a power cut lost an answered
 record or left a directory that did not open (at most 6 of 5,000 trials, none with 4 KB pages). Its
 fix, writing the mark again at every open, is the one here.
+
+## A cluster's name
+
+Dated 2026-12-21; phase 1 of `PRODUCTION_PLAN.md` ("Stamp a cluster id … refuse to start with … a
+directory from another cluster"). Measured first, on `360b281`: cluster A has servers 1, 2 and 3, with 3
+not yet started; server 3 of cluster B is started at A's address for 3, by a wrong path or a wrong
+address; then A's server 1 is stopped.
+
+- **B's servers are 3, 4 and 5** (only id 3 in common): B's server is taken, in every run, and
+  neither server fails. In 6 runs of 12, A's server 2 led on its vote and committed a write on its
+  acknowledgement, though it held none of A's three keys. In the other 6, B's server led, and put 17 of
+  B's keys in A's server 2 beside its own three. The servers logged nothing (the review, 2 runs).
+- **B's servers are 1, 2 and 3 too:** B's 3 had B's 1 and 2 on record in `PEERS` and refused A's,
+  so nothing was merged, and no write committed (3 of 3).
+
+The design:
+
+- **A name the operator gives,** 1 to 64 of `A-Z a-z 0-9 . _ -`, a letter or digit first, the same for each
+  server of a cluster. Not a random id: every server's `init` runs apart, so an id drawn by the
+  first would have to be carried to the others by hand, and a name is easier to carry and to read
+  in an error. Two clusters given one name are not told apart.
+- **Where it lives:** `"cluster"` in `IDENTITY`, beside the node and the directory's id, absent when
+  none was given. Servers from before this read `IDENTITY` without looking at it, so the directory's
+  format stays 2.
+- **How it is given:** at `init DIR ID --cluster NAME`, or later, to a stopped server's directory, by
+  `python -m raft_kv name DIR ID NAME`, durably and keeping the directory's id. A directory that has
+  another name is renamed only with `--from` and that name: it is more likely the wrong directory.
+- **`Server(cluster=NAME)` only checks:** a directory with another name is refused, and so is one with
+  none, which could be another cluster's; the error gives the command that names it. A server told
+  nothing uses what its directory says.
+- **Between servers:** the hello carries it, and a peer with another name is refused before its
+  initial voters are compared, or a stray server's list could stop a healthy one
+  (`VotersMismatch`), and before its directory's id is recorded, or the server that belongs at that
+  id would be refused after it. Neither stops: unlike differing initial voters, nothing here can go
+  wrong once it is refused, and a stray must not be able to halt a cluster. Each side logs why at
+  ERROR, once while it lasts, and for one peer at most once a minute (`CLUSTER_LOG_EVERY`) however its
+  name changes; of the name it keeps at most 65 characters.
+- **A name is optional,** and a peer without one is taken, so that a running cluster can be named one
+  server at a time. A named server logs a warning of each such peer.
+- **What it does not cover:** two servers of which one has no name, or is from before this, which
+  take each other as they did, merge included; clients, whose hello carries no name; and a hostile
+  peer, which can claim any (phase 2b).
+- **The review** (one fresh agent, its own copy) found no way for a message to pass between two named
+  clusters, and changed the design. As first built, `Server(cluster=NAME)` gave its name to a
+  directory that had none. So a stray directory without a name took this cluster's and was let in,
+  the failure above again, and a mistyped name was permanent: nothing could change it, and the
+  server's id was lost with it. It also counted 8,366 ERROR lines in 2 s from one client that changed
+  its name at each connection, and found that the measurement above gave only the milder of its two
+  outcomes. It rolled three servers from `360b281` to this, back, and forward again, with writes in
+  every round. The command, the limit on the log and their tests came after it and were not reviewed.
+- **Tests** (`tests/test_cluster_name.py`, two in `test_cli`, one and two more bad hellos in
+  `test_transport`):
+  - storage: the name written, read back, refused when another or missing, with nothing changed; a
+    directory named once, keeping its id, after a full disk that changed nothing, and one from
+    before `IDENTITY`; a name changed only by saying what it was; a running server's directory, another
+    server's, a missing one, one that holds nothing and one in a newer format not named; bad names
+    refused before anything is made, and on disk as damage;
+  - servers: the reproduced case, refused on both sides and logged once each, no write committed with
+    its help, and the server that belongs there then taken; a stray whose voters could win apart stops
+    nobody; a running cluster named one server at a time with writes between; a peer without a name
+    warned of once; one that keeps changing its name logged once a while; a server without one takes any.
+- **Mutants:** 38 in this section. Twelve of earlier sections were re-anchored, each keeping its
+  intent and tests.

@@ -79,7 +79,39 @@ class CliTest(unittest.TestCase):
             self.assertEqual(self.run_main("init", d, "4")[0], 0)
             self.assertEqual(self.run_main("init", d, "4", "--sync-mode", "fsync")[0], 0)
             self.assertEqual(self.run_main("init", d, "4", "--sync-mode", "full")[0], 0)
-        self.assertEqual([c.args for c in made.call_args_list], [(d, 4, "full"), (d, 4, "fsync"), (d, 4, "full")])
+        self.assertEqual([c.args for c in made.call_args_list], [(d, 4, "full", None), (d, 4, "fsync", None), (d, 4, "full", None)])
+
+    def test_a_cluster_name_is_written_and_said_and_a_bad_one_refused_before_anything_is_made(self) -> None:
+        d = os.path.join(self.root, "c")
+        for bad in ("", "a b", "x" * 65, ".."):
+            code, out, err = self.run_main("init", d, "2", "--sync-mode", "fsync", "--cluster", bad)
+            self.assertEqual((code, out), (2, ""))
+            self.assertIn(f"error: a cluster's name is 1 to 64 of A-Z a-z 0-9 . _ -, a letter or digit first, not {bad!r}"[:90], err)
+            self.assertFalse(os.path.exists(d))
+        code, out, err = self.run_main("init", d, "2", "--sync-mode", "fsync", "--cluster", "orders")
+        doc = self.identity(d)
+        self.assertEqual((code, err, doc["cluster"]), (0, "", "orders"))
+        self.assertEqual(out, f"initialized {d} for server 2 of cluster orders (directory id {doc['dir']})\n")
+
+    def test_name_names_a_directory_and_changes_a_name_given_by_mistake(self) -> None:
+        d = os.path.join(self.root, "c")
+        sync = ("--sync-mode", "fsync")
+        code, out, err = self.run_main("name", d, "2", "ordres", *sync)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("is not initialized", err)
+        self.assertEqual(self.run_main("init", d, "2", *sync)[0], 0)
+        said = f"{d} belongs to cluster"
+        self.assertEqual(self.run_main("name", d, "2", "ordres", *sync), (0, f"{said} ordres\n", ""))
+        code, out, err = self.run_main("name", d, "2", "orders", *sync)
+        self.assertEqual((code, out), (1, ""))
+        self.assertTrue(err.startswith(f"python -m raft_kv: {said} ordres. "), err)
+        self.assertEqual(self.run_main("name", d, "2", "orders", "--from", "ordres", *sync), (0, f"{said} orders\n", ""))
+        self.assertEqual(self.identity(d)["cluster"], "orders")
+        self.assertEqual(self.run_main("name", d, "2", "a b", *sync)[0], 2)
+        self.assertEqual(self.run_main("name", d, "-2", "a", *sync)[0], 2)
+        with mock.patch("raft_kv.__main__.name_directory") as named:
+            self.assertEqual(self.run_main("name", d, "2", "orders")[0], 0)
+        named.assert_called_once_with(d, 2, "orders", None, "full")
 
     def test_an_os_error_is_reported_not_raised(self) -> None:
         blocker = os.path.join(self.root, "file")

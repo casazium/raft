@@ -71,8 +71,9 @@ class Counter:                                   # deterministic; JSON-ready sna
     def query(self, q): return self.n            # optional: answers remote clients' reads
 
 addresses = {1: ("10.0.0.1", 7001), 2: ("10.0.0.2", 7001), 3: ("10.0.0.3", 7001)}
-# Once, when server 1 is provisioned, never on every start: python -m raft_kv init /var/lib/raft/1 1
-server = Server(1, addresses, "/var/lib/raft/1", Counter())
+# Once, when server 1 is provisioned, never on every start:
+#   python -m raft_kv init /var/lib/raft/1 1 --cluster counter
+server = Server(1, addresses, "/var/lib/raft/1", Counter(), cluster="counter")
 await server.start()
 
 # From any process: finds the leader, retries, and applies each call once.
@@ -133,6 +134,18 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
     it connects, and each peer keeps the first one it hears (`PEERS`). A peer refuses a server
     whose id has changed, logging why once, and takes nothing from it, its votes included. The
     refusal lasts: rejoining needs a new id.
+  - Give each cluster a name of its own, the same on all its servers (`init --cluster NAME`).
+    Servers of two clusters then refuse each other, logging why at ERROR; neither stops. With
+    `Server(cluster=NAME)`, a server also refuses to start on a directory that has another name, or
+    none. Without names, a server started with another cluster's directory, or at an address of
+    another's, can be taken in, vote, even lead, and put its own cluster's data in this one's
+    servers (DECISIONS.md, "A cluster's name"). If either of two servers has no name, or is from
+    before 2026-12-21, they take each other unchecked; the one with a name logs a warning. Clients do
+    not check the name.
+  - To name a running cluster, for each server in turn: stop it, `python -m raft_kv name DIR ID NAME`,
+    start it. Check each name as you go: a server given a wrong one is cut off from those with the
+    right one. Correct it the same way, with `name DIR ID RIGHT --from WRONG`. Pass
+    `Server(cluster=NAME)` once its directory has the name.
   - Not caught: a directory initialized again under an id that ran before is refused only by
     peers that heard the old id. One that was down, or cut off from that server, until after
     takes the new id as its first and counts its votes, which is enough for two leaders in one
@@ -208,7 +221,7 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   either side committed before the two met (cut off from the start, or started apart). What it
   cannot see: servers from before 2026-12-15, which send no list, and two sides that have both
   taken a snapshot by the time they meet (DECISIONS.md, "Initial voters, compared"). A hello may be up to 64 KiB; servers before 2026-12-15 take 1 KiB, enough for voters
-  numbered 1 to about 250, or about 50 sixteen-digit ids, and drop a longer one, logging it only
+  numbered 1 to about 235, or 48 sixteen-digit ids, beside the longest cluster name, and drop a longer one, logging it only
   at debug level. With `lease_reads`, servers may differ in that, in
   their timeouts and in `max_clock_drift`. A server restarted with leases newly off, or with a
   shorter minimum timeout, waits out its old one before it starts, since a leader may still count

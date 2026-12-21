@@ -8,8 +8,10 @@ Layout of a data directory, for generation N:
     log-N           frames appended after checkpoint-N was taken: a PersistRecord each, and sync marks
     PROMISE         one frame: {"promised": ms}, how long this server may have told a leader it will
                     vote for no one else (lease reads); absent until a server runs with leases on
-    IDENTITY        one frame: {"node": id, "dir": hex}, a random id drawn by init_directory()
-                    after the first checkpoint, which the server sends its peers in its hello. A
+    IDENTITY        one frame: {"node": id, "dir": hex, "cluster": name}, a random id drawn by
+                    init_directory() after the first checkpoint, and the name of the cluster this
+                    directory belongs to (absent if it was given none), which the server sends its
+                    peers in its hello (DECISIONS.md, "A cluster's name"). A
                     directory with neither IDENTITY nor a checkpoint does not open, nor one with
                     only one of them (DECISIONS.md, "A directory is made, not found")
     PEERS           one frame: {"peers": {id: hex}}, the directory id each peer has sent; a peer
@@ -85,6 +87,7 @@ _LEN_CRC = struct.Struct(">I")  # CRC-32 of the eight bytes before it
 _HEADER_SIZE = _LEN.size + _LEN_CRC.size
 _NAME = re.compile(r"(checkpoint|log)-([0-9]{20})\Z")
 _HEX_ID = re.compile(r"[0-9a-f]{32}")  # a directory id: 16 random bytes in hex
+_CLUSTER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # a cluster's name
 _NODE_KEY = re.compile(r"0|[1-9][0-9]*")  # a node id as PEERS writes it: ASCII digits, no leading zero
 _DAMAGED = object()  # _read_one: a file that is not one valid frame of JSON
 _ABSENT = object()  # _read_one: no such file (a file holding null is damaged, not absent)
@@ -307,9 +310,12 @@ class Storage:
     run_on() its disk operations run, in order, on one other thread. remember_peer() runs on a
     third, one call at a time; it touches only PEERS and self.peers, which nothing else writes."""
 
-    def __init__(self, path: str, node_id: NodeId, sync_mode: str = "full") -> None:
+    def __init__(self, path: str, node_id: NodeId, sync_mode: str = "full", cluster: Optional[str] = None) -> None:
         if sync_mode not in SYNC_MODES:
             raise ValueError(f"sync_mode is one of {SYNC_MODES}")
+        if cluster is not None and not (type(cluster) is str and _CLUSTER.fullmatch(cluster)):
+            raise ValueError(f"a cluster's name is 1 to 64 of A-Z a-z 0-9 . _ -, a letter or digit first, not {_short(cluster)}")
+        self._cluster = cluster  # the cluster the caller says this is, or None: whatever the directory says
         self.path = path
         self.node_id = node_id
         self.sync_mode = sync_mode
@@ -334,6 +340,8 @@ class Storage:
         self.checkpoint_bytes = 0
         #: This directory's id (IDENTITY), and the directory id each peer has sent (PEERS); set by open().
         self.dir_id = ""
+        #: The name of the cluster this directory belongs to (IDENTITY), or None; set by open().
+        self.cluster: Optional[str] = None
         self.peers: dict[NodeId, str] = {}
 
     @property
@@ -634,29 +642,82 @@ class Storage:
                 raise StorageError(f"{self.path} is not empty ({', '.join(held[:3])}{', …' if len(held) > 3 else ''}): "
                                    "not initializing it")
             self._open_locked()  # clears the .tmp files and makes checkpoint-0, durably
-            drawn = os.urandom(16).hex()
-            self._replace(os.path.join(self.path, "IDENTITY"), encode_frame(_dumps({"node": self.node_id, "dir": drawn})))
-            return drawn
+            return self._write_identity(os.urandom(16).hex())
         finally:
             self.close()
+
+    def _write_identity(self, dir_id: str) -> str:
+        """Make IDENTITY durable: this node, dir_id, and the caller's cluster if it named one."""
+        doc: dict[str, Any] = {"node": self.node_id, "dir": dir_id}
+        if self._cluster is not None:
+            doc["cluster"] = self._cluster
+        self._replace(os.path.join(self.path, "IDENTITY"), encode_frame(_dumps(doc)))
+        self.cluster = self._cluster
+        return dir_id
 
     def _read_identity(self) -> str:
         """This directory's id: from IDENTITY, or for a directory from before IDENTITY existed (one
         open() let through only because it holds data), drawn and made durable now, before the
-        server sends it to anyone."""
+        server sends it to anyone. Its cluster's name too: a directory of another cluster than the
+        caller named is refused, and so is one with no name, which could be another's; name() gives
+        it one."""
+        doc = self._identity()
+        if self._cluster is not None and (doc is None or doc.get("cluster") != self._cluster):
+            if doc is not None and "cluster" in doc:
+                raise StorageError(f"{self.path} belongs to cluster {doc['cluster']}, not {self._cluster}")
+            raise StorageError(f"{self.path} names no cluster, so it cannot be told from another cluster's. If it is "
+                               f"server {self.node_id} of {self._cluster}, name it once, with the server stopped: "
+                               f"python -m raft_kv name {self.path} {self.node_id} {self._cluster}")
+        if doc is None:
+            return self._write_identity(os.urandom(16).hex())
+        self.cluster = doc.get("cluster")
+        dir_id: str = doc["dir"]
+        return dir_id
+
+    def _identity(self) -> Optional[dict[str, Any]]:
+        """IDENTITY's object, checked, or None if there is no such file."""
         doc = self._read_one("IDENTITY")
         if doc is _ABSENT:
-            drawn = os.urandom(16).hex()
-            self._replace(os.path.join(self.path, "IDENTITY"), encode_frame(_dumps({"node": self.node_id, "dir": drawn})))
-            return drawn
+            return None
         if not (type(doc) is dict and type(doc.get("dir")) is str and _HEX_ID.fullmatch(doc["dir"])
-                and type(doc.get("node")) is int):
+                and type(doc.get("node")) is int
+                and ("cluster" not in doc or type(doc["cluster"]) is str and _CLUSTER.fullmatch(doc["cluster"]))):
             raise StorageError(f"{self.path}: IDENTITY is damaged. Its peers know this directory by the id in it: "
                                "the directory cannot be used again under this server's id")
         if doc["node"] != self.node_id:
             raise StorageError(f"{self.path}: IDENTITY belongs to node {doc['node']}, not {self.node_id}")
-        dir_id: str = doc["dir"]
-        return dir_id
+        return doc
+
+    @_says_full
+    def name(self, old: Optional[str] = None) -> None:
+        """Give this directory, whose server is stopped, the name of the cluster it belongs to,
+        durably; it keeps its id, and nothing else in it changes. One that has another name is
+        refused unless `old` says which: it is more likely the wrong directory than the wrong name."""
+        if self._cluster is None:
+            raise ValueError("no name given")
+        if not os.path.isdir(self.path):
+            raise StorageError(self._not_initialized())
+        self._check_format()
+        self._lock()
+        try:
+            why = self._refusal()
+            if why is not None:
+                raise StorageError(why)
+            # Read for its node: a directory from before IDENTITY says whose it is only there.
+            self._read_checkpoint(max(int(m.group(2)) for n in os.listdir(self.path)
+                                      if (m := _NAME.match(n)) and m.group(1) == "checkpoint"))
+            doc = self._identity()
+            has = None if doc is None else doc.get("cluster")
+            if old is not None and has != old:
+                raise StorageError(f"{self.path} {'names no cluster' if has is None else f'belongs to cluster {has}'}, not {old}")
+            if has == self._cluster:
+                return
+            if has is not None and old is None:
+                raise StorageError(f"{self.path} belongs to cluster {has}. If that name is wrong, and the directory is not, "
+                                   f"say so with --from {has}")
+            self._write_identity(os.urandom(16).hex() if doc is None else doc["dir"])
+        finally:
+            self.close()
 
     def _read_peers(self) -> dict[NodeId, str]:
         doc = self._read_one("PEERS")
@@ -899,8 +960,14 @@ def _fold(state: Optional[PersistentState], r: PersistRecord) -> PersistentState
     return state
 
 
-def init_directory(path: str, node_id: NodeId, sync_mode: str = "full") -> str:
+def init_directory(path: str, node_id: NodeId, sync_mode: str = "full", cluster: Optional[str] = None) -> str:
     """Make `path` the data directory of server `node_id`, which must never have run: once, when
-    the server is provisioned, never on every start. Returns the directory's id. See
-    Storage.init()."""
-    return Storage(path, node_id, sync_mode).init()
+    the server is provisioned, never on every start. `cluster` is the name of its cluster, the same
+    for every server in it. Returns the directory's id. See Storage.init()."""
+    return Storage(path, node_id, sync_mode, cluster).init()
+
+
+def name_directory(path: str, node_id: NodeId, cluster: str, old: Optional[str] = None, sync_mode: str = "full") -> None:
+    """Give the data directory of server `node_id`, which must be stopped, its cluster's name; `old`
+    is the name it has, to change one given by mistake. See Storage.name()."""
+    Storage(path, node_id, sync_mode, cluster).name(old)

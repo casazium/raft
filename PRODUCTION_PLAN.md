@@ -67,14 +67,17 @@ changed ("A server that lost its directory"), which catches some re-initializati
 whose initial voters could each elect a leader apart stop when they meet ("Initial voters,
 compared"). A directory carries a format number, a newer one is refused before anything is
 changed, and the directories of a d7285c7 cluster open and move to it ("A format version"). A
-server whose disk fills stops, says why, and loses nothing it answered for ("A full disk").
+server whose disk fills stops, says why, and loses nothing it answered for ("A full disk"). A
+cluster can be given a name, and servers and directories of one with another name are refused
+("A cluster's name").
 Still open: a directory initialized again under an id that ran before, seen by a
 peer that never heard the old id; writes such servers commit before they meet, and servers that
-predate the check; a cluster id; an older directory (restored backup); the protocol version.
+predate the check; clusters not given names; an older directory (restored backup); the protocol version.
 
 - Stamp a **cluster id** and **node id** into the data directory at first start; refuse to start
   with a missing directory under an id that is already a member, or a directory from another
-  cluster. Compare `initial_voters` in the peer hello.
+  cluster. Compare `initial_voters` in the peer hello. (Done, the cluster id being a name the
+  operator gives, and optional; `DECISIONS.md`, "A cluster's name".)
 - A **format version** in every log and checkpoint file (done in the checkpoint alone, which
   says what its generation's log is; `DECISIONS.md`, "A format version"); refuse a newer one with a clear error;
   a migration path from the current format, so existing directories keep opening.

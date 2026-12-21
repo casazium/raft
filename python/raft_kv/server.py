@@ -59,7 +59,7 @@ from .session import MAX_MS, Outcome, Sessions, StateMachine, message, valid_cli
 from .wire import MAX_DEPTH, within_depth
 from .storage import DiskFull, Storage, StorageError
 from .transport import MAX_FRAME, Address, Transport, encode, read_frame
-from .types import LogEntry, Message, NodeId, PersistRecord, Snapshot, TimerKind, is_config_command
+from .types import LogEntry, Message, NodeId, PersistRecord, Snapshot, TimerKind, _short, is_config_command
 
 #: Room for an InstallSnapshot's fields besides its piece of text (term, indices, the configuration).
 SNAPSHOT_PIECE_SLACK = 64 << 10
@@ -78,6 +78,8 @@ INBOX_MAX = 1024
 #: Remote clients: requests worked on at once per connection, and the longest timeout one may ask for.
 CLIENT_IN_FLIGHT = 128
 MAX_REQUEST_TIMEOUT = 60.0
+#: Seconds between two log lines about one peer's cluster name, however often it changes.
+CLUSTER_LOG_EVERY = 60.0
 
 
 def disjoint_majorities(a: Sequence[NodeId], b: Sequence[NodeId]) -> bool:
@@ -148,6 +150,7 @@ class Server:
         snapshot_expansion: Optional[float] = 4.0,
         disk_thread: bool = True,
         copy_limit: Optional[float] = 5.0,
+        cluster: Optional[str] = None,
     ) -> None:
         self.id = id
         self.addresses = dict(addresses)
@@ -213,7 +216,9 @@ class Server:
         if self.max_command_bytes < 1:
             raise ValueError(f"max_entries_per_message {cfg.max_entries_per_message} leaves no room for a "
                              f"command in max_frame {max_frame}: 2 x it must fit")
-        self.storage = Storage(data_dir, id, sync_mode)
+        # cluster: the name this directory's cluster must have; one with another name, or none, is
+        # refused. None: whatever the directory says.
+        self.storage = Storage(data_dir, id, sync_mode, cluster)
         # A peer that answers nothing for twice the longest election timeout (at least 1 s) is
         # dialed again (Transport._watch), well past a live one's usual wait to answer.
         silence = max(1.0, 2 * cfg.election_timeout_max_ms / 1000)
@@ -225,6 +230,12 @@ class Server:
         self.failure: Optional[BaseException] = None
         #: Peers refused because they came back with another data directory: id -> the id it sent.
         self.refused_peers: dict[NodeId, str] = {}
+        #: Peers whose hello named another cluster, or (None) none though this server has a name: id
+        #: -> what it named last. The first are refused.
+        self.other_clusters: dict[NodeId, Optional[str]] = {}
+        # What was last logged about each such peer, and when: ((what it named,), or () once it has
+        # been right since; loop time).
+        self._cluster_said: dict[NodeId, tuple[tuple[Optional[str], ...], float]] = {}
         #: Peers whose initial voters differ from this server's: id -> theirs, sorted. Kept, not
         #: cleared when a peer is corrected; one whose list can win apart from this one's stopped it.
         self.mismatched_voters: dict[NodeId, list[NodeId]] = {}
@@ -334,6 +345,7 @@ class Server:
         persisted = self.storage.open()
         self._durable_term = persisted["currentTerm"] if persisted else 0
         self.transport.identity = self.storage.dir_id
+        self.transport.cluster = self.storage.cluster
         self.transport.voters = sorted(self.config.initial_voters if self.config.initial_voters is not None else self.addresses)
         self.transport.check_peer = self._check_hello
         self._peer_pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix=f"raft-peers-{self.id}")
@@ -829,9 +841,14 @@ class Server:
         log.debug("server %s: %s", self.id, what)
 
     async def _check_hello(self, peer: NodeId, hello: dict[str, Any]) -> Optional[str]:
-        """The transport's check_peer: while this server is on its initial voters, a peer whose
-        initial voters differ is refused and stops it (VotersMismatch); then refuse a peer whose data directory
-        changed (_check_peer)."""
+        """The transport's check_peer. First, a peer of another cluster is refused: before its voters
+        are compared, or a stray server could stop this one, and before its directory's id is
+        recorded, or the server that belongs at that id could not come after it. Then, while this
+        server is on its initial voters, a peer whose initial voters differ is refused and stops it
+        (VotersMismatch); then a peer whose data directory changed is refused (_check_peer)."""
+        why = self._check_cluster(peer, hello.get("cluster"))
+        if why is not None:
+            return why
         voters = hello.get("voters")
         mine = self.transport.voters
         if (voters is not None and mine is not None and sorted(voters) != mine and self.node is not None
@@ -852,6 +869,37 @@ class Server:
                             "of the one shares a server with every majority of the other, so this is taken, but "
                             "initial_voters must be the same on every server", self.id, peer, theirs, mine)
         return await self._check_peer(peer, hello.get("dir"))
+
+    def _check_cluster(self, peer: NodeId, theirs: Optional[str]) -> Optional[str]:
+        """Refuse a peer whose cluster has another name than this server's. One of the two without a
+        name is taken, so a running cluster can be named a server at a time; this logs a warning of
+        it. Each is logged once while it lasts, and a peer that keeps changing its name at most once
+        in CLUSTER_LOG_EVERY seconds: each redial after is at debug level."""
+        mine = self.transport.cluster
+        last, at = self._cluster_said.get(peer, ((), float("-inf")))
+        if mine is None or theirs == mine:
+            self.other_clusters.pop(peer, None)
+            if last:
+                self._cluster_said[peer] = ((), at)
+            return None
+        if theirs is not None:
+            theirs = theirs[:65]  # one longer than any name is still another, and is not kept whole
+        self.other_clusters[peer] = theirs
+        assert self._loop is not None
+        now = self._loop.time()
+        say = last != (theirs,) and now - at >= CLUSTER_LOG_EVERY
+        if say:
+            self._cluster_said[peer] = ((theirs,), now)
+        if theirs is None:
+            if say:
+                log.warning("server %s: server %s names no cluster, and this server is in %s. It is taken, unchecked: "
+                            "name its directory (python -m raft_kv name)", self.id, peer, mine)
+            return None
+        why = (f"refused server {peer}: it is in cluster {_short(theirs)}, and this server is in {mine}. One of them has "
+               "the wrong data directory or was given the wrong name, or an address is wrong")
+        if say:
+            log.error("server %s: %s", self.id, why)
+        return why
 
     async def _check_peer(self, peer: NodeId, dir_id: Optional[str]) -> Optional[str]:
         """The transport's check_peer: take a peer's connection only if its data directory is the

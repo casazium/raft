@@ -46,7 +46,11 @@ each side could lead in the same term (Server._check_hello; DECISIONS.md, "Initi
 compared"). A hello without "voters" is taken unchecked; one whose "voters" is not a list of
 natural numbers is refused. A hello may be up to HELLO_MAX bytes; servers before 2026-12-15 take
 1024, so a mixed cluster needs voters short enough to fit (ids 1 to about 250, or about 50
-sixteen-digit ones), and an older server drops a longer hello saying so only at debug level.
+sixteen-digit ones; with the longest cluster name, below, 1 to about 235, or 48), and an older server drops a longer hello saying so only at debug level.
+
+And the name of the server's cluster ("cluster"), if it has one, which check_peer compares before
+anything else: a server of another cluster is refused (DECISIONS.md, "A cluster's name"). A hello
+without it is taken; one whose "cluster" is not a string is refused.
 
 A leader sends a snapshot in pieces (figure 13, RaftConfig.snapshot_chunk_size), the next when the
 follower answers the last, and the current piece again with every heartbeat until it does. Here an
@@ -187,6 +191,8 @@ class _Peer:
                     hello["dir"] = self.t.identity
                 if self.t.voters is not None:
                     hello["voters"] = self.t.voters
+                if self.t.cluster is not None:
+                    hello["cluster"] = self.t.cluster
                 writer.write(encode(hello))
                 self.connects += 1
                 opened = loop.time()
@@ -292,8 +298,10 @@ class Transport:
         self.identity: Optional[str] = None
         #: This server's initial voters, sorted, sent in every hello as "voters" (None: not sent).
         self.voters: Optional[list[NodeId]] = None
-        #: Awaited with a peer's id and its hello (checked for form: "dir" a string, "voters" a list
-        #: of natural numbers, when present) before any message from that connection is taken; a
+        #: The name of this server's cluster, sent in every hello as "cluster" (None: not sent).
+        self.cluster: Optional[str] = None
+        #: Awaited with a peer's id and its hello (checked for form: "dir" and "cluster" strings,
+        #: "voters" a list of natural numbers, when present) before any message from that connection is taken; a
         #: string it returns refuses the connection, as the reason.
         self.check_peer: Optional[Callable[[NodeId, dict[str, Any]], Awaitable[Optional[str]]]] = None
 
@@ -394,6 +402,7 @@ class Transport:
                 or type(hello.get("from")) is not int
                 or hello["from"] not in self._peers
                 or ("dir" in hello and type(hello["dir"]) is not str)
+                or ("cluster" in hello and type(hello["cluster"]) is not str)
                 or ("voters" in hello and not (type(hello["voters"]) is list
                                                and all(type(v) is int and v >= 0 for v in hello["voters"])))
             ):

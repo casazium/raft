@@ -649,6 +649,8 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
             ({"raft": 1, "from": "1"}, None),
             ({"raft": 1, "from": 1, "dir": 7}, None),  # a directory id that is not a string
             ({"raft": 1, "from": 1, "dir": None}, None),
+            ({"raft": 1, "from": 1, "cluster": 7}, None),  # a cluster's name that is not a string
+            ({"raft": 1, "from": 1, "cluster": None}, None),
             ({"raft": 1, "from": 1, "voters": None}, None),  # voters that are not a list of naturals
             ({"raft": 1, "from": 1, "voters": "1,2"}, None),
             ({"raft": 1, "from": 1, "voters": {"1": 2}}, None),
@@ -667,8 +669,8 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await r.read(), b"")  # the listener hung up
             w.close()
         self.assertEqual(self.got[2], [])
-        self.assertEqual(len(self.errors), 15)
-        self.assertEqual(self.t[2].rejected, 13)  # the bad hellos; the two bad messages are not refusals
+        self.assertEqual(len(self.errors), 17)
+        self.assertEqual(self.t[2].rejected, 15)  # the bad hellos; the two bad messages are not refusals
 
     async def fresh(self, identity: dict[int, Any], check: dict[int, Any], voters: Optional[dict[int, Any]] = None) -> None:
         """Both transports made again with these identities, voters and check_peer, set before start."""
@@ -723,6 +725,21 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
         said = f"bytes (limit {transport.HELLO_MAX})"
         await until(lambda: any(e.startswith("inbound connection: frame of ") and e.endswith(said) for e in self.errors))
         self.assertEqual(self.got[2], [(1, msg(0, 1))])
+
+    async def test_the_hello_carries_the_cluster_only_when_there_is_one(self) -> None:
+        for name in (None, "orders"):
+            seen: list[Any] = []
+
+            async def check(frm: int, hello: Any) -> Any:
+                seen.append(hello)
+                return None
+
+            await self.fresh({}, {2: check})
+            self.t[1].cluster = name
+            self.t[1]._peers[2].redial()
+            self.t[1].send(2, msg(0, 1))
+            await until(lambda: any(h.get("cluster") == name for h in seen))
+            self.assertEqual(seen[-1], {"raft": 1, "from": 1, "boot": self.t[1].boot, **({} if name is None else {"cluster": name})})
 
     async def test_check_peer_is_awaited_before_any_message_and_can_refuse(self) -> None:
         seen: list[tuple[int, Any]] = []
