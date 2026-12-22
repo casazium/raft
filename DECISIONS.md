@@ -7473,7 +7473,9 @@ It found 3.11 and 3.15 working together both ways, and no way to make the turns 
 
 **Tests** (`tests/test_tls.py`, 45; certificates made by `openssl` as they run, none committed): who is refused, on each port and as whom; the dialer's side
 of each; the limits on clients with TLS on (handshakes never finished, answers never read); reloads, revoking and a change of CA on a running
-cluster; and `Secure` alone. They pass with OpenSSL and with macOS's LibreSSL.
+cluster; and `Secure` alone. They pass with OpenSSL and with macOS's LibreSSL. (Fixed since: on CI's macOS
+3.11 one failed. It cut a client's first message at bytes 300 and 400, and without ML-KEM that has fewer: 217 here with X25519 alone, where this
+Mac's sends 1,451. Done so here, it failed in 3 of 3; cut in thirds, in none.)
 
 **Mutants:** 77 in this section, all caught. Six older ones, whose code moved, were re-anchored. All 958 Python mutants caught, on a Mac. (Fixed since: `closed_for_a_newer_one_still_waits`
 was caught by luck: it survived on CI, and in 12 of 20 runs on the Mac. After a second the server's limit on a hello ended the connections the

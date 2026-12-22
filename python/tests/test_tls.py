@@ -755,8 +755,9 @@ class ServersTest(WithCerts):
         await self.cluster(1)
         s = self.servers[1]
         # A start in pieces, which the server takes for one: none of it is encrypted.
-        hello = self.hello()
-        crumbs = b"".join(b"\x16\x03\x01" + len(p).to_bytes(2, "big") + p for p in (hello[5:300], hello[300:400], hello[400:]))
+        hello = self.hello()[5:]
+        n = len(hello) // 3  # 217 bytes in all from an OpenSSL without ML-KEM, 1,451 from one with it
+        crumbs = b"".join(b"\x16\x03\x01" + len(p).to_bytes(2, "big") + p for p in (hello[:n], hello[n:2 * n], hello[2 * n:]))
         kinds = [22, 22, 22, 23, 23, 23, 23, 23]
         for what in (crumbs, None):
             gate = Gate()
