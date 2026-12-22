@@ -108,7 +108,7 @@ class ConnTest(unittest.IsolatedAsyncioTestCase):
         await until(lambda: len(c.pending) == 2)
         # In one step: the connection ends and t1's caller gives up, so t1's future is already
         # cancelled, and still pending, when the reader fails what is left.
-        assert c.reader is not None
+        assert isinstance(c.reader, asyncio.StreamReader)
         c.reader.feed_eof()
         t1.cancel()
         with self.assertRaisesRegex(ConnectionError, "closed"):

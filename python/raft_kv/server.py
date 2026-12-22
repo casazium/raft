@@ -62,6 +62,7 @@ from .node import NodeView, RaftConfig, RaftNode, check_config
 from .session import MAX_MS, Outcome, Sessions, StateMachine, message, valid_client_id
 from .wire import MAX_DEPTH, within_depth
 from .storage import OLD_REMEDY, DiskFull, Storage, StorageError
+from .tls import TLS, Keys
 from .transport import MAX_FRAME, Address, Transport, encode
 from .types import LogEntry, Message, NodeId, PersistRecord, Snapshot, TimerKind, _short, is_config_command
 
@@ -69,7 +70,7 @@ from .types import LogEntry, Message, NodeId, PersistRecord, Snapshot, TimerKind
 SNAPSHOT_PIECE_SLACK = 64 << 10
 
 __all__ = [
-    "ClientLimits", "Server", "StateMachine", "RaftError", "NotLeader", "ProposalLost", "OutcomeUnknown", "SessionExpired",
+    "ClientLimits", "TLS", "Server", "StateMachine", "RaftError", "NotLeader", "ProposalLost", "OutcomeUnknown", "SessionExpired",
     "SessionLimit", "StaleCommand", "CommandFailed", "BadResult", "ReadAborted", "ServerStopped", "BadRequest", "QueryFailed",
 ]
 
@@ -169,6 +170,7 @@ class Server:
         cluster: Optional[str] = None,
         client_addresses: Optional[dict[NodeId, Address]] = None,
         client_limits: Optional[ClientLimits] = None,
+        tls: Optional[TLS] = None,
     ) -> None:
         self.id = id
         self.addresses = dict(addresses)
@@ -265,6 +267,11 @@ class Server:
         )
         self.transport.max_unsaid = max(16, self.clients.connections // 4)
         self.transport.client_enter, self.transport.client_leave = self.clients.enter, self.clients.leave
+        self.transport.client_drop = self.clients.close
+        self.transport.on_refused = self._tls_refused
+        #: The files of its certificate and of whose it takes (raft_kv.tls), for its peers and its clients alike. None: no TLS.
+        self.tls = tls
+        self.transport.tls = self._keys(tls) if tls is not None else None
         self.node: Optional[RaftNode] = None
         self.failure: Optional[BaseException] = None
         #: Peers refused because they came back with another data directory: id -> the id it sent.
@@ -351,6 +358,27 @@ class Server:
         self._acked = (0, 0)
         self._reply_out = float("-inf")
         self.early_acks = 0
+
+    def _keys(self, tls: TLS) -> Keys:
+        if tls.client_ca is not None and self.client_addresses is None:
+            raise ValueError("client_ca needs a client port (client_addresses): on the peers' port it would let a client's CA make a server")
+        return Keys(tls, self.id)
+
+    def reload_tls(self, tls: Optional[TLS] = None) -> None:
+        """Read the certificate files again, or those of `tls` from now on, without a restart: on the server's event loop. New
+        connections use them. Those open go on, but for whoever they now refuse: the revoked, and all that a CA file was
+        for if it changed, who connect again. If they cannot be read or would not work it raises, and nothing changes."""
+        if self.tls is None:
+            raise ValueError("this server was not given tls, and its peers and clients would not use it")
+        new = tls if tls is not None else self.tls
+        self.transport.rekey(self._keys(new))
+        self.tls = new
+
+    def _tls_refused(self, dialed: Optional[NodeId], why: str, address: Any) -> None:
+        """The transport's on_refused: logged at most once in PEER_LOG_EVERY for each server dialed, and for all that come in."""
+        self._unsay("tls", dialed)
+        if self._say("tls", dialed, why):
+            log.warning("server %s: %s (TLS, %s)", self.id, why, address[0] if address else "an unknown address")
 
     # --- Life cycle ------------------------------------------------------------
 

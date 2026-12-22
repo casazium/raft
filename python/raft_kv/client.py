@@ -32,6 +32,7 @@ from .errors import (
     SessionLimit,
     StaleCommand,
 )
+from .tls import TLS, Keys, Reader, Refused, Secure, Writer, shown
 from .transport import HELLO_VERSION, MAX_FRAME, encode, read_frame
 
 Address = tuple[str, int]
@@ -43,11 +44,12 @@ _RETRY = {"NotLeader", "ProposalLost", "OutcomeUnknown", "ReadAborted", "ServerS
 class _Conn:
     """One connection to one server, with requests matched to responses by id."""
 
-    def __init__(self, address: Address, max_frame: int) -> None:
+    def __init__(self, address: Address, max_frame: int, keys: Optional[Keys] = None) -> None:
         self.address = address
+        self.keys = keys
         self.max_frame = max_frame
-        self.reader: Optional[asyncio.StreamReader] = None
-        self.writer: Optional[asyncio.StreamWriter] = None
+        self.reader: Optional[Reader] = None
+        self.writer: Optional[Writer] = None
         self.pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self.sizes: dict[int, int] = {}  # of the pending requests' frames
         self.next_id = 0
@@ -56,7 +58,15 @@ class _Conn:
 
     async def open(self, timeout: float) -> None:
         async with asyncio.timeout(timeout):
-            self.reader, self.writer = await asyncio.open_connection(*self.address)
+            self.reader, self.writer = plain = await asyncio.open_connection(*self.address)
+            if self.keys is not None:
+                self.reader = self.writer = secure = Secure(*plain, self.keys.dial)
+                await secure.handshake()
+                why = self.keys.refusal(secure)
+                if why is None and (secure.name is None or secure.name[0] != "server"):
+                    why = f"it has the certificate of {shown(secure.name)}, which is no server"
+                if why is not None:
+                    raise Refused(why)
         self.writer.write(encode({"raft": HELLO_VERSION, "client": True}))
         self.task = asyncio.create_task(self._read())
 
@@ -132,6 +142,7 @@ class Client:
         connect_timeout: float = 1.0,
         retry_pause: float = 0.05,
         max_frame: int = MAX_FRAME,
+        tls: Optional[TLS] = None,
     ) -> None:
         if not addresses:
             raise ValueError("no server addresses")
@@ -146,6 +157,11 @@ class Client:
         self._dialing: dict[Address, asyncio.Lock] = {}
         self._free: deque[_Session] = deque()
         self._slots = asyncio.Semaphore(sessions)
+        #: The files of its certificate and its servers' CA (raft_kv.tls), if the servers have TLS.
+        self.tls = tls
+        self._keys = Keys(tls, None) if tls is not None else None
+        #: Why the last attempt that got no answer got none, or None since one did.
+        self.last_error: Optional[str] = None
         self.attempts = 0
         self.redirects = 0
 
@@ -159,6 +175,22 @@ class Client:
         conns, self._conns = list(self._conns.values()), {}
         for c in conns:
             await c.close()
+
+    def reload_tls(self, tls: Optional[TLS] = None) -> None:
+        """Read the certificate files again, or those of `tls` from now on. Connections already open go on, but for those to servers
+        the new files refuse."""
+        if self.tls is None:
+            raise ValueError("this client was not given tls")
+        new = tls if tls is not None else self.tls
+        self._keys = keys = Keys(new, None)
+        self.tls = new
+        for c in self._conns.values():
+            c.keys = keys  # one being dialed is judged by these when its handshake is done
+            if isinstance(c.reader, Secure) and c.reader.name is not None and keys.refusal(c.reader) is not None:
+                c.reader.transport.abort()
+
+    def _gave_up(self, timeout: float) -> str:
+        return f"no answer within {timeout} s" + (f" (last: {self.last_error})" if self.last_error is not None else "")
 
     # --- Calls -------------------------------------------------------------------
 
@@ -181,7 +213,7 @@ class Client:
                     ok = True
                     return result
             except TimeoutError:
-                raise OutcomeUnknown(f"no answer within {timeout} s") from None
+                raise OutcomeUnknown(self._gave_up(timeout)) from None
             except (CommandFailed, BadResult):
                 ok = True  # a final answer, recorded by the session: the session itself is fine
                 raise
@@ -201,7 +233,7 @@ class Client:
             async with asyncio.timeout(timeout):
                 return await self._send({"op": "query", "query": query})
         except TimeoutError:
-            raise ReadAborted(f"no answer within {timeout} s") from None
+            raise ReadAborted(self._gave_up(timeout)) from None
 
     # --- Sending, with retries ----------------------------------------------------
 
@@ -214,10 +246,12 @@ class Client:
             try:
                 conn = await self._conn(target)
                 resp = await conn.request({**req, "timeout": self.attempt_timeout}, self.attempt_timeout + 0.5)
-            except (OSError, ConnectionError, TimeoutError):
+            except (OSError, ConnectionError, TimeoutError) as e:
+                self.last_error = f"{target[0]}:{target[1]}: {e or type(e).__name__}"
                 self._next_target(target)
                 await asyncio.sleep(self.retry_pause)
                 continue
+            self.last_error = None
             if "error" not in resp:
                 return resp.get("ok")
             kind = resp["error"]
@@ -260,7 +294,7 @@ class Client:
             return c
         if c is not None:
             await c.close()
-        c = _Conn(address, self.max_frame)
+        c = _Conn(address, self.max_frame, self._keys)
         self._conns[address] = c
         try:
             await c.open(self.connect_timeout)

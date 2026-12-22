@@ -83,8 +83,10 @@ claim to be a peer: one message of a later term, claiming to be from server 2, d
 
 Incoming messages are checked against the message shapes (raft_kv.wire) before they are handed on; a
 connection that sends anything else is closed. When `flow` is given, the reader awaits it after
-each message, so a receiver that is behind leaves later messages in the socket. There is no authentication or encryption: run it on a
-network only the cluster can reach.
+each message, so a receiver that is behind leaves later messages in the socket.
+
+With `tls` (raft_kv.tls) every connection is TLS, both ends show a certificate, and a hello is taken only from who its
+certificate names. Without it there is no authentication or encryption: run it on a network only the cluster can reach.
 """
 
 from __future__ import annotations
@@ -92,10 +94,12 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import ssl
 import struct
 from collections import deque
 from typing import Any, Awaitable, Callable, Optional
 
+from .tls import Keys, Reader, Refused, Secure, Turns, Writer, shown
 from .types import Message, NodeId, _short
 from .wire import check_message
 
@@ -128,7 +132,7 @@ def encode(v: Any, ascii: bool = False) -> bytes:
     return _LEN.pack(len(payload)) + payload
 
 
-async def read_frame(reader: asyncio.StreamReader, max_frame: int) -> Optional[Any]:
+async def read_frame(reader: Reader, max_frame: int) -> Optional[Any]:
     """The next frame's value, or None at a clean end of stream. Raises ValueError on a bad frame."""
     try:
         head = await reader.readexactly(_LEN.size)
@@ -178,7 +182,8 @@ class _Peer:
         self.asks = False  # a message that will be answered is queued and not yet written
         # The connection's writer while a write waits for the socket's buffer to drain, which a
         # dead host's never does: redial() cuts it off rather than wait for TCP to give up.
-        self.draining: Optional[asyncio.StreamWriter] = None
+        self.draining: Optional[Writer] = None
+        self.secure: Optional[Secure] = None  # the connection to it, under TLS, once taken
         # The last InstallSnapshot sent: (term, index, term of index, offset), when, on which connection.
         self.snap_sent: Optional[tuple[tuple[int, int, int, int], float, int]] = None
 
@@ -205,7 +210,7 @@ class _Peer:
         loop = asyncio.get_running_loop()
         backoff = self.t.backoff_min
         while True:
-            writer: Optional[asyncio.StreamWriter] = None
+            writer: Optional[Writer] = None
             closed: Optional[asyncio.Task[bytes]] = None
             opened = 0.0
             try:
@@ -214,7 +219,17 @@ class _Peer:
                 self.up = False
                 self.stale = False
                 async with asyncio.timeout(self.t.connect_timeout):
-                    reader, writer = await asyncio.open_connection(*self.address)
+                    reader: Reader
+                    reader, writer = plain = await asyncio.open_connection(*self.address)
+                    if self.t.tls is not None:
+                        reader = writer = secure = Secure(*plain, self.t.tls.dial)
+                        await secure.handshake()
+                        why = self.t.tls.refusal(secure)
+                        if why is None and secure.name != ("server", self.id):
+                            why = f"it has the certificate of {shown(secure.name)}"
+                        if why is not None:
+                            raise Refused(why)
+                        self.secure = secure
                 hello: dict[str, Any] = {"raft": self.t.version, "from": self.t.id, "boot": self.t.boot}
                 if self.t.identity is not None:
                     hello["dir"] = self.t.identity
@@ -250,11 +265,16 @@ class _Peer:
                         continue
                     self.wake.clear()
                     await self.wake.wait()
+                if closed.done():
+                    await closed  # raises what it ended with: with TLS 1.3 a refusal of this server's certificate comes only now
             except asyncio.CancelledError:
                 raise
+            except (ssl.SSLError, Refused) as e:
+                self.t.refuse(self.id, f"no connection to server {self.id}: {e}", self.address)
             except (OSError, asyncio.TimeoutError):
                 pass
             finally:
+                self.secure = None
                 # A silence is timed on one connection: one that ended is not silent, it is gone,
                 # and a peer that refuses the next is not written to, so not reported.
                 self.unanswered = None
@@ -288,6 +308,15 @@ def _heard_ok(v: Any) -> bool:
             and (v.get("vote") is None or type(v["vote"]) is int and v["vote"] >= 0))
 
 
+def _says(hello: Any, c: Secure) -> bool:
+    """Whether a hello is one that the holder of this connection's certificate may send."""
+    if type(hello) is not dict or c.name is None:
+        return False
+    if c.name[0] == "client":
+        return hello.get("client") is True and "from" not in hello
+    return type(hello.get("from")) is int and hello["from"] == c.name[1] and "client" not in hello
+
+
 class Transport:
     """Sends to and receives from the other servers. Call start() inside a running event loop."""
 
@@ -305,7 +334,7 @@ class Transport:
         backoff_max: float = 1.0,
         on_error: Optional[Callable[[str], None]] = None,
         flow: Optional[Callable[[], Awaitable[None]]] = None,
-        on_client: Optional[Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]] = None,
+        on_client: Optional[Callable[[Reader, Writer], Awaitable[None]]] = None,
         snapshot_resend: float = 1.0,
         silence: Optional[float] = 1.0,
         client_address: Optional[Address] = None,
@@ -357,10 +386,18 @@ class Transport:
         self.heard_of: Optional[Callable[[NodeId], list[dict[str, Any]]]] = None
         #: Called with a client's connection as it is accepted (on a shared port, once its hello says it is one): False
         #: refuses it. And with every connection as it closes (None: every one is taken).
-        self.client_enter: Optional[Callable[[asyncio.StreamWriter], bool]] = None
-        self.client_leave: Optional[Callable[[asyncio.StreamWriter], None]] = None
+        self.client_enter: Optional[Callable[[Writer], bool]] = None
+        self.client_leave: Optional[Callable[[Writer], None]] = None
+        #: Called with a client's connection, and why, when its certificate is no longer taken: closes it.
+        self.client_drop: Optional[Callable[[Writer, str], None]] = None
+        #: The keys for TLS (None: none, on any connection), and who has come in with them.
+        self.tls: Optional[Keys] = None
+        self._secured: dict[asyncio.Task[Any], Secure] = {}
+        self._turns = (Turns(), Turns())  # for the handshakes on the peers' port, and on the clients'
+        #: Called when TLS refuses a connection, or is refused: the server dialed, or None for one that came in; why; its address.
+        self.on_refused: Optional[Callable[[Optional[NodeId], str, Any], None]] = None
         #: Connections on the port peers use whose hello has not come, oldest first, and the most there may be.
-        self._unsaid: dict[asyncio.Task[Any], asyncio.StreamWriter] = {}
+        self._unsaid: dict[asyncio.Task[Any], Writer] = {}
         self.max_unsaid = 256
         #: The version of the protocol this server speaks, and the only one it takes.
         self.version = HELLO_VERSION
@@ -393,6 +430,27 @@ class Transport:
             p.task = asyncio.create_task(p.run(), name=f"raft-dial-{self.id}-{p.id}")
         if self.silence is not None:
             self._watcher = asyncio.create_task(self._watch(), name=f"raft-watch-{self.id}")
+
+    def refuse(self, dialed: Optional[NodeId], why: str, address: Any) -> None:
+        self.on_error(why)
+        if self.on_refused is not None:
+            self.on_refused(dialed, why, address)
+
+    def rekey(self, keys: Keys) -> None:
+        """Use these keys from now on, and close every connection whose other end they would refuse. Others go on."""
+        self.tls = keys
+        for p in self._peers.values():
+            if p.secure is not None and keys.refusal(p.secure) is not None:
+                p.redial()
+        for task, c in list(self._secured.items()):
+            why = keys.refusal(c)
+            if why is not None:
+                self.refuse(None, f"closed a connection: {why}", c.get_extra_info("peername"))
+                # One whose hello has not come is not among the clients yet, so nothing there would close it.
+                if c.name is not None and c.name[0] == "client" and self.client_drop is not None and task not in self._unsaid:
+                    self.client_drop(c, why)
+                else:
+                    task.cancel()
 
     async def _watch(self) -> None:
         """A peer sent a message it answers (_ANSWERED) that has sent nothing back for `silence`
@@ -469,12 +527,17 @@ class Transport:
     async def _accept_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         await self._accept(reader, writer, client_port=True)
 
-    async def _accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, client_port: bool = False) -> None:
+    async def _accept(self, plain: asyncio.StreamReader, sock: asyncio.StreamWriter, client_port: bool = False) -> None:
         task = asyncio.current_task()
         assert task is not None
         if self._stopping:
-            writer.close()
+            sock.close()
             return
+        reader: Reader = plain
+        writer: Writer = sock
+        secure: Optional[Secure] = None
+        if self.tls is not None:
+            reader = writer = secure = Secure(plain, sock, self.tls.clients if client_port else self.tls.peers)
         self._inbound.add(task)
         try:
             if client_port and self.client_enter is not None and not self.client_enter(writer):
@@ -487,11 +550,22 @@ class Transport:
                     # the server stopped as its disk failed. A peer says hello at once, so it is not the oldest for long.
                     oldest = next(iter(self._unsaid))
                     self._unsaid.pop(oldest).transport.abort()
+                    if secure is not None:
+                        oldest.cancel()  # it may be waiting for its turn, and would still take it
             try:
                 async with asyncio.timeout(self.connect_timeout):
+                    if secure is not None:
+                        await secure.handshake(self._turns[client_port])
+                        assert self.tls is not None
+                        why = self.tls.refusal(secure)
+                        if why is not None:
+                            raise Refused(why)
+                        self._secured[task] = secure
                     hello = await read_frame(reader, HELLO_MAX)
             finally:
                 self._unsaid.pop(task, None)
+            if secure is not None and not _says(hello, secure):
+                raise Refused(f"{shown(secure.name)} sent the hello of another: {_short(hello)}")
             version = hello.get("raft") if isinstance(hello, dict) else None
             if isinstance(hello, dict) and type(version) is int and version != self.version:
                 known = not client_port and type(hello.get("from")) is int and hello["from"] in self._peers
@@ -562,10 +636,15 @@ class Transport:
                     await self.flow()
         except asyncio.CancelledError:
             raise
+        except (ssl.SSLError, Refused) as e:
+            self.rejected += 1
+            self.refuse(None, f"refused a connection: {e}", writer.get_extra_info("peername"))
+            writer.close()  # before client_leave, which aborts it: this says why, if TLS has a word for it
         except (OSError, ValueError, asyncio.TimeoutError) as e:
             self.on_error(f"inbound connection: {e}")
         finally:
             self._inbound.discard(task)
+            self._secured.pop(task, None)
             if self.client_leave is not None:
                 self.client_leave(writer)
             for mine in self._inbound_from.values():

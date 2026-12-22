@@ -91,7 +91,7 @@ Clients use the servers' own port, unless the servers are given ports for client
 address for each server apart from its peer address. Then clients connect there alone, and the peer
 port refuses them, so the peer addresses can be on a network only the servers reach; a client is
 given these addresses (`Client(list(client_addresses.values()))`), and a server that does not lead
-names the leader's. Without them, anyone who reaches the port can claim to be a peer: one forged
+names the leader's. Without them, and without TLS (below), anyone who reaches the port can claim to be a peer: one forged
 message deposed a leader (DECISIONS.md, "A port for clients"). A `call` goes out in a session (dissertation 6.3): the client
 registers one, the cluster hands out its id from a counter in the log, and the client numbers its
 commands and resends each with the same number until a server answers. The session table is part
@@ -220,9 +220,8 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   the connections it left from before are closed (DECISIONS.md, "A peer that lost power"). A
   peer that answers nothing for twice the longest election timeout (at least 1 s), as across a
   path that drops packets, is dialed again (DECISIONS.md, "A path that drops packets").
-- No authentication or encryption, between servers or from clients: run them on a network only
-  they and trusted clients can reach, or give the servers client ports and keep the peer ports on a
-  network only they reach. A client cannot evict a session that is in use, but it can
+- Without `tls` ("TLS", below) there is no authentication or encryption, between servers or from clients: run them on
+  a network only they and trusted clients can reach. A client, with a certificate or not, cannot evict a session that is in use, but it can
   fill the session table and keep it full, and then nobody else can open one (`SessionLimit`).
 - What remote clients can take of a server is limited: `Server(..., client_limits=ClientLimits(...))`
   (`raft_kv.server`). For all of them together: 1,024 connections (or half the files the process may
@@ -282,6 +281,60 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   reads `sys.maxsize` while the log is short of the limit.
 
 Design, tests and measurements: `DECISIONS.md`, "Python host".
+
+## TLS
+
+Optional. With it every connection, between servers and from clients, is TLS 1.3 with a certificate from
+both ends, and a server or client is who its certificate says: server 2's can claim to be server 2 and no other.
+Whoever has none is closed before anything they ask is read.
+
+```python
+from raft_kv.server import Server, TLS
+from raft_kv.client import Client
+
+server = Server(1, ..., tls=TLS(cert="server-1.pem", key="server-1.key", ca="ca.pem", revoked="revoked"))
+client = Client([...], tls=TLS(cert="billing.pem", key="billing.key", ca="ca.pem"))
+```
+
+A certificate names its holder by one URI in its subjectAltName: `raft://server/1`, the server's id, or
+`raft://client/billing`, a name of 1 to 64 letters, digits, dots, dashes or underscores. Host names are not checked, so
+**give each cluster a CA of its own, used for nothing else**: a server of one could stand in for the server with its id in
+another with the same CA. With `openssl` (LibreSSL's too), once for the CA, whose key belongs on no server:
+
+```bash
+umask 077   # keys that only you can read: LibreSSL, macOS's, would let everyone
+openssl ecparam -name prime256v1 -genkey -noout -out ca.key
+openssl req -x509 -new -sha256 -key ca.key -subj "/CN=counter cluster" -days 3650 -out ca.pem
+```
+
+and for each server and client, here server 1:
+
+```bash
+openssl ecparam -name prime256v1 -genkey -noout -out server-1.key
+openssl req -new -sha256 -key server-1.key -subj "/CN=server-1" -out server-1.csr
+echo "subjectAltName=URI:raft://server/1" > server-1.ext
+openssl x509 -req -sha256 -in server-1.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 365 -extfile server-1.ext -out server-1.pem
+```
+
+- **A server checks its own files when it starts** and raises `ValueError` if its peers would refuse them (another
+  server's certificate, one that expired or is in its own `revoked` file, another CA's). An encrypted key is refused: nothing can ask for its password.
+- **New certificates, without a restart:** replace the files and call `server.reload_tls()`, on its event loop (for example from
+  `loop.add_signal_handler(signal.SIGHUP, server.reload_tls)`), and `client.reload_tls()`. Files that would not work raise, and
+  the old ones stay in use. Connections already open go on. **Renew before they expire:** an expired certificate ends
+  no open connection, but no new one can be made, so the cluster would fail bit by bit; nothing warns of it.
+- **To revoke a client** (or a server), add its line to the `revoked` file on every server, and call `reload_tls()` on each:
+  `raft://client/billing` for the name, whatever its certificate, or `serial 0A1B` for one certificate (`openssl x509 -noout -serial
+  -in billing.pem` prints it). Its open connections are closed at once. A line that is neither is an error, not skipped. A command it
+  sent just before may still be applied. A client's own `revoked` file, if given one, does the same for servers.
+- **Another CA:** put both in every `ca` file and reload everywhere; give everyone certificates of the new one, and reload; take the
+  old one out, and reload. Each change of a `ca` file closes the connections made with the old one, and they are made again.
+- **`client_ca`**, with a client port only: another CA, for clients alone, so that whoever issues clients' certificates
+  cannot make a server. Clients' own `ca` is still the servers'.
+- **It is all or nothing.** A server with TLS and one without cannot talk, so moving a running cluster to it means stopping every server.
+- A refused connection is logged at most once a minute, with why. A client's timeout says what went wrong last (`Client.last_error`): for a
+  certificate TLS refuses, why; for one that is revoked or has the wrong name, only that the server closed.
+- A certificate says who a client is, not what it may do: every client with one may send any command. What it costs, and
+  what it does not cover (a flood of new connections, above all: keep the peer ports on a network only the servers reach): DECISIONS.md, "TLS and who is who".
 
 ## How it is tested
 

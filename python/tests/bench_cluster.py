@@ -17,13 +17,14 @@ sync entirely, kv_server's skip_sync: not a safe setting, a floor for what the d
 Usage, from python/: python -m tests.bench_cluster [--sync full,fsync,none] [--clients 1,8,64,256]
     [--op put|get] [--workers 4] [--seconds 5] [--warmup 1] [--profile DIR] [--trace DIR]
     [--election MIN,MAX] [--snapshot-threshold N]
-    [--snapshot-expansion X|none] [--inline-io]
+    [--snapshot-expansion X|none] [--inline-io] [--tls]
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import dataclasses
 import json
 import multiprocessing as mp
 import os
@@ -38,7 +39,9 @@ from typing import Any, Optional
 
 from raft_kv.client import Client
 from raft_kv.errors import RaftError
+from raft_kv.tls import TLS
 
+from .certs import Certs
 from .cluster import PYTHON_DIR
 from .test_transport import free_ports
 
@@ -61,11 +64,14 @@ def cpu_seconds(pid: int) -> float:
 
 class Servers:
     def __init__(self, sync: str, profile: Optional[str] = None, trace: Optional[str] = None,
-                 tuning: Optional[dict[str, Any]] = None) -> None:
+                 tuning: Optional[dict[str, Any]] = None, tls: bool = False) -> None:
         self.ids = [1, 2, 3]
         self.root = tempfile.mkdtemp(prefix="raft-bench-")
         ports = free_ports(3)
         self.addresses = {i: ("127.0.0.1", ports[i - 1]) for i in self.ids}
+        certs = Certs(os.path.join(self.root, "certs")) if tls else None
+        self.tls = {i: dataclasses.asdict(certs.tls(f"server/{i}")) for i in self.ids} if certs else {}
+        self.client_tls = certs.tls("client/bench") if certs else None
         self.sync = sync
         self.profile = profile  # a directory: run each server under cProfile, writing server-ID.prof there
         self.trace = trace  # a directory: each server writes a timing trace, trace-SYNC-ID.jsonl, there
@@ -79,7 +85,7 @@ class Servers:
             spec = {"id": i, "addresses": self.addresses, "dir": os.path.join(self.root, str(i)),
                     "sync_mode": "fsync" if self.sync == "fsync" else "full", "skip_sync": self.sync == "none",
                     "trace": os.path.join(self.trace, f"trace-{self.sync}-{i}.jsonl") if self.trace else None,
-                    **self.tuning}
+                    **({"tls": self.tls[i]} if self.tls else {}), **self.tuning}
             err = open(os.path.join(self.root, f"stderr-{i}.log"), "ab")
             prof = ["-m", "cProfile", "-o", os.path.join(self.profile, f"server-{i}.prof")] if self.profile else []
             p = subprocess.Popen([sys.executable, *prof, "-m", "tests.kv_server", json.dumps(spec)], cwd=PYTHON_DIR,
@@ -122,7 +128,7 @@ class Servers:
 
 
 def worker(addresses: list[tuple[str, int]], op: str, concurrency: int, start_at: float, measure_from: float,
-           stop_at: float, seed: int, out: "mp.Queue[Any]") -> None:
+           stop_at: float, seed: int, out: "mp.Queue[Any]", tls: Optional[TLS] = None) -> None:
     """One client process: `concurrency` loops each doing one call at a time until stop_at. Every
     call that finishes between measure_from and stop_at counts, with its whole latency, wherever it
     started; a call still open at stop_at is reported with how long it had been open, so a stall
@@ -131,7 +137,7 @@ def worker(addresses: list[tuple[str, int]], op: str, concurrency: int, start_at
         lat: list[float] = []
         errors = 0
         open_calls: dict[int, float] = {}  # loop -> start of its call in flight
-        async with Client(addresses, sessions=concurrency) as c:
+        async with Client(addresses, sessions=concurrency, tls=tls) as c:
             await c.call({"op": "put", "key": f"w{seed}", "value": "x"})  # register a session, find the leader
             await asyncio.sleep(max(0.0, start_at - time.time()))
             marks: dict[str, Any] = {}
@@ -183,7 +189,7 @@ def point(servers: Servers, op: str, clients: int, workers: int, seconds: float,
     stop_at = measure_from + seconds
     ctx = mp.get_context("spawn")
     q: "mp.Queue[Any]" = ctx.Queue()
-    procs = [ctx.Process(target=worker, args=(addrs, op, per[k], start_at, measure_from, stop_at, k, q))
+    procs = [ctx.Process(target=worker, args=(addrs, op, per[k], start_at, measure_from, stop_at, k, q, servers.client_tls))
              for k in range(nw)]
     for p in procs:
         p.start()
@@ -227,9 +233,10 @@ def main() -> None:
     p.add_argument("--snapshot-threshold", type=int, help="entries between snapshots (default: RaftConfig's)")
     p.add_argument("--snapshot-expansion", help="Server's snapshot_expansion, or none for a fixed threshold (default: Server's)")
     p.add_argument("--inline-io", action="store_true", help="Server's disk_thread off: write and sync on the event loop")
+    p.add_argument("--tls", action="store_true", help="TLS between the servers and for the clients")
     a = p.parse_args()
     print(f"python {platform.python_version()} on {platform.system()} {platform.machine()}, "
-          f"{os.cpu_count()} cores; op {a.op}; {a.seconds:g} s per point after {a.warmup:g} s warm-up", flush=True)
+          f"{os.cpu_count()} cores; op {a.op}{'; tls' if a.tls else ''}; {a.seconds:g} s per point after {a.warmup:g} s warm-up", flush=True)
     tuning: dict[str, Any] = {}
     if a.election:
         lo, hi = (int(x) for x in a.election.split(","))
@@ -248,7 +255,7 @@ def main() -> None:
         if d:
             os.makedirs(d, exist_ok=True)
     for sync in a.sync.split(","):
-        servers = Servers(sync, a.profile, a.trace, tuning)
+        servers = Servers(sync, a.profile, a.trace, tuning, a.tls)
         try:
             servers.start()
             for clients in [int(x) for x in a.clients.split(",")]:

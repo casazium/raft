@@ -22,7 +22,8 @@ on PyPI, and has never run outside tests. What it has, checked in the source and
 What it lacks, from the README's own "Things to know" and the code:
 
 - No authentication or encryption (no `ssl` anywhere in `raft_kv`). Any client that can reach
-  the port can fill the session table so nobody else can open a session.
+  the port can fill the session table so nobody else can open a session. (Since 2026-12-22 there is TLS, optional; see
+  phase 2b. A client with a certificate can still fill the table.)
 - Clients and peers share one port (`transport.py` `_accept` tells them apart by the hello), so
   the port clients reach is the port the cluster runs on; a peer is identified only by the id it
   claims in its hello. (Since 2026-12-21 clients can be given a port of their own, which takes no
@@ -123,6 +124,7 @@ the slowdown from the checks is measured.
 - **Client authentication** by certificate or token, checked before any request is read; an
   unauthenticated client gets nothing but a refusal.
 - Certificate rotation without a restart, and a documented way to revoke a client.
+  (Done, all three, optional: `tls`; certificates, not tokens; `DECISIONS.md`, "TLS and who is who".)
 
 Done when a peer or client without valid credentials is refused (tested), a peer with a valid
 certificate cannot claim another id, and the cost of TLS is measured with `bench_cluster.py`.

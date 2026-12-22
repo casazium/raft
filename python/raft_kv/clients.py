@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional
 
 from .errors import BadRequest, QueryFailed
+from .tls import Reader, Writer
 
 _LEN = struct.Struct(">I")
 _WIDE = re.compile(rb"[\xf0-\xf7]")
@@ -114,7 +115,7 @@ class Dropped(ConnectionError):
 class _Conn:
     """One client's connection."""
 
-    def __init__(self, writer: asyncio.StreamWriter, now: float) -> None:
+    def __init__(self, writer: Writer, now: float) -> None:
         self.writer = writer
         self.task = asyncio.current_task()
         self.held = 0  # bytes counted for it
@@ -160,12 +161,12 @@ class Clients:
         self.say = say
         self.held = 0
         # What connections dropped but not yet ended still hold: their tasks see it only in the loop's next turn.
-        self._going: dict[asyncio.StreamWriter, int] = {}
+        self._going: dict[Writer, int] = {}
         self._gone = asyncio.Event()
         #: How often each limit closed or refused something: "connections", "buffered_bytes", "frame_bytes", "frame_timeout",
-        #: "unread" (an answer nobody reads) and "idle_timeout".
+        #: "unread" (an answer nobody reads) and "idle_timeout"; and "revoked", its certificate no longer taken.
         self.refused: Counter[str] = Counter()
-        self._open: dict[asyncio.StreamWriter, _Conn] = {}
+        self._open: dict[Writer, _Conn] = {}
         self._turns = asyncio.Semaphore(limits.requests)
         self._timer: Optional[asyncio.TimerHandle] = None
 
@@ -174,7 +175,7 @@ class Clients:
 
     # --- Connections --------------------------------------------------------------
 
-    def enter(self, writer: asyncio.StreamWriter) -> bool:
+    def enter(self, writer: Writer) -> bool:
         """Take a connection, from the task that will serve it, or refuse it."""
         loop = asyncio.get_running_loop()
         if len(self._open) >= self.connections:
@@ -199,7 +200,7 @@ class Clients:
             return 2, c.last
         return 1 if now - c.began > SLOW_FRAME else 3, c.began
 
-    def leave(self, writer: asyncio.StreamWriter) -> None:
+    def leave(self, writer: Writer) -> None:
         """The connection is closed; one never taken, or dropped already, is ignored."""
         c = self._open.pop(writer, None)
         if c is not None:
@@ -212,6 +213,12 @@ class Clients:
         if not self._open and self._timer is not None:
             self._timer.cancel()
             self._timer = None
+
+    def close(self, writer: Writer, why: str) -> None:
+        """Close a client whose certificate is no longer taken, with what it asked; one not taken yet is ignored."""
+        c = self._open.get(writer)
+        if c is not None:
+            self._drop(c, "revoked", f"closed a client: {why}")
 
     def _forget(self, c: _Conn) -> None:
         c.dropped = True  # what it still gives back was given back here
@@ -278,7 +285,7 @@ class Clients:
             c.answered.clear()
             await c.answered.wait()
 
-    async def _read(self, c: _Conn, reader: asyncio.StreamReader) -> Optional[_Request]:
+    async def _read(self, c: _Conn, reader: Reader) -> Optional[_Request]:
         """The next request, held for and counted as working, or None at a clean end."""
         loop = asyncio.get_running_loop()
         while True:
@@ -411,7 +418,7 @@ class Clients:
         except OSError:
             pass  # the client went away, or was dropped; its request's fate is what it would have been
 
-    async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    async def serve(self, reader: Reader, writer: Writer) -> None:
         """Serve one connection, taken with enter(), until it ends. Runs in the transport's connection
         task, so stop() cancels it."""
         c = self._open[writer]

@@ -1347,7 +1347,7 @@ put the Python node behind a real host. Standard library only, asyncio, tested o
   "AppendEntries"}` from anything that could reach the port stopped the server. Every message the
   TypeScript node sent in the fixtures passes (`test_wire`). Delivery is best effort: a per-peer
   queue bounded in messages and bytes, oldest dropped, reconnect with backoff; a message over
-  `max_frame` is dropped at the sender. No authentication or encryption.
+  `max_frame` is dropped at the sender. No authentication or encryption. (Fixed since, if given certificates: "TLS and who is who".)
 - **The loop.** Every input goes through one inbox. The server drains up to 64 inputs, then calls
   `end_batch()` if the node holds anything, so the node syncs once and then sends. Past 1,024
   waiting inputs the connections stop reading, so a server that is behind leaves messages in the
@@ -7152,7 +7152,7 @@ and found, each checked here before fixing:
 nothing says so. A host given in two spellings of one interface (`localhost` and `127.0.0.1`) is not compared, but
 fails to bind. The command line (`python -m raft_kv`) and the process harness (`tests/kv_server.py`) have no client
 port. The peer port itself is as open as before to whoever reaches it, the forged peer included:
-that is for the network, and for phase 2b's mutual TLS. Nothing limits clients yet (connections, buffers, frame
+that is for the network, and for phase 2b's mutual TLS. (Fixed since, with `tls`: "TLS and who is who".) Nothing limits clients yet (connections, buffers, frame
 sizes, deadlines: the rest of 2a). (Fixed since: "Limits on clients".) The process tests' clients still use the peer port.
 
 **Tests** (`tests/test_client_port.py`, 9): the forged peer refused on the client port, the leader still in its term, and
@@ -7306,7 +7306,7 @@ except where noted, and its script run again after:
 
 **Not covered:**
 - A hostile client still slows others: the flood above, and a `query()` that is slow in itself. Limits per client, not per connection,
-  need to know who it is (phases 2b and 2c). Connections that each ask something valid first are as good as any other.
+  need to know who it is (phases 2b and 2c). (Since: with `tls` the server knows, and does not limit by it yet.) Connections that each ask something valid first are as good as any other.
 - **Being held most for:** with 1,000 connections holding just under the total, a good client's 100 KB command made it the largest, and
   failed (1 of 4 calls, `OutcomeUnknown`); the next ones went through.
 - What asyncio reads ahead for each connection is not counted, nor is what `query()` builds before its result is text.
@@ -7369,3 +7369,110 @@ Linux (not the test itself, for want of a Python there): 3 MiB or more stayed wi
 
 **Mutants:** one new. `reader_that_stopped_kept` is what `slow_reader_closed` was, and that one now does what its name says. `change_after_caller_gave_up`
 and `full_inbox_never_waits` name the tests of the inbox, and are caught (3 of 3). All 881 Python mutants caught, on a Mac.
+
+## TLS and who is who
+
+Dated 2026-12-22; phase 2b of `PRODUCTION_PLAN.md`. A peer was whoever its hello said, a client was anybody, and all of it
+could be read on the way.
+
+**Measured on `3a5670e`**, three servers with client ports, and with the change, where the stranger has no certificate:
+
+| | before | now, with `tls` |
+| --- | --- | --- |
+| a client nobody knows | wrote, and read | refused, nothing it asked was read |
+| a value written, seen by whoever passes the bytes on | readable | not found |
+| a stranger's one message as server 2, 50 terms ahead | leader's term 1 to 51 | refused, term unchanged |
+
+**The change** (`raft_kv/tls.py`; `tls=TLS(cert, key, ca, client_ca, revoked)` for `Server` and `Client`; standard library only):
+
+- **TLS 1.3, and a certificate from both ends**, on both ports and between all. Optional: without it, only the text of a `Client`'s timeout changes, which now says what went wrong last.
+- **A certificate names its holder** by one URI, `raft://server/2` or `raft://client/billing`. More than one, or one malformed, is nobody.
+  Host names are not checked, so the CA must be the cluster's own.
+- **Names are bound to what is said.** A hello from server 2 is taken only with server 2's certificate, a client's only with a client's.
+  A server that dials 2 sends nothing until it has seen 2's certificate, and `Client` nothing until it has seen a server's.
+- **`client_ca`**: another CA for clients, so whoever issues those cannot make a server. It needs a client port, as on a shared
+  one the same CAs would do for both.
+- **New files without a restart** (`reload_tls()`), checked first: if they would not work it raises and the old ones stay. Open connections go on, but
+  for whoever the new files refuse: a revoked name or serial number, or a connection made under another CA file. A handshake
+  begun before a reload is judged by what holds when it ends.
+- **A server checks its own certificate** by a handshake with itself, since otherwise a wrong one shows only as a server nobody hears.
+- **`Client.reload_tls()`** does the same for a client, and leaves a server the new files refuse.
+- **Refusals** are counted in `Transport.rejected`, and logged with the reason at most once a minute for each server dialed and once for all
+  that come in. With TLS 1.3 the end that dials is done before the other has judged it, so why it was refused comes with the
+  first read, if TLS has a word for it (another CA, expired). A revoked or wrong name is told only by the close, and logged at the server.
+- **Certificates, not tokens:** one mechanism for servers and clients, and no secret crosses the connection.
+
+**Not asyncio's own TLS**, from its source in 3.11 and 3.15. It hands a connection over only when the handshake is done, so one that never
+finishes would be counted by no limit; and its `get_write_buffer_size()` leaves out what waits in the socket's transport, so the limits on
+unread answers and on bytes held ("Limits on clients") would not see them. `Secure` runs `ssl.SSLObject` over the plain streams, so
+those limits see the socket as before, and a connection counts from when it is accepted. Doing this by hand has its own dangers, which the review found:
+- **One TLS record at a time** is taken in, and others have the event loop after 64. Those without data are counted: 16, and one more for each 1,024, or it is closed.
+- **Answers are encrypted 64 KiB at a time**, as a memory BIO keeps the room of the most it ever held.
+- **What is closed is closed**: bytes the socket does not take at once are dropped, not kept until the other end reads them.
+
+**What it costs**, on one Mac with 14 cores, `bench_cluster.py --tls`, no syncs, medians of five runs alternated:
+
+| clients | writes/s | with TLS | leader's CPU for a write | with TLS |
+| --- | --- | --- | --- | --- |
+| 1 | 1,617 | 1,631 | 328 us | 313 us |
+| 64 | 14,006 | 12,181 | 69 us | 83 us |
+| 512 | 16,574 | 15,295 | 60 us | 66 us |
+
+So 13% fewer writes at 64 clients and 8% at 512, and no difference seen at one, where the runs varied fourfold. An idle connection takes 47 KiB of the server's
+memory, not 9 (500 of them), and opening one and asking once 0.52 ms of its CPU, not 0.14.
+
+**Handshakes take turns.** 24 connections at a time, each refused for its certificate and made again, took a good client from 303-1,317 writes/s alone
+to 36-104: a step of a handshake is 0.3 ms or so of computing, and the loop ran all that were ready before anyone else. Now one step runs in
+each pass of the loop, on each port: 278-322 in three runs alternated with the old code. The last records of a handshake, which are encrypted, go first (4 for
+each), as whoever replays another's cannot make them; then the oldest, and in a line of over 128, the oldest and the newest by turns. The server
+offers only X25519 on 3.11, and on 3.15 that, with ML-KEM or without, and P-256, as the caller chooses among what is offered: ffdhe3072 cost it 0.82 ms, X25519 0.13 (the reviewer's figures).
+
+**Found while testing:** on a port shared with peers, a client revoked after its handshake and before its hello was still taken and answered, as it was not
+yet among the clients the reload closes. Closed now.
+
+**Review.** One independent review, in its own copy, found the first version not ready. Nothing got past the checks of who is who, revoking or
+reloading (60 reloads under 25 clients reconnecting); the hand-made TLS layer was the trouble. Each was reproduced here before fixing, and its script run
+again after:
+
+| found | first version | now |
+| --- | --- | --- |
+| 5 connections with a client's certificate each send 130 KB of requests for new keys, 4 times: the leader deposed | 4 of 4 (3.11), 3 of 4 (3.15) | 0 of 4, 0 of 4 |
+| 20 connections that send such requests and read nothing: sockets open after the server closed them | 20, revoked or not; `stop()` hung on 3.15 | 0; 0.0 s |
+| 12 idle connections that each read one 20 MiB answer: memory, counted nowhere | 297 MiB | 7 MiB |
+| someone without a certificate opens 4,000 connections a second on the peers' port: a peer gets in | 0 of 53 | 8 of 9 |
+| 6,000 a second | 0 of 61 | 8 of 8 |
+| 1,500 a second, asking for ffdhe3072 | 0 of 27 | 8 of 8 |
+| 6,000 a second on the clients' port: a client gets in | 0 of 28 | 6 of 30 |
+| a client of another CA, on a client port, is told why | 0 of 20 | 20 of 20 |
+
+Also fixed: a client went on with a server it had revoked; a certificate with a name that is not UTF-8 ended the task that dials that peer for good; a server took its
+own certificate though its own file revoked it; keys made by the README's commands with LibreSSL could be read by everyone.
+
+The fixes changed the design, so the same reviewer had a second round on them. All eight were closed, but for a variant of the first, and one fix had made a fault of its own:
+
+- **Records of one byte each**, which do hold data: 20 connections with 130 KB of them deposed the leader in 4 of 4 tries on 3.11 and 3 of 4 on 3.15. Now the loop goes
+  to others after each 64 records: 0 of 4 on each.
+- **Turns for the newest first** failed honest clients that were only many: 100 of them, connecting again and again, had 155 of 5,099 tries fail (none in the
+  first version). With turns as above, none of 5,099, and none of 5,299 with 300 clients.
+- **What counted as nearly done** could be reached by a replay, through a request to retry; hence encrypted records only.
+
+It found 3.11 and 3.15 working together both ways, and no way to make the turns stick. These last three changes were checked with its scripts, not reviewed again.
+
+**Not covered:**
+- **What a client may do.** Any client with a certificate may send any command, fill the session table, or use another's session id if it
+  learns it: phase 2c. The state machine is not told who asked.
+- **Moving a running cluster to TLS**: every server must be stopped, as one with it and one without cannot talk.
+- **A certificate that expires** ends no open connection, and nothing warns before it. New ones then fail.
+- **One CA for two clusters:** server 2 of one can be server 2 of the other. Names of clusters ("A cluster's name") catch the mistake, not an attack.
+- **A flood of new connections** needs no certificate, and still slows others: connections already open go on (the reviewer had 2,219 writes/s, not 4,057, with
+  5,000 a second on the leader's peer port, in the same term), but a new one may take several tries, above all on the clients' port. The peer ports
+  belong on a network only the servers reach, with TLS too. No limit is by address.
+- On 3.11 the key exchange is X25519 alone, without ML-KEM: it can be given one group only.
+- No revocation lists or OCSP, only the `revoked` file on each server. No key from a hardware module, or with a password.
+- The command line, and the process tests under faults, do not use TLS; `kv_server.py` takes it for the benchmark.
+
+**Tests** (`tests/test_tls.py`, 45; certificates made by `openssl` as they run, none committed): who is refused, on each port and as whom; the dialer's side
+of each; the limits on clients with TLS on (handshakes never finished, answers never read); reloads, revoking and a change of CA on a running
+cluster; and `Secure` alone. They pass with OpenSSL and with macOS's LibreSSL.
+
+**Mutants:** 77 in this section, all caught. Six older ones, whose code moved, were re-anchored. All 958 Python mutants caught, on a Mac.
