@@ -64,39 +64,49 @@ class QuotaValuesTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([slow.at_once(), slow.at_once(), slow._short()], [True, False, 2])  # under one a second: one at once
 
     async def test_connections_take_turns_in_the_line_and_those_who_leave_cost_nothing(self) -> None:
-        line = _Line(50, asyncio.get_running_loop().time())
-        line.spent = 50.0
-        went: list[str] = []
+        now = [100.0]  # the loop's clock, or a slow machine lets some go before the test has looked
+
+        async def after(seconds: float) -> None:
+            now[0] += seconds
+            for _ in range(5):
+                await asyncio.sleep(0)
 
         async def go(conn: str, n: int, most: float = 5) -> None:
             if await line.go(conns[conn], most):
                 went.append(f"{conn}{n}")
 
-        conns = {c: mock.Mock(went=None) for c in "abcde"}
-        many = [asyncio.create_task(go("a", n)) for n in range(6)]
-        await asyncio.sleep(0)
-        few = [asyncio.create_task(go("b", n)) for n in range(2)]
-        gone = [asyncio.create_task(go("c", 0)), asyncio.create_task(go("d", 0, 0.0))]
-        await asyncio.sleep(0)
-        was, line.spent = line.spent, 0.0
-        self.assertFalse(line.at_once())  # nobody goes before those who wait
-        line.spent = was
-        gone[0].cancel()
-        await asyncio.sleep(0.005)  # before the first is let go
-        self.assertEqual([(c, len(line._line.get(conns[c], ()))) for c in "abcd"], [("a", 6), ("b", 2), ("c", 0), ("d", 0)])
-        await asyncio.gather(*many, *few, *gone, return_exceptions=True)
-        self.assertEqual(went, ["a0", "b0", "a1", "b1", "a2", "a3", "a4", "a5"])
-        self.assertEqual(len(line._line), 0)
-        self.assertGreater(line.spent, 49)
-        # One cut off just as it was let go gives it back.
-        spent, t = line.spent, asyncio.create_task(go("e", 0))
-        await asyncio.sleep(0)
-        line._line[conns["e"]][0].set_result(None)
-        del line._line[conns["e"]]
-        line.spent += 1
-        t.cancel()
-        await asyncio.gather(t, return_exceptions=True)
-        self.assertAlmostEqual(line.spent, spent, delta=0.5)
+        with mock.patch.object(asyncio.get_running_loop(), "time", lambda: now[0]):
+            line, went = _Line(50, 100.0), list[str]()
+            line.spent = 50.0
+            conns = {c: mock.Mock(went=None) for c in "abcde"}
+            many = [asyncio.create_task(go("a", n)) for n in range(6)]
+            await asyncio.sleep(0)
+            few = [asyncio.create_task(go("b", n)) for n in range(2)]
+            gone = [asyncio.create_task(go("c", 0)), asyncio.create_task(go("d", 0, 0.0))]
+            await asyncio.sleep(0)
+            was, line.spent = line.spent, 0.0
+            self.assertFalse(line.at_once())  # nobody goes before those who wait
+            line.spent = was
+            gone[0].cancel()
+            await after(0.019)
+            self.assertEqual([(c, len(line._line.get(conns[c], ()))) for c in "abcd"], [("a", 6), ("b", 2), ("c", 0), ("d", 0)])
+            order = ["a0", "b0", "a1", "b1", "a2", "a3", "a4", "a5"]
+            for k in range(8):  # one each 20 ms
+                await after(0.0011 if k == 0 else 0.0201)
+                self.assertEqual(went, order[:k + 1])
+            self.assertEqual(len(line._line), 0)
+            self.assertGreater(line.spent, 49)
+            await asyncio.gather(*many, *few, *gone, return_exceptions=True)
+            # One cut off just as it was let go gives it back.
+            line.spent, line.at = 50.0, now[0]
+            t = asyncio.create_task(go("e", 0))
+            await asyncio.sleep(0)
+            line._line[conns["e"]][0].set_result(None)
+            del line._line[conns["e"]]
+            line.spent += 1
+            t.cancel()
+            await asyncio.gather(t, return_exceptions=True)
+            self.assertEqual(line.spent, 50)
 
 
 class QuotaTest(WithServers):
@@ -570,7 +580,8 @@ class QuotaTest(WithServers):
             s.authorize = lambda *a, i=i: note(asked, i)
         me = next(i for i, s in self.servers.items() if s is lead)
         other = next(i for i in self.servers if i != me)
-        await until(lambda: self.servers[other].view().leader_id == me)
+        # Until it has applied an entry of this term it would not ask in any case, and the test would show nothing.
+        await until(lambda: self.servers[other].view().leader_id == me and self.servers[other]._applied_term == lead.view().term)
         c = await self.dial(self.front[other], self.certs.tls("client/a"))
         got = await say(c, op="command", client="1", seq=1, command=1)
         self.assertEqual((got["error"], got["leader"]), ("NotLeader", me))

@@ -7564,4 +7564,9 @@ there. The last changes (the line, the format marked by what is written, the def
 client going on; the rate's line, by itself and over connections; accounts after cuts at each wait; `authorize` allowing, refusing, raising, on a follower, a new leader and one cut off; what a
 client says when an answer was lost; both versions. A random run holds a replica and one restored from snapshots to the same decisions.
 
+(Fixed since: one of these, of the line and its turns, failed on a GitHub macOS runner. It looked 5 ms after filling the line for what goes after 20 ms, and the
+runner was slower than that. Stalled 5 ms at each `asyncio.sleep` it failed on a Mac too. It has a clock of its own now, and passes with stalls of 5, 12 and 30 ms.
+And `followers_ask_authorize` got away in 1 of 32 runs: the test asked a follower that had not yet applied an entry of the term, which does not ask `authorize` in any case. It
+waits for that now: 0 of 128.)
+
 **Mutants:** 100 in this section, all caught. Nine older ones, whose code moved, were re-anchored. All 1,058 Python mutants caught, on a Mac.
