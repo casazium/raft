@@ -7475,4 +7475,6 @@ It found 3.11 and 3.15 working together both ways, and no way to make the turns 
 of each; the limits on clients with TLS on (handshakes never finished, answers never read); reloads, revoking and a change of CA on a running
 cluster; and `Secure` alone. They pass with OpenSSL and with macOS's LibreSSL.
 
-**Mutants:** 77 in this section, all caught. Six older ones, whose code moved, were re-anchored. All 958 Python mutants caught, on a Mac.
+**Mutants:** 77 in this section, all caught. Six older ones, whose code moved, were re-anchored. All 958 Python mutants caught, on a Mac. (Fixed since: `closed_for_a_newer_one_still_waits`
+was caught by luck: it survived on CI, and in 12 of 20 runs on the Mac. After a second the server's limit on a hello ended the connections the
+mutant leaves waiting, and the count passed through what the test waits for. With a longer limit there, caught in 20 of 20.)

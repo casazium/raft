@@ -722,6 +722,7 @@ class ServersTest(WithCerts):
     async def test_a_connection_closed_for_a_newer_one_waits_for_no_turn(self) -> None:
         s = await self.cluster(1)
         s.transport.max_unsaid, s.transport._turns = 3, (Gate(), Gate())
+        s.transport.connect_timeout = 60  # or the server ends those left waiting itself, in a second
         for _ in range(12):
             r, w = await asyncio.open_connection(*self.peers[1])
             self.addCleanup(w.close)
