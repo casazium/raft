@@ -7218,3 +7218,28 @@ and that bug, a `"heard"` ignored beside `"since"`, and asking before the dial a
 membership changes it checked by reading only.
 
 **Mutants:** 10 in this section; four of "An older copy of a directory" were re-anchored to the moved lines, with their tests.
+
+## Two snapshots in a row: a flaky test of the slow disk
+
+Dated 2026-12-21. `test_a_server_taking_a_snapshot_on_a_slow_disk_does_not_look_silent` failed on CI (macOS, 3.15, on `a3dcb97`):
+the leader sent piece 0 after a later piece, which the test takes for a transfer gone back to its start.
+
+**The cause** is the test, not the server. Since "A snapshot kept from its first piece", a leader keeps the snapshot it began to send, here
+while server 3 was down and writes were still coming. If that began before the last snapshot, server 3 can take the first whole (up to
+index 16, in the runs read) and then the newest (20), from its own piece 0. The test kept only the offsets, so could not tell the two apart.
+
+**Measured** under load (seven copies of each version at once, one Mac): failed 8 of 157 runs on `33788a4` and 7 of 154 on `a3dcb97`, so
+not from the latter's change. 14 of the 15 were this one, and the other a wait that ran out.
+
+**The change.** The test keeps which snapshot each piece is of, and lets a transfer past its first piece be followed by a piece 0 only of a newer
+snapshot, and only once the one before was sent to its last piece. A first version asked only that no snapshot go back to its own start: 0 of 130
+runs failed so, against 4 of 135 of the old test beside it. One of the 130 failed otherwise: the leader lost its office under that load, as "**Not done**"
+of the slow-disk timings above allows for.
+
+**Review** (one independent agent, its own copy): no server bug; in 102 runs of its own, 2 sent two snapshots, each the first to its end. It
+found that the first version passed a planted bug the old test had caught, a transfer dropped midway for a newer snapshot (8 of 8), hence
+the second condition; and that `snap_copy_names_snapshot` fails this test before this check, so shows nothing of it. It also saw the
+test's `matchIndex < snap` fail once in 33 runs under load; not traced, and left.
+
+**Mutants:** none new. `nothing_held_of_any_snapshot`, which has an answer that names no snapshot start the transfer again, now names this
+test too, and this check catches it (3 of 3). With the second condition, 84 of 84 runs passed.

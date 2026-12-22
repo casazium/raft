@@ -2447,13 +2447,13 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
         sent: list[tuple[float, dict[str, Any]]] = []
         real = Transport.send
 
-        pieces: list[int] = []  # the offsets the leader sends 3
+        pieces: list[tuple[int, int, bool]] = []  # what the leader sends 3: which snapshot, offset, and if it is the last
 
         def spy(t: Transport, to: int, msg: dict[str, Any]) -> None:
             if t.id == 3 and msg.get("type") == "InstallSnapshotReply":
                 sent.append((time.monotonic(), msg))
             if t.id == 1 and to == 3 and msg.get("type") == "InstallSnapshot":
-                pieces.append(msg["offset"])
+                pieces.append((msg["lastIncludedIndex"], msg["offset"], msg["done"]))
             real(t, to, msg)
 
         patch = mock.patch.object(Transport, "send", spy)
@@ -2474,9 +2474,12 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
         # and they claim nothing the disk lacks: the snapshot is not on it until the sync is done
         self.assertTrue(all(m["matchIndex"] < snap and m["offset"] == 0 for _, m in copies), copies)
         self.assertGreater(s3.early_acks, 0)
-        # and moved no piece: the transfer never went back to the start
-        first = next(i for i, o in enumerate(pieces) if o > 0)
-        self.assertNotIn(0, pieces[first:], pieces)
+        # and moved no piece: past its first, a transfer starts at 0 again only for a newer snapshot, once the
+        # one before was sent to its end. There can be two: one begun while 3 was down can be kept
+        # (DECISIONS.md, "A snapshot kept from its first piece"), and the newest follows it.
+        for (index, offset, done), (after, start, _) in zip(pieces, pieces[1:]):
+            if offset > 0 and start == 0:
+                self.assertTrue(done and after > index, pieces)
 
     async def test_a_leader_keeps_a_server_taking_a_snapshot_on_a_slow_disk_in_touch(self) -> None:
         # The leader repeats the piece it waits on with every heartbeat, without its text inside
