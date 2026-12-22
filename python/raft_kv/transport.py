@@ -149,6 +149,10 @@ async def read_frame(reader: asyncio.StreamReader, max_frame: int) -> Optional[A
         raise ValueError("a frame nested too deeply to parse") from None
 
 
+#: What asyncio reads ahead from a client on a client port, which no limit on clients counts, is a few times this.
+CLIENT_READ_AHEAD = 16 << 10
+
+
 class _Peer:
     """Outgoing messages to one peer: a queue and the task that dials and writes."""
 
@@ -351,6 +355,13 @@ class Transport:
         self.cluster: Optional[str] = None
         #: What this server has heard a peer hold, at most two, for the hello that dials it as "heard" and "since".
         self.heard_of: Optional[Callable[[NodeId], list[dict[str, Any]]]] = None
+        #: Called with a client's connection as it is accepted (on a shared port, once its hello says it is one): False
+        #: refuses it. And with every connection as it closes (None: every one is taken).
+        self.client_enter: Optional[Callable[[asyncio.StreamWriter], bool]] = None
+        self.client_leave: Optional[Callable[[asyncio.StreamWriter], None]] = None
+        #: Connections on the port peers use whose hello has not come, oldest first, and the most there may be.
+        self._unsaid: dict[asyncio.Task[Any], asyncio.StreamWriter] = {}
+        self.max_unsaid = 256
         #: The version of the protocol this server speaks, and the only one it takes.
         self.version = HELLO_VERSION
         #: Called with a peer's id, or None for a client, the protocol version its hello named, when
@@ -370,7 +381,7 @@ class Transport:
         if self.client_address is not None:
             try:
                 self._client_server = await asyncio.start_server(self._accept_client, *self.client_address,
-                                                                 start_serving=False)
+                                                                 start_serving=False, limit=CLIENT_READ_AHEAD)
             except BaseException:
                 self._server.close()
                 await self._server.wait_closed()
@@ -466,8 +477,21 @@ class Transport:
             return
         self._inbound.add(task)
         try:
-            async with asyncio.timeout(self.connect_timeout):
-                hello = await read_frame(reader, HELLO_MAX)
+            if client_port and self.client_enter is not None and not self.client_enter(writer):
+                writer.transport.abort()
+                return
+            if not client_port:
+                self._unsaid[task] = writer
+                if len(self._unsaid) > self.max_unsaid:
+                    # Each has a file: without a bound, connections that say nothing took all the process may open, and
+                    # the server stopped as its disk failed. A peer says hello at once, so it is not the oldest for long.
+                    oldest = next(iter(self._unsaid))
+                    self._unsaid.pop(oldest).transport.abort()
+            try:
+                async with asyncio.timeout(self.connect_timeout):
+                    hello = await read_frame(reader, HELLO_MAX)
+            finally:
+                self._unsaid.pop(task, None)
             version = hello.get("raft") if isinstance(hello, dict) else None
             if isinstance(hello, dict) and type(version) is int and version != self.version:
                 known = not client_port and type(hello.get("from")) is int and hello["from"] in self._peers
@@ -478,7 +502,8 @@ class Transport:
                 return
             client = type(version) is int and hello == {"raft": version, "client": True} and hello["client"] is True
             if client and self.on_client is not None and (client_port or self.client_address is None):
-                await self.on_client(reader, writer)
+                if client_port or self.client_enter is None or self.client_enter(writer):
+                    await self.on_client(reader, writer)
                 return
             if client_port or client:
                 self.rejected += 1
@@ -541,6 +566,8 @@ class Transport:
             self.on_error(f"inbound connection: {e}")
         finally:
             self._inbound.discard(task)
+            if self.client_leave is not None:
+                self.client_leave(writer)
             for mine in self._inbound_from.values():
                 mine.pop(task, None)
             writer.close()

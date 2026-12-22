@@ -31,7 +31,8 @@ What it lacks, from the README's own "Things to know" and the code:
   `max_frame`, 64 MiB by default (`transport.py:69`), with 128 requests in flight per connection
   (`CLIENT_IN_FLIGHT`, `server.py:79`), and nothing limits the number of connections. The hello
   must arrive within `connect_timeout`, but after it a read has no deadline, so a client that
-  sends part of a frame holds its connection and buffer indefinitely.
+  sends part of a frame holds its connection and buffer indefinitely. (Since 2026-12-21 there are
+  limits for all clients together and for each; see phase 2a.)
 - Nothing stops a server restarted under its id with an empty or older data directory, which can
   vote twice in a term. `initial_voters` "is not compared" across servers. (Since 2026-12-14
   and 2026-12-15: an empty directory is refused, and servers whose initial voters could each
@@ -109,6 +110,7 @@ The largest phase, in four parts, each landing on its own.
   an idle timeout.
 - What happens at a limit is defined and tested: new connections refused, or the oldest idle
   one closed, never the server's memory exhausted or a peer starved.
+  (Done, both: `client_limits`; `DECISIONS.md`, "Limits on clients".)
 
 Done when tests show each limit holding (many connections, half-sent frames, large frames, a
 flood of requests) while a well-behaved client and the cluster's own replication carry on, and

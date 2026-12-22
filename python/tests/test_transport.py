@@ -5,6 +5,7 @@ import json
 import socket
 import unittest
 from typing import Optional, Any
+from unittest import mock
 
 from raft_kv import transport
 from raft_kv.transport import Transport, encode, read_frame
@@ -186,6 +187,15 @@ class FrameTest(unittest.IsolatedAsyncioTestCase):
                 await read_frame(reader_of(bad), 64)
         with self.assertRaises(ValueError):
             encode({"x": float("inf")})
+
+
+class DeepFrameTest(unittest.IsolatedAsyncioTestCase):
+    async def test_a_frame_nested_too_deeply_to_parse_is_a_bad_frame(self) -> None:
+        r = asyncio.StreamReader()
+        r.feed_data(encode([]))
+        # Raised, not provoked: how deep json reads differs between versions.
+        with mock.patch("json.loads", side_effect=RecursionError), self.assertRaisesRegex(ValueError, "^a frame nested too deeply to parse$"):
+            await read_frame(r, 100)
 
 
 class SnapshotResendTest(unittest.IsolatedAsyncioTestCase):

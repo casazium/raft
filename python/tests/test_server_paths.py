@@ -318,7 +318,7 @@ class ServerPathsTest(unittest.IsolatedAsyncioTestCase):
         # Every answer fails as the client goes (in drain, where asyncio reports a closed
         # connection); each frees its slot and raises nothing.
         # More failing answers than CLIENT_IN_FLIGHT, then one that is written, shows the slots came back.
-        from raft_kv.server import CLIENT_IN_FLIGHT
+        from raft_kv.clients import CLIENT_IN_FLIGHT
 
         s = await self.single()
         loop = asyncio.get_running_loop()
@@ -330,10 +330,14 @@ class ServerPathsTest(unittest.IsolatedAsyncioTestCase):
             def __init__(self) -> None:
                 self.tried = 0
                 self.last = b""
+                self.transport = self
                 self.written: list[bytes] = []
 
             def write(self, data: bytes) -> None:
                 self.last = data
+
+            def get_write_buffer_size(self) -> int:
+                return 0
 
             async def drain(self) -> None:
                 self.tried += 1
@@ -345,7 +349,8 @@ class ServerPathsTest(unittest.IsolatedAsyncioTestCase):
         for i in range(fails + 1):
             reader.feed_data(encode({"id": i, "op": "nope"}))
         w = Writer()
-        serving = asyncio.ensure_future(s._serve_client(reader, w))  # type: ignore[arg-type]
+        self.assertTrue(s.clients.enter(w))  # type: ignore[arg-type]
+        serving = asyncio.ensure_future(s.clients.serve(reader, w))  # type: ignore[arg-type]
         try:
             await until(lambda: len(w.written) == 1, timeout=5)
         finally:
@@ -402,7 +407,7 @@ class QueryTest(unittest.TestCase):
             def query(self, q: Any) -> Any:
                 return ["answer", q]
 
-        self.assertEqual(_query(SM(), 7), ["answer", 7])
+        self.assertEqual(_query(SM(), 7), b'["answer",7]')
 
 
 if __name__ == "__main__":

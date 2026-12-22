@@ -118,7 +118,7 @@ gets the first answer. What `call` can raise:
   `server.max_command_bytes` in UTF-8 (`max_frame` / (2 x `max_entries_per_message`), 512 KiB
   by default, so a full AppendEntries always fits a frame), NaN or an infinity, or a string with
   a lone surrogate (`"\ud800"`) in the command or the client id, which the log's UTF-8 cannot
-  hold.
+  hold; or a request over the server's `frame_bytes`, below.
 
 `query` raises `QueryFailed` (no `query()`, or it raised) or `ReadAborted` (timeout). In process,
 `propose`, `register`, `propose_in_session` and `read` raise `NotLeader` (with the leader's id and
@@ -224,6 +224,16 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   they and trusted clients can reach, or give the servers client ports and keep the peer ports on a
   network only they reach. A client cannot evict a session that is in use, but it can
   fill the session table and keep it full, and then nobody else can open one (`SessionLimit`).
+- What remote clients can take of a server is limited: `Server(..., client_limits=ClientLimits(...))`
+  (`raft_kv.server`). For all of them together: 1,024 connections (or half the files the process may
+  open, if that is less), 64 MiB held for requests and answers, and 512 requests at once. For each: 128
+  requests at once; a request of about 1.6 MiB (`frame_bytes`); an answer of a third of the 64 MiB (a
+  larger one is `QueryFailed`, or `BadResult` for a command, which took effect); 10 s to send a request it
+  began, or to read some of an answer (`frame_timeout`); and 300 s with nothing asked (`idle_timeout`).
+  At a limit the server makes a connection wait, or closes one; `Client` dials again by itself. Each limit
+  that closes or refuses something is logged (at most once a minute) and counted in
+  `server.clients.refused`. The limits keep a server up; a hostile client still slows the others
+  (DECISIONS.md, "Limits on clients").
 - `Server` batches its disk syncs and messages when given no `RaftConfig`; one you pass has `batch` off
   unless you set `batch=True`.
 - A `RaftConfig` that cannot work, or is not safe, raises `ValueError` when the `Server` is made, or

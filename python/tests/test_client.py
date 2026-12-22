@@ -685,7 +685,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             deep = [deep]
         leader = await self.leader()
         for rid, echoed in ((deep, None), ([[[[1]]]], [[[[1]]]]), ("x", "x"), (1.5, 1.5)):
-            resp = await leader._client_request({"id": rid, "op": "register"})
+            resp = await leader._client_request({"id": rid, "op": "register"}, lambda n: None)
             self.assertEqual((resp["id"], resp["error"]), (echoed, "BadRequest"))
             _encode_response(resp)
         with self.assertRaises(BadRequest):

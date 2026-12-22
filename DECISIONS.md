@@ -7153,7 +7153,7 @@ nothing says so. A host given in two spellings of one interface (`localhost` and
 fails to bind. The command line (`python -m raft_kv`) and the process harness (`tests/kv_server.py`) have no client
 port. The peer port itself is as open as before to whoever reaches it, the forged peer included:
 that is for the network, and for phase 2b's mutual TLS. Nothing limits clients yet (connections, buffers, frame
-sizes, deadlines: the rest of 2a). The process tests' clients still use the peer port.
+sizes, deadlines: the rest of 2a). (Fixed since: "Limits on clients".) The process tests' clients still use the peer port.
 
 **Tests** (`tests/test_client_port.py`, 9): the forged peer refused on the client port, the leader still in its term, and
 taken on the peer port; the same without client ports, taken as before; a client sent from a follower's client port to the
@@ -7243,3 +7243,82 @@ test's `matchIndex < snap` fail once in 33 runs under load; not traced, and left
 
 **Mutants:** none new. `nothing_held_of_any_snapshot`, which has an answer that names no snapshot start the transfer again, now names this
 test too, and this check catches it (3 of 3). With the second condition, 84 of 84 runs passed.
+
+## Limits on clients
+
+Dated 2026-12-21; the rest of phase 2a of `PRODUCTION_PLAN.md`. A client had 128 requests in flight at most, and no
+other limit: not on connections, on what the server held for it, on how long it took, or on a frame under 64 MiB.
+
+**Measured on `7b248e5`** and with the change; one server with a client port, on one Mac, the attackers and a good client that
+writes one at a time (about 4,000 writes a second when alone) in other processes.
+
+| attack | before | now |
+| --- | --- | --- |
+| 16 connections, 60 MiB of a 64 MiB frame each | server 992 MiB | 30 MiB |
+| 600 connections, 900 KiB of a 1 MiB frame each | 606 MiB, all open after 13 s | 132 MiB, none |
+| 8 connections, 128 answers of 1 MiB each, none read | 1,089 MiB | 157 MiB |
+| 30 connections, 1 MB requests of `[]`, which grow when parsed | 845 MiB | 172 MiB |
+| 400 idle connections, 256 files allowed | the good client unanswered for 5 s | not slowed |
+| 20 connections, 128 queries in flight each | the good client 14 writes/s | 215 |
+| 60 of those | 4 | 64 |
+
+**The change** (`raft_kv/clients.py`; `Server(client_limits=ClientLimits(...))`), with its defaults:
+
+- **Connections**, 1,024, or half the files the process may open if that is less. One is closed for a new one: first those that never
+  asked anything, oldest first; then one over a second in a frame; then the one idle longest. If each has a request being worked on, the
+  new one is refused. On a client port a connection counts from when it is accepted. On a port shared with peers it counts from its
+  hello; before that there may be a quarter as many (at least 16), and past that the oldest is closed.
+- **Bytes held**, 64 MiB for all: requests, with what they take parsed, and answers. Past it the connection held most for is closed. One
+  connection cannot reach it alone, since each of these has a third: its requests, past which it is not read from; the results of
+  its queries; and the answer being written. A result that does not fit beside the others is let go, and its query run again when there is
+  room, which is safe, as a query changes nothing. An answer over a third is an error.
+- **Requests**, 512 at once for all, 128 for one connection, first come first served with one waiting for each connection. A turn ends
+  when the answer is there, not when it is read. This is what helps in the flood: with no such limit the good client had 12 writes/s.
+- **A request** of three times `max_command_bytes` and 64 KiB (1.6 MiB), which fits any command in JSON, however escaped. A larger one is
+  read past, not held, and answered with `"id": null` and the limit; `Client` raises `BadRequest` for its requests over it.
+- **Time**: 10 s to send a frame begun, or with nothing read of an answer; 300 s with nothing asked.
+- Each is counted (`server.clients.refused`), and logged at most once a minute.
+
+**What it costs:** 8 good clients with 64 writers each, five runs alternated: 22,200 writes/s before, 19,900 now, 10% less. One
+client writing one at a time: no difference beyond the noise. A default of 128 requests at once cost 22% (an early version), as batches were
+smaller, and helped no more against 20 connections.
+
+**Memory that was not counted.** Twice the count was right and the process was not. A task that ends cancelled is in a cycle with its
+exception, whose traceback holds every frame and what is in them, until Python collects cycles, which it does by how many objects there
+are, not how large: 300 connections closed at a limit left 120 MiB, and repeated, 830 MiB. A closed connection's task now
+ends as if done, and eight such waves stay at 130 MiB. In the same way the exception of a result that did not fit held the
+result: 667 MiB for 128 answers of 5 MB, now 77. Both have a test with the collector off.
+
+**Review.** One independent review, in its own copy, found the first version not ready, and changed the design. Each was reproduced here first,
+except where noted, and its script run again after:
+
+- **Four connections that read nothing took every turn**, held until the answer was read: 5 good queries failed in 30 s. Now none of 187,000.
+- **Half-sent frames pushed out the good client**, the only idle one: 2 of 8 queries answered. Now those that never asked go first: 50 of 50.
+- **A client that ended its side and read nothing** left its answers in memory, counted nowhere (20 connections, 154 MB), and on 3.15 held up
+  `stop()` for over 20 s (the reviewer's figure). The connection is now aborted, not closed.
+- **32 queries of 5 MB from one good client**, answered before the change, closed its connection again and again: 4 answered here, none in the
+  review. Now 32, in 32 attempts.
+- **Results were in memory before any was counted**, 426 MiB for 128 of 5 MB.
+- **On a port shared with peers, connections that say nothing** took all 256 files, and the server stopped as its disk failed; so
+  did it before the change. Now 44 were open at most.
+- Answers just under the limit were retried until the timeout; text with one character past U+FFFF was counted at a quarter of
+  what it takes; a client reading steadily could be taken for one that is not; an escaped command of 500 KB was refused. All fixed.
+
+**Not covered:**
+- A hostile client still slows others: the flood above, and a `query()` that is slow in itself. Limits per client, not per connection,
+  need to know who it is (phases 2b and 2c). Connections that each ask something valid first are as good as any other.
+- **Being held most for:** with 1,000 connections holding just under the total, a good client's 100 KB command made it the largest, and
+  failed (1 of 4 calls, `OutcomeUnknown`); the next ones went through.
+- What asyncio reads ahead for each connection is not counted, nor is what `query()` builds before its result is text.
+- **Refused now, allowed before:** a query over 1.6 MiB, and an answer over 21 MiB, unless `client_limits` allows them. An older `Client`
+  does not know the `null` id: a command over the frame limit is then `OutcomeUnknown` at its timeout, not `BadRequest`.
+- The command line and `tests/kv_server.py` have no option for the limits. The new design was tested against the review's scripts, not reviewed again.
+
+**Tests** (`tests/test_client_limits.py`, 36): each limit and what is closed at it, on both kinds of port; one good client's large requests and
+answers never closing it; the accounts balancing under random clients, drops and errors; what is closed let go at once; a cluster of three
+under all the attacks at once, still replicating, with the same leader in the same term. `test_a_client_gone_while_its_answers_are_written_frees_their_slots`
+now drives `Clients.serve`. Clients no longer read through
+`read_frame`, so a peer's frame nested too deeply has a test of its own in `tests/test_transport.py`.
+
+**Mutants:** 73 in this section, all caught. Two older ones (`answer_keeps_its_slot`, `answer_raises_when_the_client_is_gone`) moved
+with their code to `clients.py`. All 880 Python mutants caught.

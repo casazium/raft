@@ -49,6 +49,7 @@ class _Conn:
         self.reader: Optional[asyncio.StreamReader] = None
         self.writer: Optional[asyncio.StreamWriter] = None
         self.pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self.sizes: dict[int, int] = {}  # of the pending requests' frames
         self.next_id = 0
         self.task: Optional[asyncio.Task[None]] = None
         self.closed = False
@@ -68,6 +69,11 @@ class _Conn:
                 if resp is None:
                     break
                 rid = resp.get("id") if type(resp) is dict else None
+                limit = resp.get("limit") if type(resp) is dict and rid is None else None
+                if type(limit) is int:  # one was over the server's frame limit, which did not read whose it was
+                    for i, f in self.pending.items():
+                        if self.sizes[i] > limit and not f.done():
+                            f.set_result(resp)
                 fut = self.pending.pop(rid, None) if type(rid) is int else None
                 if fut is not None and not fut.done():
                     fut.set_result(resp)
@@ -89,12 +95,15 @@ class _Conn:
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self.pending[rid] = fut
         try:
-            self.writer.write(encode({**req, "id": rid}))
+            frame = encode({**req, "id": rid})
+            self.sizes[rid] = len(frame) - 4  # without its length
+            self.writer.write(frame)
             async with asyncio.timeout(timeout):
                 await self.writer.drain()
                 return await fut
         finally:
             self.pending.pop(rid, None)
+            self.sizes.pop(rid, None)
 
     async def close(self) -> None:
         self.closed = True

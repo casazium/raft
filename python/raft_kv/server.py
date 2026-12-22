@@ -29,7 +29,8 @@ requests with ids and get one response each, in any order:
     -> {"id": n, "ok": result}  or  {"id": n, "error": kind, "message": ...}, NotLeader adding "leader" and "address"
 
 A request may carry "timeout" in seconds (at most MAX_REQUEST_TIMEOUT). At most CLIENT_IN_FLIGHT
-requests per connection are worked on at once; past that the server stops reading from it.
+requests per connection are worked on at once; past that the server stops reading from it. What clients may take of the
+server is limited (raft_kv.clients, ClientLimits). A request over the frame limit gets an error with "id": null and "limit".
 
 If the node or the storage raises, the server stops itself (fail-stop) and `failure` holds the
 error: a node whose state is half-updated must not keep talking.
@@ -46,10 +47,12 @@ import logging
 import math
 import random as _random
 import sys
+import struct
 import time
 from collections import deque
 from typing import Any, Callable, Optional, Protocol, Sequence, cast
 
+from .clients import ClientLimits, Clients
 from .errors import (
     BY_KIND, BadRequest, BadResult, CommandFailed, NotLeader, OutcomeUnknown, ProposalLost, QueryFailed, RaftError,
     ReadAborted, ServerStopped, SessionExpired, SessionLimit, StaleCommand,
@@ -59,14 +62,14 @@ from .node import NodeView, RaftConfig, RaftNode, check_config
 from .session import MAX_MS, Outcome, Sessions, StateMachine, message, valid_client_id
 from .wire import MAX_DEPTH, within_depth
 from .storage import OLD_REMEDY, DiskFull, Storage, StorageError
-from .transport import MAX_FRAME, Address, Transport, encode, read_frame
+from .transport import MAX_FRAME, Address, Transport, encode
 from .types import LogEntry, Message, NodeId, PersistRecord, Snapshot, TimerKind, _short, is_config_command
 
 #: Room for an InstallSnapshot's fields besides its piece of text (term, indices, the configuration).
 SNAPSHOT_PIECE_SLACK = 64 << 10
 
 __all__ = [
-    "Server", "StateMachine", "RaftError", "NotLeader", "ProposalLost", "OutcomeUnknown", "SessionExpired",
+    "ClientLimits", "Server", "StateMachine", "RaftError", "NotLeader", "ProposalLost", "OutcomeUnknown", "SessionExpired",
     "SessionLimit", "StaleCommand", "CommandFailed", "BadResult", "ReadAborted", "ServerStopped", "BadRequest", "QueryFailed",
 ]
 
@@ -76,8 +79,7 @@ log = logging.getLogger("raft_kv.server")
 BATCH_MAX = 64
 #: Inputs waiting past which the server stops reading from its peers.
 INBOX_MAX = 1024
-#: Remote clients: requests worked on at once per connection, and the longest timeout one may ask for.
-CLIENT_IN_FLIGHT = 128
+#: Remote clients: the longest timeout a request may ask for.
 MAX_REQUEST_TIMEOUT = 60.0
 #: Seconds between two log lines about one peer's cluster name, or its protocol version, however
 #: often it changes; and between two about clients of another version.
@@ -166,6 +168,7 @@ class Server:
         copy_limit: Optional[float] = 5.0,
         cluster: Optional[str] = None,
         client_addresses: Optional[dict[NodeId, Address]] = None,
+        client_limits: Optional[ClientLimits] = None,
     ) -> None:
         self.id = id
         self.addresses = dict(addresses)
@@ -246,6 +249,8 @@ class Server:
         if self.max_command_bytes < 1:
             raise ValueError(f"max_entries_per_message {cfg.max_entries_per_message} leaves no room for a "
                              f"command in max_frame {max_frame}: 2 x it must fit")
+        #: Remote clients, and the limits on them.
+        self.clients = Clients(client_limits or ClientLimits(), self.max_command_bytes, self._client_request, _encode_response, self._limited)
         # cluster: the name this directory's cluster must have; one with another name, or none, is
         # refused. None: whatever the directory says.
         self.storage = Storage(data_dir, id, sync_mode, cluster)
@@ -254,10 +259,12 @@ class Server:
         silence = max(1.0, 2 * cfg.election_timeout_max_ms / 1000)
         self.transport = Transport(
             id, self.addresses, self._on_message, on_error=self._transport_error, flow=self._flow,
-            on_client=self._serve_client,
+            on_client=self.clients.serve,
             client_address=None if self.client_addresses is None else self.client_addresses[id],
             **{"silence": silence, **(transport_options or {})}
         )
+        self.transport.max_unsaid = max(16, self.clients.connections // 4)
+        self.transport.client_enter, self.transport.client_leave = self.clients.enter, self.clients.leave
         self.node: Optional[RaftNode] = None
         self.failure: Optional[BaseException] = None
         #: Peers refused because they came back with another data directory: id -> the id it sent.
@@ -1143,39 +1150,16 @@ class Server:
 
     # --- Remote clients -----------------------------------------------------------
 
-    async def _serve_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        """One client connection: read requests, answer each when it completes. Runs inside the
-        transport's connection task, so stop() cancels it."""
-        slots = asyncio.Semaphore(CLIENT_IN_FLIGHT)
-        tasks: set[asyncio.Task[None]] = set()
-        lock = asyncio.Lock()
+    def _limited(self, kind: str, why: str) -> None:
+        """A limit on clients closed or refused something (raft_kv.clients): logged at most once in PEER_LOG_EVERY for each limit."""
+        about = f"client {kind}"
+        self._unsay(about, None)
+        if self._say(about, None, kind):
+            log.warning("server %s: %s (client_limits: %s)", self.id, why, kind)
 
-        async def answer(req: Any) -> None:
-            try:
-                resp = await self._client_request(req)
-                async with lock:
-                    writer.write(_encode_response(resp))
-                    await writer.drain()
-            except (OSError, ConnectionError):
-                pass  # the client went away; its request's fate is what it would have been
-            finally:
-                slots.release()
-
-        try:
-            while True:
-                req = await read_frame(reader, self.transport.max_frame)
-                if req is None:
-                    return
-                await slots.acquire()
-                t = asyncio.create_task(answer(req))
-                tasks.add(t)
-                t.add_done_callback(tasks.discard)
-        finally:
-            for t in list(tasks):
-                t.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-
-    async def _client_request(self, req: Any) -> dict[str, Any]:
+    async def _client_request(self, req: Any, room: Callable[[int], None]) -> dict[str, Any]:
+        """The response to one request. A query's result is in it as JSON text, once room(its bytes) has let it be held:
+        what room raises is raised here."""
         rid = req.get("id") if type(req) is dict else None
         try:
             if type(rid) is not int:
@@ -1196,7 +1180,16 @@ class Server:
             if op == "query" and req.keys() <= {"id", "op", "query", "timeout"} and "query" in req:
                 if not within_depth(req["query"]):
                     raise BadRequest(f"a query nested deeper than {MAX_DEPTH}")
-                return {"id": rid, "ok": await self.read(lambda sm: _query(sm, req["query"]), timeout)}
+                def query(sm: Any) -> bytes:
+                    text = _query(sm, req["query"])
+                    try:
+                        room(len(text))
+                    except Exception:
+                        del text  # or the exception's traceback holds it, as every other in the batch, until it is answered
+                        raise
+                    return text
+
+                return {"id": rid, "ok": await self.read(query, timeout)}
             raise BadRequest(f"unknown or malformed request {str(op)[:40]!r}")
         except RaftError as e:
             resp: dict[str, Any] = {"id": rid, "error": e.kind, "message": str(e)}
@@ -1395,11 +1388,18 @@ async def _finished(w: "concurrent.futures.Future[Any]") -> None:
         pass
 
 
-def _query(sm: Any, q: Any) -> Any:
+def _query(sm: Any, q: Any) -> bytes:
+    """The result as JSON text. Text, not a copy: what it takes is known, and it is sent as it is."""
     if not hasattr(sm, "query"):
         raise QueryFailed("this state machine has no query()")
     try:
-        return _json_copy(sm.query(q))
+        v = sm.query(q)
+        text = json.dumps(v, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+        json.loads(text)  # refused here if nested deeper than can be read, not at the client
+        try:
+            return text.encode("utf-8")
+        except UnicodeEncodeError:  # a lone surrogate: see _encode_response
+            return json.dumps(v, separators=(",", ":"), allow_nan=False).encode("ascii")
     except Exception as e:
         raise QueryFailed(message(f"{type(e).__name__}: {e}")) from None
 
@@ -1407,7 +1407,11 @@ def _query(sm: Any, q: Any) -> Any:
 def _encode_response(resp: dict[str, Any]) -> bytes:
     """A response frame. A query's result can hold a lone surrogate (one that echoes the query, say),
     which UTF-8 cannot: that response goes as ASCII with \\u escapes, which decode to the same string,
-    rather than not at all."""
+    rather than not at all. A query's result is JSON text already, and goes in as it is."""
+    text = resp.get("ok")
+    if type(text) is bytes:
+        body = b'{"id":%d,"ok":%b}' % (resp["id"], text)
+        return struct.pack(">I", len(body)) + body
     try:
         return encode(resp)
     except UnicodeEncodeError:
