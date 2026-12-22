@@ -18,6 +18,10 @@ Clients holds each connection from when it is accepted (enter) to when it is clo
 - frame_timeout: a connection that takes longer to send a frame it began, or reads nothing of an answer, is closed.
 - idle_timeout: a connection with nothing asked and nothing owed is closed.
 
+With TLS a client has a name, and a quota (ClientQuota) of the connections and the requests at once, for all its connections together, and of the
+table of sessions; and a rate, if given. Past the second and the last its requests wait. And at buffered_bytes the client held
+most for loses a connection, not the connection held most for.
+
 A closed connection says nothing to its client, which dials again: a retry in its session is safe.
 """
 
@@ -29,12 +33,12 @@ import math
 import re
 import resource
 import struct
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional
 
-from .errors import BadRequest, QueryFailed
-from .tls import Reader, Writer
+from .errors import BadRequest, OverRate, QueryFailed
+from .tls import Reader, Secure, Writer
 
 _LEN = struct.Struct(">I")
 _WIDE = re.compile(rb"[\xf0-\xf7]")
@@ -48,6 +52,39 @@ BUFFERED = 64 << 20
 SLOW_FRAME = 1.0
 #: The most read at once of a frame, so of what is not yet counted.
 _PIECE = 64 << 10
+
+
+@dataclass(frozen=True)
+class ClientQuota:
+    """The most each client may take of one server, by the name in its certificate (raft_kv.tls), however many connections it
+    makes. None: for sessions and connections half of what there is for all; for the others no limit of its own."""
+
+    #: Sessions in the table, the cluster's. One more takes the place of the client's own least recently used, if that is
+    #: idle (Server's session_idle), and is refused if not. The leader's setting is the one that counts.
+    sessions: Optional[int] = None
+    #: Open connections. One of its own is closed for a new one, chosen as at ClientLimits.connections.
+    connections: Optional[int] = None
+    #: Requests being worked on. Not limited by default: at any such limit the leader's batches are small, and a service with one certificate
+    #: and 512 connections did 6,600 writes a second, not 16,000; a flood of another's is held off better by a rate.
+    requests: Optional[int] = None
+    #: Requests a second, over time; a second's worth may come at once. More wait, up to a second (or half the request's timeout, if
+    #: that is less), and if that is not enough are answered OverRate, undone; Client asks again by itself. None: no limit, since only you
+    #: know what your clients need; without one, a client that asks as fast as it can still slows the others.
+    rate: Optional[float] = None
+
+    def resolved(self, sessions: int, connections: int, requests: int) -> tuple[int, int, int]:
+        """(sessions, connections, requests) with None filled in from what all have. Raises ValueError for quotas that cannot work."""
+        for name, n in (("sessions", self.sessions), ("connections", self.connections), ("requests", self.requests)):
+            if n is not None and (type(n) is not int or n < 1):
+                raise ValueError(f"client_quota: {name} must be a whole number from 1")
+        r = self.rate
+        if r is not None and (type(r) not in (int, float) or not math.isfinite(r) or r <= 0):
+            raise ValueError("client_quota: rate must be a positive number of requests a second")
+
+        def half(n: Optional[int], all_: int) -> int:
+            return max(1, all_ // 2) if n is None else n
+
+        return half(self.sessions, sessions), half(self.connections, connections), requests if self.requests is None else self.requests
 
 
 @dataclass(frozen=True)
@@ -112,6 +149,93 @@ class Dropped(ConnectionError):
     """This connection was closed at a limit."""
 
 
+#: The longest a request waits for its client's rate, in seconds: less than Client's attempt_timeout, or it would be given up and sent
+#: again while the first was still to be worked on, and counted.
+PACED = 1.0
+#: How many of one client's requests may wait for its rate; past that its connections are not read.
+WAITING = 1024
+
+
+class _Line:
+    """One client's requests in line for its rate. Next is the connection that has gone longest without one: or one with many requests
+    would leave the client's others, which may be other processes, nothing, and so would one that asks again as it is answered. A request counts as it is let go, so one that leaves the line costs nothing."""
+
+    def __init__(self, rate: float, now: float) -> None:
+        self.rate = rate
+        self.spent = 0.0  # requests let go, less what the rate has allowed since: past a second's worth, more wait
+        self.at = now  # when that was so
+        self._line: dict[_Conn, deque[asyncio.Future[None]]] = {}
+        self._gone = 0  # how many went from the line
+        self._timer: Optional[asyncio.TimerHandle] = None
+
+    def left(self, now: float) -> float:
+        """What is still spent now."""
+        return max(0.0, self.spent - (now - self.at) * self.rate)
+
+    def _short(self) -> float:
+        """How long until one more may go, or 0 now."""
+        now = asyncio.get_running_loop().time()
+        self.spent, self.at = self.left(now), now
+        return max(0.0, (self.spent + 1 - max(1.0, self.rate)) / self.rate)
+
+    def at_once(self) -> bool:
+        """Let one go now, if nobody waits and the rate allows it."""
+        if self._line or self._short() > 0:
+            return False
+        self.spent += 1
+        return True
+
+    async def go(self, conn: _Conn, most: float) -> bool:
+        """Wait to be let go, up to `most` seconds; whether it was."""
+        f = asyncio.get_running_loop().create_future()
+        if conn.went is None:
+            conn.went = self._gone
+        self._line.setdefault(conn, deque()).append(f)
+        if self._timer is None:
+            self._next()
+        try:
+            await asyncio.wait((f,), timeout=most)
+            return f.done()
+        except asyncio.CancelledError:
+            if f.done():
+                self.spent -= 1  # let go, and never worked on
+            raise
+        finally:
+            if not f.done():
+                mine = self._line[conn]
+                mine.remove(f)
+                if not mine:
+                    del self._line[conn]
+
+    def _next(self) -> None:
+        self._timer = None
+        while self._line:
+            wait = self._short()
+            if wait > 0:
+                self._timer = asyncio.get_running_loop().call_later(wait, self._next)
+                return
+            conn = min(self._line, key=lambda c: c.went or 0)
+            line = self._line[conn]
+            line.popleft().set_result(None)
+            self.spent += 1
+            self._gone += 1
+            conn.went = self._gone
+            if not line:
+                del self._line[conn]
+
+
+class _Who:
+    """One client by name: its connections, and what they take together."""
+
+    def __init__(self, name: str, requests: int, rate: Optional[_Line]) -> None:
+        self.name = name
+        self.conns: set[_Conn] = set()
+        self.held = 0
+        self.turns = asyncio.Semaphore(requests)
+        self.waits = asyncio.Semaphore(WAITING)
+        self.rate = rate
+
+
 class _Conn:
     """One client's connection."""
 
@@ -131,29 +255,41 @@ class _Conn:
         self.began: Optional[float] = None  # when the frame now arriving did
         self.stuck: Optional[tuple[float, int]] = None  # an answer waits to be read: since when no less was left, and how much
         self.dropped = False
+        self.went: Optional[int] = None  # when a request of its last went from its client's _Line, by that line's count
+        self.line = asyncio.Lock()  # one of its requests at a time in the line for a turn
+        self.who: Optional[_Who] = None  # with TLS, once its hello has come
 
 
 class _Request:
     """One request, parsed, and the bytes held for it."""
 
-    __slots__ = ("value", "size", "turn", "result")
+    __slots__ = ("value", "size", "turn", "result", "waits")
 
     def __init__(self, value: Any, size: int) -> None:
         self.value = value
         self.size = size
         self.turn = False  # whether it has one of the turns
         self.result = 0  # bytes held for its result
+        self.waits = False  # whether it has one of its client's places to wait for the rate
 
 
 class Clients:
-    """One server's remote clients. answer(request, room) gives the response, having
+    """One server's remote clients. answer(request, room, the client's name or None) gives the response, having
     called room(bytes) for a query's result as it has it, and raised what that raises; encode(response) its frame; say(kind, why)
     is called each time a limit closes or refuses something."""
 
-    def __init__(self, limits: ClientLimits, max_command_bytes: int, answer: Callable[[Any, Callable[[int], None]], Awaitable[dict[str, Any]]],
-                 encode: Callable[[dict[str, Any]], bytes], say: Callable[[str, str], None]) -> None:
+    def __init__(self, limits: ClientLimits, max_command_bytes: int,
+                 answer: Callable[[Any, Callable[[int], None], Optional[str]], Awaitable[dict[str, Any]]],
+                 encode: Callable[[dict[str, Any]], bytes], say: Callable[[str, str], None],
+                 quota: ClientQuota = ClientQuota(), max_sessions: int = 4) -> None:
         self.limits = limits
         self.connections, self.frame_bytes, self.buffered_bytes = limits.resolved(max_command_bytes)
+        #: What one client may have by name, and those that have a connection, or spent some of their rate not long ago.
+        self.quota = quota
+        self.each_sessions, self.each_connections, self.each_requests = quota.resolved(max_sessions, self.connections, limits.requests)
+        self._who: dict[str, _Who] = {}
+        #: How many requests waited for their client's rate.
+        self.paced = 0
         #: The most of them one connection's requests may take, or its queries' results, or one answer.
         self.share = self.buffered_bytes // 3
         self.answer = answer
@@ -164,7 +300,7 @@ class Clients:
         self._going: dict[Writer, int] = {}
         self._gone = asyncio.Event()
         #: How often each limit closed or refused something: "connections", "buffered_bytes", "frame_bytes", "frame_timeout",
-        #: "unread" (an answer nobody reads) and "idle_timeout"; and "revoked", its certificate no longer taken.
+        #: "unread" (an answer nobody reads) and "idle_timeout"; "each_connections", a client's own; and "revoked", its certificate no longer taken.
         self.refused: Counter[str] = Counter()
         self._open: dict[Writer, _Conn] = {}
         self._turns = asyncio.Semaphore(limits.requests)
@@ -220,8 +356,30 @@ class Clients:
         if c is not None:
             self._drop(c, "revoked", f"closed a client: {why}")
 
+    def _join(self, c: _Conn, name: str) -> bool:
+        """Count a connection as this client's, or refuse it."""
+        now = asyncio.get_running_loop().time()
+        who = self._who.get(name)
+        if who is None:
+            # Those gone, whose rate has nothing left to tell. Looked for only as one is added: there are as many as certificates.
+            for w in [w for w in self._who.values() if not w.conns and (w.rate is None or not w.rate.left(now))]:
+                del self._who[w.name]
+            who = self._who[name] = _Who(name, self.each_requests, None if self.quota.rate is None else _Line(self.quota.rate, now))
+        if len(who.conns) >= self.each_connections:
+            free = [x for x in who.conns if not x.working]
+            if not free:
+                self._refuse("each_connections", f"refused {name}: it has {len(who.conns)} connections, each with a request being worked on")
+                return False
+            self._drop(min(free, key=lambda x: self._worth(x, now)), "each_connections", f"closed a connection of {name} for its new one: it has {len(who.conns)}")
+        c.who = who
+        who.conns.add(c)
+        return True
+
     def _forget(self, c: _Conn) -> None:
         c.dropped = True  # what it still gives back was given back here
+        if c.who is not None:
+            c.who.held -= c.held
+            c.who.conns.discard(c)
         self.held -= c.held
         c.held = 0
 
@@ -268,14 +426,19 @@ class Clients:
             raise Dropped("closed at a limit")
         c.held += n
         self.held += n
+        if c.who is not None:
+            c.who.held += n
         while self.held > self.buffered_bytes:
-            most = max(self._open.values(), key=lambda x: x.held)
+            # Of the client held most for, by name if it has one, or many connections of one would be safe behind another's large request.
+            most = max(self._open.values(), key=lambda x: (x.held if x.who is None else x.who.held, x.held))
             self._drop(most, "buffered_bytes", f"closed the client held most for, {most.held} bytes: {self.buffered_bytes} are held for clients together")
 
     def _release(self, c: _Conn, n: int) -> None:
         if not c.dropped:
             c.held -= n
             self.held -= n
+            if c.who is not None:
+                c.who.held -= n
 
     # --- Serving ------------------------------------------------------------------
 
@@ -352,14 +515,72 @@ class Clients:
         finally:
             self._release(c, more)
 
-    def _turn_over(self, r: _Request) -> None:
+    async def _turn(self, c: _Conn, r: _Request) -> None:
+        """Wait for a turn: of the client's own first, so that however many it has waiting, few of them are in the line of all."""
+        if c.who is not None:
+            await c.who.turns.acquire()
+        try:
+            await self._turns.acquire()
+        except asyncio.CancelledError:
+            if c.who is not None:
+                c.who.turns.release()
+            raise
+        r.turn = True
+
+    def _turn_over(self, c: _Conn, r: _Request) -> None:
         if r.turn:
             r.turn = False
             self._turns.release()
+            if c.who is not None:
+                c.who.turns.release()
+
+    async def _pace(self, c: _Conn, who: _Who, line: _Line, r: _Request) -> bool:
+        """Wait until the client's rate allows this request; False if that would be too long."""
+        if line.at_once():
+            self._wait_over(who, r)
+            return True
+        self.paced += 1
+        self.say("rate", f"{who.name} asks more than {line.rate:g} requests a second: they wait")
+        loop = asyncio.get_running_loop()
+        began = loop.time()
+        t = r.value.get("timeout") if type(r.value) is dict else None
+        timed = type(t) in (int, float) and 0 < t < 2 * PACED  # type: ignore[operator]
+        going = await line.go(c, t / 2 if timed else PACED)  # type: ignore[operator]
+        waited = loop.time() - began
+        if going and timed:
+            r.value["timeout"] = max(0.001, t - waited)  # type: ignore[operator]  # or the client has given up before the server does
+        if not going:
+            # The whole second, whatever its timeout, or a client that asked again at once would be refused as fast as it could ask.
+            await asyncio.sleep(max(0.0, PACED - waited))
+        self._wait_over(who, r)
+        return going
+
+    @staticmethod
+    def _wait_over(who: _Who, r: _Request) -> None:
+        if r.waits:
+            r.waits = False
+            who.waits.release()
+
+    async def _paced(self, c: _Conn, who: _Who, line: _Line, r: _Request) -> None:
+        """Work on a request once the rate allows it. Not waited for where the connection is read: what waited unread in the socket was
+        given up by a client that nobody could tell, and a connection's end was not seen."""
+        if await self._pace(c, who, line, r):
+            async with c.line:
+                await self._turn(c, r)
+            await self._work(c, r)
+            return
+        rid = r.value.get("id") if type(r.value) is dict else None
+        self._answered(c, r)
+        try:
+            async with c.lock:
+                await self._write(c, self.encode({"id": rid if type(rid) is int else None, "error": OverRate.kind,
+                                                  "message": f"{who.name} asks more than {line.rate:g} requests a second"}))
+        except OSError:
+            pass  # as in _work
 
     def _answered(self, c: _Conn, r: _Request) -> None:
         """The request is done with, once: its turn is another's, before its answer waits to be read, and its bytes are let go."""
-        self._turn_over(r)
+        self._turn_over(c, r)
         r.value = None
         c.asks -= r.size
         self._release(c, r.size)
@@ -387,22 +608,22 @@ class Clients:
             r.result = n
             self._hold(c, n)
 
+        name = None if c.who is None else c.who.name
         try:
-            return await self.answer(r.value, room)
+            return await self.answer(r.value, room, name)
         except Later:
-            self._turn_over(r)
+            self._turn_over(c, r)
         # One at a time, or all would be worked out again for each that is sent. A query changes nothing, so it may be.
         async with c.again:
             while True:
                 while c.owes + wanted > self.share:
                     c.paid.clear()
                     await c.paid.wait()
-                await self._turns.acquire()
-                r.turn = True
+                await self._turn(c, r)
                 try:
-                    return await self.answer(r.value, room)
+                    return await self.answer(r.value, room, name)
                 except Later:
-                    self._turn_over(r)
+                    self._turn_over(c, r)
 
     async def _work(self, c: _Conn, r: _Request) -> None:
         try:
@@ -422,6 +643,8 @@ class Clients:
         """Serve one connection, taken with enter(), until it ends. Runs in the transport's connection
         task, so stop() cancels it."""
         c = self._open[writer]
+        if isinstance(writer, Secure) and writer.name is not None and not self._join(c, str(writer.name[1])):
+            return
         slots = asyncio.Semaphore(CLIENT_IN_FLIGHT)
         tasks: set[asyncio.Task[None]] = set()
 
@@ -430,6 +653,8 @@ class Clients:
             self._answered(c, r)
             if r.result:
                 self._paid(c, r)
+            if c.who is not None:
+                self._wait_over(c.who, r)
             tasks.discard(t)
             c.working -= 1
             c.asked = True
@@ -442,9 +667,13 @@ class Clients:
                 if r is None:
                     return
                 await slots.acquire()
-                await self._turns.acquire()
-                r.turn = True
-                t = asyncio.create_task(self._work(c, r))
+                if c.who is not None and c.who.rate is not None:
+                    await c.who.waits.acquire()
+                    r.waits = True
+                    t = asyncio.create_task(self._paced(c, c.who, c.who.rate, r))
+                else:
+                    await self._turn(c, r)
+                    t = asyncio.create_task(self._work(c, r))
                 tasks.add(t)
                 t.add_done_callback(lambda t, r=r: finished(t, r))  # type: ignore[misc]
         except asyncio.CancelledError:

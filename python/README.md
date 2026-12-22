@@ -110,17 +110,19 @@ gets the first answer. What `call` can raise:
   is ahead by `session_idle` or more can let sessions in use be evicted, and after a jump either
   way sessions stop ageing until the clocks agree again (at most an hour per log entry is taken
   from a jump; `raft_kv.session` has the detail).
-- `SessionLimit`: no session could be opened, because the table is full and every session in it
-  was used within `session_idle`. Nothing was applied; calling again later is safe. A session
+- `SessionLimit`: no session could be opened, because the table is full, or with TLS this client has all the sessions it
+  may ("Quotas and rights", below), and every session in question was used within `session_idle`. Nothing was applied; calling again later is safe. A session
   whose registration was answered too late to be used holds a place until it has been idle that
   long, and can be the reason.
+- `Forbidden`: the servers' `authorize` does not let this client ("Quotas and rights", below); nothing was applied. Its subclass
+  `WrongSession`: the session is another client's, which a `Client` meets only if `reload_tls()` gave it another name.
 - `BadRequest`: refused as malformed: nested deeper than 64, a command over
   `server.max_command_bytes` in UTF-8 (`max_frame` / (2 x `max_entries_per_message`), 512 KiB
   by default, so a full AppendEntries always fits a frame), NaN or an infinity, or a string with
   a lone surrogate (`"\ud800"`) in the command or the client id, which the log's UTF-8 cannot
   hold; or a request over the server's `frame_bytes`, below.
 
-`query` raises `QueryFailed` (no `query()`, or it raised) or `ReadAborted` (timeout). In process,
+`query` raises `QueryFailed` (no `query()`, or it raised), `Forbidden` or `ReadAborted` (timeout). In process,
 `propose`, `register`, `propose_in_session` and `read` raise `NotLeader` (with the leader's id and
 address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerStopped`;
 `raft_kv.client` retries those itself. `propose` also raises what `apply()` raised and
@@ -190,11 +192,12 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   forms) and snapshots carry the session table. Data directories from phase 5 do not open as
   intended; there is no migration.
 - A data directory says which format it is in: a number in each checkpoint
-  (`raft_kv.storage.FORMAT`, 2 since 2026-12-15). A server refuses a directory in a newer format,
+  (`raft_kv.storage.FORMAT`: 2 since 2026-12-15, and since 2026-12-22 3 once a client with a name has written). A server refuses a directory in a newer format,
   naming both, first: before it takes the lock or changes anything there. A directory written by d7285c7
   (2026-12-14) or later carries no number and is format 1: it opens as it is, and takes format 2
-  at its next snapshot. Servers from before 2026-12-15 do not read the number, so they open a
-  format-2 directory (today the same as format 1) and would not refuse a later one
+  at its next snapshot, which every version opens. A directory goes to format 3 just before the first session of a client with a name (`tls`) is written to it, for good: a version from before
+  2026-12-22 then refuses it, as it would lose what such clients wrote. Servers from before 2026-12-15 do not read the number, so they open a
+  directory in any later format
   (DECISIONS.md, "A format version").
 - `sync_mode="full"` (default) uses `F_FULLFSYNC` where the OS has it (macOS); `"fsync"` is much
   faster there and does not survive the drive losing power with data in its cache.
@@ -221,8 +224,9 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   peer that answers nothing for twice the longest election timeout (at least 1 s), as across a
   path that drops packets, is dialed again (DECISIONS.md, "A path that drops packets").
 - Without `tls` ("TLS", below) there is no authentication or encryption, between servers or from clients: run them on
-  a network only they and trusted clients can reach. A client, with a certificate or not, cannot evict a session that is in use, but it can
-  fill the session table and keep it full, and then nobody else can open one (`SessionLimit`).
+  a network only they and trusted clients can reach. A client cannot evict a session that is in use, but without `tls` it can
+  fill the session table and keep it full, and then nobody else can open one (`SessionLimit`), and it can use another's
+  session, whose id is easily guessed. With it, neither.
 - What remote clients can take of a server is limited: `Server(..., client_limits=ClientLimits(...))`
   (`raft_kv.server`). For all of them together: 1,024 connections (or half the files the process may
   open, if that is less), 64 MiB held for requests and answers, and 512 requests at once. For each: 128
@@ -256,7 +260,7 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   (`PROMISE`), which earlier versions neither write nor update: if the last run
   was one of those with leases on, keep the server down for that run's timeout first.
 - Servers and clients say which version of the protocol they speak (`raft_kv.transport.HELLO_VERSION`,
-  1), and a server takes only its own. It refuses a peer of another before reading anything else
+  1, and with `tls` 2, `TLS_VERSION`), and a server takes only its own. It refuses a peer of another before reading anything else
   from it, and logs both versions at ERROR; neither stops. It refuses such a client too, with a
   warning at most once a minute; the client sees closed connections until its timeout. The changes
   before 2026-12-21 that old and new servers do not always work together across (the next item, and
@@ -330,11 +334,46 @@ openssl x509 -req -sha256 -in server-1.csr -CA ca.pem -CAkey ca.key -CAcreateser
   old one out, and reload. Each change of a `ca` file closes the connections made with the old one, and they are made again.
 - **`client_ca`**, with a client port only: another CA, for clients alone, so that whoever issues clients' certificates
   cannot make a server. Clients' own `ca` is still the servers'.
-- **It is all or nothing.** A server with TLS and one without cannot talk, so moving a running cluster to it means stopping every server.
+- **It is all or nothing.** A server with TLS and one without cannot talk, so moving a running cluster to it means stopping every server. So
+  does an upgrade across 2026-12-22 with TLS on (`TLS_VERSION`). And before turning TLS off again, bring every server up to that date's version or later:
+  an older one would skip, in silence, what clients with names wrote.
 - A refused connection is logged at most once a minute, with why. A client's timeout says what went wrong last (`Client.last_error`): for a
   certificate TLS refuses, why; for one that is revoked or has the wrong name, only that the server closed.
-- A certificate says who a client is, not what it may do: every client with one may send any command. What it costs, and
+- What it costs, and
   what it does not cover (a flood of new connections, above all: keep the peer ports on a network only the servers reach): DECISIONS.md, "TLS and who is who".
+
+## Quotas and rights
+
+With TLS a client has a name, the one in its certificate, and the servers go by it. **Programs that share a certificate are one
+client here**, and share all of the below.
+
+- **A session belongs to the client that opened it.** Another's command in it is refused (`WrongSession`).
+- **`client_quota=ClientQuota(...)`** (`raft_kv.server`) is the most one client may take:
+  - `sessions` in the table, the whole cluster's: half of `max_sessions` by default. One more takes the place of its own
+    least recently used, if idle for `session_idle`, or is refused (`SessionLimit`). A `Client` needs one for each command it has in flight.
+  - `connections` to each server: half of those for all. One too many closes the client's own idle one, or is refused if all are at work.
+  - `requests` at once, of each server: as many as for all. One too many waits. Reaching any such limit costs a client with
+    hundreds of connections more than half its writes.
+  - `rate`, requests a second to each server: **no limit unless you give one.** A second's worth may come at once; what is over it waits
+    up to a second, and is then answered `OverRate`, undone: `Client` asks again by itself until its caller's timeout. A session's
+    registration counts too. Give one if you do not trust every client to be reasonable: without it, one
+    that asks as fast as it can still slows the others a great deal.
+- **`authorize=may`** decides what a client may do:
+
+```python
+def may(client: str | None, op: str, what) -> bool:   # op is "command" or "query", what the command or query
+    return client == "admin" or op == "query" and what in CHEAP
+
+server = Server(1, ..., tls=..., authorize=may, client_quota=ClientQuota(rate=500))
+```
+
+  Only `True` lets it: anything else is `Forbidden` to the client, and so is an exception, which is logged; raise
+  `raft_kv.errors.Forbidden("why")` to tell the client why. It runs on the server's event loop, so it must be quick; it may be asked more than once about one request, and
+  must not change what it is given. It may go by the state machine, which then holds everything answered before the request was sent; but it
+  is asked before the command is in the log, and another may be applied in between: a rule that must
+  hold exactly belongs in `apply()`. Give every server the same one. Without TLS `client` is `None`. Calls in the server's own process are not asked about.
+
+DECISIONS.md, "Sessions, quotas and rights by name", has the design and what it does not cover.
 
 ## How it is tested
 

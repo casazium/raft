@@ -1641,7 +1641,7 @@ class StorageTest(unittest.TestCase):
         return out
 
     def test_checkpoints_are_written_with_the_format(self) -> None:
-        self.assertEqual(storage.FORMAT, 2)
+        self.assertEqual(storage.FORMAT, 3)
         self.open()
         _, doc = self.checkpoint()  # init's checkpoint-0
         self.assertEqual(list(doc), ["format", "node", "state"])
@@ -1689,8 +1689,70 @@ class StorageTest(unittest.TestCase):
             self.assertEqual((again["currentTerm"], again["snapshot"]["lastIncludedIndex"], again["log"]), (1, 21, []))
             s.close()
 
+    def test_a_directory_says_so_before_it_holds_a_session_with_an_owner(self) -> None:
+        # Otherwise an older server opened it, took the entries with owners for none, and lost what they wrote.
+        def log(at: int, *commands: Any) -> dict[str, Any]:
+            return {"log": {"from": at, "entries": [{"term": 1, "command": c} for c in commands]}}
+
+        plain = [None, "x", {"config": [1]}, {"command": {"session": {"owner": "a"}}}, {"session": {"client": "1", "seq": 1}, "command": {"owner": 1}},
+                 {"register": {"max": 1}}, {"session": "owner"}]
+        for k, owned in enumerate(({"session": {"client": "1", "seq": 1, "owner": "a"}, "command": 1}, {"register": {"max": 1, "owner": "a", "each": 1}})):
+            for old in (False, True):
+                name = f"m{k}{old}"
+                if old:
+                    shutil.copytree(os.path.join(FIX, "dir-d7285c7", "1"), self.path(name))
+                else:
+                    self.snapshot_dir(name)
+                s = Storage(self.path(name), 1, sync_mode=SYNC)
+                self.addCleanup(s.close)
+                state = s.open()
+                assert state is not None and state["snapshot"] is not None
+                at = state["snapshot"]["lastIncludedIndex"] + len(state["log"]) + 1
+                path, was = self.checkpoint(name)
+                s.persist({"termVote": {"currentTerm": 9, "votedFor": None}, **log(at, *plain)})
+                self.assertEqual(self.checkpoint(name), (path, was))
+                writes: list[Any] = []
+                real = storage._write_all
+
+                def write(fd: int, data: bytes) -> None:
+                    with open(path, "rb") as f:
+                        writes.append(json.loads(read_frames(f.read())[0][0]).get("format", 1))
+                    real(fd, data)
+
+                with mock.patch.object(storage, "_write_all", write):
+                    s.persist(log(at + len(plain), "y", owned))
+                    s.persist(log(at + len(plain) + 2, owned))
+                before = 1 if old else 2
+                self.assertEqual(writes, [before, 3, 3])  # the new checkpoint, and then the two records
+                self.assertEqual(self.checkpoint(name), (path, {**was, "format": 3}))
+                s.sync()
+                s.close()
+                s = Storage(self.path(name), 1, sync_mode=SYNC)
+                self.addCleanup(s.close)
+                again = s.open()
+                assert again is not None
+                self.assertEqual([e["command"] for e in again["log"]][-10:], [*plain, "y", owned, owned])
+                # What is in it may still have owners, so its next checkpoint says so too.
+                s.persist({"snapshot": {"lastIncludedIndex": at, "lastIncludedTerm": 1, "config": [1, 2, 3], "data": {}}})
+                s.sync()
+                s.close()
+                self.assertEqual(self.checkpoint(name)[1]["format"], 3)
+
+    def test_a_snapshot_with_an_owner_says_so_and_one_without_does_not(self) -> None:
+        cases: list[tuple[Any, int]] = [(None, 2), ([1], 2), ({"sessions": 5}, 2), ({"sessions": [["1", 0, None, 5], 7]}, 2),
+                                          ({"sessions": [["1", 0, None, 5], ["2", 0, None, 5, "a"]]}, 3)]
+        for k, (data, want) in enumerate(cases):
+            self.snapshot_dir(f"s{k}")
+            s = Storage(self.path(f"s{k}"), 1, sync_mode=SYNC)
+            self.addCleanup(s.close)
+            s.open()
+            s.persist({"snapshot": {"lastIncludedIndex": 9, "lastIncludedTerm": 9, "config": [1], "data": data}})
+            s.sync()
+            s.close()
+            self.assertEqual(self.checkpoint(f"s{k}")[1]["format"], want, data)
+
     def test_a_newer_format_is_refused_before_anything_is_deleted_or_written(self) -> None:
-        for fmt in (3, 10 ** 30):
+        for fmt in (4, 10 ** 30):
             name = f"f{fmt % 1000}"
             self.snapshot_dir(name)
             path, doc = self.checkpoint(name)
@@ -1707,7 +1769,7 @@ class StorageTest(unittest.TestCase):
             self.addCleanup(s.close)
             with self.assertRaises(StorageError) as e:
                 s.open()
-            self.assertEqual(str(e.exception), f"{path} is in format {fmt}, and this server opens formats 1 to 2: a newer "
+            self.assertEqual(str(e.exception), f"{path} is in format {fmt}, and this server opens formats 1 to 3: a newer "
                                                f"raft_kv wrote it. Run that version or a later one; nothing in "
                                                f"{self.path(name)} was changed")
             self.assertEqual(self.files(name), before)
@@ -1721,19 +1783,19 @@ class StorageTest(unittest.TestCase):
         # format may keep it elsewhere or mean something else by it.
         def newer(name: str, change: Any) -> None:
             path, doc = self.checkpoint(name)
-            doc["format"] = 3
+            doc["format"] = 4
             change(doc)
             with open(path, "wb") as f:
                 f.write(encode_frame(json.dumps(doc).encode()))
 
         def refused(name: str) -> None:
             before = self.files(name)
-            with self.assertRaisesRegex(StorageError, r"is in format 3, and this server opens formats 1 to 2") as e:
+            with self.assertRaisesRegex(StorageError, r"is in format 4, and this server opens formats 1 to 3") as e:
                 Storage(self.path(name), 1, sync_mode=SYNC).open()
             self.assertTrue(str(e.exception).endswith(f"nothing in {self.path(name)} was changed"))
             self.assertEqual(self.files(name), before, name)
 
-        # The fixture's shape, in format 3: no IDENTITY to draw, no LOCK to create.
+        # The fixture's shape, in format 4: no IDENTITY to draw, no LOCK to create.
         shutil.copytree(os.path.join(FIX, "dir-d7285c7", "1"), self.path("nolock"))
         newer("nolock", lambda d: None)
         self.assertNotIn("LOCK", self.files("nolock"))
@@ -1753,17 +1815,17 @@ class StorageTest(unittest.TestCase):
         self.snapshot_dir("nostate")
         newer("nostate", lambda d: d.pop("state"))
         refused("nostate")
-        # An older checkpoint in format 3 beside a newest in 2 is not looked at: only the newest says.
+        # An older checkpoint in format 4 beside a newest in 3 is not looked at: only the newest says.
         self.snapshot_dir("older")
         path, doc = self.checkpoint("older")
         with open(path.replace("-00000000000000000001", "-00000000000000000000"), "wb") as f:
-            f.write(encode_frame(json.dumps({**doc, "format": 3}).encode()))
+            f.write(encode_frame(json.dumps({**doc, "format": 4}).encode()))
         s = Storage(self.path("older"), 1, sync_mode=SYNC)
         self.addCleanup(s.close)
         self.assertIsNotNone(s.open())
 
     def test_the_format_must_be_a_whole_number_from_1(self) -> None:
-        for k, fmt in enumerate([1, 2, "absent"]):
+        for k, fmt in enumerate([1, 2, 3, "absent"]):
             name = f"ok{k}"
             self.snapshot_dir(name)
             path, doc = self.checkpoint(name)

@@ -9,8 +9,8 @@ its commands, and retries one with the same number, at whichever server it now b
 until some server answers it. Retrying is therefore safe however the earlier attempts went, and
 `call` either returns the result, raises the command's own failure (CommandFailed), or raises
 OutcomeUnknown when it gives up: when its timeout runs out, or when the session was evicted
-(SessionExpired). If the cluster's session table is full of sessions in use it raises SessionLimit,
-and nothing was applied. Each session holds one command at a time, so the client opens up to `sessions`
+(SessionExpired). If the cluster's session table is full of sessions in use, or this client has all it may
+(raft_kv.clients.ClientQuota), it raises SessionLimit, and nothing was applied. Each session holds one command at a time, so the client opens up to `sessions`
 of them and that many calls can be outstanding at once.
 
 Queries need no session: a read changes nothing, so it is simply retried.
@@ -29,16 +29,16 @@ from typing import Any, Optional, Sequence
 
 from .errors import (
     BY_KIND, BadRequest, BadResult, CommandFailed, OutcomeUnknown, QueryFailed, RaftError, ReadAborted, SessionExpired,
-    SessionLimit,
-    StaleCommand,
+    Forbidden, SessionLimit,
+    StaleCommand, WrongSession,
 )
 from .tls import TLS, Keys, Reader, Refused, Secure, Writer, shown
-from .transport import HELLO_VERSION, MAX_FRAME, encode, read_frame
+from .transport import HELLO_VERSION, MAX_FRAME, TLS_VERSION, encode, read_frame
 
 Address = tuple[str, int]
 
 #: Answers after which the same request is simply sent again (to the leader, if one was named).
-_RETRY = {"NotLeader", "ProposalLost", "OutcomeUnknown", "ReadAborted", "ServerStopped"}
+_RETRY = {"NotLeader", "ProposalLost", "OutcomeUnknown", "ReadAborted", "ServerStopped", "OverRate"}
 
 
 class _Conn:
@@ -67,7 +67,7 @@ class _Conn:
                     why = f"it has the certificate of {shown(secure.name)}, which is no server"
                 if why is not None:
                     raise Refused(why)
-        self.writer.write(encode({"raft": HELLO_VERSION, "client": True}))
+        self.writer.write(encode({"raft": HELLO_VERSION if self.keys is None else TLS_VERSION, "client": True}))
         self.task = asyncio.create_task(self._read())
 
     async def _read(self) -> None:
@@ -157,10 +157,11 @@ class Client:
         self._dialing: dict[Address, asyncio.Lock] = {}
         self._free: deque[_Session] = deque()
         self._slots = asyncio.Semaphore(sessions)
+        self._over = asyncio.Lock()  # held by the one that asks again after OverRate: the rest wait in line behind it
         #: The files of its certificate and its servers' CA (raft_kv.tls), if the servers have TLS.
         self.tls = tls
         self._keys = Keys(tls, None) if tls is not None else None
-        #: Why the last attempt that got no answer got none, or None since one did.
+        #: Why the last attempt that got no answer got none, or that it was over the client's rate; None since one was answered.
         self.last_error: Optional[str] = None
         self.attempts = 0
         self.redirects = 0
@@ -199,7 +200,7 @@ class Client:
 
         Raises CommandFailed (the state machine raised), BadResult (applied, but the result was
         not JSON, held a lone surrogate or nested deeper than 505 levels), OutcomeUnknown (gave up, or SessionExpired), SessionLimit (no session could be
-        opened; nothing applied), StaleCommand or BadRequest (a client or server bug).
+        opened; nothing applied), Forbidden (the servers do not let this client; nothing applied), StaleCommand or BadRequest (a client or server bug).
         """
         async with self._slots:
             s = self._free.popleft() if self._free else _Session()
@@ -217,6 +218,11 @@ class Client:
             except (CommandFailed, BadResult):
                 ok = True  # a final answer, recorded by the session: the session itself is fine
                 raise
+            except Forbidden as e:
+                # Refused before the log: the session is fine too, and a new one each time would soon be more than
+                # this client may have. Not if it is another's, as one opened under another name is.
+                ok = s.id is not None and not isinstance(e, WrongSession)
+                raise
             finally:
                 # A session is reused only after a final answer. One whose command was left unknown
                 # is dropped: reusing it would be safe (a late copy would only be answered as stale),
@@ -227,7 +233,7 @@ class Client:
                     self._free.append(s)
 
     async def query(self, query: Any, timeout: float = 10.0) -> Any:
-        """A linearizable read, answered by the state machine's query(query). Raises QueryFailed or
+        """A linearizable read, answered by the state machine's query(query). Raises QueryFailed, Forbidden or
         ReadAborted (gave up)."""
         try:
             async with asyncio.timeout(timeout):
@@ -238,8 +244,25 @@ class Client:
     # --- Sending, with retries ----------------------------------------------------
 
     async def _send(self, req: dict[str, Any]) -> Any:
-        """Send until a final answer; the caller's timeout bounds it."""
+        """Send until a final answer; the caller's timeout bounds it. Over this client's rate, one at a time and in order, or those
+        who were just answered would ask again before those who were refused, who might never be."""
+        mine = [False]  # whether this one holds _over
+        try:
+            return await self._sending(req, mine)
+        finally:
+            if mine[0]:
+                self._over.release()
+
+    async def _in_line(self, mine: list[bool]) -> None:
+        if not mine[0]:
+            await self._over.acquire()
+            mine[0] = True
+
+    async def _sending(self, req: dict[str, Any], mine: list[bool]) -> Any:
+        if self._over.locked():
+            await self._in_line(mine)
         redirects = 0
+        unsure = False  # whether an earlier attempt may have been taken, or still be
         while True:
             target = self._target
             self.attempts += 1
@@ -248,6 +271,7 @@ class Client:
                 resp = await conn.request({**req, "timeout": self.attempt_timeout}, self.attempt_timeout + 0.5)
             except (OSError, ConnectionError, TimeoutError) as e:
                 self.last_error = f"{target[0]}:{target[1]}: {e or type(e).__name__}"
+                unsure = True
                 self._next_target(target)
                 await asyncio.sleep(self.retry_pause)
                 continue
@@ -257,8 +281,15 @@ class Client:
             kind = resp["error"]
             if kind == "SessionExpired":
                 raise SessionExpired(resp.get("message", ""))
+            if kind in ("Forbidden", "WrongSession") and unsure and req["op"] == "command":
+                # Of this attempt only: the rules may have changed since the one before, whose answer never came.
+                raise OutcomeUnknown(f"refused, but an earlier attempt may have been applied: {resp.get('message', '')}")
             if kind not in _RETRY:
                 raise BY_KIND.get(kind, RaftError)(resp.get("message", ""))
+            unsure = unsure or kind not in ("NotLeader", "ProposalLost", "OverRate")
+            if kind == "OverRate":
+                self.last_error = resp.get("message")
+                await self._in_line(mine)
             addr = resp.get("address")
             if kind == "NotLeader" and isinstance(addr, list) and len(addr) == 2 and tuple(addr) != target:
                 self._target = (str(addr[0]), int(addr[1]))
@@ -307,5 +338,5 @@ class Client:
 
 __all__ = [
     "Client", "BadResult", "CommandFailed", "OutcomeUnknown", "SessionExpired", "SessionLimit", "StaleCommand", "ReadAborted", "QueryFailed",
-    "BadRequest",
+    "BadRequest", "Forbidden", "WrongSession",
 ]

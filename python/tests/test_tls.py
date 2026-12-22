@@ -21,7 +21,7 @@ from raft_kv.clients import ClientLimits
 from raft_kv.errors import OutcomeUnknown, ReadAborted
 from raft_kv.server import Server
 from raft_kv.tls import TLS, Keys, Refused, Secure, Side, Turns, _groups, name_of
-from raft_kv.transport import encode, read_frame
+from raft_kv.transport import TLS_VERSION, encode, read_frame
 
 from .certs import Certs
 from .dirs import ready
@@ -29,7 +29,7 @@ from .test_client_limits import Conn
 from .test_server import KV
 from .test_transport import free_ports, until
 
-HELLO = encode({"raft": 1, "client": True})
+HELLO = encode({"raft": TLS_VERSION, "client": True})
 
 
 class Store(KV):
@@ -333,7 +333,7 @@ class SecureTest(WithCerts):
         b._tls = real
 
 
-class ServersTest(WithCerts):
+class WithServers(WithCerts):
     async def asyncSetUp(self) -> None:
         self.root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.root, True)
@@ -386,6 +386,8 @@ class ServersTest(WithCerts):
         self.addAsyncCleanup(c.close)
         return c
 
+
+class ServersTest(WithServers):
     # --- Who is taken --------------------------------------------------------------
 
     async def test_a_cluster_and_its_clients_under_tls(self) -> None:
@@ -444,15 +446,15 @@ class ServersTest(WithCerts):
         await self.servers[three].stop()
 
         def forged(frm: int) -> tuple[bytes, Any]:
-            return encode({"raft": 1, "from": frm}), {"type": "RequestVoteReply", "term": term + 9, "from": frm, "voteGranted": False}
+            return encode({"raft": TLS_VERSION, "from": frm}), {"type": "RequestVoteReply", "term": term + 9, "from": frm, "voteGranted": False}
 
         for who, frm in ((f"server/{three}", two), ("client/billing", two), ("server/9", two), (f"server/{one}", two)):
             with self.subTest(who=who):
                 before = lead.transport.rejected
                 self.assertEqual(await self.refused(self.peers[one], self.certs.tls(who), *forged(frm)), b"")
                 self.assertEqual(lead.transport.rejected, before + 1)
-        for who, hello in ((f"server/{two}", {"raft": 1, "from": two, "client": True}), (f"server/{two}", {"raft": 1, "client": True}),
-                           ("client/billing", {"raft": 1, "client": True, "from": two}), ("client/billing", ["raft"]), (f"server/{two}", {"raft": 2, "from": three})):
+        for who, hello in ((f"server/{two}", {"raft": TLS_VERSION, "from": two, "client": True}), (f"server/{two}", {"raft": TLS_VERSION, "client": True}),
+                           ("client/billing", {"raft": TLS_VERSION, "client": True, "from": two}), ("client/billing", ["raft"]), (f"server/{two}", {"raft": TLS_VERSION + 1, "from": three})):
             with self.subTest(who=who, hello=hello):
                 before = lead.transport.rejected
                 self.assertEqual(await self.refused(self.peers[one], self.certs.tls(who), encode(hello)), b"")
@@ -485,7 +487,7 @@ class ServersTest(WithCerts):
         self.assertEqual(await theirs.query("a"), 1)
         term = s.view().term
         # The clients' CA signs itself a server, and the servers' CA no longer makes clients.
-        self.assertEqual(await self.refused(self.peers[1], self.certs.tls("server/2", ca="other"), encode({"raft": 1, "from": 2})), b"")
+        self.assertEqual(await self.refused(self.peers[1], self.certs.tls("server/2", ca="other"), encode({"raft": TLS_VERSION, "from": 2})), b"")
         self.assertEqual(await self.refused(self.front[1], self.certs.tls("client/a")), b"")
         self.assertEqual((s.view().term, s.transport.rejected), (term, 2))
 
@@ -662,10 +664,10 @@ class ServersTest(WithCerts):
                 s = await self.cluster(1)
                 real, gate = s.clients.answer, asyncio.Event()
 
-                async def later(req: Any, room: Any) -> dict[str, Any]:
+                async def later(req: Any, room: Any, who: Any = None) -> dict[str, Any]:
                     if req["op"] == "command":
                         await gate.wait()
-                    return await real(req, room)
+                    return await real(req, room, who)
 
                 s.clients.answer = later
                 sign = TLS(*self.certs.sign(f"bad-{kind}", "raft://client/bad"), self.certs.path("ca.pem"))

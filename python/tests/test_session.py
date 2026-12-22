@@ -414,5 +414,115 @@ class IdleEvictionTest(unittest.TestCase):
             self.assertTrue(is_envelope(good), good)
 
 
+def oreg(s: Sessions, owner: Any, at: int, each: int = 2, most: int = 100) -> Any:
+    r = s.apply({"register": {"max": most, "idle": 1000, "owner": owner, "each": each}, "at": at})
+    return r.result if r.error is None else r.error[0]
+
+
+def ocmd(client: str, seq: int, c: Any, at: int, owner: Any) -> dict[str, Any]:
+    return {"session": {"client": client, "seq": seq, "owner": owner}, "command": c, "at": at}
+
+
+class OwnerTest(unittest.TestCase):
+    def owned(self, s: Sessions) -> dict[str, list[str]]:
+        """What is kept by owner, once it is seen to be what the table says."""
+        want: dict[str, list[str]] = {}
+        for cid, row in s._table.items():
+            if row[3] is not None:
+                want.setdefault(row[3], []).append(cid)
+        self.assertEqual({o: list(c) for o, c in s._owned.items()}, want)
+        return want
+
+    def test_envelopes_with_an_owner(self) -> None:
+        good: list[Any] = ["a", "a" * 64, "billing.eu-1"]
+        bad: list[Any] = ["", "a" * 65, None, 1, True, ["a"], "\ud800"]
+        for o in good + bad:
+            with self.subTest(owner=o):
+                self.assertEqual(is_envelope({"register": {"max": 1, "idle": 0, "owner": o, "each": 1}, "at": 0}), o in good)
+                self.assertEqual(is_envelope({"session": {"client": "1", "seq": 1, "owner": o}, "command": 0, "at": 0}), o in good)
+        for r in ({"owner": "a"}, {"each": 1}, {"owner": "a", "each": 0}, {"owner": "a", "each": 1.0}, {"owner": "a", "each": True}, {"owner": "a", "each": None}):
+            self.assertFalse(is_envelope({"register": {"max": 1, **r}}), r)
+        for x in ({"client": "1", "owner": "a"}, {"seq": 1, "owner": "a"}, {"client": "1", "seq": 1, "owner": "a", "x": 1}, {"client": "1", "seq": 1, "x": 1}):
+            self.assertFalse(is_envelope({"session": x, "command": 0}), x)
+
+    def test_a_session_is_its_owners_alone(self) -> None:
+        log = Log()
+        s = Sessions(log)
+        a, b, nobodys = oreg(s, "a", 0), oreg(s, "b", 0), treg(s, 0, 100)
+        self.assertEqual(s.apply(ocmd(a, 1, "x", 10, "a")).result, 1)
+        before = json.dumps(s.snapshot()["sessions"])
+        for e in (ocmd(a, 1, "x", 500, "b"), ocmd(a, 2, "y", 500, "b"), ocmd(a, 1, "x", 500, "A"), tcmd(a, 1, "x", 500), tcmd(a, 2, "y", 500),
+                  ocmd(nobodys, 1, "y", 500, "a")):
+            with self.subTest(e):
+                self.assertEqual(s.apply(e).error, ("WrongSession", f"session {e['session']['client']} is another client's"))
+        # Nothing applied, no outcome, use or place in the order changed.
+        self.assertEqual((log.applied, json.dumps(s.snapshot()["sessions"])), (["x"], before))
+        self.assertEqual(s.apply(ocmd("99", 1, "y", 500, "a")).error, ("SessionExpired", s.apply(tcmd("99", 1, "y", 500)).error[1]))  # type: ignore[index]
+        self.assertEqual(s.apply(ocmd(a, 1, "x", 500, "a")).result, 1)  # its owner's repeat
+        self.assertEqual((s.apply(ocmd(a, 2, "y", 500, "a")).result, s.apply(ocmd(b, 1, "z", 500, "b")).result, s.apply(tcmd(nobodys, 1, "w", 500)).result), (2, 3, 4))
+
+    def test_one_more_than_its_share_takes_the_place_of_the_owners_own(self) -> None:
+        s = Sessions(Log())
+        old = oreg(s, "b", 0)
+        a1, a2 = oreg(s, "a", 10), oreg(s, "a", 20)
+        self.assertEqual(s.apply(ocmd(a1, 1, "x", 30, "a")).result, 1)  # so a2 is the one used least recently
+        self.assertEqual((oreg(s, "a", 1019), s.refused, len(s)), ("SessionLimit", 1, 3))  # a2 idle 999 ms, room for 97 more
+        self.assertEqual(s.apply({"register": {"max": 100, "idle": 1000, "owner": "a", "each": 2}, "at": 1019}).error,
+                         ("SessionLimit", "a has 2 sessions, all used in the last 1000 ms"))
+        self.assertEqual(oreg(s, "b", 1019), "4")  # another has room
+        a3 = oreg(s, "a", 1020)
+        self.assertEqual((self.owned(s), s.evicted), ({"b": [old, "4"], "a": [a1, a3]}, 1))
+        # A smaller share takes effect at the next registration; none is a share of the ownerless.
+        self.assertEqual(oreg(s, "a", 5000, each=1), "6")
+        self.assertEqual(self.owned(s), {"b": [old, "4"], "a": ["6"]})
+        for _ in range(5):
+            treg(s, 5000, 100)
+        self.assertEqual(len(s), 8)
+
+    def test_a_full_table_evicts_whoevers_is_oldest_and_forgets_owners_without_any(self) -> None:
+        s = Sessions(Log())
+        a, b = oreg(s, "a", 0, most=2), oreg(s, "b", 1, most=2)
+        self.assertEqual(oreg(s, "c", 999, most=2), "SessionLimit")
+        c = oreg(s, "c", 1000, most=2)
+        self.assertEqual(self.owned(s), {"b": [b], "c": [c]})
+        self.assertEqual(s.apply(ocmd(a, 1, "x", 1000, "a")).error[0], "SessionExpired")  # type: ignore[index]
+
+    def test_snapshots_keep_owners_and_are_as_before_without(self) -> None:
+        s = Sessions(Log())
+        plain, a = treg(s, 5, 100), oreg(s, "a", 6)
+        s.apply(ocmd(a, 1, "x", 7, "a"))
+        snap = json.loads(json.dumps(s.snapshot()))
+        self.assertEqual(snap["sessions"], [[plain, 0, None, 5], [a, 1, s._table[a][1], 7, "a"]])
+        r = Sessions(Log())
+        oreg(r, "gone", 0)
+        r.restore(snap)
+        self.assertEqual(self.owned(r), {"a": [a]})
+        self.assertEqual(r.apply(ocmd(a, 2, "y", 8, "b")).error[0], "WrongSession")  # type: ignore[index]
+        self.assertEqual((r.apply(ocmd(a, 1, "x", 8, "a")).result, r.apply(tcmd(plain, 1, "y", 8)).result), (1, 2))
+        r.restore({"app": [], "issued": 3, "sessions": [["1", 0, None]]})  # from before sessions had a time
+        self.assertEqual((self.owned(r), r.apply(cmd("1", 1, "x")).result), ({}, 1))
+
+    def test_a_copy_restored_at_any_point_decides_the_same(self) -> None:
+        rnd = random.Random(5)
+        for run in range(40):
+            s, r, at = Sessions(Log()), Sessions(Log()), 0
+            for _ in range(150):
+                at += rnd.randrange(300)
+                who = rnd.choice("abc")
+                cid = str(rnd.randrange(1, s._issued + 2))
+                e = rnd.choice([
+                    {"register": {"max": 6, "idle": 1000, "owner": who, "each": rnd.randrange(1, 4)}, "at": at}, {"register": {"max": 6, "idle": 1000}, "at": at},
+                    ocmd(cid, rnd.randrange(1, 4), "x", at, who), tcmd(cid, 1, "x", at)])
+                x, y = s.apply(e), r.apply(e)
+                self.assertEqual((x.result, x.error), (y.result, y.error))
+                if rnd.random() < 0.1:
+                    r = Sessions(Log())
+                    r.restore(json.loads(json.dumps(s.snapshot())))
+                self.owned(s)
+                self.owned(r)
+            self.assertEqual(s.snapshot(), r.snapshot())
+            self.assertGreater(s.evicted, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

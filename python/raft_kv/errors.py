@@ -95,11 +95,30 @@ class QueryFailed(RaftError):
     kind = "QueryFailed"
 
 
+class Forbidden(RaftError):
+    """This client may not do that: the servers' `authorize` refused it. Nothing was applied for this request."""
+
+    kind = "Forbidden"
+
+
+class WrongSession(Forbidden):
+    """The session is another client's. Nothing was applied. A kind of its own, so a client knows whether its session is
+    still of use: after Forbidden it is."""
+
+    kind = "WrongSession"
+
+
+class OverRate(RaftError):
+    """This client asks more than its rate allows (ClientQuota.rate). Nothing was done; it may ask again, as Client does by itself."""
+
+    kind = "OverRate"
+
+
 #: Wire name -> class, for a client turning an error response back into an exception.
 BY_KIND: dict[str, type[RaftError]] = {
     c.kind: c
     for c in (
         NotLeader, ProposalLost, OutcomeUnknown, SessionExpired, SessionLimit, StaleCommand, CommandFailed, BadResult,
-        ReadAborted, ServerStopped, BadRequest, QueryFailed,
+        ReadAborted, ServerStopped, BadRequest, QueryFailed, Forbidden, WrongSession, OverRate,
     )
 }

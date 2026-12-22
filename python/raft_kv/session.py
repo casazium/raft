@@ -12,6 +12,17 @@ What goes in the log is an envelope, so sessions and the application never confu
     {"register": {"max": m, "idle": i, "at": t}}    open a session; its result is the new id
     {"session": {"client": id, "seq": n}, "command": c, "at": t}
 
+With TLS a client has a name (raft_kv.tls), and its entries carry it as the session's owner:
+
+    {"register": {"max": m, "idle": i, "owner": name, "each": e}, "at": t}
+    {"session": {"client": id, "seq": n, "owner": name}, "command": c, "at": t}
+
+A command is taken only from the session's owner, and from nobody for a session without one, or the other way round: it fails
+with WrongSession, and neither the session nor its last use changes. Ids are a counter, so anyone can guess another's. Without this, whoever did
+could read its last result, or send its next command first, and the client was told that its own had been done.
+A client has at most `each` sessions. One more takes the place of its own least recently used, if that is idle, and
+is refused with SessionLimit if not, whatever room the table has.
+
 `at` is the proposing server's wall clock in milliseconds and `idle` a time in milliseconds; both
 are optional, for entries written before they existed (an entry without `at` leaves the clock
 where it was, and a register without `idle` evicts as it used to).
@@ -78,6 +89,8 @@ MAX_STEP_MS = 3_600_000
 
 #: Longest client id accepted.
 MAX_CLIENT_ID = 64
+#: Longest name of a session's owner accepted.
+MAX_OWNER = 64
 #: The deepest a result or snapshot() may nest: storage's bound, less the levels that hold each in a
 #: stored checkpoint (checkpoint, state, snapshot, data; then sessions, row and record for a result,
 #: or "app" for the state machine's snapshot).
@@ -140,6 +153,10 @@ def _ms(v: Any) -> bool:
     return type(v) is int and 0 <= v <= MAX_MS
 
 
+def _owner(o: Any) -> bool:
+    return type(o) is str and 0 < len(o) <= MAX_OWNER and utf8_ready(o)
+
+
 def is_envelope(e: Any) -> bool:
     if type(e) is not dict:
         return False
@@ -150,11 +167,14 @@ def is_envelope(e: Any) -> bool:
         return True
     if keys == {"register"}:
         r = e["register"]
-        return (type(r) is dict and r.keys() <= {"max", "idle"} and "max" in r and type(r["max"]) is int
-                and r["max"] >= 1 and ("idle" not in r or _ms(r["idle"])))
+        return (type(r) is dict and r.keys() <= {"max", "idle", "owner", "each"} and "max" in r and type(r["max"]) is int
+                and r["max"] >= 1 and ("idle" not in r or _ms(r["idle"]))
+                and (_owner(r["owner"]) and type(r.get("each")) is int and r["each"] >= 1 if "owner" in r else "each" not in r))
     if keys == {"session", "command"}:
         s = e["session"]
-        return type(s) is dict and s.keys() == {"client", "seq"} and valid_client_id(s["client"]) and type(s["seq"]) is int and s["seq"] > 0
+        if type(s) is not dict or "owner" in s and not _owner(s["owner"]):
+            return False
+        return s.keys() - {"owner"} == {"client", "seq"} and valid_client_id(s["client"]) and type(s["seq"]) is int and s["seq"] > 0
     return False
 
 
@@ -163,8 +183,10 @@ class Sessions:
 
     def __init__(self, app: StateMachine) -> None:
         self.app = app
-        # client id -> [seq, outcome as JSON, last used (ms)]; order is least recently used first.
+        # client id -> [seq, outcome as JSON, last used (ms), owner or None]; order is least recently used first.
         self._table: OrderedDict[str, list[Any]] = OrderedDict()
+        # owner -> the ids of its sessions, in the same order
+        self._owned: dict[str, OrderedDict[str, None]] = {}
         self._issued = 0  # ids handed out so far
         self._now = 0  # the largest `at` applied (ms)
         self.duplicates = 0
@@ -182,22 +204,26 @@ class Sessions:
         if "register" in entry:
             r = entry["register"]
             idle = r.get("idle", 0)
+            owner = r.get("owner")
+            while owner is not None and len(mine := self._owned.get(owner, ())) >= r["each"]:
+                if not self._evict(next(iter(mine)), idle):
+                    return Outcome(error=("SessionLimit", f"{owner} has {len(mine)} sessions, all used in the last {idle} ms"))
             while len(self._table) >= r["max"]:
-                oldest = next(iter(self._table.values()))
-                if self._now - oldest[2] < idle:
-                    self.refused += 1
+                if not self._evict(next(iter(self._table)), idle):
                     return Outcome(error=("SessionLimit", f"{len(self._table)} sessions, all used in the last {idle} ms"))
-                self._table.popitem(last=False)
-                self.evicted += 1
             self._issued += 1
             cid = str(self._issued)
-            self._table[cid] = [0, None, self._now]
+            self._add(cid, [0, None, self._now, owner])
             return Outcome(result=cid)
         cid, seq = entry["session"]["client"], entry["session"]["seq"]
         s = self._table.get(cid)
         if s is None:
             return Outcome(error=("SessionExpired", f"no session {cid}: never registered, or evicted"))
+        if s[3] != entry["session"].get("owner"):
+            return Outcome(error=("WrongSession", f"session {cid} is another client's"))
         self._table.move_to_end(cid)
+        if s[3] is not None:
+            self._owned[s[3]].move_to_end(cid)
         s[2] = self._now
         if seq <= s[0]:
             self.duplicates += 1
@@ -209,6 +235,26 @@ class Sessions:
         s[0] = seq
         s[1] = {"error": list(out.error)} if out.error else {"ok": out.result}
         return out
+
+    def _add(self, cid: str, session: list[Any]) -> None:
+        self._table[cid] = session
+        if session[3] is not None:
+            self._owned.setdefault(session[3], OrderedDict())[cid] = None
+
+    def _evict(self, cid: str, idle: int) -> bool:
+        """Forget a session, unless it was used within `idle`, which refuses a registration."""
+        used, owner = self._table[cid][2:]
+        if self._now - used < idle:
+            self.refused += 1
+            return False
+        del self._table[cid]
+        if owner is not None:
+            mine = self._owned[owner]
+            del mine[cid]
+            if not mine:
+                del self._owned[owner]
+        self.evicted += 1
+        return True
 
     def _run(self, command: Any) -> Outcome:
         try:
@@ -231,15 +277,18 @@ class Sessions:
             return Outcome(error=("BadResult", f"applied, but the result is not JSON: {e}"))
 
     def snapshot(self) -> Any:
+        # A session without an owner is written as before there were any.
         return {"app": self.app.snapshot(), "issued": self._issued, "now": self._now,
-                "sessions": [[c, s[0], s[1], s[2]] for c, s in self._table.items()]}
+                "sessions": [[c, *(s if s[3] is not None else s[:3])] for c, s in self._table.items()]}
 
     def restore(self, data: Any) -> None:
         # A snapshot from before the clock has no "now" and three fields a session: time 0.
         self.app.restore(data["app"])
         self._issued = data["issued"]
         self._now = data.get("now", 0)
-        self._table = OrderedDict((row[0], [row[1], row[2], row[3] if len(row) > 3 else 0]) for row in data["sessions"])
+        self._table, self._owned = OrderedDict(), {}
+        for cid, seq, outcome, *more in data["sessions"]:
+            self._add(cid, [seq, outcome, more[0] if more else 0, more[1] if len(more) > 1 else None])
 
     def __len__(self) -> int:
         return len(self._table)

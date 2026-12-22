@@ -52,10 +52,10 @@ import time
 from collections import deque
 from typing import Any, Callable, Optional, Protocol, Sequence, cast
 
-from .clients import ClientLimits, Clients
+from .clients import ClientLimits, ClientQuota, Clients
 from .errors import (
-    BY_KIND, BadRequest, BadResult, CommandFailed, NotLeader, OutcomeUnknown, ProposalLost, QueryFailed, RaftError,
-    ReadAborted, ServerStopped, SessionExpired, SessionLimit, StaleCommand,
+    BY_KIND, BadRequest, BadResult, CommandFailed, Forbidden, NotLeader, OutcomeUnknown, ProposalLost, QueryFailed, RaftError,
+    ReadAborted, ServerStopped, SessionExpired, SessionLimit, StaleCommand, WrongSession,
 )
 from .heard import Heard, heard_in, lost, most
 from .node import NodeView, RaftConfig, RaftNode, check_config
@@ -63,14 +63,14 @@ from .session import MAX_MS, Outcome, Sessions, StateMachine, message, valid_cli
 from .wire import MAX_DEPTH, within_depth
 from .storage import OLD_REMEDY, DiskFull, Storage, StorageError
 from .tls import TLS, Keys
-from .transport import MAX_FRAME, Address, Transport, encode
+from .transport import MAX_FRAME, TLS_VERSION, Address, Transport, encode
 from .types import LogEntry, Message, NodeId, PersistRecord, Snapshot, TimerKind, _short, is_config_command
 
 #: Room for an InstallSnapshot's fields besides its piece of text (term, indices, the configuration).
 SNAPSHOT_PIECE_SLACK = 64 << 10
 
 __all__ = [
-    "ClientLimits", "TLS", "Server", "StateMachine", "RaftError", "NotLeader", "ProposalLost", "OutcomeUnknown", "SessionExpired",
+    "ClientLimits", "ClientQuota", "TLS", "Forbidden", "WrongSession", "Server", "StateMachine", "RaftError", "NotLeader", "ProposalLost", "OutcomeUnknown", "SessionExpired",
     "SessionLimit", "StaleCommand", "CommandFailed", "BadResult", "ReadAborted", "ServerStopped", "BadRequest", "QueryFailed",
 ]
 
@@ -171,6 +171,8 @@ class Server:
         client_addresses: Optional[dict[NodeId, Address]] = None,
         client_limits: Optional[ClientLimits] = None,
         tls: Optional[TLS] = None,
+        client_quota: Optional[ClientQuota] = None,
+        authorize: Optional[Callable[[Optional[str], str, Any], bool]] = None,
     ) -> None:
         self.id = id
         self.addresses = dict(addresses)
@@ -236,6 +238,7 @@ class Server:
         #: A leader's messages not sent at once because its own sync had run past copy_limit.
         self.sends_withheld = 0
         self.min_snapshot_threshold = cfg.snapshot_threshold
+        self._applied_term = 0  # of the last entry applied
         self._since_snapshot = 0  # entries applied since the last snapshot taken or restored
         max_frame = (transport_options or {}).get("max_frame", MAX_FRAME)
         # A snapshot piece is ASCII JSON text, which JSON-encodes to at most 2 bytes a character
@@ -251,8 +254,16 @@ class Server:
         if self.max_command_bytes < 1:
             raise ValueError(f"max_entries_per_message {cfg.max_entries_per_message} leaves no room for a "
                              f"command in max_frame {max_frame}: 2 x it must fit")
+        if client_quota is not None and tls is None:
+            raise ValueError("client_quota needs tls: without it no client has a name")
+        #: Whether a remote client may do something: authorize(its name, or None without TLS; "command" or "query"; which). It may
+        #: only if this returns True: anything else refuses it, as does an exception (Forbidden's message is sent to the
+        #: client, any other is logged). Called on the event loop, before the command is in the log or the query is run, and more than once
+        #: for some. It must not change what it is given. The state machine then holds all that was answered before it was asked (_allow).
+        self.authorize = authorize
         #: Remote clients, and the limits on them.
-        self.clients = Clients(client_limits or ClientLimits(), self.max_command_bytes, self._client_request, _encode_response, self._limited)
+        self.clients = Clients(client_limits or ClientLimits(), self.max_command_bytes, self._client_request, _encode_response, self._limited,
+                               client_quota or ClientQuota(), max_sessions)
         # cluster: the name this directory's cluster must have; one with another name, or none, is
         # refused. None: whatever the directory says.
         self.storage = Storage(data_dir, id, sync_mode, cluster)
@@ -271,7 +282,9 @@ class Server:
         self.transport.on_refused = self._tls_refused
         #: The files of its certificate and of whose it takes (raft_kv.tls), for its peers and its clients alike. None: no TLS.
         self.tls = tls
-        self.transport.tls = self._keys(tls) if tls is not None else None
+        if tls is not None:
+            self.transport.tls = self._keys(tls)
+            self.transport.version = TLS_VERSION
         self.node: Optional[RaftNode] = None
         self.failure: Optional[BaseException] = None
         #: Peers refused because they came back with another data directory: id -> the id it sent.
@@ -544,11 +557,14 @@ class Server:
         """
         return await self._propose_entry({"command": self._command_copy(command)}, timeout, local=True)
 
-    async def register(self, timeout: Optional[float] = 5.0) -> str:
+    async def register(self, timeout: Optional[float] = 5.0, owner: Optional[str] = None) -> str:
         """Open a session (raft_kv.session); returns its id. The entry carries this server's
         max_sessions and session_idle, and its wall clock, which is what eviction then uses on every
-        replica. Raises SessionLimit if the table is full of sessions used within session_idle."""
-        reg = {"max": self.max_sessions, "idle": round(self.session_idle * 1000)}
+        replica. Raises SessionLimit if the table is full of sessions used within session_idle. With an owner, a
+        client's name, only it can use the session, and it may have as many as client_quota says."""
+        reg: dict[str, Any] = {"max": self.max_sessions, "idle": round(self.session_idle * 1000)}
+        if owner is not None:
+            reg.update(owner=owner, each=self.clients.each_sessions)
         return cast(str, await self._propose_entry({"register": reg, "at": self._at()}, timeout))
 
     async def propose_in_session(self, client: str, seq: int, command: Any, timeout: Optional[float] = 5.0) -> Any:
@@ -561,12 +577,48 @@ class Server:
         entry = {"session": {"client": client, "seq": seq}, "command": self._command_copy(command), "at": self._at()}
         return await self._propose_entry(entry, timeout)
 
-    async def _propose_remote(self, client: str, seq: int, command: Any, timeout: float) -> Any:
+    async def _propose_remote(self, client: str, seq: int, command: Any, timeout: float, owner: Optional[str]) -> Any:
         """propose_in_session for a remote client's request. The command was just decoded from the
         wire and nothing else holds it, so it is checked but not copied, and so is the result."""
         self._command_text(command)
-        entry = {"session": {"client": client, "seq": seq}, "command": command, "at": self._at()}
-        return await self._propose_entry(entry, timeout, copy=False)
+        end = time.monotonic() + timeout
+        await self._allow(owner, command, timeout)
+        timeout = max(0.001, end - time.monotonic())
+        session = {"client": client, "seq": seq} if owner is None else {"client": client, "seq": seq, "owner": owner}
+        return await self._propose_entry({"session": session, "command": command, "at": self._at()}, timeout, copy=False)
+
+    async def _allow(self, client: Optional[str], command: Any, timeout: float) -> None:
+        """Raise Forbidden unless `authorize` lets this client send this command. It may go by the state machine, so a server behind
+        must not ask it. A leader that has applied an entry of its own term has applied all that any leader answered. And a
+        refusal, which is final, counts only from a leader that still is one: a read makes sure."""
+        if self.authorize is None or not self._running:
+            return
+        v = self._node().view()
+        if v.role != "leader":
+            raise self._not_leader()
+        if self._applied_term == v.term:
+            try:
+                return self._may(client, "command", command)
+            except Forbidden:
+                pass
+        try:
+            await self.read(lambda _: self._may(client, "command", command), timeout)
+        except ReadAborted as e:
+            raise ProposalLost(f"not proposed: {e}") from None  # which says that nothing was applied
+
+    def _may(self, client: Optional[str], op: str, what: Any) -> None:
+        if self.authorize is None:
+            return
+        try:
+            if self.authorize(client, op, what) is True:
+                return
+        except Forbidden as e:
+            raise Forbidden(message(str(e))) from None
+        except Exception:
+            self._unsay("authorize", None)
+            if self._say("authorize", None, "raised"):
+                log.exception("server %s: authorize raised, which refuses the client", self.id)
+        raise Forbidden(f"not allowed: this {op}")
 
     def _at(self) -> int:
         """This server's wall clock in ms, for the session table's clock (raft_kv.session)."""
@@ -799,6 +851,8 @@ class Server:
         self._timers[kind] = self._loop.call_later(ms / 1000, fire)
 
     def _apply(self, index: int, entry: Optional[LogEntry]) -> None:
+        if entry is not None:
+            self._applied_term = entry["term"]
         cmd = entry["command"] if entry is not None else None
         out = Outcome()
         if cmd is not None and not is_config_command(cmd):
@@ -829,6 +883,7 @@ class Server:
     def _restore(self, snap: Snapshot) -> None:
         self.sessions.restore(_json_copy(snap["data"]))
         self._since_snapshot = 0
+        self._applied_term = snap["lastIncludedTerm"]
         for index in [i for i in self._proposals if i <= snap["lastIncludedIndex"]]:
             for p in self._proposals.pop(index):
                 if not p.fut.done():
@@ -1181,12 +1236,13 @@ class Server:
     def _limited(self, kind: str, why: str) -> None:
         """A limit on clients closed or refused something (raft_kv.clients): logged at most once in PEER_LOG_EVERY for each limit."""
         about = f"client {kind}"
+        what = "client_quota" if kind in ("rate", "each_connections") else "client_limits"
         self._unsay(about, None)
         if self._say(about, None, kind):
-            log.warning("server %s: %s (client_limits: %s)", self.id, why, kind)
+            log.warning("server %s: %s (%s: %s)", self.id, why, what, kind.removeprefix("each_"))
 
-    async def _client_request(self, req: Any, room: Callable[[int], None]) -> dict[str, Any]:
-        """The response to one request. A query's result is in it as JSON text, once room(its bytes) has let it be held:
+    async def _client_request(self, req: Any, room: Callable[[int], None], client: Optional[str] = None) -> dict[str, Any]:
+        """The response to one request of the client of this name (None: without TLS). A query's result is in it as JSON text, once room(its bytes) has let it be held:
         what room raises is raised here."""
         rid = req.get("id") if type(req) is dict else None
         try:
@@ -1199,16 +1255,17 @@ class Server:
                 raise BadRequest(f"timeout must be in (0, {MAX_REQUEST_TIMEOUT}]")
             op = req.get("op")
             if op == "register" and req.keys() <= {"id", "op", "timeout"}:
-                return {"id": rid, "ok": await self.register(timeout)}
+                return {"id": rid, "ok": await self.register(timeout, client)}
             if op == "command" and req.keys() <= {"id", "op", "client", "seq", "command", "timeout"} and "command" in req:
                 c, seq = req.get("client"), req.get("seq")
                 if not valid_client_id(c) or type(seq) is not int or seq < 1:
                     raise BadRequest("a command needs a client id and a seq from 1")
-                return {"id": rid, "ok": await self._propose_remote(c, seq, req["command"], timeout)}
+                return {"id": rid, "ok": await self._propose_remote(c, seq, req["command"], timeout, client)}
             if op == "query" and req.keys() <= {"id", "op", "query", "timeout"} and "query" in req:
                 if not within_depth(req["query"]):
                     raise BadRequest(f"a query nested deeper than {MAX_DEPTH}")
                 def query(sm: Any) -> bytes:
+                    self._may(client, "query", req["query"])  # here, where the state is as new as the query needs it
                     text = _query(sm, req["query"])
                     try:
                         room(len(text))

@@ -1748,7 +1748,7 @@ unknown outcome. `python/raft_kv/session.py` has the full rules.
   `idle`. If the next in line was used more recently, the registration is refused with the new
   error `SessionLimit` and no id is handed out. A flood of registrations can now fill the table
   and keep new registrations out. It cannot take away a session in use. Without
-  authentication, that is the remaining limit.
+  authentication, that is the remaining limit. (Fixed since, with TLS: "Sessions, quotas and rights by name".)
 - **Time comes from the log.** Register entries carry `idle` (ms) and `max`. Register and
   session entries carry `at`, the proposing server's wall clock in ms. The table keeps its own
   clock:
@@ -6413,7 +6413,7 @@ on-disk format has changed three times with nothing in a directory to say which 
 server could only misread a directory from another version, never refuse it.
 
 - **The number lives in the checkpoint** (`"format"` in the checkpoint frame's object;
-  `storage.FORMAT`, now 2), not in every file as the plan put it. Log-N is only ever read with
+  `storage.FORMAT`, now 2; 3 since "Sessions, quotas and rights by name"), not in every file as the plan put it. Log-N is only ever read with
   checkpoint-N, and `PROMISE`, `IDENTITY` and `PEERS` only beside the newest checkpoint, so one
   number per generation says what all of them are. A header frame in each log would have added a
   new torn-write case to the one place crashes are hardest (a log holding only a header would no
@@ -6774,7 +6774,7 @@ refused. What was missing, measured on `800b3e5`:
 
 The design:
 
-- **The version stays 1.** Raising it now would refuse servers that do work with today's (leases off,
+- **The version stays 1.** (Since: 2 with TLS, "Sessions, quotas and rights by name".) Raising it now would refuse servers that do work with today's (leases off,
   shallow results, a short hello), and every client from before it.
 - **When it is raised:** with any change after which the old and the new, servers or clients, would
   refuse what the other sends or read it otherwise, in either direction: in the hellos, the messages,
@@ -7306,7 +7306,7 @@ except where noted, and its script run again after:
 
 **Not covered:**
 - A hostile client still slows others: the flood above, and a `query()` that is slow in itself. Limits per client, not per connection,
-  need to know who it is (phases 2b and 2c). (Since: with `tls` the server knows, and does not limit by it yet.) Connections that each ask something valid first are as good as any other.
+  need to know who it is (phases 2b and 2c). (Fixed since, with `tls`: "Sessions, quotas and rights by name".) Connections that each ask something valid first are as good as any other.
 - **Being held most for:** with 1,000 connections holding just under the total, a good client's 100 KB command made it the largest, and
   failed (1 of 4 calls, `OutcomeUnknown`); the next ones went through.
 - What asyncio reads ahead for each connection is not counted, nor is what `query()` builds before its result is text.
@@ -7460,7 +7460,8 @@ It found 3.11 and 3.15 working together both ways, and no way to make the turns 
 
 **Not covered:**
 - **What a client may do.** Any client with a certificate may send any command, fill the session table, or use another's session id if it
-  learns it: phase 2c. The state machine is not told who asked.
+  learns it: phase 2c. The state machine is not told who asked. (Fixed since:
+  "Sessions, quotas and rights by name".)
 - **Moving a running cluster to TLS**: every server must be stopped, as one with it and one without cannot talk.
 - **A certificate that expires** ends no open connection, and nothing warns before it. New ones then fail.
 - **One CA for two clusters:** server 2 of one can be server 2 of the other. Names of clusters ("A cluster's name") catch the mistake, not an attack.
@@ -7480,3 +7481,87 @@ Mac's sends 1,451. Done so here, it failed in 3 of 3; cut in thirds, in none.)
 **Mutants:** 77 in this section, all caught. Six older ones, whose code moved, were re-anchored. All 958 Python mutants caught, on a Mac. (Fixed since: `closed_for_a_newer_one_still_waits`
 was caught by luck: it survived on CI, and in 12 of 20 runs on the Mac. After a second the server's limit on a hello ended the connections the
 mutant leaves waiting, and the count passed through what the test waits for. With a longer limit there, caught in 20 of 20.)
+
+## Sessions, quotas and rights by name
+
+Dated 2026-12-22; phase 2c of `PRODUCTION_PLAN.md`. With TLS each client has a name, which the server did nothing with. Measured on `dcf6504`, one server, one client
+("evil") with a certificate of its own against another ("good"):
+
+| | before | now |
+| --- | --- | --- |
+| evil sends good's last command again: ids are a counter, so easily guessed | is given its result | `WrongSession` |
+| evil sends good's next command first | applied; good is told its own was done, and it was not | `WrongSession` |
+| evil opens sessions | 9,999 in 0.7 s; then a third client can open none | 5,000; the third client works |
+| evil opens 1,100 connections, asking once on each | good's open connection is closed | it stays open |
+| evil asks on 60 connections, 128 queries at once on each: good's writes/s, one at a time | 2,318 alone, 56 beside it | 3,173 and 66; with a rate of 500, 700 and 700 |
+
+The design:
+
+- **The owner is in the log.** A register entry carries the client's name (`owner`) and how many sessions it may have (`each`); a command's entry carries the
+  name too, and `apply` compares. A check by the leader alone would rest on a table that may be behind; and the limit goes in the entry, as `max` and `idle` do,
+  so that replicas with other settings decide alike. A refusal changes nothing, not even when the session was last used.
+- **A client over its share gives up its own** least recently used session, if idle for `session_idle`, and is refused if not. A
+  full table still evicts whoever's is oldest and idle.
+- **`WrongSession` is a kind of `Forbidden`**, apart from it on the wire: after `Forbidden` a `Client` keeps its session, as each refused command would otherwise
+  use up another of its share.
+- **On each server, by name** (`clients.py`): connections, requests at once, and a rate. A request takes a turn of its client's own before one of everybody's, so only
+  few of a client's requests are ever in the line of all. What a client has spent of its rate is remembered after it hangs up, until the rate has made up for it. At
+  `buffered_bytes` the client held most for loses a connection, not the connection held most for.
+- **Over the rate, a request waits in line up to a second, then is answered `OverRate`,** undone. Less than the 2 s a `Client` gives an attempt, or it would send again what is still
+  to be done and counted. One refused is told no sooner than after the second, or it could be asked as fast as the server can refuse. It waits apart from
+  where its connection is read, so that a client that goes away is seen, and counts only as it is let go. Next is the connection that has gone longest without; and a
+  `Client` whose caller was refused sends the others behind it, one at a time.
+- **What is left out:** a client has half the sessions and connections. The rate is off, as no number is right for clients one does not know; the table shows what that
+  costs. Requests at once are as many as for all: with a quarter or a half of them, 512 connections with one certificate did 6,600 writes/s, not 16,000. (So does the parent when
+  its limit for all is reached: the leader's batches are then small.) It bought the good client of the table 114 writes/s instead of 52.
+- **`authorize(name, op, what)`** on the `Server`, not on the state machine: it decides on one server before the log, where the state machine must
+  decide alike on all. Only `True` allows, so a rule that forgets to return refuses. It may go by the state machine, so it is asked only where that holds all
+  that was answered before: by a leader that has applied an entry of its own term, or inside a linearizable read. A query is judged in its own read; a refused
+  command is judged again in one, which costs a round trip only then, so that a leader cut off refuses nobody for good.
+- **A refusal is not always the whole answer.** If an earlier attempt at the same command may have been applied, and its answer was lost, the client raises `OutcomeUnknown`, as
+  the rules may have changed in between.
+- **Versions.** Without TLS every byte is as it was, on the wire, in the log and in the directory. With it the protocol's version is 2, as a server from before
+  takes these entries for no entries at all and would diverge. For the same reason a directory goes to format 3, by its
+  checkpoint written again, just before the first entry or snapshot that names an owner; until then it stays in 2.
+
+**What it costs:** with TLS, in-memory syncs, medians of three runs, writes/s against `dcf6504`: 1 client 1,685 and 1,708; 64, 12,665 and 13,451 (6% fewer); 512, 14,496 and 15,958
+(9%). Without TLS the entries are the same as before.
+
+**Review.** One independent review, in its own copy, found the first version not ready. Ownership and the table's limits held, and so did the accounts (55,000 requests cut
+off in every way it could think of); the rate, `authorize` and the format did not. The fixes changed the design, so it had a second round, which found two more faults, in the
+new rate. Each was reproduced with its scripts, and they were run again after:
+
+| found | then | now |
+| --- | --- | --- |
+| rate 50, 8 `Client`s of one name, 16 callers each: calls a second. What waited over 2.5 s was sent again, and both were done and counted | 4 | 44 |
+| the same, second round: callers of 128 that were never answered in 20 s, as whoever had just been answered went first | 52 | 0 |
+| a client far over its rate gives its requests a timeout of 1 us, second round: another's writes/s | 7, 11 | 619 |
+| one connection of the same name asks as fast as it can: calls of a modest one in 8 s, second round | 2, 0 | 67 |
+| a client's connections cut off as they waited for the rate: until its next is answered | 8 s | 0.1 s |
+| an answered command takes bob's rights, the leader stops, and bob's own command is applied after it: the new leader asked `authorize` with 5 of 7 entries applied | 15 of 16 | 0 of 8 |
+| back to the version before, before any checkpoint: a write by a named client | lost, in silence | the directory is refused |
+| a cluster that never had TLS, back to the version before | refused | opens |
+
+Also fixed: a timeout of 10^400 got no answer; the limits' log lines named the wrong setting; comments. Its missing test, that nothing holds a turn while it waits for the rate, is
+there. The last changes (the line, the format marked by what is written, the defaults) were checked with its scripts, not reviewed again.
+
+**Not covered:**
+- **Without a rate** one client still slows others a great deal (the table).
+- **Clients sharing a certificate** are one client, and can use each other's sessions.
+- **Far over its rate** a client's calls still time out: 320 callers at 50 a second got 30 a second and 133 `OutcomeUnknown`, though nothing had been done for most. Each
+  such call gives up its session, as it cannot be sure.
+- **Quotas are not reserved:** two clients at their default half fill the table, and many names with one owner behind them are many clients. Whoever issues certificates decides that.
+- **The rate and the counts are each server's own**: a client has them once on each.
+- **A slow `query()`** still holds the event loop; `authorize` can refuse it, and nothing can stop it.
+- **What `authorize` read** may have changed when the command is applied. It is asked on each attempt, so a repeat of a command already applied can be refused.
+- **TLS turned off with a server from before in the cluster:** the version is 1 again, the named entries are still in the log, and that server skips them in silence
+  (the reviewer's server 3 lost a write, 2 of 2). The README says to upgrade first.
+- **A client from before** does not know `Forbidden`, and gives up a session for each: 49 in 60 calls, where today's used one. Only where `authorize` is set.
+- **A service with one certificate** has 5,000 sessions by default, not 10,000: short-lived processes that open over 83 a second are refused. Raise `sessions`.
+- **A client given another name** by `reload_tls()` gets `WrongSession` once for each session it had open.
+
+**Tests** (`tests/test_quota.py`, 34; `OwnerTest` in `tests/test_session.py`, 6; 2 in `tests/test_storage.py`): sessions taken and refused on three servers; each quota reached, with another
+client going on; the rate's line, by itself and over connections; accounts after cuts at each wait; `authorize` allowing, refusing, raising, on a follower, a new leader and one cut off; what a
+client says when an answer was lost; both versions. A random run holds a replica and one restored from snapshots to the same decisions.
+
+**Mutants:** 100 in this section, all caught. Nine older ones, whose code moved, were re-anchored. All 1,058 Python mutants caught, on a Mac.

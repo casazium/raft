@@ -115,6 +115,8 @@ _ANSWERED = frozenset(("AppendEntries", "InstallSnapshot", "RequestVote", "ReadI
 #: nothing of entries already in a log: those must go on being applied as they were. Changes older than
 #: 2026-12-21 did not raise it (DECISIONS.md, "The protocol's version").
 HELLO_VERSION = 1
+#: And with TLS, whose clients' names are in the log's entries: servers from before that read those as no entries at all.
+TLS_VERSION = 2
 # The largest hello taken. Servers before 2026-12-15 take 1024 bytes, which a hello with many
 # voters, or voters with long ids, can pass: see the module docstring.
 HELLO_MAX = 65536

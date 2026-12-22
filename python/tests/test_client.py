@@ -487,8 +487,8 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         for s in self.servers.values():
             real = s._propose_remote  # what a remote client's command goes through
 
-            async def slow(client: str, seq: int, command: Any, timeout: float, real: Any = real) -> Any:
-                r = await real(client, seq, command, timeout)
+            async def slow(client: str, seq: int, command: Any, timeout: float, owner: Any = None, real: Any = real) -> Any:
+                r = await real(client, seq, command, timeout, owner)
                 if seq % 2 and (client, seq) not in delayed:
                     # Odd commands: the first answer arrives after the client gave up on it.
                     delayed.add((client, seq))

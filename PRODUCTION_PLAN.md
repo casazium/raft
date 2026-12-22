@@ -23,7 +23,7 @@ What it lacks, from the README's own "Things to know" and the code:
 
 - No authentication or encryption (no `ssl` anywhere in `raft_kv`). Any client that can reach
   the port can fill the session table so nobody else can open a session. (Since 2026-12-22 there is TLS, optional; see
-  phase 2b. A client with a certificate can still fill the table.)
+  phase 2b, and with it no one client can fill the table; see phase 2c.)
 - Clients and peers share one port (`transport.py` `_accept` tells them apart by the hello), so
   the port clients reach is the port the cluster runs on; a peer is identified only by the id it
   claims in its hello. (Since 2026-12-21 clients can be given a port of their own, which takes no
@@ -136,6 +136,7 @@ certificate cannot claim another id, and the cost of TLS is measured with `bench
 - An **authorization hook** for the state machine: which identity may run which commands and
   queries. Queries run the application's `query()`, whose cost the server cannot bound; the hook
   is where an application refuses expensive ones.
+  (Done, both, with TLS: `client_quota`, whose rate is off unless given, and `authorize`; `DECISIONS.md`, "Sessions, quotas and rights by name".)
 
 Done when one client at its quota leaves room for others (tested), and a session id taken from
 another client is refused.

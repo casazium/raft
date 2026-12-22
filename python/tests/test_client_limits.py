@@ -148,7 +148,7 @@ class ClientLimitsTest(unittest.IsolatedAsyncioTestCase):
                 s = await self.server(own_port, connections=2)
                 gate = asyncio.Event()
 
-                async def wait(req: Any, room: Any) -> dict[str, Any]:
+                async def wait(req: Any, room: Any, who: Any = None) -> dict[str, Any]:
                     await gate.wait()
                     return {"id": req["id"], "ok": "late"}
 
@@ -252,11 +252,11 @@ class ClientLimitsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(frame), n + 4)
         text = encode({"id": 1, "query": "z" * n})
 
-        async def waits(req: Any, room: Any) -> dict[str, Any]:
+        async def waits(req: Any, room: Any, who: Any = None) -> dict[str, Any]:
             await asyncio.sleep(60)
             raise AssertionError
 
-        async def large(req: Any, room: Any) -> dict[str, Any]:
+        async def large(req: Any, room: Any, who: Any = None) -> dict[str, Any]:
             return {"id": 1, "ok": "z" * (30 * n)}
 
         for what, sent, answer in (("half a frame", frame[:-9], waits), ("a request being answered", text, waits),
@@ -292,7 +292,7 @@ class ClientLimitsTest(unittest.IsolatedAsyncioTestCase):
         s = await self.server(buffered_bytes=3 << 20, frame_bytes=100_000)
         gate = asyncio.Event()
 
-        async def wait(req: Any, room: Any) -> dict[str, Any]:
+        async def wait(req: Any, room: Any, who: Any = None) -> dict[str, Any]:
             await gate.wait()
             return {"id": req["id"], "ok": None}
 
@@ -320,7 +320,7 @@ class ClientLimitsTest(unittest.IsolatedAsyncioTestCase):
                 parsed.append(len(s.clients._going))
             return real(text)
 
-        async def wait(req: Any, room: Any) -> dict[str, Any]:
+        async def wait(req: Any, room: Any, who: Any = None) -> dict[str, Any]:
             await asyncio.sleep(0.2)
             return {"id": req["id"], "ok": None}
 
@@ -366,9 +366,9 @@ class ClientLimitsTest(unittest.IsolatedAsyncioTestCase):
             before = cl.attempts
             real, gate = s.clients.answer, asyncio.Event()
 
-            async def later(req: Any, room: Any) -> dict[str, Any]:
+            async def later(req: Any, room: Any, who: Any = None) -> dict[str, Any]:
                 await gate.wait()
-                return await real(req, room)
+                return await real(req, room, who)
 
             s.clients.answer = later
             small = [asyncio.create_task(cl.query("a")) for _ in range(5)]
@@ -405,9 +405,9 @@ class ClientLimitsTest(unittest.IsolatedAsyncioTestCase):
         s = await self.server(idle_timeout=0.4)
         real = s.clients.answer
 
-        async def slow(req: Any, room: Any) -> dict[str, Any]:
+        async def slow(req: Any, room: Any, who: Any = None) -> dict[str, Any]:
             await asyncio.sleep(1.2)
-            return await real(req, room)
+            return await real(req, room, who)
 
         s.clients.answer = slow
         idle, waits = await self.conn(), await self.conn()
@@ -568,7 +568,7 @@ class ClientLimitsTest(unittest.IsolatedAsyncioTestCase):
         s = await self.server(buffered_bytes=300_000, frame_bytes=90_000)
         most = [0]
 
-        async def answer(req: Any, room: Any) -> dict[str, Any]:
+        async def answer(req: Any, room: Any, who: Any = None) -> dict[str, Any]:
             most[0] = max(most[0], s.clients.held)
             await asyncio.sleep(0.01)
             return {"id": req["id"], "ok": None}
@@ -588,7 +588,7 @@ class ClientLimitsTest(unittest.IsolatedAsyncioTestCase):
         real, loop = s.clients.answer, asyncio.get_running_loop()
         loop.set_exception_handler(lambda *_: None)  # those raised below
 
-        async def answer(req: Any, room: Any) -> dict[str, Any]:
+        async def answer(req: Any, room: Any, who: Any = None) -> dict[str, Any]:
             x = rnd.random()
             if x < 0.1:
                 raise RuntimeError("x")
@@ -596,7 +596,7 @@ class ClientLimitsTest(unittest.IsolatedAsyncioTestCase):
                 return {"id": 1, "ok": {1, 2}}  # not JSON
             if x < 0.3:
                 await asyncio.sleep(rnd.random() * 0.1)
-            return await real(req, room)
+            return await real(req, room, who)
 
         s.clients.answer = answer
         end = loop.time() + 3
@@ -642,7 +642,7 @@ class ClientLimitsTest(unittest.IsolatedAsyncioTestCase):
         most = [0]
         now = [0]
 
-        async def answer(req: Any, room: Any) -> dict[str, Any]:
+        async def answer(req: Any, room: Any, who: Any = None) -> dict[str, Any]:
             now[0] += 1
             most[0] = max(most[0], now[0])
             await asyncio.sleep(0.01)
@@ -668,7 +668,7 @@ class ClientLimitsTest(unittest.IsolatedAsyncioTestCase):
         s = await self.server(requests=1000)
         gate, begun = asyncio.Event(), [0]
 
-        async def answer(req: Any, room: Any) -> dict[str, Any]:
+        async def answer(req: Any, room: Any, who: Any = None) -> dict[str, Any]:
             begun[0] += 1
             await gate.wait()
             return {"id": req["id"], "ok": None}
@@ -697,7 +697,7 @@ class ClientLimitsTest(unittest.IsolatedAsyncioTestCase):
         s = await self.server(requests=1)
         gate = asyncio.Event()
 
-        async def answer(req: Any, room: Any) -> dict[str, Any]:
+        async def answer(req: Any, room: Any, who: Any = None) -> dict[str, Any]:
             await gate.wait()
             return {"id": req["id"], "ok": None}
 

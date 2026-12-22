@@ -3,7 +3,7 @@
 Layout of a data directory, for generation N:
 
     LOCK            held with flock while a Storage is open, so two servers cannot share a directory
-    checkpoint-N    one frame: {"format": 2, "node": id, "state": PersistentState or null}, written by
+    checkpoint-N    one frame: {"format": 2 or 3, "node": id, "state": PersistentState or null}, written by
                     atomic replace. "format" is the directory's format (FORMAT, below)
     log-N           frames appended after checkpoint-N was taken: a PersistRecord each, and sync marks
     PROMISE         one frame: {"promised": ms}, how long this server may have told a leader it will
@@ -26,11 +26,14 @@ Layout of a data directory, for generation N:
 The format. Every checkpoint says which format the directory it is in was written in: "format", a
 whole number, in the checkpoint frame's object, read before anything else is (and so is every
 future format's, wherever else it changes). A checkpoint without one is format 1, what d7285c7
-and every commit after it until format 2 wrote; format 2 differs only in carrying the number. Log-N
+and every commit after it until format 2 wrote; format 2 differs only in carrying the number; in format 3 the log's
+session entries and the snapshot's session table may name a session's owner (raft_kv.session), which an older server takes for
+no entries at all, or does not look at. A directory is put in it before the first such
+entry is written, so an older server refuses it rather than lose what it cannot read; until then, as without TLS, it stays in format 2. Log-N
 is read only with checkpoint-N, so the checkpoint's format is the log's too, and so are the other
 files'. Opening refuses a format newer than FORMAT first, before it takes the lock or reads
 anything else, so it creates, deletes and writes nothing; an older one opens, and its next
-checkpoint is written in FORMAT (DECISIONS.md, "A format version").
+checkpoint is written in 2 or later (DECISIONS.md, "A format version").
 
 A frame is a 4-byte big-endian payload length, a 4-byte CRC-32 of the payload, a 4-byte CRC-32 of
 those eight bytes, then the payload, which is compact UTF-8 JSON. The state at start is checkpoint-N
@@ -99,9 +102,10 @@ _DAMAGED = object()  # _read_one: a file that is not one valid frame of JSON
 _ABSENT = object()  # _read_one: no such file (a file holding null is damaged, not absent)
 #: The largest frame read back: a sanity bound on a length field, not a limit the node knows about.
 MAX_FRAME = 1 << 31
-#: The format this code writes, and the newest it opens (module docstring). Raise it with any change
+#: The newest format this code opens, and writes once a session has an owner; until then _PLAIN (module docstring). Raise it with any change
 #: to what a directory holds that an older server would misread, and say there what changed.
-FORMAT = 2
+FORMAT = 3
+_PLAIN = 2
 
 
 class StorageError(Exception):
@@ -326,6 +330,7 @@ class Storage:
             raise ValueError(f"sync_mode is one of {SYNC_MODES}")
         if cluster is not None and not (type(cluster) is str and _CLUSTER.fullmatch(cluster)):
             raise ValueError(f"a cluster's name is 1 to 64 of A-Z a-z 0-9 . _ -, a letter or digit first, not {_short(cluster)}")
+        self._format = _PLAIN  # what checkpoints are written in: FORMAT from the first record that needs it
         self._cluster = cluster  # the cluster the caller says this is, or None: whatever the directory says
         self.path = path
         self.node_id = node_id
@@ -403,6 +408,7 @@ class Storage:
         # The newest checkpoint first: a directory in a newer format is refused before anything in
         # it is deleted or written, since what is safe to delete is that format's to say.
         doc = self._read_checkpoint(newest) if newest >= 0 else None
+        self._format = max(_PLAIN, 1 if doc is None else doc.get("format", 1))
         for name in names:
             if name.endswith(".tmp"):
                 os.unlink(os.path.join(self.path, name))
@@ -416,7 +422,7 @@ class Storage:
                     raise StorageError(f"{self.path} has log-{g}, not empty, but no {what}")
                 os.unlink(self._file("log", g))
         if doc is None:
-            frame = encode_frame(_dumps({"format": FORMAT, "node": self.node_id, "state": None}))
+            frame = encode_frame(_dumps({"format": _PLAIN, "node": self.node_id, "state": None}))
             self._gen = 0
             self._log_fd = self._new_generation(0, frame)
             self.checkpoint_bytes = len(frame)
@@ -855,8 +861,10 @@ class Storage:
         if "snapshot" in record:
             _dumps({k: v for k, v in record.items() if k != "snapshot"})
             state = _fold(None if self._state is None else {**self._state, "log": list(self._state["log"])}, record)
-            frame = encode_frame(_dumps({"format": FORMAT, "node": self.node_id, "state": state}))
+            fmt = FORMAT if self._format < FORMAT and _names_an_owner(record) else self._format
+            frame = encode_frame(_dumps({"format": fmt, "node": self.node_id, "state": state}))
             self.writes += 1
+            self._format = fmt
             self._state = state
             gen = self._gen + 1
             self._gen = gen
@@ -869,7 +877,18 @@ class Storage:
             self._state = _fold(self._state, record)  # a ValueError, changing nothing, if it does not meet the log
             self.writes += 1
             self._size += len(frame)
+            if self._format < FORMAT and _names_an_owner(record):
+                self._format = FORMAT
+                gen = self._gen
+                self._io(lambda: self._say_format(gen))  # first, or an older server would open the directory and take the record for none
             self._io(lambda: _write_all(self._log_fd, frame))
+
+    def _say_format(self, gen: int) -> None:
+        """checkpoint-gen, the newest, again in FORMAT: its log is about to hold what an older server cannot read."""
+        path = self._file("checkpoint", gen)
+        with open(path, "rb") as f:
+            doc = _loads(read_frames(f.read())[0][0])
+        self._replace(path, encode_frame(_dumps({**doc, "format": FORMAT})))
 
     def sync(self) -> Any:
         """Make every earlier persist() durable, then append a sync mark saying so."""
@@ -958,6 +977,17 @@ class Storage:
 
     def _file(self, kind: str, gen: int) -> str:
         return os.path.join(self.path, f"{kind}-{gen:020d}")
+
+
+def _names_an_owner(record: PersistRecord) -> bool:
+    """Whether a record names a session's owner (raft_kv.session), which servers from before that cannot read."""
+    for e in record["log"]["entries"] if record.get("log") else ():
+        c = e.get("command")
+        if type(c) is dict and any(type(c.get(k)) is dict and "owner" in c[k] for k in ("session", "register")):
+            return True
+    data = record["snapshot"].get("data") if record.get("snapshot") else None
+    rows = data.get("sessions") if type(data) is dict else None
+    return type(rows) is list and any(type(row) is list and len(row) > 4 for row in rows)
 
 
 def _copy_state(state: Optional[PersistentState]) -> Optional[PersistentState]:

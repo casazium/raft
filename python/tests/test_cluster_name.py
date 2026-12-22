@@ -131,8 +131,8 @@ class ClusterNameStorageTest(unittest.TestCase):
         with open(s._file("checkpoint", 0), "rb") as f:
             whole = f.read()
         with open(s._file("checkpoint", 0), "wb") as f:
-            f.write(encode_frame(b'{"format":3}'))
-        with self.assertRaisesRegex(StorageError, "is in format 3"):
+            f.write(encode_frame(b'{"format":4}'))
+        with self.assertRaisesRegex(StorageError, "is in format 4"):
             name_directory(self.d, 1, "orders", sync_mode="fsync")
         with open(s._file("checkpoint", 0), "wb") as f:
             f.write(whole)

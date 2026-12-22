@@ -505,7 +505,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 with open(os.path.join(d, max(f for f in os.listdir(d) if f.startswith("checkpoint-"))), "rb") as f:
                     out.append(json.loads(storage.read_frames(f.read())[0][0]).get("format", 1))
             return out
-        await until(lambda: formats() == [storage.FORMAT] * 3)
+        await until(lambda: formats() == [2] * 3)
         for i in c.ids:
             self.assertTrue(os.path.exists(os.path.join(c.root, str(i), "IDENTITY")))
             self.assertIsNone(c.servers[i].failure)
