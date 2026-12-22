@@ -239,7 +239,7 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   either side committed before the two met (cut off from the start, or started apart). What it
   cannot see: servers from before 2026-12-15, which send no list, and two sides that have both
   taken a snapshot by the time they meet (DECISIONS.md, "Initial voters, compared"). A hello may be up to 64 KiB; servers before 2026-12-15 take 1 KiB, enough for voters
-  numbered 1 to about 210, or 40 sixteen-digit ids, beside the longest cluster name, and drop a longer one, logging it only
+  numbered 1 to about 190, or 35 sixteen-digit ids, beside the longest cluster name, and drop a longer one, logging it only
   at debug level. With `lease_reads`, servers may differ in that, in
   their timeouts and in `max_clock_drift`. A server restarted with leases newly off, or with a
   shorter minimum timeout, waits out its old one before it starts, since a leader may still count

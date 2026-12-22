@@ -974,15 +974,15 @@ class Server:
                 log.warning("server %s: server %s's initial voters are %s, and this server's are %s. Every majority "
                             "of the one shares a server with every majority of the other, so this is taken, but "
                             "initial_voters must be the same on every server", self.id, peer, theirs, mine)
-        why = self._check_heard(peer, hello.get("heard"))
+        why = self._check_heard(peer, hello.get("heard")) or self._check_heard(peer, hello.get("since"))
         if why is not None:
             return why
         why = await self._check_peer(peer, hello.get("dir"))
         boot = hello.get("boot")
         if why is None and type(boot) is int and self._boots.get(peer) != boot:
             # A new run of the peer, maybe on a copy: what was heard of the runs before is what it is
-            # told, until it starts again. Its own messages, of a later term, would otherwise
-            # replace that before this server's hello to it is made.
+            # told first, until it starts again. Its own messages, of a later term, would otherwise
+            # replace that before this server's hello to it is made (_heard_of).
             self._boots[peer] = boot
             self._claims[peer] = self._heard.get(peer)
         return why
@@ -1014,11 +1014,13 @@ class Server:
         if w.exception() is not None:
             log.error("server %s: could not mark %s as an older copy, so it would start again: %s", self.id, self.storage.path, w.exception())
 
-    def _heard_of(self, peer: NodeId) -> Optional[dict[str, Any]]:
-        """The transport's heard_of: what this server heard `peer`'s runs before this one hold, and of
-        which directory; before it has heard that peer start, all it has heard of it."""
-        had = self._claims[peer] if peer in self._claims else self._heard.get(peer)
-        return None if had is None else {"dir": had[0], **had[1]._asdict()}
+    def _heard_of(self, peer: NodeId) -> list[dict[str, Any]]:
+        """The transport's heard_of: what this server heard `peer` hold, and of which directory. First what
+        the runs before the one it knows of said, which that run's own words, of a later term, would
+        replace; then all it has heard, if that is more. The run it dials may be one it has not heard start
+        yet: told only the first, a copy whose own hello was late was taken, and answered."""
+        had = [h for h in (self._claims.get(peer), self._heard.get(peer)) if h is not None]
+        return [{"dir": d, **h._asdict()} for d, h in had[:1] + [h for h in had[1:] if h != had[0]]]
 
     def _keep_heard(self) -> None:
         """Every HEARD_EVERY seconds, what was heard goes to the disk if it has changed: a peer can come

@@ -14,7 +14,7 @@ import unittest
 from typing import Any, Optional
 from unittest import mock
 
-from raft_kv import server, storage
+from raft_kv import server, storage, transport
 from raft_kv.errors import OutcomeUnknown
 from raft_kv.heard import Heard, heard_in, lost, most
 from raft_kv.server import OldDirectory, Server
@@ -168,24 +168,32 @@ class HeardHelloTest(unittest.IsolatedAsyncioTestCase):
         a.check_peer = check
         await a.start()
         self.addAsyncCleanup(a.stop)
-        for heard in ({"dir": "ab", "term": 1, "last": 0, "vote": 3}, None):
+        one: dict[str, Any] = {"dir": "ab", "term": 1, "last": 0, "vote": 3}
+        for heard in ([one, {**one, "term": 2}], [one], []):
             b = Transport(2, addrs, lambda *_: None)
             asked: list[int] = []
-            b.heard_of = lambda p: (asked.append(p), heard)[1]  # type: ignore[func-returns-value]
+
+            def heard_of(p: int, heard: list[dict[str, Any]] = heard) -> list[dict[str, Any]]:
+                asked.append(p)
+                return heard
+
+            b.heard_of = heard_of
             await b.start()
             n = len(hellos)
             await until(lambda: len(hellos) > n and 1 in asked)
             await b.stop()
-            self.assertEqual(hellos[-1].get("heard", "none"), heard or "none")
+            self.assertEqual([hellos[-1][k] for k in ("heard", "since") if k in hellos[-1]], heard)
+            self.assertEqual("heard" in hellos[-1], bool(heard))
         good = {"dir": "ab", "term": 1, "last": 0, "vote": None}
         n = len(hellos)
         bad: list[Any] = [None, 1, [], {}, {**good, "dir": 1}, {**good, "term": -1}, {**good, "term": True}, {**good, "last": None},
                           {**good, "last": 1.0}, {**good, "vote": "2"}, {**good, "vote": -1}, {**good, "vote": False}]
-        for v, refused in [(v, True) for v in bad] + [(good, False), ({k: x for k, x in good.items() if k != "vote"}, False)]:
-            with self.subTest(heard=v):
+        for key, v, refused in [("heard", v, True) for v in bad] + [("since", v, True) for v in bad[:3]] + [
+                ("heard", good, False), ("since", good, False), ("heard", {k: x for k, x in good.items() if k != "vote"}, False)]:
+            with self.subTest(key=key, heard=v):
                 del errors[:]
                 r, w = await asyncio.open_connection(*addrs[1])
-                w.write(encode({"raft": a.version, "from": 3, "heard": v}))
+                w.write(encode({"raft": a.version, "from": 3, key: v}))
                 await w.drain()
                 if refused:
                     self.assertEqual(await asyncio.wait_for(r.read(), 5), b"")
@@ -196,6 +204,34 @@ class HeardHelloTest(unittest.IsolatedAsyncioTestCase):
                     n = len(hellos)
                 w.close()
 
+
+    async def test_what_was_heard_while_it_connected_is_told(self) -> None:
+        addrs = {i: ("127.0.0.1", p) for i, p in zip((1, 2), free_ports(2))}
+        hellos: list[dict[str, Any]] = []
+
+        async def check(peer: int, hello: dict[str, Any]) -> Optional[str]:
+            hellos.append(hello)
+            return None
+
+        a, b = Transport(1, addrs, lambda *_: None), Transport(2, addrs, lambda *_: None)
+        a.check_peer = check
+        heard: list[dict[str, Any]] = []
+        b.heard_of = lambda p: list(heard)
+        real = asyncio.open_connection
+
+        async def connect(host: str, port: int) -> Any:
+            conn = await real(host, port)
+            if port == addrs[1][1]:
+                heard[:] = [{"dir": "ab", "term": 1, "last": 0, "vote": None}]
+            return conn
+
+        await a.start()
+        self.addAsyncCleanup(a.stop)
+        with mock.patch.object(asyncio, "open_connection", connect):
+            await b.start()
+            self.addAsyncCleanup(b.stop)
+            await until(lambda: len(hellos) > 0)
+        self.assertEqual(hellos[0].get("heard"), heard[0])
 
     async def test_the_wait_to_dial_again_ends_only_once_the_peer_has_started(self) -> None:
         addrs = {i: ("127.0.0.1", p) for i, p in zip((1, 2), free_ports(2))}
@@ -315,6 +351,79 @@ class OldDirectoryTest(unittest.IsolatedAsyncioTestCase):
                 await self.stops(1, f"it had reached term {t}, and this directory, in term \\d when it was opened" if knows == 2 else "it had reached term")
                 await self.c.stop(knows)
 
+    async def test_a_copy_whose_own_hello_does_not_come_is_told_before_it_answers(self) -> None:
+        # Server 2 dials it knowing only of the run before. It said what it had heard before that run
+        # began: nothing, or too little. The copy was taken, and answered 2, until its own hello came
+        # (CI, macOS: it stopped for the index it had just told 2, not for the term it had lost).
+        real = transport._Peer.run
+
+        async def cut_off(peer: Any) -> None:
+            if peer.t.id != 1:
+                await real(peer)
+
+        for restarted in (False, True):  # 1's run before: the first 2 heard of, or one 2 has a claim about
+            with self.subTest(restarted=restarted):
+                self.root = os.path.join(self.root, str(restarted))
+                self.c = Cluster([1, 2, 3], self.root)
+                two = await self.running()
+                if restarted:
+                    await self.c.stop(1)
+                    await self.c.start(1)
+                    await until(lambda: two._claims.get(1) is not None)
+                self.copy(1)
+                await two.propose({"k": "a", "v": 1})
+                n = two.view().last_log_index
+                await self.all_at(n)
+                await until(lambda: two._heard[1][1].last == n)
+                await self.c.stop(1)
+                self.restore(1)
+                with mock.patch.object(transport._Peer, "run", cut_off), \
+                        mock.patch.object(Server, "_tell", autospec=True, side_effect=Server._tell) as tell:
+                    await self.stops(1, f"in term {two.view().term} it held the log up to index {n}, and this directory held it up to {n - 1}")
+                self.assertEqual([c.args[1:] for c in tell.call_args_list if c.args[0].id == 1], [])
+                for i in (2, 3):
+                    await self.c.stop(i)
+
+    async def test_a_running_server_is_not_stopped_by_its_own_words(self) -> None:
+        two = await self.running()
+        await self.c.stop(1)
+        one = await self.c.start(1)
+        await until(lambda: two._claims.get(1) is not None)  # so what this run says is told apart, as "since"
+        hellos: list[dict[str, Any]] = []
+        check = one._check_hello
+
+        async def seen(peer: int, hello: dict[str, Any]) -> Optional[str]:
+            hellos.append(hello)
+            return await check(peer, hello)
+
+        one.transport.check_peer = seen
+        await self.c.stop(3)
+
+        def told() -> list[int]:
+            return [h["since"]["last"] for h in hellos if "since" in h]
+
+        for v in range(5):  # dialed again as it runs, each time after it has said more
+            await two.propose({"k": "a", "v": v})
+            n = two.view().last_log_index  # which 1 has confirmed, with 3 down
+            self.assertGreater(n, one._opened.last)
+            two.transport._peers[1].redial()
+            await until(lambda: n in told())  # 2 may also have dialed again by itself, having heard 1 start
+        await two.propose({"k": "a", "v": 9})
+        self.assertIsNone(one.failure)
+
+    async def test_either_of_the_two_things_told_can_find_a_copy(self) -> None:
+        await self.running()
+        one = self.c.servers[1]
+        fine = {"dir": one.storage.dir_id, "term": one.view().term, "last": 0, "vote": None}
+        lost_it = {**fine, "last": 99}
+        with mock.patch.object(one, "_fail") as fail, mock.patch.object(one.storage, "mark_old"):
+            for hello, found in (({"heard": fine, "since": fine}, False), ({"heard": lost_it, "since": fine}, True),
+                                 ({"heard": fine, "since": lost_it}, True), ({"since": lost_it}, True)):
+                with self.subTest(hello=hello):
+                    fail.reset_mock()
+                    why = await one._check_hello(2, {"dir": self.c.servers[2].storage.dir_id, **hello})
+                    self.assertEqual((why is not None, fail.call_count), (found, int(found)))
+
     async def test_a_forgotten_vote_alone_is_found(self) -> None:
         two = await self.running()
         term = two.view().term
@@ -377,19 +486,20 @@ class OldDirectoryTest(unittest.IsolatedAsyncioTestCase):
         # they replaced what it was about to be told (half the copies that led, in the review's runs).
         two = await self.running()
         one = self.c.servers[1]
-        self.assertIsNone(two._heard_of(1))  # its run began before anything was heard of it
         d, h = two._heard[1]
         before: dict[str, Any] = {"dir": d, **h._asdict()}
+        self.assertEqual(two._heard_of(1), [before])  # its run began before anything was heard of it
         self.assertEqual(before["vote"], 2)
         hello: dict[str, Any] = {"dir": one.storage.dir_id, "boot": one.transport.boot + 1}
         self.assertIsNone(await two._check_hello(1, hello))
         two._on_message(1, {"type": "RequestVoteReply", "term": before["term"] + 2, "voteGranted": False})
         self.assertEqual(two._heard[1][1], Heard(before["term"] + 2))
-        self.assertEqual(two._heard_of(1), before)
+        said = {**before, "term": before["term"] + 2, "last": 0, "vote": None}
+        self.assertEqual(two._heard_of(1), [before, said])  # and what this run said, should another be up by now
         self.assertIsNone(await two._check_hello(1, hello))  # the same run again: still
-        self.assertEqual(two._heard_of(1), before)
+        self.assertEqual(two._heard_of(1), [before, said])
         self.assertIsNone(await two._check_hello(1, {**hello, "boot": hello["boot"] + 1}))  # the next one is told of this one
-        self.assertEqual(two._heard_of(1), {**before, "term": before["term"] + 2, "last": 0, "vote": None})
+        self.assertEqual(two._heard_of(1), [said])
         self.assertIsNotNone(await two._check_hello(1, {"dir": "f" * 32, "boot": 7}))  # refused: told nothing new
         self.assertEqual(two._boots[1], hello["boot"] + 1)
         self.assertIsNone(await two._check_hello(1, {"dir": one.storage.dir_id}))  # no boot, from an older server
@@ -407,7 +517,7 @@ class OldDirectoryTest(unittest.IsolatedAsyncioTestCase):
         await two.propose({"k": "a", "v": 2})
         await until(lambda: two._node()._match_index[3] == two.view().last_log_index)  # it has answered
         self.assertNotIn(3, two._heard)
-        self.assertIsNone(two._heard_of(3))
+        self.assertEqual(two._heard_of(3), [])
 
     async def test_what_was_told_in_terms_long_past_is_dropped_and_not_judged(self) -> None:
         await self.running()
@@ -480,11 +590,11 @@ class OldDirectoryTest(unittest.IsolatedAsyncioTestCase):
         self.assertRegex(await one._check_hello(2, {"cluster": "billing", "heard": more}) or "", "it is in cluster 'billing'")
         one.transport.cluster = None
         self.assertTrue(one.running)
-        self.assertIsNone(two._heard_of(1))  # nothing heard before its run began
+        holds = [{"dir": one.storage.dir_id, "term": one.view().term, "last": one.view().last_log_index, "vote": 2}]
+        self.assertEqual(two._heard_of(1), holds)
         await two._check_hello(1, {"dir": one.storage.dir_id, "boot": 1})
-        self.assertEqual(two._heard_of(1), {"dir": one.storage.dir_id, "term": one.view().term, "last": one.view().last_log_index,
-                                            "vote": 2})
-        self.assertIsNone(two._heard_of(9))
+        self.assertEqual(two._heard_of(1), holds)  # not twice
+        self.assertEqual(two._heard_of(9), [])
         # Found twice, it fails once, and the peer is refused each time.
         whys = [await one._check_hello(p, {"dir": "e" * 32, "heard": more}) for p in (2, 9)]
         self.assertTrue(all("older copy" in (w or "") for w in whys))

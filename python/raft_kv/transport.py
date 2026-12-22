@@ -45,8 +45,8 @@ initial_voters must be the same on every server, and with two whose majorities c
 each side could lead in the same term (Server._check_hello; DECISIONS.md, "Initial voters,
 compared"). A hello without "voters" is taken unchecked; one whose "voters" is not a list of
 natural numbers is refused. A hello may be up to HELLO_MAX bytes; servers before 2026-12-15 take
-1024, so a mixed cluster needs voters short enough to fit (ids 1 to about 230, or about 45
-sixteen-digit ones; with the longest cluster name, below, 1 to about 210, or 40), and an older server drops a longer hello saying so only at debug level.
+1024, so a mixed cluster needs voters short enough to fit (ids 1 to about 210, or about 40
+sixteen-digit ones; with the longest cluster name, below, 1 to about 190, or 35), and an older server drops a longer hello saying so only at debug level.
 
 And the name of the server's cluster ("cluster"), if it has one, which check_peer compares before
 the rest: a server of another cluster is refused (DECISIONS.md, "A cluster's name"). A hello
@@ -54,8 +54,9 @@ without it is taken; one whose "cluster" is not a string is refused.
 
 And what the sender has heard the server it dials hold ("heard": {"dir", "term", "last", "vote"},
 raft_kv.heard), so that one started on an older copy of its directory finds out from the first peer
-that knows, before that peer asks it for anything (Server._check_hello). A hello without it is taken;
-one whose "heard" has another form is refused.
+that knows, before that peer asks it for anything (Server._check_hello). If the sender has heard the run
+it knows of say more, that goes too ("since", of the same form): the server it dials may have started
+again unheard. A hello without them is taken; one where either has another form is refused.
 
 A leader sends a snapshot in pieces (figure 13, RaftConfig.snapshot_chunk_size), the next when the
 follower answers the last, and the current piece again with every heartbeat until it does. Here an
@@ -217,9 +218,9 @@ class _Peer:
                     hello["voters"] = self.t.voters
                 if self.t.cluster is not None:
                     hello["cluster"] = self.t.cluster
-                heard = self.t.heard_of(self.id) if self.t.heard_of is not None else None
-                if heard is not None:
-                    hello["heard"] = heard
+                # Asked now, not before the dial: more may have been heard while it connected.
+                heard = self.t.heard_of(self.id) if self.t.heard_of is not None else []
+                hello.update(zip(("heard", "since"), heard))
                 writer.write(encode(hello))
                 self.connects += 1
                 opened = loop.time()
@@ -348,8 +349,8 @@ class Transport:
         self.voters: Optional[list[NodeId]] = None
         #: The name of this server's cluster, sent in every hello as "cluster" (None: not sent).
         self.cluster: Optional[str] = None
-        #: What this server has heard a peer hold, for the hello that dials it as "heard" (None: not sent).
-        self.heard_of: Optional[Callable[[NodeId], Optional[dict[str, Any]]]] = None
+        #: What this server has heard a peer hold, at most two, for the hello that dials it as "heard" and "since".
+        self.heard_of: Optional[Callable[[NodeId], list[dict[str, Any]]]] = None
         #: The version of the protocol this server speaks, and the only one it takes.
         self.version = HELLO_VERSION
         #: Called with a peer's id, or None for a client, the protocol version its hello named, when
@@ -357,7 +358,7 @@ class Transport:
         #: whatever it does.
         self.on_version: Optional[Callable[[Optional[NodeId], int, Any], None]] = None
         #: Awaited with a peer's id and its hello (checked for form: "dir" and "cluster" strings,
-        #: "voters" a list of natural numbers, "heard" as _heard_ok says, when present) before any message from that connection is taken; a
+        #: "voters" a list of natural numbers, "heard" and "since" as _heard_ok says, when present) before any message from that connection is taken; a
         #: string it returns refuses the connection, as the reason.
         self.check_peer: Optional[Callable[[NodeId, dict[str, Any]], Awaitable[Optional[str]]]] = None
 
@@ -493,7 +494,7 @@ class Transport:
                 or ("cluster" in hello and type(hello["cluster"]) is not str)
                 or ("voters" in hello and not (type(hello["voters"]) is list
                                                and all(type(v) is int and v >= 0 for v in hello["voters"])))
-                or ("heard" in hello and not _heard_ok(hello["heard"]))
+                or any(k in hello and not _heard_ok(hello[k]) for k in ("heard", "since"))
             ):
                 self.rejected += 1
                 self.on_error(f"rejected a connection with hello {hello!r}")

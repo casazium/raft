@@ -7029,6 +7029,8 @@ under its sender's directory: a term, and in it a last index and a vote (`raft_k
   directory, by its id (`"heard"`). What the peer says in the run it is in now is kept apart: as soon as a copy that
   leads is heard from, its own messages, of a later term, would replace what it is to be told (the review's second round).
   A run is known by the boot number in its hello. The hello comes before any message on its connection.
+  (Fixed since: a copy dialed before its own hello had come was told too little, or nothing, and answered; see
+  "An older copy, told before its own hello".)
 - **Judged by what was said.** The peer keeps what its directory held when it opened it, and the most it has told each
   other server since, by term. A server that has heard more heard it from a later copy, so the peer stops
   (`OldDirectory`), logging why once at ERROR. So since a copy was started, **no server gets a vote or an answer
@@ -7047,7 +7049,7 @@ under its sender's directory: a term, and in it a last index and a vote (`raft_k
 - **Older releases:** one ignores `"heard"`, and one that sends none is taken as before. No format or protocol version
   changes. An older release also ignores `OLD`, and opens a marked directory. The hello is about 90 bytes longer, so a
   server from before 2026-12-15, which takes 1,024, hears one with ids 1 to 233 (47 sixteen-digit ids), or 214 (42) with
-  the longest cluster name.
+  the longest cluster name. (Since: up to twice that; see "An older copy, told before its own hello".)
 - **Cost:** about 1.6 µs for a message received and 0.8 µs for one sent, and a small file replaced once a minute (two
   syncs) while anything changes.
 
@@ -7165,3 +7167,54 @@ listens taken by neither, then a start, and the port closed by the stop; a leade
 the server now forgets the disk thread itself after a failed start, which hid what the storage does on opening again.
 It now also names a storage test that gives a Storage a thread, shuts the thread down and opens the Storage again
 (`test_opened_again_it_forgets_the_thread_it_was_given`), and is caught. All 797 Python mutants caught.
+
+## An older copy, told before its own hello
+
+Dated 2026-12-21. A test of "An older copy of a directory" failed once on CI (macOS, 3.15, on `33788a4`): the copy did
+stop, but for a log index in term 3, not for never having reached term 3. The test was right. To be judged on that index, the
+copy must have spoken to server 2 in term 3, which it had only learned from 2, whose hello should have stopped it first.
+
+**The bug.** What a server is told is what its runs before the one it is in said, and a run is known by the hello it sends. A server that
+dialed a restarted peer before that peer's own hello had come still took it to be in its last run, so told it only what the runs before
+*that* one had said: nothing, if that was the first. The hello was taken, and the copy answered whatever followed,
+until its own hello came and it was dialed again.
+
+**Measured on `33788a4`:** a copy from term 1, the cluster in term 3, server 2 leading, and the copy's own dials held back.
+
+| held back | 2's first hello claimed | the copy told 2 | stopped after |
+| --- | --- | --- | --- |
+| 0 s | term 3 | nothing | 0.01 s |
+| 0.3 s | nothing, and was taken | an answer in term 3 | 0.31 s |
+| 2 s | nothing, and was taken | an answer in term 3 | 2.01 s |
+
+The wait is as long as the copy cannot reach 2 while 2 can reach it, so without bound on a path that is cut one way. Meanwhile it could
+vote again in a term it had voted in, or help elect a leader without entries it had confirmed. With the fix: 0.02 s in the last two, nothing told.
+
+**The change.** The hello carries both: `"heard"`, what the runs before the known one said, and `"since"`, all that has been heard, when that is
+more. Neither will do alone: the first misses a run not heard to start, and the second may hold only a copy's own words, of a later
+term, which replaced what it had lost. A peer still in the run it is known by finds nothing lost in `"since"`: what it said then is among
+what it has told. The first hello to a peer in its first known run now also carries what it said, as `"heard"`.
+
+- **Older releases:** `40c1316` and `33788a4` ignore `"since"`, so a copy running one is caught as before, except after a first run, now
+  covered; and they send none, so a copy of this release can still answer one of them first. The bug is gone once all are upgraded. No
+  protocol version changes.
+- **The hello** is about 90 bytes longer again when it has both: a server from before 2026-12-15 (1,024 bytes) hears one with ids
+  1 to 212 (41 sixteen-digit ids), or 193 (36) with the longest cluster name.
+
+**Not covered:** a last message of the peer's earlier run still unread in this server's socket when it dials the copy: it is not told until
+the copy's own hello has come.
+
+**Rejected:** accepting either reason in the test, as was first proposed: it would have hidden this.
+
+**Tests** (`tests/test_old_directory.py`): a copy that cannot dial at all is stopped by the first hello to it, having sent nothing, where
+the known run was its first and where it was not (0 of 10 runs passed before, 48 of 48 after, on 3.11 and 3.15 under load); a running
+server dialed again five times as it says more is not stopped; either of the two finds a copy when the other does not; what is told is
+asked for once connected; what is told of a run, and of the next; bad forms of `"since"` refused.
+
+**Review** (one independent agent, its own copy and probes). It found no bug in the change, and reproduced the one it fixes. The healthy
+server's test had never sent `"since"`: a planted bug that stopped healthy servers for good passed every test. It now does,
+and that bug, a `"heard"` ignored beside `"since"`, and asking before the dial are mutants. No healthy server stopped in its 8 stress runs
+(141 power cuts, partitions, one-way cuts, snapshots; `"since"` judged 548 times), nor in 2 runs mixed with `33788a4` (29 cuts);
+membership changes it checked by reading only.
+
+**Mutants:** 10 in this section; four of "An older copy of a directory" were re-anchored to the moved lines, with their tests.
