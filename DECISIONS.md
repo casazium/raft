@@ -7321,4 +7321,51 @@ now drives `Clients.serve`. Clients no longer read through
 `read_frame`, so a peer's frame nested too deeply has a test of its own in `tests/test_transport.py`.
 
 **Mutants:** 73 in this section, all caught. Two older ones (`answer_keeps_its_slot`, `answer_raises_when_the_client_is_gone`) moved
-with their code to `clients.py`. All 880 Python mutants caught.
+with their code to `clients.py`. All 880 Python mutants caught, on a Mac. (Fixed since: on CI's Linux `slow_reader_closed` survived; "Two tests that misread
+the server, and one that missed a client".)
+
+## Two tests that misread the server, and one that missed a client
+
+Dated 2026-12-22. CI failed twice on `77db225` (macOS, 3.15), each time in one test, and each time the test was wrong and the server right.
+
+**Holding the inbox.** `test_a_change_whose_caller_gave_up_before_it_ran_is_not_made` failed on CI (macOS, 3.15, on `77db225`): the inbox
+it holds was empty (`0 != 1`) where the change should have been waiting.
+
+**The cause** is the test, not the server. It holds the inbox by setting `_pump_scheduled`, so that nothing schedules a pump. A pump
+scheduled just before (by a timer, most likely: the log cannot say) still ran and cleared the flag, so the change scheduled a pump of its own, which took it.
+
+**Measured** by queueing a pump just before the test takes hold: 10 of 10 failed with CI's message, on `77db225` and on its parent alike, so not from
+the limits on clients. Left alone, neither failed in 100 runs. `test_a_full_inbox_holds_the_transport_until_it_has_room` holds the
+inbox the same way, and failed 20 of 20 so.
+
+**The change.** Both tests wait until no pump is scheduled and the inbox is empty, then hold it. The first also counted everything in the
+inbox, and so failed 20 of 20 when something else joined it while held, as a heartbeat's timer can; it now looks for the change itself. After:
+0 of 20 for each test, in each case.
+
+**Review** (one independent agent, its own copy): a test bug, and neither test weaker: old and new caught the same seven planted bugs, 3 of 3 each.
+It corrected the cause above, which had the first pump taking the change, and found that a wait polling every 10 ms could time out
+when every pass of the loop takes 30 ms (3 of 12 runs), so the wait now looks at each pass, for up to 5 s.
+
+**A close that came as an error.** `test_a_frame_begun_and_not_finished_in_time_is_dropped_and_an_idle_client_is_not` failed on the rerun: the client was
+to be dropped within 3 s, and was not seen to be (3.03 s). The log shows its writes failing every 52 ms for the last 2.3 s, and asyncio says so
+only from the fifth, so the connection was lost about 0.4 s after the frame began, when it was due. The test waited for `StreamReader.at_eof()`. When a connection ends in an error (a reset, or a write that meets the close before the
+reader does) asyncio gives the reader the exception and never an end, so that stays false for good. The test writes every 50 ms, so it
+can meet the close. With the server's close made a reset, it failed 5 of 5 with CI's message; left alone, 0 of 100. `Conn.gone()` in the tests now counts
+either as closed: 0 of 20 on each Python, reset or not. The five other uses of `at_eof()` in that file checked that a client was still
+connected, and would have passed for one that had been reset; four use `gone()` too. The fifth client never reads its answers, and with some unread
+neither shows a close, so that test asks the server instead.
+
+**Review** (the same agent): the cause is right and nothing is hidden. It found that fifth check, the account of the log above corrected, and
+one more test that a reset could fail: `test_a_hello_past_the_old_limit_is_taken_and_one_past_hello_max_is_not`, not seen failing, failed 10 of 10
+with the server's reads held to 16 KiB. It takes a reset now.
+
+**A client that reads some and stops.** The Mutants workflow on `77db225` caught 879 of 880: `slow_reader_closed` survived. As written it did not close a slow
+reader: it kept for good a client that had read anything at all, and no test had a client that read some and stopped. The test caught it only by the
+client that reads nothing, when the system's buffers took more of its answer after the first write, as they do on a Mac. With those buffers
+counted full from the start, the old test missed it 6 of 6. The server was right, and untested. The test now has a third
+client, which reads 4 MiB of its 12 and stops: 6 of 6 caught so, on each Python, and 0 of 6 failed without the mutant. It needs the system to hold
+less than about 8 MiB for a connection, or the server has nothing left unread to see. The review found the account right with a model of the test on
+Linux (not the test itself, for want of a Python there): 3 MiB or more stayed with the server in 12 of 12 runs, with receive buffers of up to 6 and up to 32 MiB.
+
+**Mutants:** one new. `reader_that_stopped_kept` is what `slow_reader_closed` was, and that one now does what its name says. `change_after_caller_gave_up`
+and `full_inbox_never_waits` name the tests of the inbox, and are caught (3 of 3). All 881 Python mutants caught, on a Mac.

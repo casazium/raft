@@ -734,7 +734,10 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
         w.write(frame)
         await w.drain()
         async with asyncio.timeout(5):
-            self.assertEqual(await r.read(), b"")  # the listener hung up
+            try:
+                self.assertEqual(await r.read(), b"")  # the listener hung up
+            except ConnectionError:
+                pass  # so it did, with some of the frame unread: a reset
         w.close()
         said = f"bytes (limit {transport.HELLO_MAX})"
         await until(lambda: any(e.startswith("inbound connection: frame of ") and e.endswith(said) for e in self.errors))

@@ -134,13 +134,23 @@ class ServerPathsTest(unittest.IsolatedAsyncioTestCase):
         await until(lambda: s.view().role == "leader")
         return s
 
+    async def hold_inbox(self, s: Server) -> None:
+        """Have _enqueue queue without scheduling a pump, as while the loop is busy. A pump that a timer or
+        a message scheduled just before would still run, and clear the flag: let it run first."""
+        async with asyncio.timeout(5):
+            while s._pump_scheduled or s._inbox:
+                await asyncio.sleep(0)  # each pass of the loop: a poll could keep meeting a heartbeat's pump
+        s._pump_scheduled = True
+
     async def change_with_inbox_held(self, s: Server, give_up: bool) -> None:
         """Ask to add server 2 while the inbox is held, give up or not, then let the inbox run."""
-        s._pump_scheduled = True  # _enqueue queues without scheduling a pump
+        await self.hold_inbox(s)
         task = asyncio.ensure_future(s.change_config([1, 2], timeout=None))
         await asyncio.sleep(0)
         await asyncio.sleep(0)
-        self.assertEqual(len(s._inbox), 1)  # its go() waits in the inbox
+        # Its go() waits in the inbox, where a heartbeat's timer may have joined it.
+        waiting = [getattr(f, "__qualname__", "") for f in s._inbox]
+        self.assertEqual(waiting.count("Server.change_config.<locals>.go"), 1, waiting)
         if give_up:
             task.cancel()
         s._pump_scheduled = False
@@ -194,7 +204,7 @@ class ServerPathsTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_full_inbox_holds_the_transport_until_it_has_room(self) -> None:
         s = await self.single()
-        s._pump_scheduled = True  # hold the pump, as a busy loop would
+        await self.hold_inbox(s)
         for _ in range(INBOX_MAX - 1):
             s._enqueue(lambda: None)
         await asyncio.wait_for(s._flow(), 1.0)  # one short of full: no wait

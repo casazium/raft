@@ -50,6 +50,11 @@ class Conn:
     async def answer(self) -> Any:
         return await asyncio.wait_for(read_frame(self.r, 1000), 5)
 
+    def gone(self) -> bool:
+        """Whether the server has closed it. at_eof() alone misses a close that came as a reset, or that a write
+        met first: the reader is then given the exception, and never an end. A plain close is not seen while answers are unread."""
+        return self.r.at_eof() or self.r.exception() is not None
+
     async def closed(self, timeout: float = 5) -> bool:
         try:
             while await asyncio.wait_for(self.r.read(65536), timeout):
@@ -186,7 +191,7 @@ class ClientLimitsTest(unittest.IsolatedAsyncioTestCase):
         silent = [await self.conn(b"") for _ in range(20)]
         for c in silent[:4]:
             self.assertTrue(await c.closed())
-        self.assertFalse(any(c.r.at_eof() for c in silent[4:]))
+        self.assertFalse(any(c.gone() for c in silent[4:]))
         self.assertEqual((await (await self.conn()).ask())["ok"], 7)  # one more, that speaks
         self.assertTrue(await silent[4].closed())
         self.assertEqual(len(s.transport._unsaid), 15)
@@ -201,7 +206,7 @@ class ClientLimitsTest(unittest.IsolatedAsyncioTestCase):
         await until(lambda: len(s.clients) == 2)
         self.assertEqual((await (await self.conn()).ask())["ok"], 7)
         self.assertTrue(await silent[0].closed())
-        self.assertFalse(silent[1].r.at_eof())
+        self.assertFalse(silent[1].gone())
 
     async def test_a_closed_connection_leaves_nothing_behind(self) -> None:
         s = await self.server()
@@ -227,7 +232,7 @@ class ClientLimitsTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await big.closed())
         await until(lambda: self.held(s)[:2] == (230_000, 230_000))
         self.assertEqual((await good.ask())["ok"], 7)
-        self.assertFalse(small.r.at_eof() or other.r.at_eof() or another.r.at_eof())
+        self.assertFalse(small.gone() or other.gone() or another.gone())
         self.assertEqual(dict(s.clients.refused), {"buffered_bytes": 1})
 
     async def test_the_one_closed_for_its_bytes_can_be_the_one_that_sent_them(self) -> None:
@@ -387,7 +392,7 @@ class ClientLimitsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await idle.ask())["ok"], 7)
         late.w.write(struct.pack(">I", 1000) + b"{")
         t = asyncio.get_running_loop().time()
-        while not late.r.at_eof():  # a byte now and then does not help
+        while not late.gone():  # a byte now and then does not help
             self.assertLess(asyncio.get_running_loop().time() - t, 3)
             late.w.write(b" ")
             await asyncio.sleep(0.05)
@@ -409,7 +414,7 @@ class ClientLimitsTest(unittest.IsolatedAsyncioTestCase):
         half = await self.conn(HELLO + b"\0\0")  # a header begun says nothing yet
         self.assertEqual((await waits.ask())["ok"], 7)
         await asyncio.sleep(0.25)  # idle from its answer, not from its question
-        self.assertFalse(waits.r.at_eof())
+        self.assertFalse(waits.gone())
         self.assertTrue(await idle.closed())
         self.assertTrue(await half.closed())
         self.assertEqual(dict(s.clients.refused), {"idle_timeout": 2})
@@ -417,12 +422,15 @@ class ClientLimitsTest(unittest.IsolatedAsyncioTestCase):
     async def test_a_client_that_reads_no_answers_is_closed_and_a_slow_reader_is_not(self) -> None:
         s = await self.server(frame_timeout=0.6)
         n = 12 << 20
-        none, slow = await self.conn(), await self.conn()
-        for c in (none, slow):
+        none, slow, stops = await self.conn(), await self.conn(), await self.conn()
+        for c in (none, slow, stops):
             c.w.write(encode({"id": 1, "op": "query", "query": n, "timeout": 5}))
         none.r._transport.pause_reading()  # type: ignore[attr-defined]
-        await until(lambda: s.clients.held >= 2 * n)
+        await until(lambda: s.clients.held >= 3 * n)
         writers = list(s.clients._open)
+        self.assertEqual(len(writers), 3)
+        await stops.r.readexactly(4 << 20)  # more than the system's buffers held, so the server saw it read
+        stops.r._transport.pause_reading()  # type: ignore[attr-defined]
         got = 0
         t = asyncio.get_running_loop().time()
         while got < n:
@@ -432,8 +440,8 @@ class ClientLimitsTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.05)
         self.assertGreater(asyncio.get_running_loop().time() - t, 0.7)  # longer than the limit, but always moving
         await until(lambda: len(s.clients) == 1)
-        self.assertEqual(dict(s.clients.refused), {"unread": 1})
-        self.assertEqual([w.transport.get_write_buffer_size() for w in writers], [0, 0])  # what it was owed is let go
+        self.assertEqual(dict(s.clients.refused), {"unread": 2})  # one that read some and stopped is closed too
+        self.assertEqual([w.transport.get_write_buffer_size() for w in writers], [0, 0, 0])  # what it was owed is let go
         await until(lambda: self.held(s) == (0, 0, s.clients.limits.requests))
 
     async def test_a_client_reading_is_not_taken_for_one_that_is_not_whatever_it_is_sent(self) -> None:
@@ -653,7 +661,7 @@ class ClientLimitsTest(unittest.IsolatedAsyncioTestCase):
         self.assertLess(len(order), 100)
         await until(lambda: len(order) == 201)
         self.assertEqual(most[0], 4)
-        self.assertFalse(flood.r.at_eof())
+        self.assertEqual((len(s.clients), dict(s.clients.refused)), (2, {}))  # asked of the server: flood's answers are unread
         await until(lambda: self.held(s) == (0, 0, 4))
 
     async def test_one_connection_has_no_more_than_its_own_share_at_once(self) -> None:
