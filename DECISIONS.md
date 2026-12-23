@@ -7704,6 +7704,9 @@ And the simulator's mixes with leases, transfers, catch-up, load and no batching
 
 **Tests:** `python/tests/test_apply_slices.py` (23), `test/apply-pauses.test.ts` (12), and one more recording for the port to replay.
 
+(Fixed since: the test of slow commands, which timed the loop's gaps, failed on a GitHub macOS runner on 2026-12-23: a command had no answer in 5 s. It asked for 0.8 s of sleep in all, and took 3.5 s there when it
+passed; with each sleep of 4 ms made 30 ms it failed here the same way, 3 of 3. It now counts the commands applied in a turn of the loop, and has no such limit. The server lost no answer in 900 runs with its timers off.)
+
 **Mutants:** 38 in Python and 15 in TypeScript, all caught; and so are all 1,119 and 236 there are.
 
 **The fuzzer** ran 398 rounds, five minutes of three processes on each Python, and found nothing.

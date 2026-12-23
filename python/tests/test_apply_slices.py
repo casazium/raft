@@ -238,14 +238,12 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         sm = Slow()
         s = await self.start(sm)
         sm.cost = 0.004
-        worst = 0.0
-        work = asyncio.gather(*(s.propose(i) for i in range(200)))
-        while not work.done():
-            a = time.monotonic()
-            await asyncio.sleep(0)
-            worst = max(worst, time.monotonic() - a)
-        await work
-        self.assertLess(worst, 0.1)  # the 64 of one batch in one go: 0.26 s at the least
+        self.count(sm)
+        await asyncio.sleep(0)
+        # Counted, not timed: a sleep may last far longer than asked (on GitHub's macOS runners it did), never less.
+        await asyncio.wait_for(asyncio.gather(*(s.propose(i, timeout=None) for i in range(200))), 60)
+        most = max(sm.turns.count(t) for t in set(sm.turns))
+        self.assertLess(most, 8)  # 20 ms of 4 ms each at the most, and not the 64 of one batch
 
     async def test_a_backlog_goes_on_while_other_input_never_ends(self) -> None:
         with mock.patch("raft_kv.server.APPLY_SLICE", 0):
