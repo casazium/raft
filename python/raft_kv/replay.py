@@ -36,6 +36,7 @@ INPUTS = {
     "endBatch": "end_batch",
     "holdsLease": "holds_lease",
     "cancelRead": "cancel_read",
+    "applyMore": "apply_more",
 }
 
 
@@ -105,6 +106,9 @@ class _Host:
 
     def apply(self, index: int, entry: Any) -> None:
         self._r.out(["apply", index, entry])
+
+    def apply_pause(self) -> bool:
+        return cast(bool, self._r.answer("pause"))
 
     def snapshot(self) -> Any:
         return self._r.answer("snap")

@@ -253,6 +253,11 @@ export interface Host {
   sync(): void;
   /** Hand a committed entry to the state machine. Called in index order, exactly once per index. */
   apply(index: number, entry: LogEntry): void;
+  /**
+   * With RaftConfig.applyPauses, asked before each entry is applied: true to stop before it, for
+   * now. The host must then call RaftNode.applyMore() later, and let it apply something.
+   */
+  applyPause(): boolean;
   /** Capture the state machine as it stands: every entry applied so far, and nothing else. */
   snapshot(): unknown;
   /** Replace the state machine with a snapshot's contents (a restart, or InstallSnapshot). */

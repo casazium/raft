@@ -58,7 +58,7 @@ test('a run whose host throws (an invariant broke) replays up to the throw', () 
   let syncs = 0;
   const host = rec.host({
     now: () => 0, send: () => {}, setTimer: () => {}, persist: () => {}, apply: () => {},
-    snapshot: () => null, restore: () => {}, readReady: () => {}, readRefused: () => {},
+    snapshot: () => null, restore: () => {}, readReady: () => {}, readRefused: () => {}, applyPause: () => false,
     sync: () => {
       if (++syncs === 2) throw new Error('invariant');
     },

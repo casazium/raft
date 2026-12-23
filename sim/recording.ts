@@ -21,7 +21,7 @@ import type { Host, NodeId, PersistentState } from '../src/types.ts';
 /** Every method that changes a node or asks its host anything. Others only inspect. */
 export const INPUTS = [
   'start', 'onMessage', 'onTimer', 'propose', 'read', 'changeConfig', 'addServer',
-  'transferLeadership', 'endBatch', 'holdsLease', 'cancelRead',
+  'transferLeadership', 'endBatch', 'holdsLease', 'cancelRead', 'applyMore',
 ] as const;
 
 export interface RecordingHeader {
@@ -92,6 +92,7 @@ export class NodeRecorder {
       persist: (record) => this.out(['persist', record], () => inner.persist(record)),
       sync: () => this.out(['sync'], () => inner.sync()),
       apply: (index, entry) => this.out(['apply', index, entry], () => inner.apply(index, entry)),
+      applyPause: () => this.answer('pause', () => inner.applyPause()),
       snapshot: () => this.answer('snap', () => inner.snapshot()),
       restore: (snapshot) => this.out(['restore', snapshot], () => inner.restore(snapshot)),
       readReady: (token) => this.out(['ready', token], () => inner.readReady(token)),
@@ -217,6 +218,7 @@ export class Replayer {
       persist: (record) => this.expectOut(['persist', record]),
       sync: () => this.expectOut(['sync']),
       apply: (index, entry) => this.expectOut(['apply', index, entry]),
+      applyPause: () => this.expectAnswer('pause') as boolean,
       snapshot: () => this.expectAnswer('snap'),
       restore: (snapshot) => this.expectOut(['restore', snapshot]),
       readReady: (token) => this.expectOut(['ready', token]),

@@ -23,7 +23,7 @@ from raft_kv.types import _short
 # Plain fsync: what is synced is the same, without waiting on the drive's cache (raft_kv.storage.SYNC_MODES).
 SYNC = "fsync"
 FIX = os.path.join(os.path.dirname(__file__), "fixtures")
-PROFILES = ["default", "sparse", "membership", "lease", "catchup", "transfer", "follower", "inflight"]
+PROFILES = ["default", "sparse", "membership", "lease", "catchup", "transfer", "follower", "inflight", "pauses"]
 
 
 def record_runs() -> list[tuple[Optional[dict[str, Any]], list[dict[str, Any]]]]:

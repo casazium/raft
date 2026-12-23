@@ -199,6 +199,11 @@ class Host(Protocol):
         do). src/node.ts passes undefined there, so recordings carry it."""
         ...
 
+    def apply_pause(self) -> bool:
+        """Asked before each entry is applied, with RaftConfig.apply_pauses: True to stop before it.
+        The host must then call RaftNode.apply_more() later, and let it apply something."""
+        ...
+
     def snapshot(self) -> Any:
         """Capture the state machine as it stands: every entry applied so far, and nothing else."""
         ...

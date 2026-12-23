@@ -26,6 +26,7 @@ function rig(): Rig {
     restore: () => {},
     readReady: () => {},
     readRefused: () => {},
+    applyPause: () => false,
   };
   return r;
 }

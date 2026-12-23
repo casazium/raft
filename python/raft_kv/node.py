@@ -92,6 +92,10 @@ class RaftConfig:
     pipeline: bool = True
     share_read_rounds: bool = True
     batch: bool = False
+    #: Before applying each entry, ask the host (Host.apply_pause) whether to stop there for now. The
+    #: host then calls apply_more() until apply_pending() is 0 (DECISIONS.md, "Entries applied
+    #: a slice at a time"). Off: an entry is applied as soon as this server knows it is committed.
+    apply_pauses: bool = False
     #: Figure 13: the most characters of snapshot text (snapshot_text) one InstallSnapshot carries.
     snapshot_chunk_size: int = DEFAULT_SNAPSHOT_CHUNK
     planted_bugs: dict[str, bool] = field(default_factory=dict)
@@ -421,7 +425,8 @@ class RaftNode:
 
     def propose(self, command: Any) -> Optional[dict[str, int]]:
         """Client request: where the command was placed, {"index", "term"}, or None if not leader. A
-        sole voter with config.batch off commits and applies it before this returns."""
+        sole voter with config.batch off commits it before this returns, and applies it too unless the
+        host pauses (apply_pauses)."""
         if self._role != "leader" or self._transfer_target is not None:
             return None
         self._log.append({"term": self._current_term, "command": command})
@@ -859,6 +864,7 @@ class RaftNode:
 
         base = min(prev_log_index, self._last_log_index()) if self._bugs.get("skipPrevLogCheck") else prev_log_index
         changed = False
+        new_config = False
         for k, incoming in enumerate(entries):
             index = base + 1 + k
             if index <= self._last_log_index():
@@ -866,12 +872,14 @@ class RaftNode:
                     continue
                 del self._log[index - self._snap_index - 1 :]
             self._mark_dirty(index)
+            new_config = self._config_moves(index, entries[k:])
             self._log.extend(entries[k:])
             self._term_run = None
             changed = True
             break
         if changed:
-            self._refresh_config()
+            if new_config:
+                self._refresh_config()
             self._persist()
 
         last_new = base + len(entries)
@@ -1399,6 +1407,8 @@ class RaftNode:
 
     def _apply_committed(self) -> None:
         while self._last_applied < self._commit_index:
+            if self._config.apply_pauses and self._host.apply_pause():
+                break
             self._last_applied += 1
             i = self._last_applied - self._snap_index - 1
             # src/node.ts indexes past the end as undefined, which a recording writes as null.
@@ -1470,6 +1480,18 @@ class RaftNode:
             return
         self._flush()
         self._host.send(to, msg)
+
+    def apply_pending(self) -> int:
+        """How many entries known to be committed are still to be applied: the host paused (apply_pauses)."""
+        return self._commit_index - self._last_applied
+
+    def unapplied(self) -> int:
+        """How many entries of the log are still to be applied, committed or not."""
+        return self._last_log_index() - self._last_applied
+
+    def apply_more(self) -> None:
+        """Go on applying where the host paused."""
+        self._apply_committed()
 
     def batch_pending(self) -> bool:
         """Batching: anything held, owed or unsynced, so the host should end the batch."""
@@ -1549,6 +1571,12 @@ class RaftNode:
                 return list(c["config"])
             i -= 1
         return list(self._snapshot["config"] if self._snapshot else self._initial_voters)
+
+    def _config_moves(self, frm: int, entries: Sequence[LogEntry]) -> bool:
+        """Whether _refresh_config() can find anything new once `entries` replace the log from index
+        `frm`. It searches the whole log, which for each of many messages, with a long log, held a
+        follower up for longer than an election timeout. Below the snapshot the index is the snapshot's."""
+        return frm <= self._config_index or self._config_index < self._snap_index or any(is_config_command(e["command"]) for e in entries)
 
     def _refresh_config(self) -> None:
         index = self._snap_index

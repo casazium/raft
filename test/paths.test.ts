@@ -28,6 +28,7 @@ function rig(): Rig {
     restore: () => {},
     readReady: () => {},
     readRefused: () => {},
+    applyPause: () => false,
   };
   return { host, sent, clock };
 }
@@ -682,6 +683,7 @@ test('a refusal that moves nothing still serves the read it completes, with real
     send: (to, msg) => queue.push({ from: id, to, msg }),
     readReady: (t) => ready.push(t),
     readRefused: () => {},
+    applyPause: () => false,
   });
   const e = (term: number) => ({ term, command: null });
   const log = (n: number, term: number) => [e(1), e(1), e(1), ...Array.from({ length: n }, () => e(term))];

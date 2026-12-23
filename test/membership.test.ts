@@ -25,6 +25,7 @@ function recorder(): Recorder {
     restore: () => {},
     readReady: () => {},
     readRefused: () => {},
+    applyPause: () => false,
   };
   return r;
 }

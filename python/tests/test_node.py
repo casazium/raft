@@ -39,6 +39,9 @@ class Host:
         self.calls.append("apply")
         self.applied.append((index, entry["command"]))
 
+    def apply_pause(self) -> bool:
+        return False
+
     def snapshot(self) -> Any:
         return None
 

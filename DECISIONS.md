@@ -7625,6 +7625,7 @@ in 1,993 rounds, and three mistakes of the fuzzer's.
 - **One slow query** still holds the loop for as long as it takes.
 - **Commands with large results do what large reads did:** 128 at once, each with a result of 500 KB, still depose the leader (5 of 5, before and now; the reviewer's). Each result is encoded and parsed as its
   entry is applied, inside the batch.
+  (Fixed since: "Entries applied a slice at a time".)
 - **One frame of 1.6 MB made of small lists** holds the loop for about 0.1 s as it is parsed.
 - **A waiting that is not computing,** a `time.sleep()` say, and a wrong leader's address: planted by the reviewer, not noticed.
 - **On 3.11 a query in the same process that raises `StopIteration`** stops the server, as before.
@@ -7643,3 +7644,63 @@ And an older test that looked at a read's answer in the same turn, and two mutan
 **Tests** (`tests/test_fuzz.py`, 17): each fault found; what the fuzzer holds a server to; a short run on three kinds of settings; faults planted in the server, which it must find.
 
 **Mutants:** 23 in this section, all caught. Five older ones, whose code moved, were re-anchored. All 1,081 Python mutants caught, on a Mac.
+
+## Entries applied a slice at a time
+
+Dated 2026-12-23. "Fuzzing the client protocol" left one fault open: one client sending commands with large results deposed the leader. Measured on `7d641f7` and now, three server processes, four connections to each with 128
+commands in flight, each with a result of 500 KB, beside a client writing one at a time:
+
+| | before | now |
+| --- | --- | --- |
+| worst write beside it, 3 runs | 5.7, 15.0 and 20.0 s | 0.53, 0.46 and 0.58 s |
+| the leader is the same afterwards | 0 of 3 | 3 of 3 |
+| the loop held, at worst | 1.0 to 1.7 s | 71 ms |
+
+**Where the time went,** by samples of the stack: about half in encoding and parsing each result as its entry is applied, on every server, inside the node's batch; and half in writing the answers, all let go by one sync.
+The brief for this change had named only the first.
+
+**The design:**
+- **The host may stop the node before any committed entry** (`RaftConfig.applyPauses`, `Host.applyPause`), and has it go on later (`applyMore`), in both languages. Everything in the node that needs an entry applied already went by
+  `lastApplied`: reads, snapshots. So `lastApplied` may trail `commitIndex` for a while, where before the two differed only inside one call. Off by default, and then a node does what it did, to the byte: 60 seeds of each of the 8 profiles,
+  recorded on both commits, are the same.
+- **The server applies for 5 ms in a turn of the loop** (`APPLY_SLICE`), then lets the loop go on.
+- **Answers are encoded and written for 5 ms in a turn** (`WRITE_SLICE`), first come, first written. The first version let each connection try again in the next turn: the one that had just written was always first, and
+  the honest client's answer waited 20 s.
+- **A leader that is behind places no more commands** (`_behind`): with over 64 committed entries to apply, or over 1,024 in its log. They wait in the order they came; one that times out first is never placed.
+  And a server over 64 behind, leader or not, applies for 20 ms at a time.
+
+**Rejected:** a limit on the size of a result, which must be the same on every replica and does nothing for commands that are slow rather than large; and a queue in the server, with the node told that all is applied, which `snapshot()` would have
+to work through in one go.
+
+**Found on the way:** a follower searched its whole log for a configuration change for every message with new entries. With a long log and many messages in a batch that held its loop for 0.37 to 0.73 s, and a leader was deposed in 2 of 4
+runs. It now searches only if one can have changed. The recordings above are the same with it.
+
+**What it costs:** small commands, four pairs of runs: 14,842/s before and 14,858/s now with 64 at once, 17,968/s and 17,619/s (2% fewer) with 256.
+
+**The simulator** has a profile `pauses`: the follower mix, with servers that stop after a few entries, drawn at random, and go on up to 30 ms later. 10,000 seeds and none failed; nor did 400 each of transfer (with leases), catch-up and
+sparse with pauses. A read must now see what any server knew to be committed, though none had applied it, or the check would have been weaker with pauses on.
+
+**Not covered:**
+- **A follower slower than its leader** still falls behind without limit: it acknowledges what it has stored. With commands that cost it twice what they cost the leader, up to 2,983 entries in 30 s, and with the leader then killed the
+  next write took 1.1 to 1.3 s (0.6 to 0.9 s before, when such a load kept deposing leaders instead).
+- **One command** still holds the loop for as long as it takes.
+- **A snapshot** copies every session's recorded results in one go: 300 of 500 KB hold the loop for 0.39 s, as before.
+- **Fairness:** the client writing one at a time gets about 9 writes a second beside that load, not 1,150. Quotas are for that.
+
+**Review.** One independent review, in its own copy. It found no violation in 2,250 seeds of eight mixes with pauses, and nothing left behind in 79 runs of clients that hang up, time out or are cut off. It changed the design:
+
+| found | then | now |
+| --- | --- | --- |
+| a request that times out gives its place to another while its entry waits, so with short timeouts nothing limited how far a leader fell behind: 20 s of 500 KB results at 50 ms, then the next write | 16.1 s, 16,037 entries behind (parent: 2.6 s) | 0.2 to 0.3 s, 226 to 520 behind, no change of leader |
+| the same with commands of 1 ms | 12.3 s (parent: 0.6 s) | 0.2 s |
+| followers fall behind | without limit | catch up faster; still without limit, above |
+| a test of the loop's gaps passed 2 times in 10 without the change: it counted on all in one go, and a batch is 64 | luck | 0.26 s at the least without, under 0.1 s asked |
+| the slices' own lengths, a result kept until its bytes are read, and a backlog under constant input: mutants that lived | 5 | each has a test |
+
+And the simulator's mixes with leases, transfers, catch-up, load and no batching, which it had run by hand, are now in a test.
+
+**Tests:** `python/tests/test_apply_slices.py` (23), `test/apply-pauses.test.ts` (12), and one more recording for the port to replay.
+
+**Mutants:** 38 in Python and 15 in TypeScript, all caught; and so are all 1,119 and 236 there are.
+
+**The fuzzer** ran 398 rounds, five minutes of three processes on each Python, and found nothing.

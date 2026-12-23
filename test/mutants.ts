@@ -1576,4 +1576,113 @@ const UNCOVERED: Mutant[] = [
   },
 ];
 
-export const MUTANTS: readonly Mutant[] = [...COVERAGE, ...UNCOVERED];
+/** Each new path of DECISIONS.md "Entries applied a slice at a time". */
+const APPLY_PAUSES: Mutant[] = [
+  {
+    name: "pause-not-taken",
+    path: "src/node.ts",
+    edits: [["if (this.config.applyPauses && this.host.applyPause()) break;", "if (this.config.applyPauses) this.host.applyPause();"]],
+    file: "test/apply-pauses.test.ts",
+    tests: ["a node stops before an entry where its host says, and goes on from there"],
+  },
+  {
+    name: "pause-asked-unasked-for",
+    path: "src/node.ts",
+    edits: [["if (this.config.applyPauses && this.host.applyPause()) break;", "if (this.host.applyPause()) break;"]],
+    file: "test/apply-pauses.test.ts",
+    tests: ["a host is not asked unless applyPauses is on"],
+  },
+  {
+    name: "pause-skips-an-entry",
+    path: "src/node.ts",
+    edits: [["if (this.config.applyPauses && this.host.applyPause()) break;", "if (this.config.applyPauses && this.host.applyPause()) {\n        this.lastApplied += 1;\n        break;\n      }"]],
+    file: "test/apply-pauses.test.ts",
+    tests: ["a node stops before an entry where its host says, and goes on from there"],
+  },
+  {
+    name: "leader-read-ahead-of-its-state",
+    path: "src/node.ts",
+    edits: [["this.lastApplied >= r.index", "true"]],
+    file: "test/apply-pauses.test.ts",
+    tests: ["a leader's read waits until what was committed before it is applied"],
+  },
+  {
+    name: "snapshot-of-what-is-only-committed",
+    path: "src/node.ts",
+    edits: [["    const index = this.lastApplied;\n    const term =", "    const index = this.commitIndex;\n    const term ="]],
+    file: "test/apply-pauses.test.ts",
+    tests: ["a snapshot covers what is applied, not what is committed"],
+  },
+  {
+    name: "always-more-to-apply",
+    path: "src/node.ts",
+    edits: [["    return this.commitIndex - this.lastApplied;", "    return 1;"]],
+    file: "test/apply-pauses.test.ts",
+    tests: ["a node stops before an entry where its host says, and goes on from there"],
+  },
+  {
+    name: "pause-not-recorded",
+    path: "sim/recording.ts",
+    edits: [["      applyPause: () => this.answer('pause', () => inner.applyPause()),", "      applyPause: () => inner.applyPause(),"]],
+    file: "test/apply-pauses.test.ts",
+    tests: ["the simulator pauses servers, and they catch up; its reads and snapshots stay right"],
+  },
+  {
+    name: "sim-apply-more-not-recorded",
+    path: "sim/recording.ts",
+    edits: [["'cancelRead', 'applyMore',", "'cancelRead',"]],
+    file: "test/apply-pauses.test.ts",
+    tests: ["the simulator pauses servers, and they catch up; its reads and snapshots stay right"],
+  },
+  {
+    name: "sim-pauses-left-for-good",
+    path: "sim/simulator.ts",
+    edits: [["    this.paused();\n    this.steps++;", "    this.steps++;"]],
+    file: "test/apply-pauses.test.ts",
+    tests: ["the simulator pauses servers, and they catch up; its reads and snapshots stay right"],
+  },
+  {
+    name: "sim-floor-only-what-is-applied",
+    path: "sim/simulator.ts",
+    edits: [["      this.highestCommitted = Math.max(this.highestCommitted, n.view().commitIndex);\n", ""]],
+    file: "test/apply-pauses.test.ts",
+    tests: ["a read must see what a server knew to be committed, though none had applied it"],
+  },
+  {
+    name: "sim-apply-due-survives-a-crash",
+    path: "sim/simulator.ts",
+    edits: [["    this.applyDue[id] = false;\n    // The node", "    // The node"]],
+    file: "test/apply-pauses.test.ts",
+    tests: ["the simulator pauses servers, and they catch up; its reads and snapshots stay right"],
+  },
+  {
+    name: "log-searched-for-each-message",
+    path: "src/node.ts",
+    edits: [["      if (newConfig) this.refreshConfig();", "      this.refreshConfig();"]],
+    file: "test/apply-pauses.test.ts",
+    tests: ["a node looks for its configuration only where one can have changed"],
+  },
+  {
+    name: "new-configuration-not-seen",
+    path: "src/node.ts",
+    edits: [[" || entries.some((e) => isConfigCommand(e.command))", ""]],
+    file: "test/apply-pauses.test.ts",
+    tests: ["a node looks for its configuration only where one can have changed"],
+  },
+  {
+    name: "configuration-kept-when-replaced",
+    path: "src/node.ts",
+    edits: [["return from <= this.configIndex || ", "return "]],
+    file: "test/apply-pauses.test.ts",
+    tests: ["a node looks for its configuration only where one can have changed"],
+  },
+  {
+    name: "configuration-index-not-the-snapshots",
+    path: "src/node.ts",
+    edits: [[" || this.configIndex < this.snapIndex ||", " ||"]],
+    file: "test/apply-pauses.test.ts",
+    tests: ["a node looks for its configuration only where one can have changed"],
+  },
+];
+
+export const MUTANTS: readonly Mutant[] = [...COVERAGE, ...UNCOVERED, ...APPLY_PAUSES];

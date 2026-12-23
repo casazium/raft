@@ -145,7 +145,8 @@ another client is refused.
 - A fuzzer (coverage-guided, e.g. Atheris, or a generator in the tests) over the client hello,
   frames and requests, run against a live server, with the invariant that the server keeps
   running, answers well-formed requests, and stays within its limits.
-  (Done: `python -m tests.fuzz`, a generator; it is not guided by coverage. `DECISIONS.md`, "Fuzzing the client protocol".)
+  (Done: `python -m tests.fuzz`, a generator; it is not guided by coverage. `DECISIONS.md`, "Fuzzing the client protocol". The one fault it left open, large
+  results deposing the leader, is fixed: "Entries applied a slice at a time".)
 
 Done when a long fuzz run finds nothing new, and every crash found on the way is a test.
 

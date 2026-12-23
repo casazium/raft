@@ -17,6 +17,8 @@ the event loop" below); the event loop goes on
 meanwhile, and what arrives becomes the next batch. Once INBOX_MAX inputs are waiting, the
 connections stop reading until the inbox drains below it, so a server that is behind leaves
 messages in the sockets rather than in memory, and its timers are not stuck behind a long queue.
+Committed entries are applied for APPLY_SLICE in a turn of the loop, and the rest in the next ones,
+so that commands slow to apply, or with large results, do not keep it from its heartbeats.
 
 Client calls: propose, read and the membership calls, for code in the same process; and remote
 clients (raft_kv.client), on the servers' own port or on their client_addresses, which say so in their hello and then send
@@ -82,6 +84,14 @@ BATCH_MAX = 64
 INBOX_MAX = 1024
 #: Seconds of queries worked out in one go, before everything else has a turn of the event loop.
 READ_SLICE = 0.005
+#: Seconds of committed entries applied in one go, before everything else has a turn.
+APPLY_SLICE = 0.005
+#: With more than this many committed entries still to apply, a leader places no more commands, and
+#: APPLY_LONG is the slice: well under an election timeout, as the loop is held for all of it.
+APPLY_BEHIND = 64
+APPLY_LONG = 0.02
+#: And with more than this many entries, committed or not, that it has not applied. Twice the requests worked on at once by default.
+PLACED_MAX = 1024
 #: Remote clients: the longest timeout a request may ask for.
 MAX_REQUEST_TIMEOUT = 60.0
 #: Seconds between two log lines about one peer's cluster name, or its protocol version, however
@@ -211,6 +221,7 @@ class Server:
         if cfg.planted_bugs:
             raise ValueError("planted bugs are for the simulator's checkers, not a server")
         check_config(cfg, list(self.addresses))  # before anything is read from the disk or sized by it
+        cfg.apply_pauses = True  # _pump goes on with it
         self.config = cfg
         if snapshot_expansion is not None and not (type(snapshot_expansion) in (int, float)
                                                    and math.isfinite(snapshot_expansion) and snapshot_expansion > 0):
@@ -336,6 +347,8 @@ class Server:
         self._reads: dict[int, _PendingRead] = {}
         self._ready: deque[_PendingRead] = deque()  # their state is here (_answer_reads)
         self._answering = False  # _answer_reads is due
+        self._late: deque[Callable[[], None]] = deque()  # commands to place once not _behind
+        self._apply_until: Optional[float] = None  # when this turn has applied enough; None: nothing yet
         # Every future a client call is waiting on, so stop() can fail them all.
         self._waiting: set[asyncio.Future[Any]] = set()
         self._next_token = 0
@@ -657,7 +670,13 @@ class Server:
                 return
             self._place(lambda node: node.propose(entry), fut, local, copy)
 
-        self._enqueue(go)
+        def taken() -> None:
+            if self._late or self._behind():
+                self._late.append(go)
+            else:
+                go()
+
+        self._enqueue(taken)
         return await self._wait(fut, timeout, OutcomeUnknown, lambda: self._drop_proposal(fut))
 
     async def read(self, query: Callable[[Any], Any], timeout: Optional[float] = 5.0) -> Any:
@@ -727,9 +746,16 @@ class Server:
             return
         node = self._node()
         try:
+            self._apply_until = None
             n = 0
             while self._inbox and n < BATCH_MAX:
                 self._inbox.popleft()()
+                n += 1
+            if node.apply_pending():
+                node.apply_more()
+            n = 0
+            while self._late and n < BATCH_MAX and not self._behind():
+                self._late.popleft()()
                 n += 1
             if self.config.batch and node.batch_pending():
                 node.end_batch()
@@ -742,7 +768,7 @@ class Server:
         if len(self._inbox) < INBOX_MAX:
             assert self._room is not None
             self._room.set()
-        if self._inbox and not self._pump_scheduled:
+        if (self._inbox or self._late or node.apply_pending()) and not self._pump_scheduled:
             self._pump_scheduled = True
             assert self._loop is not None
             self._loop.call_soon(self._pump)  # after the loop has polled for I/O
@@ -774,7 +800,7 @@ class Server:
                local: bool = False, copy: bool = True) -> None:
         """Have the node place an entry, and answer `fut` when its index applies. That can be before
         the node returns: with RaftConfig.batch off, a server that is a majority alone commits and
-        applies the entry inside the call that places it. So what applies during the call is kept
+        can apply the entry inside the call that places it. So what applies during the call is kept
         until the entry's index is known (DECISIONS.md, "Applied before it was placed")."""
         applied: dict[int, tuple[Optional[LogEntry], Outcome]] = {}
         self._applied_placing = applied
@@ -872,6 +898,24 @@ class Server:
         for p in self._proposals.pop(index, []):
             if not p.fut.done():
                 self._answer(p, index, entry, out)
+
+    def _behind(self) -> bool:
+        """Whether commands must wait to be placed, as this leader applies more slowly than it commits.
+        A request's place among those in flight is free again once it times out, so nothing else
+        would limit how far behind it falls. One that times out before it is placed never is."""
+        node = self._node()
+        if node.apply_pending() <= APPLY_BEHIND and node.unapplied() <= PLACED_MAX:
+            return False
+        return node.view().role == "leader"
+
+    def _apply_pause(self) -> bool:
+        """Whether the node is to stop before the next committed entry: once this turn of the loop
+        has applied for APPLY_SLICE. _pump has it go on in the next."""
+        now = time.monotonic()
+        if self._apply_until is None:
+            self._apply_until = now + (APPLY_LONG if self._node().apply_pending() > APPLY_BEHIND else APPLY_SLICE)
+            return False
+        return now >= self._apply_until
 
     def _answer(self, p: _Proposal, index: int, entry: Optional[LogEntry], out: Outcome) -> None:
         """Answer a proposal placed at `index`, where `entry` was applied with outcome `out`."""
@@ -1383,6 +1427,7 @@ class Server:
         self._proposals.clear()
         self._reads.clear()
         self._ready.clear()
+        self._late.clear()
         for fut in list(self._waiting):
             if not fut.done():
                 fut.set_exception(e)
@@ -1490,6 +1535,9 @@ class _Host:
 
     def apply(self, index: int, entry: Optional[LogEntry]) -> None:
         self._s._apply(index, entry)
+
+    def apply_pause(self) -> bool:
+        return self._s._apply_pause()
 
     def snapshot(self) -> Any:
         return self._s._snapshot()

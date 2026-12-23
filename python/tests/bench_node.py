@@ -64,6 +64,9 @@ class _Host:
     def read_ready(self, token: int) -> None:
         pass
 
+    def apply_pause(self) -> bool:
+        return False
+
     def read_refused(self, token: int) -> None:
         pass
 

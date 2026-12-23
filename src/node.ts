@@ -163,6 +163,14 @@ export interface RaftConfig {
    */
   batch?: boolean;
   /**
+   * Before applying each entry, ask the host (Host.applyPause) whether to stop there for now. The
+   * host then calls applyMore() until applyPending() is 0, and may handle other inputs in
+   * between, so that many entries that are slow to apply do not keep a server from its heartbeats
+   * (DECISIONS.md, "Entries applied a slice at a time"). Default false: an entry is applied as soon
+   * as the node knows it is committed.
+   */
+  applyPauses?: boolean;
+  /**
    * Figure 13: the most characters of snapshot text (snapshotText) one InstallSnapshot carries.
    * A leader sends the next piece when a follower answers the last, and the current piece again at
    * each heartbeat. Default 1 MiB.
@@ -1074,6 +1082,7 @@ export class RaftNode {
     //    truncate entries a newer request appended.
     const base = this.bugs.skipPrevLogCheck ? Math.min(prevLogIndex, this.lastLogIndex()) : prevLogIndex;
     let changed = false;
+    let newConfig = false;
     for (let k = 0; k < entries.length; k++) {
       const index = base + 1 + k;
       const incoming = entries[k] as LogEntry;
@@ -1082,13 +1091,14 @@ export class RaftNode {
         this.log.length = index - this.snapIndex - 1;
       }
       this.markDirty(index);
+      newConfig = this.configMoves(index, entries.slice(k));
       for (let j = k; j < entries.length; j++) this.log.push(entries[j] as LogEntry);
       this.termRun = null;
       changed = true;
       break;
     }
     if (changed) {
-      this.refreshConfig();
+      if (newConfig) this.refreshConfig();
       this.persist();
     }
 
@@ -1635,9 +1645,23 @@ export class RaftNode {
     return this.termRun.start;
   }
 
-  /** All servers: while commitIndex > lastApplied, apply log[++lastApplied] to the state machine. */
+  /** How many entries known to be committed are still to be applied: the host paused (RaftConfig.applyPauses). */
+  applyPending(): number {
+    return this.commitIndex - this.lastApplied;
+  }
+
+  /** Go on applying where the host paused. */
+  applyMore(): void {
+    this.applyCommitted();
+  }
+
+  /**
+   * All servers: while commitIndex > lastApplied, apply log[++lastApplied] to the state machine,
+   * or until the host pauses. What needs an entry applied goes by lastApplied: reads, snapshots.
+   */
   private applyCommitted(): void {
     while (this.lastApplied < this.commitIndex) {
+      if (this.config.applyPauses && this.host.applyPause()) break;
       this.lastApplied += 1;
       this.host.apply(this.lastApplied, this.log[this.lastApplied - this.snapIndex - 1] as LogEntry);
     }
@@ -1809,6 +1833,15 @@ export class RaftNode {
       if (isConfigCommand(c)) return c.config.slice();
     }
     return (this.snapshot?.config ?? this.initialVoters).slice();
+  }
+
+  /**
+   * Whether refreshConfig() can find anything new once `entries` replace the log from index `from`.
+   * It searches the whole log, which for each of many messages, with a long log, held a follower up
+   * for longer than an election timeout. Below the snapshot the index is the snapshot's.
+   */
+  private configMoves(from: number, entries: readonly LogEntry[]): boolean {
+    return from <= this.configIndex || this.configIndex < this.snapIndex || entries.some((e) => isConfigCommand(e.command));
   }
 
   /** Re-derive the current configuration after the log changed. */

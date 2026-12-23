@@ -24,6 +24,7 @@ function rig(): Rig {
     restore: () => {},
     readReady: (token) => r.ready.push(token),
     readRefused: () => {},
+    applyPause: () => false,
   };
   return r;
 }

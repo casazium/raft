@@ -33,9 +33,10 @@ import math
 import re
 import resource
 import struct
+import time
 from collections import Counter, deque
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional, cast
 
 from .errors import BadRequest, OverRate, QueryFailed
 from .tls import Reader, Secure, Writer
@@ -52,6 +53,8 @@ BUFFERED = 64 << 20
 SLOW_FRAME = 1.0
 #: The most read at once of a frame, so of what is not yet counted.
 _PIECE = 64 << 10
+#: Seconds of answers encoded and written in one go, before everything else has a turn of the event loop.
+WRITE_SLICE = 0.005
 
 
 @dataclass(frozen=True)
@@ -304,6 +307,8 @@ class Clients:
         self.refused: Counter[str] = Counter()
         self._open: dict[Writer, _Conn] = {}
         self._turns = asyncio.Semaphore(limits.requests)
+        self._write_until: Optional[float] = None  # when this turn of the loop has written enough; None: nothing yet
+        self._writes: deque[tuple[asyncio.Future[int], Callable[[], int]]] = deque()  # answers for later turns
         self._timer: Optional[asyncio.TimerHandle] = None
 
     def __len__(self) -> int:
@@ -503,17 +508,58 @@ class Clients:
 
     async def _write(self, c: _Conn, data: bytes, held: int = 0) -> None:
         """Write one answer, holding c.lock, with held bytes of it held already."""
+        await self._written(c, self._put(c, data, held))
+
+    def _put(self, c: _Conn, data: bytes, held: int) -> int:
+        """_write's first half: hand data over to be sent. Returns the bytes more held for it, which _written gives back."""
         more = max(0, len(data) - held)
         self._hold(c, more)
         try:
             c.writer.write(data)
-            c.stuck = (asyncio.get_running_loop().time(), c.writer.transport.get_write_buffer_size())
+        except BaseException:
+            self._release(c, more)
+            raise
+        c.stuck = (asyncio.get_running_loop().time(), c.writer.transport.get_write_buffer_size())
+        return more
+
+    async def _written(self, c: _Conn, more: int) -> None:
+        """Wait until what _put handed over has gone, but for what the transport buffers."""
+        try:
             try:
                 await c.writer.drain()
             finally:
                 c.stuck = None
         finally:
             self._release(c, more)
+
+    async def _sliced(self, write: Callable[[], int]) -> int:
+        """write(), which encodes and writes an answer, now or in a later turn of the loop: each does so for WRITE_SLICE. One
+        sync can let go of all that was applied during it, and written in one go that kept the loop from everything else
+        (DECISIONS.md, "Entries applied a slice at a time"). First come, first written, or one connection's could hold up
+        all others'. Called holding c.lock, so there is one of each connection at most."""
+        if self._write_until is None or time.monotonic() < self._write_until:  # so none are waiting: _next_slice stops only when it is over
+            self._begin_slice()
+            return write()
+        fut = asyncio.get_running_loop().create_future()
+        self._writes.append((fut, write))
+        return cast(int, await fut)
+
+    def _begin_slice(self) -> None:
+        if self._write_until is None:
+            self._write_until = time.monotonic() + WRITE_SLICE
+            asyncio.get_running_loop().call_soon(self._next_slice)
+
+    def _next_slice(self) -> None:
+        self._write_until = None
+        while self._writes and (self._write_until is None or time.monotonic() < self._write_until):
+            self._begin_slice()
+            fut, write = self._writes.popleft()
+            if fut.done():
+                continue  # its connection has ended
+            try:
+                fut.set_result(write())
+            except Exception as e:
+                fut.set_exception(e)
 
     async def _turn(self, c: _Conn, r: _Request) -> None:
         """Wait for a turn: of the client's own first, so that however many it has waiting, few of them are in the line of all."""
@@ -630,14 +676,18 @@ class Clients:
             resp = await self._answer(c, r)
             self._answered(c, r)
             async with c.lock:
-                data = self.encode(resp)
-                if not r.result and len(data) > self.share:  # a command's
-                    data = self.encode({"id": resp["id"], "error": "BadResult",
-                                        "message": f"an answer of {len(data)} bytes; this server sends a client {self.share} at most"})
+                box = [resp]  # emptied as it is encoded, so that it is not kept while its bytes wait to be read
                 del resp
-                await self._write(c, data, r.result)
+                await self._written(c, await self._sliced(lambda: self._put_answer(c, r, box.pop())))
         except OSError:
             pass  # the client went away, or was dropped; its request's fate is what it would have been
+
+    def _put_answer(self, c: _Conn, r: _Request, resp: dict[str, Any]) -> int:
+        data = self.encode(resp)
+        if not r.result and len(data) > self.share:  # a command's
+            data = self.encode({"id": resp["id"], "error": "BadResult",
+                                "message": f"an answer of {len(data)} bytes; this server sends a client {self.share} at most"})
+        return self._put(c, data, r.result)
 
     async def serve(self, reader: Reader, writer: Writer) -> None:
         """Serve one connection, taken with enter(), until it ends. Runs in the transport's connection

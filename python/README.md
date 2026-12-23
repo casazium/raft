@@ -45,11 +45,12 @@ node = RaftNode(my_id, cluster, host, RaftConfig(random=random.random), stored_s
 node.start()
 # then: node.on_message(frm, msg), node.on_timer(kind), node.propose(cmd), node.read(token),
 # node.change_config(voters), node.add_server(id), node.transfer_leadership(id),
-# and node.end_batch() after each batch of inputs when RaftConfig.batch is on.
+# and node.end_batch() after each batch of inputs when RaftConfig.batch is on,
+# and node.apply_more() while node.apply_pending() when RaftConfig.apply_pauses is on.
 ```
 
-`host` implements `raft_kv.Host`: `send`, `now`, `set_timer`, `persist`, `sync`, `apply`, `snapshot`,
-`restore`, `read_ready`. Messages, log entries, snapshots and storage records are plain dicts in the
+`host` implements `raft_kv.Host`: `send`, `now`, `set_timer`, `persist`, `sync`, `apply`,
+`apply_pause`, `snapshot`, `restore`, `read_ready`, `read_refused`. Messages, log entries, snapshots and storage records are plain dicts in the
 TypeScript wire format (camelCase keys, JSON-ready), so a recording's bytes are the same in both
 languages; `apply_record` folds storage records into the state a restarting node is built from.
 ## Server

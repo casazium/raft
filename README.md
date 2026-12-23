@@ -37,14 +37,15 @@ leader no-op. The forgotten-vote bug is found in that mode. PreVote and CheckQuo
 `--classic` turns both off, which is where random seeds still find `readStaleAcks` (seed 10916; with both on, the `inflight` profile does, first at seed 2717). Profiles: `default`, `sparse` (few
 writes, frequent faults) and `membership` (two spare servers, and the leader asked to add or remove
 one among the faults), `lease` (lease reads, drifting clocks, restarts), `catchup` (new servers caught up before they vote),
-`transfer` (leadership transfers on the lease mix), `follower` (clients read from any server) and
-`inflight` (the default mix, but messages already in flight when a cut starts still arrive);
+`transfer` (leadership transfers on the lease mix), `follower` (clients read from any server),
+`inflight` (the default mix, but messages already in flight when a cut starts still arrive) and
+`pauses` (the follower mix, with servers that apply what is committed later, a few entries at a time);
 servers outside the configuration are drawn dashed.
 
 ## Layout
 
 - `src/` — the consensus core. `RaftNode` is a pure state machine; it talks to the world
-  only through `Host` (`send`, `setTimer`, `persist`, `sync`, `apply`, `snapshot`, `restore`, `readReady`). `persist` takes a `PersistRecord` of what changed (term and vote, snapshot, log from an index), one write-ahead-log record; `applyRecord` folds records back into the state a restarting node reads. `KvStore` is the demo state machine.
+  only through `Host` (`send`, `setTimer`, `persist`, `sync`, `apply`, `applyPause`, `snapshot`, `restore`, `readReady`, `readRefused`). `persist` takes a `PersistRecord` of what changed (term and vote, snapshot, log from an index), one write-ahead-log record; `applyRecord` folds records back into the state a restarting node reads. `KvStore` is the demo state machine.
 - `sim/` — event queue, network, lossy disk, nemesis (random faults and crashes), client workload,
   invariant checkers, linearizability checker, simulator, and the soak scenario with its fault profiles.
   `recording.ts` records a node's inputs, its host's answers and its outputs as JSON lines, and

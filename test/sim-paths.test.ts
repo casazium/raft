@@ -37,7 +37,7 @@ function smallRecording(): string[] {
   const rec = new NodeRecorder({ id: 0, cluster: [0], config: { ...cfg }, persisted: null }, (l) => lines.push(l));
   const host = rec.host({
     now: () => 0, send: () => {}, setTimer: () => {}, persist: () => {}, sync: () => {}, apply: () => {},
-    snapshot: () => null, restore: () => {}, readReady: () => {}, readRefused: () => {},
+    snapshot: () => null, restore: () => {}, readReady: () => {}, readRefused: () => {}, applyPause: () => false,
   });
   const n = new RaftNode(0, [0], host, { ...cfg, random: rec.random(() => 0.5) });
   rec.wrap(n);

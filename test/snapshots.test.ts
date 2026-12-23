@@ -111,6 +111,7 @@ function recorder(): Recorder {
     setTimer: () => {},
     readReady: () => {},
     readRefused: () => {},
+    applyPause: () => false,
     persist: (s) => {
       r.calls.push('persist');
       r.disk.write(s);

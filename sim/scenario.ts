@@ -72,7 +72,17 @@ export const profiles = {
   inflight: {
     network: { inFlightCrossesCuts: true },
   },
-
+  /**
+   * The follower mix, with servers that apply what is committed a few entries at a time and later
+   * (RaftConfig.applyPauses), so reads, snapshots, elections and membership changes all meet
+   * servers whose state machines are behind what they know to be committed.
+   */
+  pauses: {
+    spares: 2,
+    followerReads: true,
+    applyPauses: true,
+    nemesis: { reconfigure: true },
+  },
 } as const satisfies Record<string, SoakOptions>;
 
 export type ProfileName = keyof typeof profiles;

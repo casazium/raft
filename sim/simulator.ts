@@ -134,6 +134,11 @@ export interface SimOptions {
    */
   batch?: boolean;
   /**
+   * RaftConfig.applyPauses. Each server stops applying after a few entries, drawn at random, and
+   * goes on up to APPLY_DELAY_MAX_MS later, handling whatever comes in between. Default false.
+   */
+  applyPauses?: boolean;
+  /**
    * Record every node at its boundary (sim/recording.ts): one recording per node incarnation, in
    * `recordings`, for replaying into a port. Off by default; it costs memory and time. Given a
    * function, it is called once per incarnation and the lines go to the sink it returns instead.
@@ -195,6 +200,10 @@ export interface SimSnapshotData {
 /** Batching under load: the most inbox items in one batch, so a busy server still sends. */
 const BATCH_MAX = 64;
 
+/** With applyPauses: the chance of stopping before an entry, and the longest until going on. */
+const APPLY_PAUSE_CHANCE = 0.25;
+const APPLY_DELAY_MAX_MS = 30;
+
 /** An item in a node's inbox, with load on. */
 type Work =
   | { kind: 'msg'; from: NodeId; msg: Message; sentAt: number }
@@ -205,6 +214,8 @@ type SimEvent =
   /** With load on: `node` finishes the item at the head of its inbox and handles it. */
   | { kind: 'work'; node: NodeId; life: number }
   | { kind: 'timer'; node: NodeId; timer: TimerKind; gen: number }
+  /** With applyPauses: `node` goes on applying. */
+  | { kind: 'apply'; node: NodeId; life: number }
   | { kind: 'nemesis' }
   | { kind: 'client'; client: number; gen: number };
 
@@ -257,8 +268,9 @@ export class Simulator implements FaultTarget {
   private readCounter = 0;
   /**
    * The highest index any node has ever applied or restored, so committed. A node applies an index
-   * as soon as it learns it is committed, so this is the highest commitIndex ever reached; unlike
-   * the nodes' own commitIndex it survives restarts, which start a node over at its snapshot.
+   * as soon as it learns it is committed (with applyPauses it may not, so there each node's
+   * commitIndex counts too), so this is the highest commitIndex ever reached; unlike the nodes' own
+   * commitIndex it survives restarts, which start a node over at its snapshot.
    */
   private highestCommitted = 0;
   private readonly readMode: 'readIndex' | 'log' | 'lease';
@@ -346,6 +358,13 @@ export class Simulator implements FaultTarget {
   private workloadActive: boolean;
   private readonly diskRng: Rng;
   /**
+   * With applyPauses: what draws the pauses, and per node, whether an 'apply' event is due.
+   */
+  private readonly applyRng: Rng | null;
+  private readonly applyDue: boolean[];
+  /** Times a node stopped with entries still to apply. */
+  applyPausesTaken = 0;
+  /**
    * CheckQuorum, observed from outside: per node, when it last took office (or its configuration
    * changed under it), and when each peer's reply in its term was last delivered to it.
    */
@@ -403,6 +422,7 @@ export class Simulator implements FaultTarget {
         ...(opts.pipeline === false || (opts.pipeline === 'mixed' && id % 2 === 1) ? { pipeline: false } : {}),
         ...(opts.shareReadRounds === false ? { shareReadRounds: false } : {}),
         ...(opts.batch !== false ? { batch: true } : {}),
+        ...(opts.applyPauses ? { applyPauses: true } : {}),
         ...(opts.clockDrift ? { maxClockDrift: opts.clockDrift } : {}),
         ...(opts.spares ? { initialVoters } : {}),
         ...(opts.plantedBugs ? { plantedBugs: opts.plantedBugs } : {}),
@@ -447,6 +467,9 @@ export class Simulator implements FaultTarget {
     const chunkRng = root.fork();
     const chunk = opts.snapshotChunkSize ?? chunkRng.int(64, 4096);
     for (const c of this.configs) c.snapshotChunkSize = chunk;
+
+    this.applyRng = opts.applyPauses ? root.fork() : null;
+    this.applyDue = this.ids.map(() => false);
 
     this.nodeList = this.ids.map((id) => this.makeNode(id));
     for (const node of this.nodeList) node.start();
@@ -550,6 +573,7 @@ export class Simulator implements FaultTarget {
     (this.inbox[id] as Work[]).length = 0;
     this.working[id] = false;
     this.freeAt[id] = this.now;
+    this.applyDue[id] = false;
     // The node's clients lose their connection: whatever they were waiting on stays open.
     this.pending[id]?.clear();
     this.pendingReads[id]?.clear();
@@ -592,7 +616,7 @@ export class Simulator implements FaultTarget {
       this.record(`local read ${id} ${command.id}`);
       return { index: v.lastLogIndex, term: v.term };
     }
-    // Wait before proposing: a single-node cluster applies the entry before propose() returns.
+    // Wait before proposing: a single-node cluster can apply the entry before propose() returns.
     const expected = node.view().lastLogIndex + 1;
     const op = this.openOp(command);
     const ack = this.serviceBugs.ackOnPlacement === true && command.op !== 'get';
@@ -672,6 +696,15 @@ export class Simulator implements FaultTarget {
         if (box.length > 0) this.startWork(ev.node);
         break;
       }
+      case 'apply': {
+        if (ev.life !== this.life[ev.node]) return true; // crashed meanwhile
+        this.applyDue[ev.node] = false;
+        const n = this.node(ev.node);
+        if (n.applyPending() === 0) return true; // a snapshot from the leader covered the rest
+        this.handled(ev.node, () => n.applyMore());
+        line = `apply ${ev.node} to ${n.view().lastApplied}`;
+        break;
+      }
       case 'nemesis': {
         if (!this.nemesis || !this.nemesisActive) return true;
         line = `nemesis ${this.nemesis.act(this)}`;
@@ -690,6 +723,7 @@ export class Simulator implements FaultTarget {
 
     // Batching: a server not working through its inbox ends its batch with the event.
     if (this.batch) for (const id of this.ids) if (!this.working[id]) this.endBatch(id);
+    this.paused();
     this.steps++;
     this.record(line);
     const violation = this.checker.check(this.nodeList) ?? this.checkLeadersInContact() ?? this.checkLeases();
@@ -732,6 +766,20 @@ export class Simulator implements FaultTarget {
     if (!this.isUp(id)) return;
     const n = this.node(id);
     if (n.batchPending()) this.handled(id, () => n.endBatch());
+  }
+
+  /** With applyPauses: have each node that stopped with entries to apply go on later. */
+  private paused(): void {
+    if (!this.applyRng) return;
+    for (const id of this.ids) {
+      if (!this.isUp(id)) continue;
+      const n = this.node(id);
+      this.highestCommitted = Math.max(this.highestCommitted, n.view().commitIndex);
+      if (this.applyDue[id] || n.applyPending() === 0) continue;
+      this.applyDue[id] = true;
+      this.applyPausesTaken++;
+      this.queue.push(this.now + this.applyRng.int(1, APPLY_DELAY_MAX_MS), { kind: 'apply', node: id, life: this.life[id] as number });
+    }
   }
 
   // --- Load ------------------------------------------------------------------------
@@ -982,7 +1030,7 @@ export class Simulator implements FaultTarget {
       if (c.waiting?.node === target) this.scheduleClient(c, (this.workload as WorkloadOptions).timeoutMs);
       return `${tag} read #${token}`;
     }
-    // Wait before proposing: a single-node cluster applies the entry before propose() returns.
+    // Wait before proposing: a single-node cluster can apply the entry before propose() returns.
     const ack = this.serviceBugs.ackOnPlacement === true && cmd.op !== 'get';
     const expected = node.view().lastLogIndex + 1;
     if (!ack) {
@@ -1112,6 +1160,7 @@ export class Simulator implements FaultTarget {
           this.failedOps.add(w.op);
         }
       },
+      applyPause: (): boolean => (this.applyRng as Rng).chance(APPLY_PAUSE_CHANCE),
       snapshot: (): SimSnapshotData => {
         this.snapshotsTaken++;
         this.record(`snapshot ${id}`);
