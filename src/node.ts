@@ -264,7 +264,7 @@ export interface NodeStats {
  * - Inputs: onMessage(), onTimer(), and the client and operator calls propose(), read(),
  *   changeConfig(), addServer(), transferLeadership().
  * - Outputs: calls on the Host. With config.batch, also endBatch() after each batch of inputs.
- * - Status: view(), stats.
+ * - Status: view(), progress(), committedInTerm(), stats.
  *
  * Inspection, for checkers and tools rather than applications: logEntries(), snapshotInfo(),
  * holdsLease(), drainLogChanges(). config.plantedBugs exists only to test the checkers; a
@@ -497,6 +497,16 @@ export class RaftNode {
       transferTarget: this.transferTarget,
       catchUp: this.catchUp ? { id: this.catchUp.id, round: this.catchUp.round } : null,
     };
+  }
+
+  /** A leader's: the last entry it knows each server it sends to, itself not, to hold. Empty on any other. */
+  progress(): Map<NodeId, number> {
+    return new Map(this.role === 'leader' ? this.replicaTargets().map((p) => [p, this.matchIndex.get(p) ?? 0]) : []);
+  }
+
+  /** Whether an entry of the current term is committed here. Until one is, a commit index may be far behind what the cluster committed. */
+  committedInTerm(): boolean {
+    return this.termAt(this.commitIndex) === this.currentTerm;
   }
 
   /** The log after the snapshot, read-only. For invariant checkers and visualizers. */

@@ -176,6 +176,8 @@ class _Peer:
         # to it is to be dropped and dialed again: the peer restarted since it was made.
         self.boot: Optional[int] = None
         self.stale = False
+        #: Whether the connection to it is up, its hello sent.
+        self.connected = False
         #: Heard to have started, since the last dial of it began.
         self.up = False
         # When this server first wrote to the peer since it last heard from it (loop time), or None:
@@ -244,6 +246,7 @@ class _Peer:
                 hello.update(zip(("heard", "since"), heard))
                 writer.write(encode(hello))
                 self.connects += 1
+                self.connected = True
                 opened = loop.time()
                 # The listener never writes, so a read returns only when it has closed. Without this
                 # watch a peer that restarted while this one was idle was found gone only when a write
@@ -277,6 +280,7 @@ class _Peer:
                 pass
             finally:
                 self.secure = None
+                self.connected = False
                 # A silence is timed on one connection: one that ended is not silent, it is gone,
                 # and a peer that refuses the next is not written to, so not reported.
                 self.unanswered = None
@@ -480,6 +484,10 @@ class Transport:
                     for task in list(self._inbound_from.get(p.id, {})):
                         task.cancel()
                     p.redial()
+
+    def peer(self, id: NodeId) -> _Peer:
+        """The connection to a peer, to read its counts."""
+        return self._peers[id]
 
     def send(self, to: NodeId, msg: Message) -> None:
         peer = self._peers.get(to)

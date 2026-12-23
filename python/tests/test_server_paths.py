@@ -88,7 +88,7 @@ class ServerPathsTest(unittest.IsolatedAsyncioTestCase):
     async def test_a_message_that_arrives_after_stop_is_dropped(self) -> None:
         s = await self.single()
         await s.stop()
-        s._on_message(2, {"type": "AppendEntries", "term": 9})  # the transport's last delivery
+        s._on_message(2, {"type": "AppendEntries", "term": 9, "leaderId": 2, "prevLogIndex": 0, "prevLogTerm": 0, "entries": [], "leaderCommit": 0, "round": 0})  # the transport's last delivery
         self.assertEqual(len(s._inbox), 0)
         self.assertFalse(s.running)
 

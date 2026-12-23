@@ -148,3 +148,18 @@ test('client reads add no log entries', () => {
     for (const e of node.logEntries()) assert.notEqual((e.command as { op?: string } | null)?.op, 'get');
   }
 });
+
+test('a leader says what each other server is known to hold, and no other server does', () => {
+  const r = recorder();
+  const n = leader(r);
+  const term = n.view().term;
+  const last = n.view().lastLogIndex;
+  assert.deepEqual([...n.progress()], [[1, 0], [2, 0]]);
+  assert.equal(n.committedInTerm(), false);
+  n.onMessage(1, { type: 'AppendEntriesReply', term, success: true, matchIndex: last, round: 0 } as AppendEntriesReply);
+  assert.deepEqual([...n.progress()], [[1, last], [2, 0]]);
+  assert.equal(n.committedInTerm(), true);
+  n.onMessage(2, { type: 'RequestVoteReply', term: term + 1, voteGranted: false });
+  assert.equal(n.view().role, 'follower');
+  assert.deepEqual([...n.progress()], []);
+});

@@ -85,10 +85,12 @@ import math
 import os
 import re
 import struct
+import time
 import zlib
 from typing import Any, Callable, Iterator, Optional, TypeVar, cast
 
 from .heard import Heard
+from .metrics import Histogram
 from .types import NodeId, PersistentState, PersistRecord, _check_entries, _check_record, _check_snapshot, _check_term_vote, _short
 
 _LEN = struct.Struct(">II")  # payload length, payload CRC-32
@@ -354,6 +356,9 @@ class Storage:
         self.promised: float = 0
         #: The newest checkpoint's size in bytes, as written or read back (0 before open).
         self.checkpoint_bytes = 0
+        #: How long the disk took for each sync of the log, and each checkpoint.
+        self.sync_seconds = Histogram()
+        self.checkpoint_seconds = Histogram()
         #: This directory's id (IDENTITY), and the directory id each peer has sent (PEERS); set by open().
         self.dir_id = ""
         #: The name of the cluster this directory belongs to (IDENTITY), or None; set by open().
@@ -899,7 +904,9 @@ class Storage:
         self.syncs += 1
 
         def op() -> None:
+            began = time.monotonic()
             Storage.sync_fd(self._log_fd, self.sync_mode)
+            self.sync_seconds.add(time.monotonic() - began)
             _write_all(self._log_fd, mark)
 
         return self._io(op)
@@ -934,10 +941,12 @@ class Storage:
     # --- Generations -----------------------------------------------------------
 
     def _checkpoint(self, gen: int, frame: bytes) -> None:
+        began = time.monotonic()
         new_fd = self._new_generation(gen, frame)
         os.close(self._log_fd)
         self._log_fd = new_fd
         self._remove_older(gen)
+        self.checkpoint_seconds.add(time.monotonic() - began)
 
     def _new_generation(self, gen: int, frame: bytes) -> int:
         """Create log-gen, write checkpoint-gen (frame) by atomic replace, and make both durable with

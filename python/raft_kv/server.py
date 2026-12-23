@@ -34,6 +34,8 @@ A request may carry "timeout" in seconds (at most MAX_REQUEST_TIMEOUT). At most 
 requests per connection are worked on at once; past that the server stops reading from it. What clients may take of the
 server is limited (raft_kv.clients, ClientLimits). A request over the frame limit gets an error with "id": null and "limit".
 
+What it does shows in metrics() and health() (raft_kv.metrics), and over HTTP with metrics_address (raft_kv.status).
+
 If the node or the storage raises, the server stops itself (fail-stop) and `failure` holds the
 error: a node whose state is half-updated must not keep talking.
 """
@@ -60,9 +62,11 @@ from .errors import (
     ReadAborted, ServerStopped, SessionExpired, SessionLimit, StaleCommand, WrongSession,
 )
 from .heard import Heard, heard_in, lost, most
+from .metrics import Health, Histogram, Metric, collect, health, render
 from .node import NodeView, RaftConfig, RaftNode, check_config
 from .session import MAX_MS, Outcome, Sessions, StateMachine, message, valid_client_id
 from .wire import MAX_DEPTH, within_depth
+from .status import Status
 from .storage import OLD_REMEDY, DiskFull, Storage, StorageError
 from .tls import TLS, Keys
 from .transport import MAX_FRAME, TLS_VERSION, Address, Transport, encode
@@ -72,7 +76,7 @@ from .types import LogEntry, Message, NodeId, PersistRecord, Snapshot, TimerKind
 SNAPSHOT_PIECE_SLACK = 64 << 10
 
 __all__ = [
-    "ClientLimits", "ClientQuota", "TLS", "Forbidden", "WrongSession", "Server", "StateMachine", "RaftError", "NotLeader", "ProposalLost", "OutcomeUnknown", "SessionExpired",
+    "ClientLimits", "ClientQuota", "Health", "Metric", "TLS", "Forbidden", "WrongSession", "Server", "StateMachine", "RaftError", "NotLeader", "ProposalLost", "OutcomeUnknown", "SessionExpired",
     "SessionLimit", "StaleCommand", "CommandFailed", "BadResult", "ReadAborted", "ServerStopped", "BadRequest", "QueryFailed",
 ]
 
@@ -101,6 +105,8 @@ PEER_LOG_EVERY = 60.0
 HEARD_EVERY = 60.0
 #: The longest stop() waits for the last of those writes: a hung disk must not hold it up for them.
 HEARD_WAIT = 2.0
+#: Seconds between looks at how late the event loop runs a timer.
+LATE_EVERY = 0.1
 #: In how many terms what each peer was told is remembered.
 TOLD_TERMS = 1000
 
@@ -185,6 +191,8 @@ class Server:
         tls: Optional[TLS] = None,
         client_quota: Optional[ClientQuota] = None,
         authorize: Optional[Callable[[Optional[str], str, Any], bool]] = None,
+        metrics_address: Optional[Address] = None,
+        ready_lag: int = 1000,
     ) -> None:
         self.id = id
         self.addresses = dict(addresses)
@@ -298,6 +306,30 @@ class Server:
         if tls is not None:
             self.transport.tls = self._keys(tls)
             self.transport.version = TLS_VERSION
+        if type(ready_lag) is not int or ready_lag < 0:
+            raise ValueError("ready_lag must be a whole number of entries, 0 or more")
+        #: How many entries this server may be behind what it has heard to be committed, and be ready (health).
+        self.ready_lag = ready_lag
+        self._status: Optional[Status] = None
+        if metrics_address is not None:
+            at = (str(metrics_address[0]), metrics_address[1])
+            if type(at[1]) is not int or not 0 < at[1] < 65536:
+                raise ValueError(f"metrics_address {tuple(metrics_address)} has no port from 1 to 65535")
+            if at in [(str(a[0]), a[1]) for m in (self.addresses, self.client_addresses or {}) for a in m.values()]:
+                raise ValueError("metrics_address is where peers or clients connect: it is a port of its own")
+            #: Serves metrics_text() and health() over HTTP (raft_kv.status), in the clear: for a network of the operator's. None: nobody does.
+            self._status = Status(at, self.metrics_text, self.health)
+        # For metrics() and health() alone. When each peer was last heard (loop time); the last (term, commit index) a leader sent;
+        # the last leader known, and since when none is (loop time; None: one is).
+        self.heard_at: dict[NodeId, float] = {}
+        self._leader_said: Optional[tuple[int, int]] = None
+        self._led_by: Optional[NodeId] = None
+        self._leaderless: Optional[float] = None
+        self.leader_changes = 0
+        self.elections_won = 0
+        self.election_timeouts = 0
+        self.loop_late = Histogram()
+        self._late_timer: Optional[asyncio.TimerHandle] = None
         self.node: Optional[RaftNode] = None
         self.failure: Optional[BaseException] = None
         #: Peers refused because they came back with another data directory: id -> the id it sent.
@@ -455,6 +487,7 @@ class Server:
 
     async def _start(self) -> None:
         self._loop = asyncio.get_running_loop()
+        self._leaderless = self._loop.time()
         self._room = asyncio.Event()
         self._room.set()
         persisted = self.storage.open()
@@ -481,6 +514,12 @@ class Server:
             v = self.node.view()
             self._opened = Heard(v.term, v.last_log_index, v.voted_for)
             await self.transport.start()
+            if self._status is not None:
+                try:
+                    await self._status.start()
+                except BaseException:
+                    await self.transport.stop()
+                    raise
         except BaseException:
             self.storage.close()
             if self._disk is not None:
@@ -489,10 +528,17 @@ class Server:
                 self.storage.run_on(None)  # a stop() after this closes nothing more, and must not submit to it
             self._drop_peer_pool()
             raise
+        if self._stopped is not None:  # stop() came during the start, perhaps before there was a listener for it to close
+            await self.transport.stop()
+            if self._status is not None:
+                await self._status.stop()
+            await asyncio.shield(self._stopped)
+            raise ServerStopped(f"server {self.id} stopped")
         self._running = True
         if self.storage.truncated[0]:
             log.warning("server %s: cut %d bytes off the log's tail (%s)", self.id, *self.storage.truncated)
         self._heard_timer = self._loop.call_later(HEARD_EVERY, self._keep_heard)
+        self._late_timer = self._loop.call_later(LATE_EVERY, self._look_late, self._loop.time() + LATE_EVERY)
         self._enqueue(self.node.start)
 
     def _drop_peer_pool(self) -> None:
@@ -519,10 +565,16 @@ class Server:
         self._timers.clear()
         if self._heard_timer is not None:
             self._heard_timer.cancel()
+        if self._late_timer is not None:
+            self._late_timer.cancel()
         self._inbox.clear()
         self._held.clear()  # a crash would lose them too; their callers fail below
         try:
-            await self.transport.stop()
+            try:
+                await self.transport.stop()
+            finally:
+                if self._status is not None:
+                    await self._status.stop()
         finally:
             self._fail_all(ServerStopped(f"server {self.id} stopped"))
             self._write_heard(last=True)
@@ -557,6 +609,67 @@ class Server:
     def view(self) -> NodeView:
         assert self.node is not None
         return self.node.view()
+
+    # --- What it reports (raft_kv.metrics) -----------------------------------------
+
+    def metrics(self) -> list[Metric]:
+        """Its numbers, as they are now. On the server's event loop, as are metrics_text() and health()."""
+        return collect(self)
+
+    def metrics_text(self) -> str:
+        """Its numbers, in Prometheus's text format."""
+        return render(collect(self))
+
+    def health(self) -> Health:
+        """Whether it runs, and whether it is of use to clients now; and why not."""
+        return health(self, self.ready_lag)
+
+    def now(self) -> float:
+        assert self._loop is not None
+        return self._loop.time()
+
+    def leaderless(self, now: float) -> float:
+        return 0.0 if self._leaderless is None else now - self._leaderless
+
+    def leader_commit(self) -> Optional[int]:
+        """How far the leader of this term last said that entries are committed; None on a leader, or until one is heard."""
+        v = self.view()
+        return self._leader_said[1] if self._leader_said is not None and self._leader_said[0] == v.term and v.role != "leader" else None
+
+    def sync_running(self, now: float) -> float:
+        return now - self._sync_started if self._sync_running else 0.0
+
+    @property
+    def held(self) -> int:
+        return len(self._held)
+
+    @property
+    def inbox(self) -> int:
+        return len(self._inbox)
+
+    @property
+    def unplaced(self) -> int:
+        return len(self._late)
+
+    @property
+    def calls(self) -> int:
+        return len(self._waiting)
+
+    def _look_late(self, due: float) -> None:
+        assert self._loop is not None
+        now = self._loop.time()
+        self.loop_late.add(max(0.0, now - due))
+        self._late_timer = self._loop.call_later(LATE_EVERY, self._look_late, now + LATE_EVERY)
+
+    def _note_leader(self, leader: Optional[NodeId]) -> None:
+        if leader is None:
+            if self._leaderless is None:
+                self._leaderless = self.now()
+            return
+        self._leaderless = None
+        if leader != self._led_by:
+            self._led_by = leader
+            self.leader_changes += 1
 
     # --- Client calls ------------------------------------------------------------
 
@@ -786,9 +899,11 @@ class Server:
         v = self._node().view()
         if self._sync_asked > self._sync_done and (not self._commits or self._commits[-1][1] != v.commit_index):
             self._commits.append((self._sync_asked, v.commit_index))
+        self._note_leader(v.leader_id)
         seen = (v.term, v.role)
         if seen == self._seen:
             return
+        self.elections_won += v.role == "leader"
         self._seen = seen
         for token, r in list(self._reads.items()):
             if r.term != v.term or (r.as_leader and v.role != "leader"):
@@ -846,6 +961,12 @@ class Server:
     # --- What the host does -----------------------------------------------------
 
     def _on_message(self, frm: NodeId, msg: Message) -> None:
+        self.heard_at[frm] = self.now()
+        said = self._leader_said
+        if msg["type"] == "AppendEntries" and (said is None or msg["term"] >= said[0]):
+            self._leader_said = (msg["term"], msg["leaderCommit"])
+        elif msg["type"] == "InstallSnapshot" and (said is None or (msg["term"], msg["lastIncludedIndex"]) > said):
+            self._leader_said = (msg["term"], msg["lastIncludedIndex"])  # committed, and all that it says until the snapshot is in
         d = self.storage.peers.get(frm)
         h = heard_in(self.id, frm, msg) if d is not None else None
         if h is not None and d is not None:
@@ -879,8 +1000,13 @@ class Server:
 
         def fire() -> None:
             self._timers.pop(kind, None)
-            # A timer re-armed after this fired but before the inbox reached it is stale.
-            self._enqueue(lambda: self._node().on_timer(kind) if self._timer_gen.get(kind) == gen else None)
+            self._enqueue(due)
+
+        def due() -> None:
+            if self._timer_gen.get(kind) != gen:
+                return  # re-armed after it fired but before the inbox reached it: stale
+            self.election_timeouts += kind == "election" and self._node().view().role != "leader"
+            self._node().on_timer(kind)
 
         self._timers[kind] = self._loop.call_later(ms / 1000, fire)
 

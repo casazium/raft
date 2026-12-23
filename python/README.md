@@ -377,6 +377,30 @@ server = Server(1, ..., tls=..., authorize=may, client_quota=ClientQuota(rate=50
 
 DECISIONS.md, "Sessions, quotas and rights by name", has the design and what it does not cover.
 
+## Metrics and health
+
+`Server(..., metrics_address=("10.0.0.1", 9100))` serves three pages over HTTP, on a port of its own; it is off unless given:
+
+- **`/metrics`**: the server's numbers in Prometheus's text format: role, term and who leads; log, commit and applied index; how far each
+  peer is behind (on the leader) and how long ago it was heard; the size of the log and checkpoint; how long syncs, checkpoints and
+  answers take, and how late the event loop runs; sessions; clients, and each limit that closed one; answers by outcome.
+- **`/healthz`**: 200 while the server runs. One that stopped or failed closes the port, so take no answer for a no.
+- **`/readyz`**: 200 while it is of use to clients: it knows a leader, has applied all but `ready_lag` (1,000) of the entries it has heard to
+  be committed, and its disk answers (which is not looked at with `copy_limit=None`). Otherwise 503, and why. Do not restart a server for this: one that is alone, or whose disk
+  hangs, is no better after it.
+
+There is no TLS, password or limit of rate on that port, and whoever reaches it can read all of it: keep it on a network of your own. Nothing a client sent
+is in it. `server.metrics()`, `metrics_text()` and `health()` give the same to your own code, on the server's event loop, without a port.
+
+| to see | look at |
+| --- | --- |
+| no majority | `raft_leader_known` 0 on all that answer, `raft_leaderless_seconds` rising |
+| elections that should not be | `raft_election_timeouts_total` and `raft_leader_changes_total` rising; then `raft_loop_late_seconds` and `raft_sync_seconds` for why |
+| a server that is down | its own page does not answer, and `raft_peer_connected` is 0 on the others |
+| one that hangs, or is cut off | `raft_peer_silent_seconds` rising on the leader; if its own page answers, it is the network |
+| a slow disk | `raft_sync_seconds` on that server; `raft_sync_running_seconds` rising if it hangs |
+| a follower that is behind | `raft_peer_lag_entries` on the leader |
+
 ## How it is tested
 
 Not by its own simulator. The TypeScript simulator records each node at its boundary, and

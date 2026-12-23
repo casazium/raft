@@ -1685,4 +1685,29 @@ const APPLY_PAUSES: Mutant[] = [
   },
 ];
 
-export const MUTANTS: readonly Mutant[] = [...COVERAGE, ...UNCOVERED, ...APPLY_PAUSES];
+/** DECISIONS.md, "What a server reports". */
+const REPORTS: Mutant[] = [
+  {
+    name: "progress-of-no-leader",
+    path: "src/node.ts",
+    edits: [["this.role === 'leader' ? this.replicaTargets()", "true ? this.replicaTargets()"]],
+    file: "test/reads.test.ts",
+    tests: ["a leader says what each other server is known to hold, and no other server does"],
+  },
+  {
+    name: "committed-in-any-term",
+    path: "src/node.ts",
+    edits: [["return this.termAt(this.commitIndex) === this.currentTerm;", "return this.commitIndex >= 0;"]],
+    file: "test/reads.test.ts",
+    tests: ["a leader says what each other server is known to hold, and no other server does"],
+  },
+  {
+    name: "progress-of-itself",
+    path: "src/node.ts",
+    edits: [["? this.replicaTargets().map((p) => [p,", "? [...this.replicaTargets(), this.id].map((p) => [p,"]],
+    file: "test/reads.test.ts",
+    tests: ["a leader says what each other server is known to hold, and no other server does"],
+  },
+];
+
+export const MUTANTS: readonly Mutant[] = [...COVERAGE, ...UNCOVERED, ...APPLY_PAUSES, ...REPORTS];

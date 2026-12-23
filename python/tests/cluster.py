@@ -231,7 +231,9 @@ class ProcCluster:
                  session_idle: Optional[float] = None) -> None:
         self.ids = list(range(1, n + 1))
         self.root = tempfile.mkdtemp(prefix="raft-proc-")
-        ports = free_ports(2 * n)
+        ports = free_ports(3 * n)
+        #: Where each server serves its metrics and health.
+        self.metrics = {i: ports[2 * n + k] for k, i in enumerate(self.ids)}
         self.real = {i: ("127.0.0.1", ports[k]) for k, i in enumerate(self.ids)}
         self.front = {i: ("127.0.0.1", ports[n + k]) for k, i in enumerate(self.ids)}
         self.cut: set[tuple[int, int]] = set()
@@ -287,7 +289,7 @@ class ProcCluster:
                 "journal": self.journal(i), "skip_sync": self.skip_sync, "sync_delay_ms": self.sync_delay_ms,
                 # Often, so a server restarted here knows what its peers held, and one that a power cut left
                 # with less than it ever said, or that said more than it held, stops (OldDirectory).
-                "heard_every": 0.2,
+                "heard_every": 0.2, "metrics": self.metrics[i],
                 "max_sessions": self.max_sessions, "session_idle": self.session_idle}
         if i in self.clocks:
             spec["clock"] = {"offset": self.clocks[i][0], "drift": self.clocks[i][1], "epoch": self.epoch}

@@ -251,7 +251,7 @@ class RaftNode:
     - Inputs: on_message(), on_timer(), and the client and operator calls propose(), read(),
       change_config(), add_server(), transfer_leadership().
     - Outputs: calls on the Host. With config.batch, also end_batch() after each batch of inputs.
-    - Status: view(), stats.
+    - Status: view(), progress(), committed_in_term(), stats.
 
     Inspection, for checkers and tools: log_entries(), snapshot_info(), holds_lease(),
     drain_log_changes(), batch_pending(). config.planted_bugs is test-only.
@@ -399,6 +399,14 @@ class RaftNode:
             transfer_target=self._transfer_target,
             catch_up=(c.id, c.round) if c else None,
         )
+
+    def progress(self) -> dict[NodeId, int]:
+        """A leader's: the last entry it knows each server it sends to, itself not, to hold. Empty on any other."""
+        return {p: self._match_index.get(p, 0) for p in self._replica_targets()} if self._role == "leader" else {}
+
+    def committed_in_term(self) -> bool:
+        """Whether an entry of the current term is committed here. Until one is, a commit index may be far behind what the cluster committed."""
+        return self._term_at(self._commit_index) == self._current_term
 
     def log_entries(self) -> Sequence[LogEntry]:
         """The log after the snapshot. Do not modify."""

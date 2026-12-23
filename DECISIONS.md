@@ -7720,3 +7720,58 @@ passed; with each sleep of 4 ms made 30 ms it failed here the same way, 3 of 3. 
 **Mutants:** 38 in Python and 15 in TypeScript, all caught; and so are all 1,119 and 236 there are.
 
 **The fuzzer** ran 398 rounds, five minutes of three processes on each Python, and found nothing.
+
+## What a server reports
+
+Phase 3's first half: numbers and health. Logs of what happened come next.
+
+**Before,** a cluster in trouble said almost nothing. Three processes with four writers, one fault for 5 s, and every logger of `raft_kv` at DEBUG:
+
+| fault | what the logs said |
+| --- | --- |
+| leader killed; no majority, 8 writes failing; one slow disk; all disks slow, no leader for 10 s | nothing of it |
+| a follower paused, or cut off | the same four lines on the leader for both |
+| the leader paused, or cut off | "nothing from 1 for 1.0 s: dialing it again" |
+
+**Now** each of them shows, from the numbers alone: a server that is down (its page does not answer, `raft_peer_connected` 0), one that hangs (no answer, but connected and silent), one that is cut off (its own page answers, and knows no
+leader), a slow disk (`raft_sync_seconds` 601 ms on that server, 1,604 entries behind), and disks too slow for any election (term 22, 10 s leaderless).
+
+**The design:**
+- **`Server.metrics()`, `metrics_text()` and `health()`** read what the server holds at that moment; nothing is kept for them but counters. The names and meanings are in `raft_kv/metrics.py`, each with its HELP text.
+- **`metrics_address`** (off unless given) serves them over HTTP: `/metrics`, `/healthz`, `/readyz`. It is a port of its own, so that the port clients reach shows nothing. It has no TLS and no password, and nothing a client sent is on
+  it: no name, session or key, and an unknown operation counts as "other", so no client can add a series. 16 connections at once, 5 s and 8 KB each.
+- **Ready** is: it knows a leader, has applied all but `ready_lag` (1,000) of what it has heard to be committed, and its disk answers. What it has heard is the leader's commit index in this term, or the snapshot it is being sent. Until an
+  entry of the term is committed nobody knows how much of the log is, so all of it is taken to be.
+- **Live** is only that it runs. A server that is alone or whose disk hangs is live: a restart helps neither.
+- **`progress()` and `committedInTerm()`** are new on the node, in both languages. They only read, and the recordings are the same.
+
+**What it costs:** 0.45 to 0.5 µs a request, of about 57. Five pairs of runs each: 11,548 writes a second before and 11,693 now with 64 clients, 15,125 and 15,099 with 256, which is no difference that can be seen. A page takes 0.2 ms.
+
+**Rejected:** a metrics library, as the package has no dependencies; and the pages on the clients' port, for the reason above.
+
+**Not covered:**
+- **A server that stopped or failed** closes the port, so `raft_failed` is seen only by the program it is in. No answer means not live.
+- **Nothing limits how often** a page is asked for. 16 that ask without pause took a commit from 4 to 33 ms, with all servers and askers in one process.
+- **Ready with `copy_limit=None`** does not look at the disk, and with `check_quorum=False` a leader that lost its majority goes on being ready.
+- **A server far behind** can be ready for a moment (2 of 247 looks, some 5 ms) while its leader offers it an older snapshot than its newest, or before the leader itself has committed in its term if the server's own log is short.
+- `propose()` and `read()` in the server's own process are not among the answers counted.
+
+**Review.** One independent review, in its own copy. It found no way for a request to change what a server does or to stop it, in 60 rounds of 40 hostile connections and 3,981 pages read under load. Many numbers did not say what their text did:
+
+| found | then | now |
+| --- | --- | --- |
+| a follower being sent a snapshot was ready: the leader sends no commit index meanwhile | 387 of 387 looks | 2 of 247 |
+| after a restart a server was ready with nothing applied | 0 of 302, ready | "302 entries behind" |
+| "reads confirmed" counted only followers', and "of those" the lease's counted both | 0 and 10 for ten reads | each says what it counts |
+| a removed server stayed in the leader's lag, ever further behind | 51 and rising | gone |
+| `stop()` during `start()` left the new port open, and the peers' port as it did before | open for good | closed, and `start()` raises ServerStopped |
+| a `stop()` that is cancelled could leave the peers' port and its tasks, as the new port was closed first | open | closed last |
+| an election timer set again while it waited counted as a timeout, so a held loop would show more of them | 10 for none | 0 |
+| a slow reader's unfinished answer logged an AttributeError on 3.11 | 10 of 20 with 700 KB | none |
+
+It also wrote 43 mutants of its own, of which 28 that matter lived: most lines were tested only for being there. One test now compares every number with a stand-in in which no two are the same. One of the listed mutants had survived 13 of 13
+runs of its test, and one test failed when its process was held for 0.35 s; both tests are rewritten.
+
+**Tests:** `python/tests/test_metrics.py` (38), and one in `test/reads.test.ts`.
+
+**Mutants:** 76 in Python and 3 in TypeScript, all caught; and so are all 1,195 and 239 there are.

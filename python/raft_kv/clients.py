@@ -39,6 +39,7 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional, cast
 
 from .errors import BadRequest, OverRate, QueryFailed
+from .metrics import Histogram
 from .tls import Reader, Secure, Writer
 
 _LEN = struct.Struct(">I")
@@ -142,6 +143,10 @@ def _grows(text: bytes) -> int:
     if b"\\u" in text or not text.isascii() and _WIDE.search(text):
         return n + 3 * len(text)
     return n if text.isascii() else n + len(text)
+
+
+#: What a request may ask (Server._client_request).
+OPS = ("register", "command", "query")
 
 
 class Later(Exception):
@@ -266,7 +271,7 @@ class _Conn:
 class _Request:
     """One request, parsed, and the bytes held for it."""
 
-    __slots__ = ("value", "size", "turn", "result", "waits")
+    __slots__ = ("value", "size", "turn", "result", "waits", "op", "read")
 
     def __init__(self, value: Any, size: int) -> None:
         self.value = value
@@ -274,12 +279,18 @@ class _Request:
         self.turn = False  # whether it has one of the turns
         self.result = 0  # bytes held for its result
         self.waits = False  # whether it has one of its client's places to wait for the rate
+        op = value.get("op") if type(value) is dict else None
+        self.op = op if type(op) is str and op in OPS else "other"  # what it asks, for the counts: never a client's own word
+        self.read = time.monotonic()  # when it had been read
 
 
 class Clients:
     """One server's remote clients. answer(request, room, the client's name or None) gives the response, having
     called room(bytes) for a query's result as it has it, and raised what that raises; encode(response) its frame; say(kind, why)
     is called each time a limit closes or refuses something."""
+
+    #: The kinds in `refused`.
+    LIMITS = ("connections", "each_connections", "buffered_bytes", "frame_bytes", "frame_timeout", "unread", "idle_timeout", "revoked")
 
     def __init__(self, limits: ClientLimits, max_command_bytes: int,
                  answer: Callable[[Any, Callable[[int], None], Optional[str]], Awaitable[dict[str, Any]]],
@@ -305,6 +316,9 @@ class Clients:
         #: How often each limit closed or refused something: "connections", "buffered_bytes", "frame_bytes", "frame_timeout",
         #: "unread" (an answer nobody reads) and "idle_timeout"; "each_connections", a client's own; and "revoked", its certificate no longer taken.
         self.refused: Counter[str] = Counter()
+        #: Answers handed over to be sent, by what was asked (OPS, or "other") and what came of it ("ok", or the error's kind); and how long each took.
+        self.answers: Counter[tuple[str, str]] = Counter()
+        self.answer_seconds = {op: Histogram() for op in (*OPS, "other")}
         self._open: dict[Writer, _Conn] = {}
         self._turns = asyncio.Semaphore(limits.requests)
         self._write_until: Optional[float] = None  # when this turn of the loop has written enough; None: nothing yet
@@ -619,8 +633,10 @@ class Clients:
         self._answered(c, r)
         try:
             async with c.lock:
-                await self._write(c, self.encode({"id": rid if type(rid) is int else None, "error": OverRate.kind,
-                                                  "message": f"{who.name} asks more than {line.rate:g} requests a second"}))
+                more = self._put(c, self.encode({"id": rid if type(rid) is int else None, "error": OverRate.kind,
+                                                 "message": f"{who.name} asks more than {line.rate:g} requests a second"}), 0)
+                self._count(r, {"error": OverRate.kind})
+                await self._written(c, more)
         except OSError:
             pass  # as in _work
 
@@ -687,7 +703,14 @@ class Clients:
         if not r.result and len(data) > self.share:  # a command's
             data = self.encode({"id": resp["id"], "error": "BadResult",
                                 "message": f"an answer of {len(data)} bytes; this server sends a client {self.share} at most"})
-        return self._put(c, data, r.result)
+            resp = {"error": "BadResult"}
+        more = self._put(c, data, r.result)
+        self._count(r, resp)
+        return more
+
+    def _count(self, r: _Request, resp: dict[str, Any]) -> None:
+        self.answers[r.op, str(resp.get("error", "ok"))] += 1
+        self.answer_seconds[r.op].add(time.monotonic() - r.read)
 
     async def serve(self, reader: Reader, writer: Writer) -> None:
         """Serve one connection, taken with enter(), until it ends. Runs in the transport's connection

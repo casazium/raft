@@ -41,7 +41,7 @@ What it lacks, from the README's own "Things to know" and the code:
 - No version in the on-disk format; it has changed three times without migration (phase 6,
   session clocks, the 512-level bound). (Since 2026-12-15 there is one: a checkpoint carries a
   format number, and a newer one is refused; see phase 1.) The peer hello carries `"raft": 1` and is never bumped. (Since: another version is refused and logged, and a test asks for the decision; see phase 1.)
-- No metrics, health endpoint, admin CLI, backup or restore. `add_server` refuses an id whose
+- No metrics, health endpoint, admin CLI, backup or restore. (Since 2026-12-23 there are metrics and health; see phase 3.) `add_server` refuses an id whose
   address the server was not given at construction.
 - Full-disk (ENOSPC) behaviour is untested; only EIO on close is (`DECISIONS.md`, "Race paths,
   reached directly"). (Since 2026-12-21 it is tested; see phase 1.)
@@ -158,6 +158,8 @@ Done when a long fuzz run finds nothing new, and every crash found on the way is
 - **Structured logs** for elections, membership changes, snapshots and refusals.
 
 Done when a soak's failure can be diagnosed from metrics and logs alone.
+
+Metrics, health and readiness are done (2026-12-23; `DECISIONS.md`, "What a server reports"). The logs and the soak are not.
 
 ### Phase 4: operations
 
