@@ -80,6 +80,8 @@ log = logging.getLogger("raft_kv.server")
 BATCH_MAX = 64
 #: Inputs waiting past which the server stops reading from its peers.
 INBOX_MAX = 1024
+#: Seconds of queries worked out in one go, before everything else has a turn of the event loop.
+READ_SLICE = 0.005
 #: Remote clients: the longest timeout a request may ask for.
 MAX_REQUEST_TIMEOUT = 60.0
 #: Seconds between two log lines about one peer's cluster name, or its protocol version, however
@@ -332,6 +334,8 @@ class Server:
         # While an entry is being placed (_place): what was applied meanwhile, by index.
         self._applied_placing: Optional[dict[int, tuple[Optional[LogEntry], Outcome]]] = None
         self._reads: dict[int, _PendingRead] = {}
+        self._ready: deque[_PendingRead] = deque()  # their state is here (_answer_reads)
+        self._answering = False  # _answer_reads is due
         # Every future a client call is waiting on, so stop() can fail them all.
         self._waiting: set[asyncio.Future[Any]] = set()
         self._next_token = 0
@@ -729,11 +733,7 @@ class Server:
                 n += 1
             if self.config.batch and node.batch_pending():
                 node.end_batch()
-            if self._held and self._held[-1][0] > self._sync_asked:
-                # Held for a sync nobody has asked for. With batching off the node takes a snapshot
-                # after its last sync, and one that is a majority alone then has nothing to send that
-                # would need another: the answers waited for the next proposal, or their timeouts.
-                self._request_sync()
+            self._sync_for_held()
             self.batches += 1
             self._after_batch()
         except Exception as e:
@@ -746,6 +746,14 @@ class Server:
             self._pump_scheduled = True
             assert self._loop is not None
             self._loop.call_soon(self._pump)  # after the loop has polled for I/O
+
+    def _sync_for_held(self) -> None:
+        """Ask for a sync if something is held for one nobody has asked for. With batching off the
+        node takes a snapshot after its last sync, and one that is a majority alone then has nothing
+        to send that would need another: the answers waited for the next proposal, or their
+        timeouts."""
+        if self._held and self._held[-1][0] > self._sync_asked:
+            self._request_sync()
 
     def _after_batch(self) -> None:
         """Reads that can no longer complete here fail now rather than at their timeout."""
@@ -903,11 +911,40 @@ class Server:
         r = self._reads.pop(token, None)
         if r is None or r.fut.done():
             return
+        assert self._loop is not None
+        self._ready.append(r)
+        if not self._answering:  # not at once: many are made ready in one go, one after another
+            self._answering = True
+            self._loop.call_soon(self._answer_reads)
+
+    def _answer_reads(self) -> None:
+        """Work out the queries whose state is here: for READ_SLICE at most, and the rest in the
+        loop's next turns. All at once, those one client can have in flight kept the loop from
+        everything else long enough to depose the leader, with values of 500 KB. Later is as good:
+        the state only goes forward, and the caller is still waiting (DECISIONS.md, "Fuzzing the
+        client protocol")."""
+        if not self._running:
+            return  # failed: the state may be half changed. stop() tells those who wait
+        assert self._loop is not None
+        end = time.monotonic() + READ_SLICE
         try:
-            # Run now, on the state as it is, and answered once every sync it may rest on is done.
-            self._after_sync(r.fut, r.query(self.state_machine))
+            while self._ready:
+                r = self._ready.popleft()
+                if not r.fut.done():
+                    try:
+                        # On the state as it is now, answered once every sync it may rest on is done.
+                        self._after_sync(r.fut, r.query(self.state_machine))
+                    except Exception as e:
+                        self._after_sync(r.fut, exc=e)
+                if time.monotonic() >= end:
+                    break
+            self._sync_for_held()
         except Exception as e:
-            self._after_sync(r.fut, exc=e)
+            self._fail(e)
+        finally:  # a query can end this with what is no Exception, a CancelledError say: its own read alone is lost
+            self._answering = bool(self._ready)
+            if self._answering:
+                self._loop.call_soon(self._answer_reads)
 
     def _read_refused(self, token: int) -> None:
         # NotLeader rather than ReadAborted: a client retries ReadAborted on the same server, which a
@@ -1247,8 +1284,8 @@ class Server:
         rid = req.get("id") if type(req) is dict else None
         try:
             if type(rid) is not int:
-                if not within_depth(rid):
-                    rid = None  # echoed, it could not be encoded: 3.15's json reads 100,000 levels and writes fewer
+                if not _echoable(rid):
+                    rid = None
                 raise BadRequest("a request is an object with an integer id")
             timeout = req.get("timeout", 5.0)
             if type(timeout) not in (int, float) or not 0 < timeout <= MAX_REQUEST_TIMEOUT:
@@ -1275,7 +1312,8 @@ class Server:
                     return text
 
                 return {"id": rid, "ok": await self.read(query, timeout)}
-            raise BadRequest(f"unknown or malformed request {str(op)[:40]!r}")
+            # Not str(op): of one nested 100,000 deep, which 3.15 reads, it holds the loop for a second.
+            raise BadRequest(f"unknown or malformed request {_short(op)}")
         except RaftError as e:
             resp: dict[str, Any] = {"id": rid, "error": e.kind, "message": str(e)}
             if isinstance(e, NotLeader) and e.leader_id is not None:
@@ -1344,6 +1382,7 @@ class Server:
     def _fail_all(self, e: RaftError) -> None:
         self._proposals.clear()
         self._reads.clear()
+        self._ready.clear()
         for fut in list(self._waiting):
             if not fut.done():
                 fut.set_exception(e)
@@ -1501,6 +1540,25 @@ def _encode_response(resp: dict[str, Any]) -> bytes:
         return encode(resp)
     except UnicodeEncodeError:
         return encode(resp, ascii=True)
+
+
+def _echoable(v: Any) -> bool:
+    """Whether a request's id that is no integer is sent back: if it is small, and JSON can write it.
+    It can be as large as a frame, and writing 1.6 MB of long numbers held the loop for 50 ms; it can
+    nest 100,000 deep, which 3.15's json reads and does not write; and NaN is read, not written."""
+    level, room = [v], 1000
+    for x in level:  # which grows
+        if type(x) in (list, dict):
+            if len(level) + len(x) > 64:
+                return False
+            level += [*x, *x.values()] if type(x) is dict else x
+        elif type(x) is str:
+            room -= len(x)
+        elif type(x) is int:
+            room -= x.bit_length()
+        elif type(x) is float and not math.isfinite(x):
+            return False
+    return room >= 0
 
 
 def _json_copy(v: Any) -> Any:

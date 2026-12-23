@@ -112,6 +112,8 @@ class _Conn:
                 await self.writer.drain()
                 return await fut
         finally:
+            if fut.done() and not fut.cancelled():
+                fut.exception()  # taken: if the write failed too, the caller hears of that, and asyncio would log this
             self.pending.pop(rid, None)
             self.sizes.pop(rid, None)
 

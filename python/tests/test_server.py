@@ -966,7 +966,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         s._read_ready(7)
         s._read_ready(8)
         self.assertTrue(gone.cancelled())
-        self.assertEqual(waiting.result(), "read")
+        self.assertEqual(await asyncio.wait_for(waiting, 5), "read")
         later = loop.create_future()
         s._waiting.update((gone, later))
         s._fail_all(ServerStopped("stopping"))  # skips the cancelled one too

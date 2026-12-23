@@ -7553,6 +7553,7 @@ there. The last changes (the line, the format marked by what is written, the def
 - **Quotas are not reserved:** two clients at their default half fill the table, and many names with one owner behind them are many clients. Whoever issues certificates decides that.
 - **The rate and the counts are each server's own**: a client has them once on each.
 - **A slow `query()`** still holds the event loop; `authorize` can refuse it, and nothing can stop it.
+  (Many at once no longer hold it together: "Fuzzing the client protocol".)
 - **What `authorize` read** may have changed when the command is applied. It is asked on each attempt, so a repeat of a command already applied can be refused.
 - **TLS turned off with a server from before in the cluster:** the version is 1 again, the named entries are still in the log, and that server skips them in silence
   (the reviewer's server 3 lost a write, 2 of 2). The README says to upgrade first.
@@ -7570,3 +7571,75 @@ And `followers_ask_authorize` got away in 1 of 32 runs: the test asked a followe
 waits for that now: 0 of 128.)
 
 **Mutants:** 100 in this section, all caught. Nine older ones, whose code moved, were re-anchored. All 1,058 Python mutants caught, on a Mac.
+
+## Fuzzing the client protocol
+
+Dated 2026-12-23; phase 2d of `PRODUCTION_PLAN.md`. `tests/fuzz.py` sends what hostile clients may to live servers and checks what must hold. It found five faults, four in the server and
+one in the client. Measured on `5611d10`, three servers in processes of their own and one hostile connection to each unless said:
+
+| found | before | now |
+| --- | --- | --- |
+| an id of `NaN`, `Infinity` or `1e999`, which Python's JSON reads and does not write | no answer, and a task's exception in the log | `BadRequest`, id null |
+| an `op` nested 100,000 deep, on 3.15, whose JSON reads that: `str()` of it takes a second | 1,900 writes/s alone, 0 beside it | 1,900 and 51 |
+| the same in a hello that is refused, for which a client needs no certificate without TLS | 1,900 and 0 to 3 | 1,880 and 230 |
+| one client reads a value of 500 KB, 128 times at once on each of four connections to each server | worst write 1.8 to 4.2 s, and the leader deposed, 3 of 3 | 0.1 s, 0 of 3 |
+| the client library: a write fails after the reader has failed the same request | asyncio logs an exception nobody retrieved | nothing logged |
+
+The fixes:
+
+- **What a client sent is named in short** (`_short`), never written out to be cut.
+- **An id that is no integer is sent back only if it is small:** 64 values and 1,000 characters. It need not be encoded to find out whether it can be.
+- **Queries have 5 ms at a time** (`READ_SLICE`). A round of heartbeats makes every waiting read ready at once, and all were worked out in one go, inside the node's batch. They go into a line now, worked
+  through by a callback that lets the loop go on after 5 ms. Later is as good for a linearizable read: the state only goes forward, and its caller is still waiting.
+  One query is still one piece: 10 ms or so for that value.
+- **The first version of that fix was slow in a case the tests did not show.** The batch asks for a sync for what is held; an answer held after it waited for the next batch, up to 52 ms, on
+  a server with something unsynced. `_sync_for_held` is called from both now: under 1 ms. A server that has failed works out no more queries.
+- **What the turn costs:** the reviewer measured one remote reader at 5,200 reads/s, not 5,700, and 64 or more within 5% of before; one caller in the same process, 18,700 and not 25,000.
+
+**The fuzzer.** Each round takes its settings (servers, TLS, limits, quota) and all it sends from its seed; timing is the machine's. In a round there are:
+- *speakers:* hellos and frames, whole, cut, spoiled and nested;
+- *pressers:* too many connections, bytes or seconds;
+- *talkers:* one request after another, compared with a model;
+- *an honest client,* which must be served throughout.
+
+What must hold: each request gets one answer that fits it; an unreadable frame ends the connection; no limit is passed; nothing is held, counted or left running once all have gone; nothing is logged as an error; the honest client waits under 1.8 s; the loop is
+never held for over 0.12 s of computing; the servers agree; and started again they have the same state. A generator and not Atheris, which would be the first dependency of the tests.
+
+**Does it find things?** Against the 154 existing mutants of the client's side, 25 s each, it caught 49. Most of the rest change a log line, a number, or who goes first, which it does not judge. With one fault above put back
+at a time, on 3.15, the rounds that found it: the id, 4 of 5; the `op`, 25 of 53; the hello, 6 of 56; the queries, 5 of 55; the client's, 0 of 56. That last one had shown itself once, with 14 fuzzers on one
+Mac, so its test is what guards it.
+
+**The long run:** 25 minutes, three processes on each Python: 2,033 rounds, nothing found, the loop held 50 ms at most. A run as long on the code before the review found nothing in the server
+in 1,993 rounds, and three mistakes of the fuzzer's.
+
+**Two things that are not the server's:**
+- **macOS does not always tell a client that its connection was closed.** With bytes unread and an answer not yet acknowledged, the server's socket was closed and gone, and the client's stayed `ESTABLISHED`: 11 of 480 closes of one
+  recorded conversation, on both Pythons. Its next send ended it. Bare sockets did not show it in 1,350 tries, so the exact trigger is not known. The fuzzer asks whether the server let go. A `Client` waits
+  out its attempt and tries again.
+- **asyncio in 3.11** leaves a socket for the garbage collector, with two `ResourceWarning`s, if its listener closes in the turn that accepted it. Shown with asyncio alone; 3.15 does not warn.
+
+**Not covered:**
+- **Peers' messages:** only clients are fuzzed.
+- **It is not guided by coverage,** and a seed does not repeat the order in which connections were served: a finding may take several runs of its seed.
+- **Every fault of fairness and of pace:** see the mutants it misses.
+- **One slow query** still holds the loop for as long as it takes.
+- **Commands with large results do what large reads did:** 128 at once, each with a result of 500 KB, still depose the leader (5 of 5, before and now; the reviewer's). Each result is encoded and parsed as its
+  entry is applied, inside the batch.
+- **One frame of 1.6 MB made of small lists** holds the loop for about 0.1 s as it is parsed.
+- **A waiting that is not computing,** a `time.sleep()` say, and a wrong leader's address: planted by the reviewer, not noticed.
+- **On 3.11 a query in the same process that raises `StopIteration`** stops the server, as before.
+
+**Review.** One independent review, in its own copy. Reads stayed linearizable, and none was seen before its sync, in some 36 runs with restarts, transfers, snapshots, failures and cuts. It found:
+
+| found | then | now |
+| --- | --- | --- |
+| a query that ends in a `CancelledError`, which is no `Exception`: later reads | all time out | answered |
+| an id of 1.6 MB of long numbers, encoded once to check it and once to send it: the loop held (parent: 88 to 96 ms) | 147 to 157 ms | 35 ms |
+| every 200th read lost, planted: rounds in which the fuzzer noticed. It printed the honest client's longest wait and did not judge it | 0 of 6 | 6 of 6 |
+| the fuzzer took its own pairing of answers with requests for a stall | 1 round in 279 | left out of the count |
+
+And an older test that looked at a read's answer in the same turn, and two mutants whose code had moved. The fuzzer now also has batching off in a fifth of its rounds.
+
+**Tests** (`tests/test_fuzz.py`, 17): each fault found; what the fuzzer holds a server to; a short run on three kinds of settings; faults planted in the server, which it must find.
+
+**Mutants:** 23 in this section, all caught. Five older ones, whose code moved, were re-anchored. All 1,081 Python mutants caught, on a Mac.

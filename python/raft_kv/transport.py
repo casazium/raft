@@ -598,7 +598,7 @@ class Transport:
                 or any(k in hello and not _heard_ok(hello[k]) for k in ("heard", "since"))
             ):
                 self.rejected += 1
-                self.on_error(f"rejected a connection with hello {hello!r}")
+                self.on_error(f"rejected a connection with hello {_short(hello)}")
                 return
             frm: NodeId = hello["from"]
             if self.check_peer is not None:

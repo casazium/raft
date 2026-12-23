@@ -31,6 +31,7 @@ npm run typecheck:python                        # mypy --strict over the package
 npm run coverage:python                         # the suite under coverage.py; fails below fail_under (pyproject.toml), as CI does
 npm run build:python                            # sdist (tests included) and wheel in dist/, pinned setuptools
 python3 -m tests.flake <test ids> -n 20         # each test 20 times under CPU load, to find flaky ones
+python3 -m tests.fuzz --seconds 600             # hostile clients against live servers; a finding names its seed
 python3 -m tests.mutate                         # the planted bugs in tests/mutants.py are still caught (also .github/workflows/mutants.yml)
 python3 -m tests.local_ci --commit <sha> --post  # CI's python job on this machine, posting a status if it passes
 ```
