@@ -291,6 +291,10 @@ class OldDirectoryTest(unittest.IsolatedAsyncioTestCase):
 
     async def all_at(self, n: int) -> None:
         await until(lambda: all(s.view().commit_index == n and s.view().last_log_index == n for s in self.c.servers.values()))
+        # And the leader has heard it from each. Two of three commit an entry, so a server whose disk is slow could be stopped
+        # before it had said that it holds it, and then nobody could tell its copy from before.
+        lead = next(s for s in self.c.servers.values() if s.view().role == "leader")
+        await until(lambda: all(i in lead._heard and lead._heard[i][1].last >= n for i in self.c.servers if i != lead.id))
 
     async def running(self) -> Server:
         """Three servers, 2 leading, z=0 on every disk."""

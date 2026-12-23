@@ -7086,6 +7086,9 @@ moved, taken back with nothing logged; another directory's or cluster's word ign
 not announced; `HEARD` written only on change, and not waited for on a hung disk; and 25 stops and starts under writes with nobody
 taken for a copy. The process tests now write `HEARD` every 0.2 s, so their power cuts, which take what was not synced, would stop a
 server that had said more than its disk held.
+(Fixed since: one of these failed on a GitHub Ubuntu runner on 2026-12-23. It stopped server 1 once the last write was committed, which two of three do: with server 1's disk slow, server 2
+had not yet heard that 1 held it, and had nothing to know the copy by. With each sync of server 1 slowed by 0.2 s it failed 5 of 5 times, on that commit and on the one before; now 0 of 5.
+The tests wait until the leader has heard from each.)
 
 **Mutants:** 61 in this section. Those of older sections whose code moved were re-anchored, with their intent and tests.
 
