@@ -262,13 +262,13 @@ class FuzzTest(unittest.TestCase):
     def alone(r: fuzz.Round) -> bool:
         return r.n == 1 and not r.small and not r.tls
 
-    def found(self, what: str, *patches: Any) -> None:
+    def found(self, what: str, *patches: Any, or_else: str = "\0") -> None:
         with contextlib.ExitStack() as s:
             s.enter_context(mock.patch.object(fuzz, "PATIENCE", 1.0))
             for p in patches:
                 s.enter_context(p)
             r = self.round(self.alone, 2, 4)
-        self.assertTrue(any(what in f for f in r.findings), f"{what!r} is not in {r.findings}")
+        self.assertTrue(any(what in f or or_else in f for f in r.findings), f"{what!r} is not in {r.findings}")
 
     def test_it_finds_what_is_planted_in_the_server(self) -> None:
         request, apply = Server._client_request, Sessions.apply
@@ -311,7 +311,8 @@ class FuzzTest(unittest.TestCase):
                 read_ready(self, token)
 
         real, read_ready = Clients._answered, Server._read_ready
-        self.found("nothing asked for this answer", answers(lambda req, a: {**a, "id": 12345678901}))
+        # Which of the two it says depends on who is given the answer: one that asked for many at once, or for one at a time.
+        self.found("nothing asked for this answer", answers(lambda req, a: {**a, "id": 12345678901}), or_else="got {'id': 12345678901")
         self.found("got {'id'", answers(lambda req, a: {"id": a["id"], "error": "StaleCommand"}))
         self.found("Task exception was never retrieved", answers(raises))
         self.found("should get", mock.patch.object(Sessions, "apply", twice))

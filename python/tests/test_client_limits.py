@@ -45,10 +45,14 @@ class Conn:
 
     async def ask(self, id: Any = 1, query: Any = "a", **more: Any) -> Any:
         self.w.write(encode({"id": id, "op": "query", "query": query, **more}))
-        return await asyncio.wait_for(read_frame(self.r, 64 << 20), 10)
+        async with asyncio.timeout(10):
+            return await read_frame(self.r, 64 << 20)
 
     async def answer(self) -> Any:
-        return await asyncio.wait_for(read_frame(self.r, 1000), 5)
+        # Not wait_for: on 3.11 it drops a cancellation that arrives as the answer does, and a task that reads one after another
+        # went on for as long as answers came: 353 s in CI.
+        async with asyncio.timeout(5):
+            return await read_frame(self.r, 1000)
 
     def gone(self) -> bool:
         """Whether the server has closed it. at_eof() alone misses a close that came as a reset, or that a write

@@ -369,25 +369,32 @@ class QuotaTest(WithServers):
     async def test_a_client_that_asks_much_leaves_another_of_its_name_its_share(self) -> None:
         await self.one(client_quota=ClientQuota(rate=50))
         greedy = await self.conn("a")
-        modest, done, end = self.client("client/a"), 0, time.monotonic() + 3
+        modest, done, its, end = self.client("client/a"), 0, 0, time.monotonic() + 3
 
         async def flood() -> None:
             for i in range(10 ** 6):
                 greedy.w.write(encode({"id": i, "op": "query", "query": "a"}))
                 await greedy.w.drain()
+                await asyncio.sleep(0)  # drain() alone need not wait: this held the loop for over a second, and the server had given up its hello by then
 
         async def drain() -> None:
+            nonlocal its
             while True:
-                await greedy.answer()
+                its += "ok" in await greedy.answer()  # and not those refused
 
         others = [asyncio.create_task(flood()), asyncio.create_task(drain())]
         while time.monotonic() < end:
             await modest.query("a")
             done += 1
+        self.assertEqual([o.done() for o in others], [False, False])  # it asked all the while
         for o in others:
             o.cancel()
         await asyncio.gather(*others, return_exceptions=True)
-        self.assertGreater(done, 40)  # half of 150, asking one at a time; it had 0 to 5 in 8 s when who asked at the right moment went
+        # Half, asking one at a time, but for the 50 that may go at once. Of both, not in 3 s, as a slow machine does less of both: 79 and 121 here, and 44 and 157
+        # at the least with 28 of these at once.
+        # It had 0 to 5 in 8 s when who asked at the right moment went.
+        self.assertGreater(done, (done + its) / 10, (done, its))
+        self.assertGreater(its, 20)
 
     async def test_many_clients_of_one_name_get_what_the_rate_allows(self) -> None:
         # Those that waited longer than Client does for an answer were given up and sent again, and each copy worked on and paid for: of 50 a second

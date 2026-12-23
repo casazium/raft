@@ -7573,6 +7573,13 @@ runner was slower than that. Stalled 5 ms at each `asyncio.sleep` it failed on a
 And `followers_ask_authorize` got away in 1 of 32 runs: the test asked a follower that had not yet applied an entry of the term, which does not ask `authorize` in any case. It
 waits for that now: 0 of 128.)
 
+(Fixed since: the test of a client that asks much and another of its name was wrong twice, found on 2026-12-23 when it ran for 353 s in CI and the job for its 20 minutes.
+- **It could go on for minutes.** The test's reader waited with `asyncio.wait_for`, which on Python 3.11 drops a cancellation that comes as the result does, and read on for as long as answers came. 27 of 617 runs under load did, before and after
+  "Entries applied a slice at a time" alike; now none of 308. The server does not use `wait_for` for this reason.
+- **It tested nothing on an idle machine.** The client that asks much wrote 103,360 requests without once letting go of the loop it shares with the server: 1.3 s, by when the server had given up the hello of that connection. The other had the
+  server to itself. It now lets go, must still be connected at the end, and the other must have a tenth of what both are given: it has 79 of 200, and with 28 of these tests at once 44 of 201 at the least. It asked for 40 answers in 3 s
+  before, which says more about the machine.)
+
 **Mutants:** 100 in this section, all caught. Nine older ones, whose code moved, were re-anchored. All 1,058 Python mutants caught, on a Mac.
 
 ## Fuzzing the client protocol
@@ -7645,6 +7652,9 @@ in 1,993 rounds, and three mistakes of the fuzzer's.
 And an older test that looked at a read's answer in the same turn, and two mutants whose code had moved. The fuzzer now also has batching off in a fifth of its rounds.
 
 **Tests** (`tests/test_fuzz.py`, 17): each fault found; what the fuzzer holds a server to; a short run on three kinds of settings; faults planted in the server, which it must find.
+
+(Fixed since: the test of what is planted in the server expected one report of a wrong id, "nothing asked for this answer". The fuzzer also says "got {'id': 12345678901", if whoever is given it asked for one thing at a time:
+3 of 48 runs, under load, now none of 48. One of its runs failed in CI on 2026-12-23, probably so: the job was cut off before it said why.)
 
 **Mutants:** 23 in this section, all caught. Five older ones, whose code moved, were re-anchored. All 1,081 Python mutants caught, on a Mac.
 
