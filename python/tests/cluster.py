@@ -287,9 +287,10 @@ class ProcCluster:
         spec = {"id": i, "addresses": addresses, "dir": os.path.join(self.root, str(i)),
                 "sync_mode": self.sync_mode, "planted_bugs": self.planted_bugs,
                 "journal": self.journal(i), "skip_sync": self.skip_sync, "sync_delay_ms": self.sync_delay_ms,
+                "slow_file": self._slow_file(i),
                 # Often, so a server restarted here knows what its peers held, and one that a power cut left
                 # with less than it ever said, or that said more than it held, stops (OldDirectory).
-                "heard_every": 0.2, "metrics": self.metrics[i],
+                "heard_every": 0.2, "metrics": self.metrics[i], "log": self.log(i),
                 "max_sessions": self.max_sessions, "session_idle": self.session_idle}
         if i in self.clocks:
             spec["clock"] = {"offset": self.clocks[i][0], "drift": self.clocks[i][1], "epoch": self.epoch}
@@ -351,6 +352,21 @@ class ProcCluster:
                 with open(p, errors="replace") as f:
                     out += [line.split("log's tail ", 1)[1].strip() for line in f if "bytes off the log's tail" in line]
         return out
+
+    def log(self, i: int) -> str:
+        """What server i logged from INFO up, a JSON object a line, over all its runs."""
+        return os.path.join(self.root, f"log-{i}.jsonl")
+
+    def _slow_file(self, i: int) -> str:
+        return os.path.join(self.root, f"slow-{i}")
+
+    def slow_disk(self, i: int, ms: int) -> None:
+        """Each sync of server i's log takes this much longer from the next on; 0: no longer."""
+        tmp = self._slow_file(i) + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(str(ms))
+        os.replace(tmp, self._slow_file(i))
+        self.faults.append(f"slow disk {i} by {ms} ms")
 
     def journal(self, i: int) -> str:
         return os.path.join(self.root, f"synced-{i}.jsonl")

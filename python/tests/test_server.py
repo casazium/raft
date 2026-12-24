@@ -444,7 +444,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await s._check_hello(10, {}))
         self.assertEqual(s.mismatched_voters, {})
         # Different but always overlapping: taken, the directory checked, warned once per list.
-        with self.assertLogs("raft_kv.server", logging.WARNING) as logs:
+        with mock.patch("raft_kv.server.PEER_LOG_EVERY", 0), self.assertLogs("raft_kv.server", logging.WARNING) as logs:
             self.assertIsNone(await s._check_hello(11, {"voters": [1, 2], "dir": a}))
             self.assertIsNone(await s._check_hello(11, {"voters": [2, 1]}))
             self.assertIsNotNone(await s._check_hello(11, {"voters": [1, 2], "dir": b}))
@@ -452,6 +452,9 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r.levelno for r in logs.records if "shares a server" in r.getMessage()], [logging.WARNING] * 2)
         self.assertEqual(len(logs.records), 3, logs.output)  # and the directory refusal's ERROR
         self.assertEqual(s.storage.peers[11], a)
+        with self.assertNoLogs("raft_kv.server", logging.WARNING):  # nor does one that changes them each time fill the log
+            self.assertIsNone(await s._check_hello(11, {"voters": [1, 2]}))
+        self.assertEqual(s.mismatched_voters[11], [1, 2])
         # Past its first configuration, a server compares nothing: initial_voters no longer matters to it.
         with mock.patch.object(s.node, "on_initial_voters", return_value=False):
             with self.assertNoLogs("raft_kv.server", logging.WARNING):
@@ -586,7 +589,11 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
             why = await s._check_peer(9, b)
             self.assertEqual(await s._check_peer(9, b), why)
             self.assertIsNotNone(await s._check_peer(9, d))
-        self.assertEqual(len(logs.records), 2, logs.output)  # once for each new id
+        self.assertEqual(len(logs.records), 1, logs.output)  # one that comes with a new id each time fills no log
+        with mock.patch("raft_kv.server.PEER_LOG_EVERY", 0), self.assertLogs("raft_kv.server", logging.ERROR) as logs:
+            for _ in range(2):
+                self.assertIsNotNone(await s._check_peer(9, d))
+        self.assertEqual(len(logs.records), 1, logs.output)  # and in time each is said, once
         assert why is not None
         self.assertRegex(why, f"^refused server 9: its data directory is not the one it had \\(id {b}, was {a}\\)")
         self.assertEqual(s.refused_peers, {9: d, 12: b, 15: b})

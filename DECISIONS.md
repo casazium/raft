@@ -7723,7 +7723,7 @@ passed; with each sleep of 4 ms made 30 ms it failed here the same way, 3 of 3. 
 
 ## What a server reports
 
-Phase 3's first half: numbers and health. Logs of what happened come next.
+Phase 3's first half: numbers and health. Logs of what happened come next. (Since 2026-12-23 they are here: "What a server logs".)
 
 **Before,** a cluster in trouble said almost nothing. Three processes with four writers, one fault for 5 s, and every logger of `raft_kv` at DEBUG:
 
@@ -7775,3 +7775,66 @@ runs of its test, and one test failed when its process was held for 0.35 s; both
 **Tests:** `python/tests/test_metrics.py` (38), and one in `test/reads.test.ts`.
 
 **Mutants:** 76 in Python and 3 in TypeScript, all caught; and so are all 1,195 and 239 there are.
+
+## What a server logs
+
+Phase 3's second half, and its test: can a fault be named from the metrics and logs alone?
+
+**Before,** the logs said nothing of elections, of no majority with writes failing, or of slow disks, and the same of a follower paused and one cut off (the table in "What a
+server reports"). What they did say was noise: with the leader killed under load, another server logged asyncio's `socket.send() raised exception` 11,917, 11,945 and 12,011
+times in three runs of 5 s.
+
+**The design:**
+- **Events** (`raft_kv/events.py`), each a standard `logging` record: a sentence, and the same as fields (`record.raft`). `JsonLines` writes both as a line of JSON. The
+  warnings there were already have fields now too, and their text, level and logger are as before.
+- **They come from looking, not from the node.** After each batch the server compares the node's view with the last one, and every 0.1 s it looks at what lasts: no leader, a sync that
+  runs, peers. The node is unchanged, in both languages, and so are the recordings.
+- **A limit on each subject** (one peer, the leader, the disk): 20 at once, then one each 10 s, and the last is always logged, with how many were left out. Each is one line of
+  500 characters at most, escapes aside, whoever's text is in it. So neither a fault that lasts nor a client fills a disk with these, or writes a line of its own.
+- **A server that was itself held blames nobody.** After a pause, its disk, its leader and its peers all seem to have been silent for as long. What it timed counts only from when it ran again,
+  and it says `loop_held`.
+- **A fault in the watching** is logged once, and stops nothing.
+- **Nothing is written to a connection that has broken.** asyncio tells of a break only once the writer waits, and until then each queued message was written, lost, and logged. They now wait for the next connection.
+
+**The soak** (`python -m tests.soak`) puts ten kinds of fault, one after another, into three real servers under load: a follower or leader killed, stopped or cut off, two
+killed, a slow disk on either, a hung disk. Two functions that are not told name the fault and the server: one from the logs, once it is over, and one from the metrics
+pages while it lasts, with the logs so far. A fault is right only if both name it and nothing else. The first version got 19 of 30: 5 events at once was too few, so
+that `peer_silent` and `disk_hung` were left out for a later event of the same subject, and the soak itself took a counter for a state and a late event for a new one. With 20 at once, a
+subject of its own for a disk that hangs, and both mistakes mended: 40 of 40.
+
+After the review: 28 of 30, and the reviewer had 30 of 30 with seeds of its own. In the other two, a slow disk was named as well. It was there: the two clusters, side by side on
+one SSD, had syncs of 0.27 to 0.28 s within 5 ms of each other.
+
+**What it costs:** nothing that can be seen. The medians of five pairs: 13,026 writes a second before and 12,978 now with 64 clients, 14,618 and 15,036 with 256.
+
+**Rejected:**
+- **Events from inside the node.** Its host interface is what the recordings are of, in both languages, and all that is logged can be seen from outside.
+- **A log of each request or refusal.** `raft_client_answers_total` counts them. Only what an operator can act on is logged: `Forbidden`, a full session table, and the limits.
+
+**Not covered:**
+- **Two changes within one batch** are logged as one: a leader lost and found again in the same term, or a term that began and ended.
+- **Paused or cut off** look alike from the other servers (`peer_silent`). It is the server's own log, or its page, that says which.
+- **The program's handler runs on the event loop.** One that blocks holds the server (README). One that raises on an event does nothing to it. On a warning of `raft_kv.server` what it
+  raises still goes to whatever was logging, as it did before; but a server that fails now stops all the same.
+- **A server that a peer refuses** says only that the connection was closed (`peer_gone`). The peer's log says why.
+- **With `disk_thread=False`** a slow disk is `loop_held`, as the loop does wait for it.
+- **Only one fault at a time** is named by the soak, on one machine, for minutes.
+
+**Review.** One independent review, in its own copy. It found no harm to the Raft node or to the connections: no spin and no lost message in the new write loop, with TLS too. In the logs it found:
+
+| found | then | now |
+| --- | --- | --- |
+| a stranger could write a line of its own into the log, of 4 MB, through the name of a field (`wire.py`), which was logged only at DEBUG before | "INFO server 1: leads term 99" | escaped, and cut |
+| a peer that names another directory, or other voters, each time was logged each time, as before this change | 299 and 300 lines for 300 hellos | 1 |
+| a server that was held blamed its leader | WARNING, "nothing from it for 3.0 s" | INFO, "this server was itself held" |
+| a peer that refuses this server, and still sends to it, went and came back for ever | 10 and 12 times in 25 s | gone, once |
+| an exception in the watching would have ended the 0.1 s timer, or stopped the server; none was found that happens | | caught |
+| a filter of the program's that raises kept a failed server going, as before this change | "running True" | it stops |
+| without `pre_vote` a leader that died was "term 2 began" | INFO | WARNING, silent |
+| a transfer refused for its target spoke of a change of voters; a snapshot to a server since removed was "sent" once it was back, an hour later; a version was logged whole | | mended |
+
+Of its 23 mutants 18 lived, most of them in why a connection ended, which only a stand-in had tested. Three tests failed with 24 busy processes on 14 cores; with 20, all four runs now pass.
+
+**Tests:** `python/tests/test_events.py` (52), one in `test_wire.py`, and two in `test_server.py` that count log lines, changed for the limit of one a minute.
+
+**Mutants:** 101, all caught. Twelve older ones whose code moved were re-anchored, with the same intent and tests.

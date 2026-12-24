@@ -401,6 +401,42 @@ is in it. `server.metrics()`, `metrics_text()` and `health()` give the same to y
 | a slow disk | `raft_sync_seconds` on that server; `raft_sync_running_seconds` rising if it hangs |
 | a follower that is behind | `raft_peer_lag_entries` on the leader |
 
+## Logs
+
+A server logs through Python's `logging`, with nothing set up for you. What the operator must act on goes to `raft_kv.server` at WARNING and ERROR. What
+happened goes to `raft_kv.events`, some of it at INFO: elections, changes of members and leader, snapshots, peers that go and come, a disk or a process that is
+slow, and who was refused. As lines of JSON, to a file:
+
+```python
+import logging
+from raft_kv.events import JsonLines
+
+handler = logging.FileHandler("raft.jsonl")
+handler.setFormatter(JsonLines())
+logging.getLogger("raft_kv").addHandler(handler)
+logging.getLogger("raft_kv").setLevel(logging.INFO)
+```
+
+Each line has `time` (UTC), `level`, `logger` and `message`, and for an event `event`, `server` and what it is about (`peer`, `term`, `why`, `seconds`, ...).
+Without `JsonLines` the message says the same, and a record's `raft` attribute holds the fields.
+
+| event | says |
+| --- | --- |
+| `started`, `stopped`, `failed` | with what it began, and why it ended |
+| `elected`, `stepped_down`, `leader_known`, `leader_lost`, `no_leader` | who leads, why one no longer does, and for how long nobody has (after 2 s, then ever more seldom) |
+| `voters_changed`, `voters_committed`, `catch_up_started`, `catch_up_ended`, `transfer_started`, `transfer_failed`, `change_refused` | changes of members and of leader |
+| `snapshot_taken`, `snapshot_sending`, `snapshot_sent`, `snapshot_received` | snapshots |
+| `peer_gone`, `peer_silent`, `peer_back` | no connection to a peer; one on which nothing comes; and the end of either |
+| `disk_slow`, `disk_hung`, `disk_answers`, `loop_held` | a sync as long as an election timeout; one past `copy_limit`; and this process itself doing nothing for that long |
+| `peer_refused`, `client_refused`, `client_limited`, `connection_refused`, `tls_refused`, `authorize_failed` | who was not let in, or not allowed, and why |
+| `voters_differ`, `cluster_unnamed` | a peer that is taken, though its settings are not as they should be |
+| `log_cut`, `start_waits`, `heard_unrecorded`, `directory_unmarked` | what a server found or could not write of its own directory |
+
+A server at work logs nothing for its requests. In `raft_kv.events`, of what repeats about one thing (a peer, the leader, the disk) 20 are logged at once and then one each 10 s, the last
+always, with how many were left out (`unlogged`) and how long ago it was (`ago`); `no_leader` comes after 2 s, 4 s, 8 s and so on, and then once a minute. In `raft_kv.server`, who is refused is logged at most once a
+minute for each peer and reason. A client's name, address and refused text can be in the log, cut short. The handler runs on the server's event loop: one that can
+block belongs behind a `logging.handlers.QueueHandler` (which puts a traceback into `message`, so that `JsonLines` behind it writes no `error`).
+
 ## How it is tested
 
 Not by its own simulator. The TypeScript simulator records each node at its boundary, and

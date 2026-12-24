@@ -120,7 +120,7 @@ def check_message(frm: NodeId, msg: Any) -> None:
             continue
         check = required.get(k) or optional.get(k)
         if check is None:
-            raise ValueError(f"{msg['type']}: unknown field {k}")
+            raise ValueError(f"{msg['type']}: unknown field {_short(k)}")
         if not check(v):
             raise ValueError(f"{msg['type']}: bad {k}")
     missing = [k for k in required if k not in msg]

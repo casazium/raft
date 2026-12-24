@@ -61,6 +61,7 @@ from .errors import (
     BY_KIND, BadRequest, BadResult, CommandFailed, Forbidden, NotLeader, OutcomeUnknown, ProposalLost, QueryFailed, RaftError,
     ReadAborted, ServerStopped, SessionExpired, SessionLimit, StaleCommand, WrongSession,
 )
+from .events import TICK, Events, fields
 from .heard import Heard, heard_in, lost, most
 from .metrics import Health, Histogram, Metric, collect, health, render
 from .node import NodeView, RaftConfig, RaftNode, check_config
@@ -106,7 +107,7 @@ HEARD_EVERY = 60.0
 #: The longest stop() waits for the last of those writes: a hung disk must not hold it up for them.
 HEARD_WAIT = 2.0
 #: Seconds between looks at how late the event loop runs a timer.
-LATE_EVERY = 0.1
+LATE_EVERY = TICK
 #: In how many terms what each peer was told is remembered.
 TOLD_TERMS = 1000
 
@@ -310,6 +311,10 @@ class Server:
             raise ValueError("ready_lag must be a whole number of entries, 0 or more")
         #: How many entries this server may be behind what it has heard to be committed, and be ready (health).
         self.ready_lag = ready_lag
+        self._events = Events(self)
+        self.transport.on_gone = self._events.peer_gone
+        self.transport.on_silent = self._events.peer_silent
+        self.transport.on_rejected = self._events.connection_refused
         self._status: Optional[Status] = None
         if metrics_address is not None:
             at = (str(metrics_address[0]), metrics_address[1])
@@ -440,7 +445,8 @@ class Server:
         """The transport's on_refused: logged at most once in PEER_LOG_EVERY for each server dialed, and for all that come in."""
         self._unsay("tls", dialed)
         if self._say("tls", dialed, why):
-            log.warning("server %s: %s (TLS, %s)", self.id, why, address[0] if address else "an unknown address")
+            log.warning("server %s: %s (TLS, %s)", self.id, why, address[0] if address else "an unknown address",
+                        extra=fields("tls_refused", self.id, peer=dialed, why=why, address=address[0] if address else None))
 
     # --- Life cycle ------------------------------------------------------------
 
@@ -469,7 +475,7 @@ class Server:
         before = self.storage.promised
         if now < before:
             log.warning("server %s: starting in %g ms, once what it promised a leader under its last settings is over",
-                        self.id, before)
+                        self.id, before, extra=fields("start_waits", self.id, seconds=before / 1000))
             await self._wait_out(before / 1000)
             if self._stopped is not None:
                 raise ServerStopped(f"server {self.id} stopped")
@@ -535,8 +541,10 @@ class Server:
             await asyncio.shield(self._stopped)
             raise ServerStopped(f"server {self.id} stopped")
         self._running = True
+        self._events.started()
         if self.storage.truncated[0]:
-            log.warning("server %s: cut %d bytes off the log's tail (%s)", self.id, *self.storage.truncated)
+            log.warning("server %s: cut %d bytes off the log's tail (%s)", self.id, *self.storage.truncated,
+                        extra=fields("log_cut", self.id, bytes=self.storage.truncated[0]))
         self._heard_timer = self._loop.call_later(HEARD_EVERY, self._keep_heard)
         self._late_timer = self._loop.call_later(LATE_EVERY, self._look_late, self._loop.time() + LATE_EVERY)
         self._enqueue(self.node.start)
@@ -600,6 +608,7 @@ class Server:
                     pass  # it failed and stopped the server already, or the disk did
             if self._disk is not None:
                 self._disk.shutdown(wait=False)
+            self._events.stopped()
             self._stopped.set_result(None)
 
     @property
@@ -660,6 +669,7 @@ class Server:
         now = self._loop.time()
         self.loop_late.add(max(0.0, now - due))
         self._late_timer = self._loop.call_later(LATE_EVERY, self._look_late, now + LATE_EVERY)
+        self._events.tick(now, now - due)
 
     def _note_leader(self, leader: Optional[NodeId]) -> None:
         if leader is None:
@@ -747,7 +757,7 @@ class Server:
         except Exception:
             self._unsay("authorize", None)
             if self._say("authorize", None, "raised"):
-                log.exception("server %s: authorize raised, which refuses the client", self.id)
+                log.exception("server %s: authorize raised, which refuses the client", self.id, extra=fields("authorize_failed", self.id, op=op))
         raise Forbidden(f"not allowed: this {op}")
 
     def _at(self) -> int:
@@ -826,6 +836,8 @@ class Server:
             if fut.done():
                 return
             self._place(lambda node: node.change_config(list(voters)), fut)
+            if fut.done() and isinstance(fut.exception(), NotLeader):
+                self._events.change_refused("change_config", list(voters))
 
         self._enqueue(go)
         await self._wait(fut, timeout, OutcomeUnknown, lambda: self._drop_proposal(fut))
@@ -834,10 +846,19 @@ class Server:
         """Start catching a new server up; it is promoted to voter when caught up (node.add_server)."""
         if id not in self.addresses:
             raise ValueError(f"no address for {id}")
-        return await self._call(lambda n: n.add_server(id))
+        return await self._change("add_server", id, lambda n: n.add_server(id))
 
     async def transfer_leadership(self, target: NodeId) -> bool:
-        return await self._call(lambda n: n.transfer_leadership(target))
+        return await self._change("transfer_leadership", target, lambda n: n.transfer_leadership(target))
+
+    async def _change(self, what: str, id: NodeId, f: Callable[[RaftNode], bool]) -> bool:
+        def go(n: RaftNode) -> bool:
+            begun = f(n)
+            if not begun:
+                self._events.change_refused(what, id)
+            return begun
+
+        return await self._call(go)
 
     # --- The inbox ---------------------------------------------------------------
 
@@ -900,6 +921,7 @@ class Server:
         if self._sync_asked > self._sync_done and (not self._commits or self._commits[-1][1] != v.commit_index):
             self._commits.append((self._sync_asked, v.commit_index))
         self._note_leader(v.leader_id)
+        self._events.seen(v)
         seen = (v.term, v.role)
         if seen == self._seen:
             return
@@ -942,16 +964,18 @@ class Server:
             await self._room.wait()
 
     def _fail(self, e: BaseException) -> None:
-        if isinstance(e, (VotersMismatch, OldDirectory)):  # an operator's error, not this code's: no traceback
-            log.error("server %s: %s", self.id, e)
-        elif isinstance(e, DiskFull):  # nor is this
-            log.error("server %s: %s. This server stops; make room on that disk and start it again", self.id, e)
-        else:
-            log.error("server %s failed; stopping", self.id, exc_info=e)
+        # First, so that a filter or handler of the program's that raises cannot keep it going.
         self.failure = e
         self._running = False
         assert self._loop is not None
         self._loop.create_task(self.stop())
+        more = fields("failed", self.id, why=type(e).__name__)
+        if isinstance(e, (VotersMismatch, OldDirectory)):  # an operator's error, not this code's: no traceback
+            log.error("server %s: %s", self.id, e, extra=more)
+        elif isinstance(e, DiskFull):  # nor is this
+            log.error("server %s: %s. This server stops; make room on that disk and start it again", self.id, e, extra=more)
+        else:
+            log.error("server %s failed; stopping", self.id, exc_info=e, extra=more)
 
     def _call(self, f: Callable[[RaftNode], bool]) -> "asyncio.Future[bool]":
         fut = self._future()
@@ -1062,6 +1086,7 @@ class Server:
         self.sessions.restore(_json_copy(snap["data"]))
         self._since_snapshot = 0
         self._applied_term = snap["lastIncludedTerm"]
+        self._events.restored = snap["lastIncludedIndex"]
         for index in [i for i in self._proposals if i <= snap["lastIncludedIndex"]]:
             for p in self._proposals.pop(index):
                 if not p.fut.done():
@@ -1201,6 +1226,7 @@ class Server:
             return
         try:
             f.result()
+            self._events.synced(self._sync_started)
             self._release(upto)
             if self._sync_asked > self._sync_done:
                 self._start_sync()
@@ -1266,11 +1292,12 @@ class Server:
                 if self.failure is None and self._running:
                     self._fail(VotersMismatch(why))
                 return why
-            if self.mismatched_voters.get(peer) != theirs:  # every majority of the two overlaps: taken
-                self.mismatched_voters[peer] = theirs
+            self.mismatched_voters[peer] = theirs
+            if self._say("voters", peer, theirs):  # every majority of the two overlaps: taken
                 log.warning("server %s: server %s's initial voters are %s, and this server's are %s. Every majority "
                             "of the one shares a server with every majority of the other, so this is taken, but "
-                            "initial_voters must be the same on every server", self.id, peer, theirs, mine)
+                            "initial_voters must be the same on every server", self.id, peer, theirs, mine,
+                            extra=fields("voters_differ", self.id, peer=peer, theirs=theirs, mine=mine))
         why = self._check_heard(peer, hello.get("heard")) or self._check_heard(peer, hello.get("since"))
         if why is not None:
             return why
@@ -1309,7 +1336,8 @@ class Server:
     def _marked(self, w: "concurrent.futures.Future[None]") -> None:
         self._peer_writes.discard(w)
         if w.exception() is not None:
-            log.error("server %s: could not mark %s as an older copy, so it would start again: %s", self.id, self.storage.path, w.exception())
+            log.error("server %s: could not mark %s as an older copy, so it would start again: %s", self.id, self.storage.path, w.exception(),
+                      extra=fields("directory_unmarked", self.id, why=str(w.exception())))
 
     def _heard_of(self, peer: NodeId) -> list[dict[str, Any]]:
         """The transport's heard_of: what this server heard `peer` hold, and of which directory. First what
@@ -1338,7 +1366,8 @@ class Server:
         e = w.exception()
         if e is not None and not self._heard_failing:
             log.warning("server %s: could not record what its peers hold, so after a restart it could not tell one that it is on "
-                        "an older copy of its directory: %s. Tried again every %g s", self.id, e, HEARD_EVERY)
+                        "an older copy of its directory: %s. Tried again every %g s", self.id, e, HEARD_EVERY,
+                        extra=fields("heard_unrecorded", self.id, why=str(e)))
         self._heard_failing = e is not None
 
     def _say(self, about: str, peer: Optional[NodeId], what: Any) -> bool:
@@ -1365,13 +1394,14 @@ class Server:
             if self._say("version", None, version):
                 log.warning("server %s: refused a client at %s: it speaks protocol version %s, and this server version "
                             "%s. The older of the two must be upgraded", self.id, address[0] if address else "an unknown address",
-                            _short(version), self.transport.version)
+                            _short(version), self.transport.version,
+                            extra=fields("client_refused", self.id, kind="version", version=_short(version), address=address[0] if address else None))
             return
         self.other_versions[peer] = version
         if self._say("version", peer, version):
             log.error("server %s: refused server %s: it speaks protocol version %s, and this server version %s. Neither "
                       "takes part with the other until both run releases that speak the same one", self.id, peer,
-                      _short(version), self.transport.version)
+                      _short(version), self.transport.version, extra=fields("peer_refused", self.id, peer=peer, why="version", version=_short(version)))
 
     def _check_cluster(self, peer: NodeId, theirs: Optional[str]) -> Optional[str]:
         """Refuse a peer whose cluster has another name than this server's. One of the two without a
@@ -1390,12 +1420,13 @@ class Server:
         if theirs is None:
             if say:
                 log.warning("server %s: server %s names no cluster, and this server is in %s. It is taken, unchecked: "
-                            "name its directory (python -m raft_kv name)", self.id, peer, mine)
+                            "name its directory (python -m raft_kv name)", self.id, peer, mine,
+                            extra=fields("cluster_unnamed", self.id, peer=peer))
             return None
         why = (f"refused server {peer}: it is in cluster {_short(theirs)}, and this server is in {mine}. One of them has "
                "the wrong data directory or was given the wrong name, or an address is wrong")
         if say:
-            log.error("server %s: %s", self.id, why)
+            log.error("server %s: %s", self.id, why, extra=fields("peer_refused", self.id, peer=peer, why="cluster", theirs=theirs))
         return why
 
     async def _check_peer(self, peer: NodeId, dir_id: Optional[str]) -> Optional[str]:
@@ -1425,7 +1456,8 @@ class Server:
                         # and refused by all of them it would only look like a quiet one.
                         if self._running and peer not in self._unrecorded:
                             self._unrecorded.add(peer)
-                            log.error("server %s: %s. Tried again each time it connects", self.id, why)
+                            log.error("server %s: %s. Tried again each time it connects", self.id, why,
+                                      extra=fields("peer_refused", self.id, peer=peer, why="unrecorded"))
                         return why
                     self._unrecorded.discard(peer)
         if known == dir_id:
@@ -1433,9 +1465,9 @@ class Server:
         why = (f"refused server {peer}: its data directory is not the one it had (id {dir_id}, was {known}). It has "
                f"lost what it persisted, its votes included, and could vote twice in a term. Remove {peer} from the "
                "configuration and add the machine under a new id")
-        if self.refused_peers.get(peer) != dir_id:  # logged once; each redial after is debug
-            self.refused_peers[peer] = dir_id
-            log.error("server %s: %s", self.id, why)
+        self.refused_peers[peer] = dir_id
+        if self._say("directory", peer, dir_id):  # logged once; each redial after is debug
+            log.error("server %s: %s", self.id, why, extra=fields("peer_refused", self.id, peer=peer, why="directory", dir=dir_id))
         return why
 
     # --- Remote clients -----------------------------------------------------------
@@ -1446,7 +1478,8 @@ class Server:
         what = "client_quota" if kind in ("rate", "each_connections") else "client_limits"
         self._unsay(about, None)
         if self._say(about, None, kind):
-            log.warning("server %s: %s (%s: %s)", self.id, why, what, kind.removeprefix("each_"))
+            log.warning("server %s: %s (%s: %s)", self.id, why, what, kind.removeprefix("each_"),
+                        extra=fields("client_limited", self.id, limit=kind))
 
     async def _client_request(self, req: Any, room: Callable[[int], None], client: Optional[str] = None) -> dict[str, Any]:
         """The response to one request of the client of this name (None: without TLS). A query's result is in it as JSON text, once room(its bytes) has let it be held:
@@ -1485,6 +1518,7 @@ class Server:
             # Not str(op): of one nested 100,000 deep, which 3.15 reads, it holds the loop for a second.
             raise BadRequest(f"unknown or malformed request {_short(op)}")
         except RaftError as e:
+            self._events.client_refused(e, req.get("op") if type(req) is dict else None, client)
             resp: dict[str, Any] = {"id": rid, "error": e.kind, "message": str(e)}
             if isinstance(e, NotLeader) and e.leader_id is not None:
                 resp["leader"] = e.leader_id
@@ -1572,6 +1606,10 @@ class _Host:
     def send(self, to: NodeId, msg: Message) -> None:
         s = self._s
         kind = msg.get("type")
+        if kind == "InstallSnapshot":
+            s._events.snapshot_to(to, msg["lastIncludedIndex"])
+        elif kind == "AppendEntries" and to in s._events.sending:
+            s._events.entries_to(to)
         if kind in _SENT_AT_ONCE and s._disk_hung():
             # A leader whose disk has hung sends nothing, so its followers elect another; at
             # once, its heartbeats kept them for as long as it hung while nothing it waited on was

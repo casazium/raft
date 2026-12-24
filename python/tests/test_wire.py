@@ -99,5 +99,14 @@ class WireTest(unittest.TestCase):
                 check_message(entries[0], {**entries[1], "entries": e})
 
 
+class FieldNameTest(unittest.TestCase):
+    def test_an_unknown_field_is_named_in_short(self) -> None:
+        with self.assertRaises(ValueError) as e:
+            check_message(2, {"type": "RequestVote", "a\nb" + "x" * 10_000: 1})
+        self.assertLess(len(str(e.exception)), 120)
+        self.assertNotIn("\n", str(e.exception))
+        self.assertIn("unknown field", str(e.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

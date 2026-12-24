@@ -140,7 +140,7 @@ async def read_frame(reader: Reader, max_frame: int) -> Optional[Any]:
         head = await reader.readexactly(_LEN.size)
     except asyncio.IncompleteReadError as e:
         if e.partial:
-            raise ValueError("connection ended inside a frame header") from None
+            raise EndedInside("connection ended inside a frame header") from None
         return None
     (n,) = _LEN.unpack(head)
     if n == 0 or n > max_frame:
@@ -148,7 +148,7 @@ async def read_frame(reader: Reader, max_frame: int) -> Optional[Any]:
     try:
         payload = await reader.readexactly(n)
     except asyncio.IncompleteReadError:
-        raise ValueError("connection ended inside a frame") from None
+        raise EndedInside("connection ended inside a frame") from None
     try:
         return json.loads(payload)
     except RecursionError:
@@ -157,6 +157,10 @@ async def read_frame(reader: Reader, max_frame: int) -> Optional[Any]:
 
 #: What asyncio reads ahead from a client on a client port, which no limit on clients counts, is a few times this.
 CLIENT_READ_AHEAD = 16 << 10
+
+
+class EndedInside(ValueError):
+    """The connection ended inside a frame: its other end stopped, which is no fault in what it sent."""
 
 
 class _Peer:
@@ -178,6 +182,9 @@ class _Peer:
         self.stale = False
         #: Whether the connection to it is up, its hello sent.
         self.connected = False
+        self.opened = 0.0  # when it last came up (loop time)
+        #: Why it was last dropped on purpose (redial); None: the peer had gone silent, which is reported by itself.
+        self.why: Optional[str] = None
         #: Heard to have started, since the last dial of it began.
         self.up = False
         # When this server first wrote to the peer since it last heard from it (loop time), or None:
@@ -199,8 +206,9 @@ class _Peer:
             self.dropped += 1
         self.wake.set()
 
-    def redial(self) -> None:
+    def redial(self, why: Optional[str] = None) -> None:
         self.stale = True
+        self.why = why
         self.wake.set()
         if self.draining is not None:
             self.draining.transport.abort()  # what it still holds is lost, as with any broken connection
@@ -217,6 +225,7 @@ class _Peer:
             writer: Optional[Writer] = None
             closed: Optional[asyncio.Task[bytes]] = None
             opened = 0.0
+            why: Optional[str] = None  # what ended this connection, or kept it from being made
             try:
                 # asyncio.timeout, not wait_for: 3.11's wait_for drops a cancellation that arrives as
                 # the connection completes, and stop() then waits on this task forever.
@@ -228,11 +237,11 @@ class _Peer:
                     if self.t.tls is not None:
                         reader = writer = secure = Secure(*plain, self.t.tls.dial)
                         await secure.handshake()
-                        why = self.t.tls.refusal(secure)
-                        if why is None and secure.name != ("server", self.id):
-                            why = f"it has the certificate of {shown(secure.name)}"
-                        if why is not None:
-                            raise Refused(why)
+                        bad = self.t.tls.refusal(secure)
+                        if bad is None and secure.name != ("server", self.id):
+                            bad = f"it has the certificate of {shown(secure.name)}"
+                        if bad is not None:
+                            raise Refused(bad)
                         self.secure = secure
                 hello: dict[str, Any] = {"raft": self.t.version, "from": self.t.id, "boot": self.t.boot}
                 if self.t.identity is not None:
@@ -247,7 +256,7 @@ class _Peer:
                 writer.write(encode(hello))
                 self.connects += 1
                 self.connected = True
-                opened = loop.time()
+                self.opened = opened = loop.time()
                 # The listener never writes, so a read returns only when it has closed. Without this
                 # watch a peer that restarted while this one was idle was found gone only when a write
                 # failed, and the writes before that were lost: a learner's first answers to a
@@ -259,7 +268,8 @@ class _Peer:
                     if self.asks and self.unanswered is None:
                         self.unanswered = loop.time()
                     self.asks = False
-                    while self.queue:
+                    # Not to one that has broken, which asyncio tells only once this waits: it logged a line for each message, and lost them.
+                    while self.queue and not writer.transport.is_closing():
                         writer.write(self.pop())
                     self.draining = writer
                     try:
@@ -271,13 +281,19 @@ class _Peer:
                     self.wake.clear()
                     await self.wake.wait()
                 if closed.done():
+                    why = "it closed the connection"
                     await closed  # raises what it ended with: with TLS 1.3 a refusal of this server's certificate comes only now
+                else:
+                    why = self.why
             except asyncio.CancelledError:
                 raise
             except (ssl.SSLError, Refused) as e:
+                why = str(e)
                 self.t.refuse(self.id, f"no connection to server {self.id}: {e}", self.address)
-            except (OSError, asyncio.TimeoutError):
-                pass
+            except asyncio.TimeoutError as e:
+                why = str(e) or f"it did not answer within {self.t.connect_timeout:g} s"  # the system can time out too, and says so
+            except OSError as e:
+                why = self.why if self.stale else str(e) or type(e).__name__
             finally:
                 self.secure = None
                 self.connected = False
@@ -288,6 +304,8 @@ class _Peer:
                     closed.cancel()  # which also marks a reset as seen, so it is not logged
                 if writer is not None:
                     writer.close()
+            if why is not None and self.t.on_gone is not None:
+                self.t.on_gone(self.id, why)
             # Back to the shortest wait only after a connection that lasted: a listener that accepts
             # and closes at once (one that refuses this server's hello) is not dialed 45 times a
             # second, as it was when every connect reset the wait.
@@ -402,6 +420,11 @@ class Transport:
         self._turns = (Turns(), Turns())  # for the handshakes on the peers' port, and on the clients'
         #: Called when TLS refuses a connection, or is refused: the server dialed, or None for one that came in; why; its address.
         self.on_refused: Optional[Callable[[Optional[NodeId], str, Any], None]] = None
+        #: Called when the connection to a peer ended or could not be made, with why; when a peer that owes an answer has
+        #: been silent for so many seconds; and when what came on a connection is refused: from which peer, if known, why, and its address.
+        self.on_gone: Optional[Callable[[NodeId, str], None]] = None
+        self.on_silent: Optional[Callable[[NodeId, float], None]] = None
+        self.on_rejected: Optional[Callable[[Optional[NodeId], str, Any], None]] = None
         #: Connections on the port peers use whose hello has not come, oldest first, and the most there may be.
         self._unsaid: dict[asyncio.Task[Any], Writer] = {}
         self.max_unsaid = 256
@@ -442,12 +465,18 @@ class Transport:
         if self.on_refused is not None:
             self.on_refused(dialed, why, address)
 
+    def _reject(self, frm: Optional[NodeId], why: str, writer: Writer) -> None:
+        self.rejected += 1
+        self.on_error(why)
+        if self.on_rejected is not None:
+            self.on_rejected(frm, why, writer.get_extra_info("peername"))
+
     def rekey(self, keys: Keys) -> None:
         """Use these keys from now on, and close every connection whose other end they would refuse. Others go on."""
         self.tls = keys
         for p in self._peers.values():
             if p.secure is not None and keys.refusal(p.secure) is not None:
-                p.redial()
+                p.redial("its certificate is no longer taken")
         for task, c in list(self._secured.items()):
             why = keys.refusal(c)
             if why is not None:
@@ -484,6 +513,8 @@ class Transport:
                     for task in list(self._inbound_from.get(p.id, {})):
                         task.cancel()
                     p.redial()
+                    if self.on_silent is not None:
+                        self.on_silent(p.id, self.silence)
 
     def peer(self, id: NodeId) -> _Peer:
         """The connection to a peer, to read its counts."""
@@ -549,6 +580,7 @@ class Transport:
         if self.tls is not None:
             reader = writer = secure = Secure(plain, sock, self.tls.clients if client_port else self.tls.peers)
         self._inbound.add(task)
+        frm: Optional[NodeId] = None
         try:
             if client_port and self.client_enter is not None and not self.client_enter(writer):
                 writer.transport.abort()
@@ -590,9 +622,8 @@ class Transport:
                     await self.on_client(reader, writer)
                 return
             if client_port or client:
-                self.rejected += 1
-                self.on_error(f"refused on the {'client' if client_port else 'peer'} port a hello of "
-                              f"{'another kind' if client_port else 'a client'}: {_short(hello)}")
+                self._reject(None, f"refused on the {'client' if client_port else 'peer'} port a hello of "
+                             f"{'another kind' if client_port else 'a client'}: {_short(hello)}", writer)
                 return
             if (
                 not isinstance(hello, dict)
@@ -605,10 +636,10 @@ class Transport:
                                                and all(type(v) is int and v >= 0 for v in hello["voters"])))
                 or any(k in hello and not _heard_ok(hello[k]) for k in ("heard", "since"))
             ):
-                self.rejected += 1
-                self.on_error(f"rejected a connection with hello {_short(hello)}")
+                self._reject(None, f"rejected a connection with hello {_short(hello)}", writer)
                 return
-            frm: NodeId = hello["from"]
+            sender: NodeId = hello["from"]
+            frm = sender
             if self.check_peer is not None:
                 why = await self.check_peer(frm, hello)
                 if why is not None:
@@ -621,7 +652,7 @@ class Transport:
                 if boot != peer.boot:
                     peer.up = True  # dialed again without waiting (pause)
                 if peer.boot is not None and boot != peer.boot:
-                    peer.redial()
+                    peer.redial("it restarted")
                 else:
                     peer.wake.set()
                 peer.boot = boot
@@ -652,6 +683,8 @@ class Transport:
             writer.close()  # before client_leave, which aborts it: this says why, if TLS has a word for it
         except (OSError, ValueError, asyncio.TimeoutError) as e:
             self.on_error(f"inbound connection: {e}")
+            if self.on_rejected is not None and isinstance(e, ValueError) and not isinstance(e, EndedInside):
+                self.on_rejected(frm, str(e), writer.get_extra_info("peername"))
         finally:
             self._inbound.discard(task)
             self._secured.pop(task, None)

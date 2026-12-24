@@ -2,8 +2,8 @@
 
 SPEC is JSON: {"id", "addresses": {id: [host, port]}, "dir", "sync_mode", "planted_bugs": [...],
 "journal": path of the sync journal (see journal_syncs), "skip_sync": bool (a planted storage bug),
-"sync_delay_ms": added to every log sync (a slower disk),
-"max_sessions", "session_idle", "snapshot_expansion" (Server's; null for a fixed threshold), "disk_thread" (Server's), "tls" (the paths of raft_kv.tls.TLS), "metrics" (the port of its metrics_address), "clock": {"offset": s, "drift": r, "epoch": t} (skewed_clock),
+"sync_delay_ms": added to every log sync (a slower disk), "slow_file": path of a file with such a delay, looked at before each sync,
+"max_sessions", "session_idle", "snapshot_expansion" (Server's; null for a fixed threshold), "disk_thread" (Server's), "tls" (the paths of raft_kv.tls.TLS), "metrics" (the port of its metrics_address), "log": path of a log of everything from INFO up, as raft_kv.events.JsonLines writes it, "clock": {"offset": s, "drift": r, "epoch": t} (skewed_clock),
 "trace": path of a timing trace (trace_to), and RaftConfig's "election_timeout_min_ms",
 "election_timeout_max_ms" and "snapshot_threshold" (the defaults if absent)}.
 Prints "ready" once listening, then "role ROLE TERM" whenever either changes, and runs until
@@ -13,6 +13,7 @@ through the log), and the query {"get": key} (a read by ReadIndex).
 """
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -23,6 +24,7 @@ import time
 from typing import Any, Callable
 
 from raft_kv import RaftConfig
+from raft_kv.events import JsonLines
 from raft_kv.storage import DiskFull, StorageError, init_directory
 from raft_kv.server import TLS, Server
 
@@ -211,6 +213,11 @@ async def main(spec: dict[str, Any]) -> None:
         limits["tls"] = TLS(**spec["tls"])
     if spec.get("metrics"):
         limits["metrics_address"] = ("127.0.0.1", spec["metrics"])
+    if spec.get("log"):
+        out = logging.FileHandler(spec["log"])
+        out.setFormatter(JsonLines())
+        logging.getLogger().addHandler(out)
+        logging.getLogger("raft_kv").setLevel(logging.INFO)
     server = Server(spec["id"], addresses, spec["dir"], Kv(), config, sync_mode=spec.get("sync_mode", "full"), **limits)
     if spec.get("clock"):
         k = spec["clock"]
@@ -235,15 +242,18 @@ async def main(spec: dict[str, Any]) -> None:
 
         module.HEARD_EVERY = spec["heard_every"]
     trace = trace_to(spec["trace"]) if spec.get("trace") else None
-    if spec.get("sync_delay_ms"):
+    if spec.get("sync_delay_ms") or spec.get("slow_file"):
         # A slower disk: each log sync waits this much longer, so effects released before their
         # sync is done (a host bug) have a window the power cuts can catch.
         from raft_kv.storage import Storage
 
-        real_sync_fd, delay = Storage.sync_fd, spec["sync_delay_ms"] / 1000
+        real_sync_fd, delay = Storage.sync_fd, (spec.get("sync_delay_ms") or 0) / 1000
 
         def slow(fd: int, mode: str) -> None:
             time.sleep(delay)
+            if spec.get("slow_file"):
+                with contextlib.suppress(FileNotFoundError), open(spec["slow_file"]) as f:
+                    time.sleep(int(f.read() or 0) / 1000)
             real_sync_fd(fd, mode)
 
         Storage.sync_fd = staticmethod(slow)  # type: ignore[method-assign]
@@ -284,4 +294,5 @@ async def main(spec: dict[str, Any]) -> None:
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.WARNING, format=f"%(asctime)s %(name)s: %(message)s")
+    logging.getLogger().handlers[0].setLevel(logging.WARNING)
     asyncio.run(main(json.loads(sys.argv[1])))
