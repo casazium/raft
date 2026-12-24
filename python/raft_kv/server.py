@@ -28,6 +28,8 @@ requests with ids and get one response each, in any order:
                                                               or SessionLimit if the table is full of sessions in use
     {"id": n, "op": "command", "client": c, "seq": s, "command": ...}
     {"id": n, "op": "query", "query": ...}                 answered by state_machine.query(q)
+    {"id": n, "op": "admin", "do": "status"}               this server's own status(), from any of them; only for `admins`,
+    {"id": n, "op": "admin", "do": "add" | "remove" | "transfer", "server": i}    as are these, of the leader (raft_kv.admin)
     -> {"id": n, "ok": result}  or  {"id": n, "error": kind, "message": ...}, NotLeader adding "leader" and "address"
 
 A request may carry "timeout" in seconds (at most MAX_REQUEST_TIMEOUT). At most CLIENT_IN_FLIGHT
@@ -54,11 +56,11 @@ import sys
 import struct
 import time
 from collections import deque
-from typing import Any, Callable, Optional, Protocol, Sequence, cast
+from typing import Any, Callable, Collection, Optional, Protocol, Sequence, Union, cast
 
 from .clients import ClientLimits, ClientQuota, Clients
 from .errors import (
-    BY_KIND, BadRequest, BadResult, CommandFailed, Forbidden, NotLeader, OutcomeUnknown, ProposalLost, QueryFailed, RaftError,
+    BY_KIND, BadRequest, BadResult, ChangeRefused, CommandFailed, Forbidden, NotLeader, OutcomeUnknown, ProposalLost, QueryFailed, RaftError,
     ReadAborted, ServerStopped, SessionExpired, SessionLimit, StaleCommand, WrongSession,
 )
 from .events import TICK, Events, fields
@@ -69,7 +71,7 @@ from .session import MAX_MS, Outcome, Sessions, StateMachine, message, valid_cli
 from .wire import MAX_DEPTH, within_depth
 from .status import Status
 from .storage import OLD_REMEDY, DiskFull, Storage, StorageError
-from .tls import TLS, Keys
+from .tls import TLS, Keys, name_of
 from .transport import MAX_FRAME, TLS_VERSION, Address, Transport, encode
 from .types import LogEntry, Message, NodeId, PersistRecord, Snapshot, TimerKind, _short, is_config_command
 
@@ -77,7 +79,7 @@ from .types import LogEntry, Message, NodeId, PersistRecord, Snapshot, TimerKind
 SNAPSHOT_PIECE_SLACK = 64 << 10
 
 __all__ = [
-    "ClientLimits", "ClientQuota", "Health", "Metric", "TLS", "Forbidden", "WrongSession", "Server", "StateMachine", "RaftError", "NotLeader", "ProposalLost", "OutcomeUnknown", "SessionExpired",
+    "ClientLimits", "ClientQuota", "Health", "Metric", "TLS", "ChangeRefused", "Forbidden", "WrongSession", "Server", "StateMachine", "RaftError", "NotLeader", "ProposalLost", "OutcomeUnknown", "SessionExpired",
     "SessionLimit", "StaleCommand", "CommandFailed", "BadResult", "ReadAborted", "ServerStopped", "BadRequest", "QueryFailed",
 ]
 
@@ -194,6 +196,7 @@ class Server:
         authorize: Optional[Callable[[Optional[str], str, Any], bool]] = None,
         metrics_address: Optional[Address] = None,
         ready_lag: int = 1000,
+        admins: Union[Collection[str], str] = (),
     ) -> None:
         self.id = id
         self.addresses = dict(addresses)
@@ -283,6 +286,19 @@ class Server:
         #: client, any other is logged). Called on the event loop, before the command is in the log or the query is run, and more than once
         #: for some. It must not change what it is given. The state machine then holds all that was answered before it was asked (_allow).
         self.authorize = authorize
+        if isinstance(admins, str):
+            if admins != "anyone":
+                raise ValueError(f"admins must be a list of clients' names, or 'anyone', not {admins!r}")
+        else:
+            admins = frozenset(admins)
+            if admins and tls is None:
+                raise ValueError("admins needs tls: without it no client has a name")
+            for name in admins:
+                if not isinstance(name, str) or name_of(f"raft://client/{name}") is None:
+                    raise ValueError(f"{name!r} in admins is not a client's name")
+        #: Who may administer this server from outside (raft_kv.admin): the names of clients, or "anyone" who can connect as one. Nobody
+        #: unless it says so, and `authorize` is not asked: a rule made for commands and queries must not let anybody remove a server.
+        self.admins = admins
         #: Remote clients, and the limits on them.
         self.clients = Clients(client_limits or ClientLimits(), self.max_command_bytes, self._client_request, _encode_response, self._limited,
                                client_quota or ClientQuota(), max_sessions)
@@ -851,6 +867,123 @@ class Server:
     async def transfer_leadership(self, target: NodeId) -> bool:
         return await self._change("transfer_leadership", target, lambda n: n.transfer_leadership(target))
 
+    async def remove_server(self, id: NodeId, timeout: float = 5.0) -> None:
+        """Take a voter out, and wait until that commits. Unlike change_config, which does as it is told, it is refused (ChangeRefused)
+        unless a majority of those that stay can commit it: such a change stops the cluster until a server that is down is back. That
+        they were heard does not show it, as one whose disk hangs, or that hears nothing, still sends. So an entry that does nothing, as a
+        new leader's first, goes before it, and they must have that on their disks within half the timeout. Raises NotLeader,
+        OutcomeUnknown (including on timeout) or ServerStopped too."""
+        half = self.now() + timeout / 2
+        why = f"no majority could commit it, nor anything after it, without server {id}"
+
+        def refuse(why: str) -> ChangeRefused:
+            self._events.change_refused("remove_server", id, why)
+            return ChangeRefused(why)
+
+        def place(what: Callable[[RaftNode, list[NodeId]], Optional[dict[str, int]]]) -> "asyncio.Future[Any]":
+            fut = self._future()
+
+            def go() -> None:
+                if fut.done():
+                    return
+                v = self._node().view()
+                stay = [i for i in v.voters if i != id]
+                if v.role != "leader":
+                    fut.set_exception(self._not_leader())
+                elif v.transfer_target is not None or v.config_index > v.commit_index or not self._node().committed_in_term():
+                    fut.set_exception(refuse(self._events.why_not("remove_server", id)))
+                elif id not in v.voters:
+                    fut.set_exception(refuse(f"server {id} is not a voter: they are {list(v.voters)}"))
+                elif not stay:
+                    fut.set_exception(refuse(f"server {id} is the only voter"))
+                else:
+                    try:
+                        self._place(lambda node: what(node, stay), fut)
+                    except ChangeRefused as e:
+                        fut.set_exception(e)
+
+            self._enqueue(go)
+            return fut
+
+        probe = 0
+
+        def nothing(node: RaftNode, stay: list[NodeId]) -> Optional[dict[str, int]]:
+            nonlocal probe
+            placed = node.propose(None)
+            probe = placed["index"] if placed is not None else 0
+            return placed
+
+        def lacking(stay: Sequence[NodeId]) -> list[NodeId]:
+            held = self._node().progress()  # of itself, that the probe was answered shows it
+            return [i for i in stay if i != self.id and held.get(i, 0) < probe]
+
+        def change(node: RaftNode, stay: list[NodeId]) -> Optional[dict[str, int]]:
+            lack = lacking(stay)
+            if len(stay) - len(lack) < len(stay) // 2 + 1:
+                raise refuse(f"{why}: the voters would be {stay}, and {lack} did not take what was written. Bring them back, or remove them first")
+            return node.change_config(stay)
+
+        fut = place(nothing)
+        try:
+            await self._wait(fut, timeout / 2, OutcomeUnknown, lambda: self._drop_proposal(fut))
+        except OutcomeUnknown:
+            raise refuse(f"nothing could be committed within {timeout / 2:g} s, with server {id} or without") from None
+        while self._running and self.now() < half:
+            stay = [i for i in self._node().view().voters if i != id]
+            if len(stay) - len(lacking(stay)) >= len(stay) // 2 + 1:
+                break
+            await asyncio.sleep(0.01)
+        fut = place(change)
+        await self._wait(fut, timeout / 2, OutcomeUnknown, lambda: self._drop_proposal(fut))
+
+    def status(self) -> dict[str, Any]:
+        """What an administrator wants to know of this server, ready for JSON (raft_kv.admin shows it)."""
+        v, now, h = self._node().view(), self.now(), self.health()
+        where = self.addresses if self.client_addresses is None else self.client_addresses
+        return {
+            "id": self.id, "cluster": self.storage.cluster, "protocol": self.transport.version, "role": v.role, "term": v.term, "leader": v.leader_id,
+            "leader_address": list(where[v.leader_id]) if v.leader_id in where else None,
+            "voters": list(v.voters), "voters_committed": v.config_index <= v.commit_index,
+            "settled": self._node().committed_in_term(),  # until then, a leader does not know what the ones before it committed
+            "catching_up": v.catch_up[0] if v.catch_up is not None else None, "transferring_to": v.transfer_target,
+            "last_log": v.last_log_index, "commit": v.commit_index, "applied": v.last_applied, "snapshot": v.snapshot_index,
+            "ready": h.ready, "why": list(h.why), "silent": {str(i): s for i, s in self._events.silent(now).items()},
+            "match": {str(i): n for i, n in self._node().progress().items()},
+        }
+
+    async def _admin(self, client: Optional[str], do: Any, id: Any, timeout: float) -> Any:
+        """A remote administrator's request. Raises ChangeRefused, saying why, where the calls above return False."""
+        if self.admins != "anyone" and (client is None or client not in self.admins):
+            raise Forbidden("not one of this server's admins")
+        if do == "status" and id is None:
+            if self.node is None or not self._running:
+                raise ServerStopped(f"server {self.id} is not running")
+            return self.status()
+        if do not in ("add", "remove", "transfer") or type(id) is not int:
+            raise BadRequest(f"unknown or malformed admin request {_short(do)}")
+        self._events.admin(client, do, id)
+        if do == "remove":
+            return await self.remove_server(id, timeout)
+        if id not in self.addresses:
+            raise ChangeRefused(f"server {self.id}, the leader, was given no address for server {id}")
+        what = "add_server" if do == "add" else "transfer_leadership"
+
+        def go(n: RaftNode) -> Optional[RaftError]:
+            v = n.view()
+            if v.role != "leader":
+                return self._not_leader()
+            if do == "add" and id in v.voters:
+                return ChangeRefused(f"server {id} is a voter already")
+            if n.add_server(id) if do == "add" else n.transfer_leadership(id):
+                return None
+            why = self._events.why_not(what, id)
+            self._events.change_refused(what, id)
+            return ChangeRefused(why)
+
+        refused = await self._wait(self._call(go), timeout, OutcomeUnknown, lambda: None)  # cancelled with the wait, so not begun later
+        if refused is not None:
+            raise refused
+
     async def _change(self, what: str, id: NodeId, f: Callable[[RaftNode], bool]) -> bool:
         def go(n: RaftNode) -> bool:
             begun = f(n)
@@ -858,7 +991,7 @@ class Server:
                 self._events.change_refused(what, id)
             return begun
 
-        return await self._call(go)
+        return cast(bool, await self._call(go))
 
     # --- The inbox ---------------------------------------------------------------
 
@@ -977,7 +1110,7 @@ class Server:
         else:
             log.error("server %s failed; stopping", self.id, exc_info=e, extra=more)
 
-    def _call(self, f: Callable[[RaftNode], bool]) -> "asyncio.Future[bool]":
+    def _call(self, f: Callable[[RaftNode], Any]) -> "asyncio.Future[Any]":
         fut = self._future()
         self._enqueue(lambda: fut.set_result(f(self._node())) if not fut.done() else None)
         return fut
@@ -1515,6 +1648,8 @@ class Server:
                     return text
 
                 return {"id": rid, "ok": await self.read(query, timeout)}
+            if op == "admin" and req.keys() <= {"id", "op", "do", "server", "timeout"}:
+                return {"id": rid, "ok": await self._admin(client, req.get("do"), req.get("server"), timeout)}
             # Not str(op): of one nested 100,000 deep, which 3.15 reads, it holds the loop for a second.
             raise BadRequest(f"unknown or malformed request {_short(op)}")
         except RaftError as e:

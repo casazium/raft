@@ -116,7 +116,7 @@ gets the first answer. What `call` can raise:
   may ("Quotas and rights", below), and every session in question was used within `session_idle`. Nothing was applied; calling again later is safe. A session
   whose registration was answered too late to be used holds a place until it has been idle that
   long, and can be the reason.
-- `Forbidden`: the servers' `authorize` does not let this client ("Quotas and rights", below); nothing was applied. Its subclass
+- `Forbidden`: the servers' `authorize` does not let this client ("Quotas and rights", below), or their `admins` do not name it ("Administering a cluster"); nothing was applied. Its subclass
   `WrongSession`: the session is another client's, which a `Client` meets only if `reload_tls()` gave it another name.
 - `BadRequest`: refused as malformed: nested deeper than 64, a command over
   `server.max_command_bytes` in UTF-8 (`max_frame` / (2 x `max_entries_per_message`), 512 KiB
@@ -377,6 +377,30 @@ server = Server(1, ..., tls=..., authorize=may, client_quota=ClientQuota(rate=50
 
 DECISIONS.md, "Sessions, quotas and rights by name", has the design and what it does not cover.
 
+## Administering a cluster
+
+From any machine that reaches the clients' port, and with TLS and a client's certificate:
+
+```
+python -m raft_kv status   --servers 10.0.0.1:7001,10.0.0.2:7001,10.0.0.3:7001 --cert ops.pem --key ops.key --ca ca.pem
+python -m raft_kv add 4      --servers ...   # a new server, running: caught up, then made a voter
+python -m raft_kv remove 1   --servers ...   # then stop it
+python -m raft_kv transfer 2 --servers ...   # server 2 leads
+```
+
+**Nobody may unless the servers say so:** `Server(..., admins=["ops"])` names the clients that may, by their certificates. Without TLS there are no names, and
+`admins="anyone"` lets in whoever reaches the port: only for a network that is yours alone. `authorize` is not asked. Give every server the same.
+
+- They find the leader from the servers given, one of which is enough if it knows who leads. `--timeout` (60 s) is how long they wait until a change is committed.
+- They exit 0 once it is done; 1 if it was refused or lost, and say why; 2 for bad arguments; 3 if it is not known to be done, and may be yet: ask for the `status`; and 130 if stopped with Ctrl-C, as little known. `status`
+  exits 1 if a server given does not answer or is not ready, a voter is not heard, or none leads; `--json` has all that they say.
+- `remove` is refused unless a majority of the voters that stay take an entry to their disks first. With one of three servers down, or its disk hung, taking out one that is
+  well would leave the cluster without a leader until the other is back. `Server.remove_server` does the same; `Server.change_config` does as it is told.
+- A new server must be in the `addresses` of every server, which means a restart of each if it was not.
+- Changes asked for are in the log, with who asked (`admin`), within the limits below: for each client that `admins` names, or for all with `"anyone"`.
+
+In a program, `raft_kv.admin.Admin` does the same.
+
 ## Metrics and health
 
 `Server(..., metrics_address=("10.0.0.1", 9100))` serves three pages over HTTP, on a port of its own; it is off unless given:
@@ -428,6 +452,7 @@ Without `JsonLines` the message says the same, and a record's `raft` attribute h
 | `snapshot_taken`, `snapshot_sending`, `snapshot_sent`, `snapshot_received` | snapshots |
 | `peer_gone`, `peer_silent`, `peer_back` | no connection to a peer; one on which nothing comes; and the end of either |
 | `disk_slow`, `disk_hung`, `disk_answers`, `loop_held` | a sync as long as an election timeout; one past `copy_limit`; and this process itself doing nothing for that long |
+| `admin` | who asked from outside for a change of members or leader |
 | `peer_refused`, `client_refused`, `client_limited`, `connection_refused`, `tls_refused`, `authorize_failed` | who was not let in, or not allowed, and why |
 | `voters_differ`, `cluster_unnamed` | a peer that is taken, though its settings are not as they should be |
 | `log_cut`, `start_waits`, `heard_unrecorded`, `directory_unmarked` | what a server found or could not write of its own directory |

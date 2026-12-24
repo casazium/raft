@@ -700,7 +700,7 @@ class WhyTest(_Servers):
         p.redial()  # as one that was silent: said by itself
         await up(2)
         self.assertEqual(self.gone, [])
-        ends[1].close()
+        ends[1].write_eof()  # not close(): with something of its peer's unread, that is a reset
         await up(3)
         self.assertEqual(self.gone, [(2, "it closed the connection")])
         # A new run of the peer says hello; then another.

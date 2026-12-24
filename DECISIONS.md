@@ -3335,6 +3335,7 @@ are not in it.
 sections called caught that no test caught any more. `.github/workflows/mutants.yml` runs it on
 GitHub's hosted Ubuntu runner, Python 3.11, one run of each mutant:
 
+- (Since 2026-12-23 in four jobs, `--part K/4`; see "An admin CLI".)
 - **When:** a push to main that changes `python/raft_kv`, `python/tests` or the workflow; weekly
   (Mondays, 06:17 UTC); and by hand. Not in CI: it took 11 min 54 s for two runs of each here,
   and one run of each took the review 7 min 12 s (real time; 47 s of CPU, since the tests mostly wait on timers), and not on pull requests: this repository has had none (`gh pr list --state all`, 2026-12-08).
@@ -7848,3 +7849,52 @@ Of its 23 mutants 18 lived, most of them in why a connection ended, which only a
   blamed for more, still fails it.
 
 With 30 and 60 ms added to each sync, the client's tests and the event tests on real servers passed on both Pythons.
+
+
+## An admin CLI
+
+Dated 2026-12-23. Phase 4, first part. A server could be added or removed, or another made to lead, only by code in the leader's own process.
+
+**Measured.** With one of three servers down, `change_config` that takes out the healthy follower leaves two voters that must both agree, one of them down. The change never committed,
+the leader stepped down, and no write was possible after. An operator at a shell can do that with one wrong number.
+
+**The design.**
+- **One more request on the clients' port,** `admin`: `status` of any server, and `add`, `remove` and `transfer` of the leader. `raft_kv.admin.Admin` asks, and `python -m raft_kv status|add|remove|transfer`
+  is a thin layer over it. The node is unchanged, and so is the version of the protocol: an older server answers BadRequest, which the client explains.
+- **`admins`, and nobody by default.** Names from certificates; `"anyone"` must be spelt out. `authorize` is not asked: one that returns True for what it does not know would
+  have let every client remove servers the day it was upgraded.
+- **`remove` is refused unless a majority of those that stay can commit.** The leader first places an entry that does nothing, as a new leader's first, and they must have it on their disks within
+  half the time given. That adds a round of syncs to a removal. `change_config`, in process, still does as it is told.
+- **A change is asked for once.** Asked again blindly, a removal could undo what somebody else did in between. If its answer never comes, whether it was made is read from the leader.
+- **"Refused" and "lost" are said only of what can no longer happen:** by the leader that was asked, once the request has run out of its time; or by a later one that has committed an entry of its own
+  term (`settled`), since until then it does not know what those before it committed. A leader of an earlier term is not believed.
+- **Done means committed.** `add` waits for the promotion, and `transfer` for the other to lead. Unknown is an outcome of its own (exit 3).
+
+**Not covered.**
+- **Snapshot now:** it needs the node to take one when asked, in both languages, and comes with backup.
+- **A new server's address** must be known to every server already. That is the next part of the phase.
+- **The check before a removal is of a moment.** A server that goes down between the entry and the change is not seen.
+- **A transfer not taken up in time** may be yet, if the message is only late: exit 3.
+- **Admins share the limits on clients:** one can be kept waiting by a flood, as any client.
+
+**The Mutants workflow** took 55 of its 60 minutes on `ebef7b4`, so it runs in four jobs now (`tests.mutate --part K/N`; `tests/test_mutate.py` checks that they hold each mutant once).
+
+**Review.** One independent review, in its own copy, which changed the design. It found access right in all it tried, and nothing that stops a server. But:
+
+| found | then | now |
+| --- | --- | --- |
+| `remove` counted a server that is *heard*. One whose disk has hung still sends, and so does one that hears nothing of the leader | no leader until the disk answered (2 of 2); with a one-way cut, none for 5 s (3 of 5) | refused; writes go on |
+| after the change was asked for, a server of an older version, or one that refuses, ended the wait whenever no leader was seen | exit 1, "it runs a version that cannot be administered", with the change made | waits; exit 0 or 3 |
+| a new leader that had committed nothing was believed that the change was lost, and so was a deposed one | exit 1, and the change was committed later | exit 3 |
+| a transfer whose message was late | exit 1, and it led later | exit 3 |
+| a status with a part missing, or of another kind, ended the command, and hid the others' | a traceback | an error of that server's own |
+| one admin's requests hid another's in the log; `--timeout 0.5` took 4.5 s; the second `remove` of one not committed yet said "not a voter"; `OverRate` ended a change; Ctrl-C gave a traceback; a leader under two spellings of its address was shown twice | | mended |
+
+Of the 24 bugs it planted 19 lived. Each has a test now, but for those in code that is gone.
+
+**Tests:** `python/tests/test_admin.py` (43) and `test_mutate.py` (3). The first passed 17 of 17 runs, on both Pythons: 6 with 20 other busy processes, and 3 with 60 ms added to each sync.
+
+`test_events.py`'s test of why a connection ended failed once in the full run (3.15): it closed a connection whose hello may not have been read yet, which is a reset. With the hello left unread it
+failed 20 of 20; it ends its side alone now, 0 of 20.
+
+**Mutants:** 87, all caught. Three older ones whose code moved were re-anchored, with the same intent and tests.

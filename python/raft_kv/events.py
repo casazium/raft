@@ -274,8 +274,13 @@ class Events:
                          peer=old.transfer_target, term=v.term)
 
     @_harmless
-    def change_refused(self, what: str, asked: Any) -> None:
+    def change_refused(self, what: str, asked: Any, why: Optional[str] = None) -> None:
         """A change of members or leader that this server was asked for and did not begin."""
+        why = why or self.why_not(what, asked)
+        self.say(logging.WARNING, "change_refused", f"refused {what} {asked}: {why}", what=what, asked=asked, why=why)
+
+    def why_not(self, what: str, asked: Any) -> str:
+        """Why the node did not begin a change, as it stands now."""
         v = self._s.view()
         if v.role != "leader":
             why = "it does not lead"
@@ -289,7 +294,14 @@ class Events:
             why = "the last change, or its first entry as leader, is not committed yet"
         else:
             why = f"with voters {list(v.voters)} it is no change of one server"
-        self.say(logging.WARNING, "change_refused", f"refused {what} {asked}: {why}", what=what, asked=asked, why=why)
+        return why
+
+    @_harmless
+    def admin(self, client: Optional[str], do: str, id: NodeId) -> None:
+        """A remote administrator asks for a change, whatever comes of it."""
+        who = "a client" if client is None else f"client {client}"
+        about = "admin" if self._s.admins == "anyone" else f"admin {client}"  # so that none of those named hides another; "anyone" may be any number
+        self.say(logging.INFO, "admin", f"{who} asks to {do} server {id}", about, client=client, do=do, peer=id)
 
     @_harmless
     def snapshot_to(self, peer: NodeId, index: int) -> None:

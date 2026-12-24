@@ -146,7 +146,7 @@ def _grows(text: bytes) -> int:
 
 
 #: What a request may ask (Server._client_request).
-OPS = ("register", "command", "query")
+OPS = ("register", "command", "query", "admin")
 
 
 class Later(Exception):

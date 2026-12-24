@@ -96,7 +96,7 @@ class QueryFailed(RaftError):
 
 
 class Forbidden(RaftError):
-    """This client may not do that: the servers' `authorize` refused it. Nothing was applied for this request."""
+    """This client may not do that: the servers' `authorize` refused it, or it is not one of their `admins`. Nothing was applied for this request."""
 
     kind = "Forbidden"
 
@@ -106,6 +106,12 @@ class WrongSession(Forbidden):
     still of use: after Forbidden it is."""
 
     kind = "WrongSession"
+
+
+class ChangeRefused(RaftError):
+    """A change of members or of the leader that the leader did not begin; the message says why. Nothing was changed."""
+
+    kind = "ChangeRefused"
 
 
 class OverRate(RaftError):
@@ -119,6 +125,6 @@ BY_KIND: dict[str, type[RaftError]] = {
     c.kind: c
     for c in (
         NotLeader, ProposalLost, OutcomeUnknown, SessionExpired, SessionLimit, StaleCommand, CommandFailed, BadResult,
-        ReadAborted, ServerStopped, BadRequest, QueryFailed, Forbidden, WrongSession, OverRate,
+        ReadAborted, ServerStopped, BadRequest, QueryFailed, Forbidden, WrongSession, ChangeRefused, OverRate,
     )
 }

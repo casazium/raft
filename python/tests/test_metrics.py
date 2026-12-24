@@ -519,7 +519,7 @@ class ReportsTest(_Servers):
         self.assertEqual(answers, {'{op="register",outcome="ok"}': 1, '{op="command",outcome="ok"}': 3, '{op="command",outcome="CommandFailed"}': 1,
                                    '{op="query",outcome="ok"}': 1, '{op="other",outcome="BadRequest"}': 5, '{op="command",outcome="BadRequest"}': 1})
         self.assertEqual({k for k in set(m) - before}, {'raft_client_answers_total{op="other",outcome="BadRequest"}', 'raft_client_answers_total{op="command",outcome="BadRequest"}'})
-        self.assertEqual({op: m[f'raft_client_answer_seconds_count{{op="{op}"}}'] for op in (*OPS, "other")}, {"register": 1, "command": 5, "query": 1, "other": 5})
+        self.assertEqual({op: m[f'raft_client_answer_seconds_count{{op="{op}"}}'] for op in (*OPS, "other")}, {"register": 1, "command": 5, "query": 1, "admin": 0, "other": 5})
         self.assertEqual((m["raft_sessions"], m["raft_clients"]), (1, len(s.clients)))
 
     async def test_the_time_of_an_answer_is_from_when_its_request_was_read(self) -> None:

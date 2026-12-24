@@ -4,6 +4,7 @@
     python3 -m tests.mutate snap_copy_reverted no_watch
     python3 -m tests.mutate --find tests.test_transport new_mutant   # which tests catch it
                                        (--find again for more test ids)
+    python3 -m tests.mutate --part 2/4         # the second of four parts, as the workflow runs them
     python3 -m tests.mutate --list
 
 from python/. Each mutant is applied to a fresh copy of python/ (the working tree is never touched)
@@ -93,6 +94,13 @@ def names(tests: tuple[str, ...], failed: set[str]) -> set[str]:
     return {f for f in failed if any(f == t or f.startswith(t + ".") for t in tests)}
 
 
+def part(text: str) -> tuple[int, int]:
+    k, slash, n = text.partition("/")
+    if not (slash and k.isdecimal() and n.isdecimal() and 1 <= int(k) <= int(n)):
+        raise argparse.ArgumentTypeError(f"{text!r} is not K/N, with K from 1 to N")
+    return int(k), int(n)
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # so the copies are removed
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -101,6 +109,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--timeout", type=float, default=900, help="seconds a run may take (default 900)")
     ap.add_argument("--find", action="append", metavar="TEST",
                     help="run this test id (repeatable) against each named mutant instead, and print what fails")
+    ap.add_argument("--part", type=part, default=(1, 1), metavar="K/N", help="every Nth of them, from the Kth")
     ap.add_argument("--list", action="store_true", help="list the mutants and exit")
     a = ap.parse_args(argv)
     by_name = {m.name: m for m in MUTANTS}
@@ -114,7 +123,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     unknown = [n for n in a.mutants if n not in by_name]
     if unknown or a.runs < 1:
         ap.error(f"no such mutant: {', '.join(unknown)}" if unknown else "--runs must be at least 1")
-    chosen = [by_name[n] for n in a.mutants] if a.mutants else list(MUTANTS)
+    chosen = ([by_name[n] for n in a.mutants] if a.mutants else list(MUTANTS))[a.part[0] - 1::a.part[1]]
     for t in a.find or sorted({t for m in chosen for t in m.tests}):
         if collected(t) == 0:
             print(f"{t}: names no test (or does not import)", file=sys.stderr)

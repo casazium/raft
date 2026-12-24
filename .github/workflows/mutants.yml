@@ -2,7 +2,7 @@ name: Mutants
 
 # The planted bugs in python/tests/mutants.py, each in its own copy of python/, must still fail one
 # of their tests (python/tests/mutate.py; DECISIONS.md, "Mutants kept as a list"). A separate
-# workflow from CI because it takes about 7 minutes: it runs when the code or tests the mutants
+# workflow from CI because it takes about 15 minutes: it runs when the code or tests the mutants
 # are planted in change on main, weekly, and by hand.
 
 on:
@@ -25,6 +25,11 @@ concurrency:
 
 jobs:
   mutants:
+    # In four parts: one took 55 of its 60 minutes for 1,296 mutants (2026-12-24).
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     defaults:
@@ -37,4 +42,4 @@ jobs:
           python-version: "3.11"
       # Exits 1 if any mutant survives, times out, is stale, or cannot be checked because its
       # tests fail unmutated; each mutant's line says which.
-      - run: python -m tests.mutate
+      - run: python -m tests.mutate --part ${{ matrix.part }}/4
