@@ -458,13 +458,10 @@ class WriteTest(unittest.IsolatedAsyncioTestCase):
             return real(resp)
 
         self.clients.encode = encode
-        tasks = [self.work(self.conn(str(i)), i) for i in range(50)]
-        worst = 0.0
-        while not all(t.done() for t in tasks):
-            a = time.monotonic()
-            await asyncio.sleep(0)
-            worst = max(worst, time.monotonic() - a)
-        self.assertLess(worst, 0.1)  # all in one go: 0.2 s at the least
+        seen = await self.turns(*(self.work(self.conn(str(i)), i) for i in range(50)))
+        # Counted, not timed: a machine that stalls writes no more in a turn. Two fit in a slice of 5 ms, and a turn may see the end of one and all of the next.
+        self.assertLessEqual(max(y - x for x, y in zip(seen, seen[1:])), 4)
+        self.assertEqual(seen[-1], 50)
 
     async def test_a_result_is_not_kept_while_its_bytes_wait_to_be_read(self) -> None:
         class Result:

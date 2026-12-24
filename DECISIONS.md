@@ -8091,3 +8091,11 @@ killed and started again ten times was ready in as long as before (0.12 to 0.26 
 
 **Mutants:** 35 in Python, all caught. Eleven older ones whose code moved were re-anchored, with the same intent. Three lived in the full run, as what they break is now put right on opening, or their test
 asked it of a peer that is now refused: two have another test, and the third has its own asking before the directory is opened.
+
+**In CI,** on `fcd25bc` (run 51672283587), two older tests failed once each, both on Python 3.15. Both went by the machine's speed, and both were made to fail here in the same way before they were mended:
+
+- The soak did not name a cut-off leader from the pages. `from_pages` said "slow disk" of a server *or* "cut off", so a slow disk, which a slow machine may have at any time, hid the cut: missed in 3 of 4 runs with a slow disk at the
+  server that was cut off, and in 0 of 4 now that it says both. That the disk was slow in CI's run is not in its output.
+- `test_answers_slow_to_encode_leave_the_loop_to_others` allowed no turn of the loop over 0.1 s, and one took 0.116 s. It counts the answers written in a turn now, 4 at most, which a stall does not change. With one of 0.12 s put in, it failed before and passes now.
+
+3 mutants more, under the sections of what they test.

@@ -812,3 +812,7 @@ class SoakTest(unittest.IsolatedAsyncioTestCase):
         alone: soak.Page = {**page, "raft_leader_known": 0.0, "raft_leaderless_seconds": 9.0}
         self.assertEqual(soak.from_pages({1: alone, 2: page, 3: page}, pages, quiet), {("cut off", 1)})
         self.assertEqual(soak.from_pages({1: alone, 2: "refused", 3: "refused"}, pages, quiet), {("down", 2), ("down", 3)})
+        # A slow disk hides nothing, as a slow machine has one at any time; a hung one is why its server follows nobody.
+        self.assertEqual(soak.from_pages({1: alone, 2: page, 3: page}, pages, {**quiet, 1: [{"event": "disk_slow"}]}), {("slow disk", 1), ("cut off", 1)})
+        hung: soak.Page = {**page, "raft_leader_known": 0.0, "raft_leaderless_seconds": 9.0, "raft_sync_running_seconds": 6.0}
+        self.assertEqual(soak.from_pages({1: hung, 2: page, 3: page}, pages, quiet), {("hung disk", 1)})

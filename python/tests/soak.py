@@ -61,7 +61,7 @@ def from_pages(pages: dict[int, Page], before: dict[int, Page], logs: dict[int, 
             out.add(("hung disk", i))
         elif any(r.get("event") == "disk_slow" for r in logs[i]):
             out.add(("slow disk", i))
-        elif led and not p["raft_leader_known"] and p["raft_leaderless_seconds"] > 1:
+        if ("hung disk", i) not in out and led and not p["raft_leader_known"] and p["raft_leaderless_seconds"] > 1:
             out.add(("cut off", i))
     return out
 
