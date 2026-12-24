@@ -295,6 +295,8 @@ export class Simulator implements FaultTarget {
   powerFailures = 0;
   blackouts = 0;
   snapshotsTaken = 0;
+  /** Of those, how many the nemesis asked for. */
+  snapshotsAsked = 0;
   snapshotsInstalled = 0;
   /** Client attempts after the first, and log entries a replica skipped as repeats. */
   retries = 0;
@@ -552,6 +554,15 @@ export class Simulator implements FaultTarget {
     if (!this.node(id).transferLeadership(to)) return `transfer ${id} -> ${to} refused`;
     this.transfers++;
     return `transfer ${id} -> ${to}`;
+  }
+
+  /** Have a server that is up snapshot at once, as an operator does before a backup. */
+  askSnapshot(rng: Rng): string {
+    const id = rng.pick(this.ids.filter((i) => this.isUp(i)));
+    const before = this.node(id).view().snapshotIndex;
+    const index = this.node(id).takeSnapshot();
+    if (index > before) this.snapshotsAsked++;
+    return `snapshot ${id} asked: ${before} -> ${index}`;
   }
 
   leaders(): NodeId[] {

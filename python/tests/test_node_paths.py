@@ -491,6 +491,20 @@ class RefusalTest(unittest.TestCase):
         m.set_cluster([0, 1, 2, 9])
         self.assertIsNotNone(m.change_config([0, 1, 2, 9]))
 
+    def test_a_snapshot_when_asked(self) -> None:
+        n, h = committed_leader([0, 1, 2], snapshot_threshold=0)  # none by itself
+        self.assertEqual((n.view().last_applied, n.view().snapshot_index), (1, 0))
+        n.propose("not committed")
+        self.assertEqual(n.take_snapshot(), 1)
+        self.assertEqual(n.snapshot_info(), {"lastIncludedIndex": 1, "lastIncludedTerm": 2, "config": [0, 1, 2], "data": None})
+        self.assertEqual([e["command"] for e in n.log_entries()], ["not committed"])
+        first = n.snapshot_info()
+        self.assertEqual(n.take_snapshot(), 1)  # nothing applied since
+        self.assertIs(n.snapshot_info(), first)
+        f, _ = follower([0, 1, 2])
+        self.assertEqual(f.take_snapshot(), 0)  # nothing applied at all
+        self.assertIsNone(f.snapshot_info())
+
     def test_add_server_refusals(self) -> None:
         f, _ = follower([0, 1, 2, 3], initial_voters=[0, 1, 2])
         self.assertFalse(f.add_server(3))  # not the leader

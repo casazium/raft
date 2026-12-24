@@ -39,7 +39,7 @@ writes, frequent faults) and `membership` (two spare servers, and the leader ask
 one among the faults), `lease` (lease reads, drifting clocks, restarts), `catchup` (new servers caught up before they vote),
 `transfer` (leadership transfers on the lease mix), `follower` (clients read from any server),
 `inflight` (the default mix, but messages already in flight when a cut starts still arrive) and
-`pauses` (the follower mix, with servers that apply what is committed later, a few entries at a time);
+`pauses` (the follower mix, with servers that apply what is committed later, a few entries at a time); `asked` (the pauses mix, with servers asked at random to snapshot at once);
 servers outside the configuration are drawn dashed.
 
 ## Layout

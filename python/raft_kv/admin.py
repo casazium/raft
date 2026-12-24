@@ -5,8 +5,9 @@
         await a.add(4)          # catches server 4 up, makes it a voter, and returns once that is committed
         await a.remove(1)
         await a.transfer(2)     # has server 2 lead
+        await a.snapshot(3)     # has server 3 snapshot all that was answered before, for a backup (raft_kv.backup)
 
-`python -m raft_kv status | add | remove | transfer` does the same from a shell. The servers take this only from their `admins`
+`python -m raft_kv status | add | remove | transfer | snapshot` does the same from a shell. The servers take this only from their `admins`
 (raft_kv.server.Server). The addresses are where they take clients.
 
 A change is asked for once, and never again after an attempt that may have been taken: asking twice for one change can make two (server 3
@@ -20,7 +21,7 @@ import asyncio
 from typing import Any, Callable, Iterable, Optional, Sequence, Union
 
 from .client import Address, _Conn
-from .errors import BY_KIND, BadRequest, ChangeRefused, Forbidden, NotLeader, OutcomeUnknown, OverRate, ProposalLost, RaftError, ServerStopped
+from .errors import BY_KIND, BadRequest, ChangeRefused, Forbidden, NotLeader, OutcomeUnknown, OverRate, ProposalLost, RaftError, ReadAborted, ServerStopped
 from .tls import TLS, Keys
 from .transport import MAX_FRAME
 from .types import NodeId
@@ -33,6 +34,8 @@ LOOK = 0.2
 ANSWER = 2.0
 #: The longest a leader has to begin a change, or make a removal.
 ASK = 10.0
+#: The longest a server has to take a snapshot, which is as long as one may be asked to work on a request.
+ASK_LONG = 60.0
 #: Seconds past that before a request without an answer is taken to be gone.
 GRACE = 1.0
 
@@ -84,7 +87,9 @@ class Admin:
         kind, said = str(resp["error"]), str(resp.get("message", ""))
         if kind == NotLeader.kind:
             raise NotLeader(resp.get("leader"), None)
-        if kind == BadRequest.kind and "unknown or malformed request" in said:
+        if kind == BadRequest.kind and req["do"] in ("commit", "snapshot") and "unknown or malformed" in said:
+            said = "it runs a version that takes no snapshot when asked"
+        elif kind == BadRequest.kind and "unknown or malformed request" in said:
             said = "it runs a version that " + ("takes no address for a server to add" if "address" in req else "cannot be administered from outside")
         raise BY_KIND.get(kind, RaftError)(said)
 
@@ -132,6 +137,50 @@ class Admin:
             return None if s["transferring_to"] == id else False
 
         await self._change("transfer", id, look, timeout, f"server {id} does not lead: another was elected")
+
+    async def snapshot(self, id: NodeId, timeout: float = 60.0, stale: bool = False, even_leader: bool = False) -> int:
+        """Have server `id` snapshot what it has applied, and return the last index in it once it is on that server's disk. Everything answered before the
+        call is in it, for which a leader is needed; with `stale` none is, and what the server lacks is left out. Not of a leader that others
+        follow, unless `even_leader`: it does nothing else meanwhile, and with a large state it can lose its office, and the next leader too, as the log
+        no longer has what the others lack. ChangeRefused: none was taken."""
+        loop = asyncio.get_running_loop()
+        end = loop.time() + timeout
+        upto = 0 if stale else None
+        last = "no server says that it leads"
+        while (left := end - loop.time()) > 0:
+            said = await self.status(left)
+            at = next((a for a, s in said if isinstance(s, dict) and s["id"] == id), None)
+            led = leading(s for _, s in said if isinstance(s, dict))
+            left = max(0.001, min(end - loop.time(), ASK_LONG))
+            try:
+                if at is None:
+                    no = [s for _, s in said if isinstance(s, (Forbidden, BadRequest))]
+                    if no:
+                        raise no[0]
+                    last = f"server {id} is none of those that answer (see status)"
+                elif led is not None and led["id"] == id and led["voters"] != [id] and not even_leader:
+                    raise ChangeRefused(f"server {id} leads, and writes would wait for its snapshot, for long if there is much in it: ask one that follows, of "
+                                        f"{[i for i in led['voters'] if i != id]}, or say that it may though it leads (--leading)")
+                elif upto is None and led is not None:
+                    upto = int(await self._ask(next(a for a, s in said if s is led), {"do": "commit"}, min(left, ASK)))
+                    continue
+                elif upto is not None:
+                    try:
+                        return int(await self._ask(at, {"do": "snapshot", "server": id, "upto": upto}, left))
+                    except ChangeRefused as e:  # it has not applied that far yet
+                        last = str(e)
+                else:
+                    last = "no server says that it leads"
+            except (NotLeader, ReadAborted, OverRate, OSError) as e:  # nothing was done
+                last = str(e) or type(e).__name__
+            except BadRequest as e:
+                raise BadRequest(f"server {id if upto is not None or led is None else led['id']}: {e}") from None
+            except OutcomeUnknown as e:
+                if upto is not None:
+                    raise
+                last = str(e)
+            await asyncio.sleep(LOOK)
+        raise ChangeRefused(f"no snapshot was taken within {timeout:g} s: {last}")
 
     async def _change(self, do: str, id: NodeId, look: Callable[[Status], Optional[bool]], timeout: float, lost: str,
                       extra: Optional[dict[str, Any]] = None) -> None:

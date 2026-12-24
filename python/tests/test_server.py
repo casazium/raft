@@ -468,7 +468,8 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(why, "refused server 13: its initial voters are [1, 2, 3, 4, 5], and this server's are "
                               "[1, 2, 3], so a majority of each can be found with no server in common, and each could "
                               "elect a leader in the same term. initial_voters must be the same on every server. This "
-                              "server stops; correct the misconfigured servers and start them again")
+                              "server stops; correct the misconfigured servers and start them again, on directories "
+                              "made afresh if they had taken any entries")
         self.assertNotIn(13, s.storage.peers)
         self.assertIsInstance(s.failure, VotersMismatch)
         self.assertEqual(str(s.failure), why)

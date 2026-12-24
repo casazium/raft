@@ -6,6 +6,7 @@ import { CATCH_UP_PATIENCE, RaftNode, defaultTimings, type PlantedBugs } from '.
 import type { Host, InstallSnapshot, LogEntry, Message, NodeId, PersistentState, Snapshot } from '../src/types.ts';
 import { snapshotText } from '../src/types.ts';
 import { SimDisk } from '../sim/disk.ts';
+import { profiles, soak } from '../sim/scenario.ts';
 import { Simulator } from '../sim/simulator.ts';
 
 const quiet = {
@@ -500,4 +501,53 @@ test('snapshotChunkSize must be a positive integer', () => {
   for (const bad of [0, -1, 1.5, NaN, Infinity]) {
     assert.throws(() => new RaftNode(0, [0], recorder().host, { ...defaultTimings, random: () => 0.5, snapshotChunkSize: bad }), RangeError, String(bad));
   }
+});
+
+// --- A snapshot when the host asks, for a backup ---------------------------------
+
+test('takeSnapshot: all that is applied and no more, whatever the threshold, and nothing twice', () => {
+  const sim = new Simulator({ seed: 6, ...quiet, timings: { snapshotThreshold: 0 } });
+  const leader = electLeader(sim);
+  const n = sim.nodes[leader] as RaftNode;
+  assert.equal(n.takeSnapshot(), 0, 'nothing is applied yet');
+  assert.equal(n.snapshotInfo(), null);
+  for (let i = 0; i < 7; i++) sim.propose(leader, write(i));
+  sim.runFor(300);
+  assert.equal(n.view().snapshotIndex, 0, 'none by itself');
+  for (const id of sim.ids) if (id !== leader) sim.crash(id, 'process');
+  sim.propose(leader, write(7));
+  assert.equal(n.takeSnapshot(), 7, 'the eighth is not committed');
+  assert.equal(n.logEntries().length, 1);
+  const first = n.snapshotInfo();
+  assert.deepEqual([first?.lastIncludedIndex, first?.lastIncludedTerm, first?.config], [7, n.view().term, sim.ids.slice()]);
+  assert.equal(n.takeSnapshot(), 7);
+  assert.equal(n.snapshotInfo(), first, 'nothing was applied since');
+  const kv = (sim.kv[leader] as KvStore).fingerprint();
+  sim.crash(leader, 'process');
+  sim.restart(leader);
+  assert.equal((sim.kv[leader] as KvStore).fingerprint(), kv, 'it is what a restart reads');
+});
+
+test('takeSnapshot: one entry more than the last one held is enough for another', () => {
+  const sim = new Simulator({ seed: 6, ...quiet, timings: { snapshotThreshold: 0 } });
+  const leader = electLeader(sim);
+  const n = sim.nodes[leader] as RaftNode;
+  for (let i = 1; i <= 3; i++) {
+    sim.propose(leader, write(i));
+    sim.runFor(300);
+    assert.equal(n.takeSnapshot(), i);
+    assert.equal(n.logEntries().length, 0);
+  }
+});
+
+test('servers asked at random to snapshot: invariants hold, and the nemesis did ask', () => {
+  let asked = 0;
+  for (let seed = 201; seed <= 220; seed++) {
+    const r = soak(seed, profiles.asked);
+    assert.equal(r.violation, null);
+    asked += r.snapshotsAsked;
+    assert.ok(r.snapshotsAsked <= r.snapshotsTaken);
+  }
+  assert.ok(asked >= 20, `asked ${asked} times`);
+  assert.equal(soak(201, profiles.pauses).snapshotsAsked, 0);
 });

@@ -3,7 +3,7 @@
 Layout of a data directory, for generation N:
 
     LOCK            held with flock while a Storage is open, so two servers cannot share a directory
-    checkpoint-N    one frame: {"format": 2 or 3, "node": id, "state": PersistentState or null}, written by
+    checkpoint-N    one frame: {"format": 2 to 4, "node": id, "state": PersistentState or null}, written by
                     atomic replace. "format" is the directory's format (FORMAT, below)
     log-N           frames appended after checkpoint-N was taken: a PersistRecord each, and sync marks
     PROMISE         one frame: {"promised": ms}, how long this server may have told a leader it will
@@ -11,7 +11,8 @@ Layout of a data directory, for generation N:
     IDENTITY        one frame: {"node": id, "dir": hex, "cluster": name}, a random id drawn by
                     init_directory() after the first checkpoint, and the name of the cluster this
                     directory belongs to (absent if it was given none), which the server sends its
-                    peers in its hello (DECISIONS.md, "A cluster's name"). A
+                    peers in its hello (DECISIONS.md, "A cluster's name"). One made from a backup has "first"
+                    too, [id]: the initial voters its server must be started with (raft_kv.backup). A
                     directory with neither IDENTITY nor a checkpoint does not open, nor one with
                     only one of them (DECISIONS.md, "A directory is made, not found")
     PEERS           one frame: {"peers": {id: hex}}, the directory id each peer has sent; a peer
@@ -29,7 +30,8 @@ future format's, wherever else it changes). A checkpoint without one is format 1
 and every commit after it until format 2 wrote; format 2 differs only in carrying the number; in format 3 the log's
 session entries and the snapshot's session table may name a session's owner (raft_kv.session), which an older server takes for
 no entries at all, or does not look at. A directory is put in it before the first such
-entry is written, so an older server refuses it rather than lose what it cannot read; until then, as without TLS, it stays in format 2. Log-N
+entry is written, so an older server refuses it rather than lose what it cannot read; until then, as without TLS, it stays in format 2. In
+format 4 the snapshot says which backup its cluster began from ("origin", raft_kv.backup), which an older server would drop at its next one. Log-N
 is read only with checkpoint-N, so the checkpoint's format is the log's too, and so are the other
 files'. Opening refuses a format newer than FORMAT first, before it takes the lock or reads
 anything else, so it creates, deletes and writes nothing; an older one opens, and its next
@@ -104,9 +106,10 @@ _DAMAGED = object()  # _read_one: a file that is not one valid frame of JSON
 _ABSENT = object()  # _read_one: no such file (a file holding null is damaged, not absent)
 #: The largest frame read back: a sanity bound on a length field, not a limit the node knows about.
 MAX_FRAME = 1 << 31
-#: The newest format this code opens, and writes once a session has an owner; until then _PLAIN (module docstring). Raise it with any change
+#: The newest format this code opens, and writes in a cluster made from a backup; _OWNED once a session has an owner, and until then _PLAIN (module docstring). Raise it with any change
 #: to what a directory holds that an older server would misread, and say there what changed.
-FORMAT = 3
+FORMAT = 4
+_OWNED = 3
 _PLAIN = 2
 
 
@@ -332,7 +335,7 @@ class Storage:
             raise ValueError(f"sync_mode is one of {SYNC_MODES}")
         if cluster is not None and not (type(cluster) is str and _CLUSTER.fullmatch(cluster)):
             raise ValueError(f"a cluster's name is 1 to 64 of A-Z a-z 0-9 . _ -, a letter or digit first, not {_short(cluster)}")
-        self._format = _PLAIN  # what checkpoints are written in: FORMAT from the first record that needs it
+        self._format = _PLAIN  # what checkpoints are written in: a later one from the first record that needs it
         self._cluster = cluster  # the cluster the caller says this is, or None: whatever the directory says
         self.path = path
         self.node_id = node_id
@@ -363,6 +366,8 @@ class Storage:
         self.dir_id = ""
         #: The name of the cluster this directory belongs to (IDENTITY), or None; set by open().
         self.cluster: Optional[str] = None
+        #: The initial voters a directory made from a backup is for (IDENTITY), or None; set by open().
+        self.first_voters: Optional[list[NodeId]] = None
         self.peers: dict[NodeId, str] = {}
         #: The directory each peer spoke of, and the most it has said that holds, as in HEARD; set by open().
         self.heard: dict[NodeId, tuple[str, Heard]] = {}
@@ -413,7 +418,7 @@ class Storage:
         # The newest checkpoint first: a directory in a newer format is refused before anything in
         # it is deleted or written, since what is safe to delete is that format's to say.
         doc = self._read_checkpoint(newest) if newest >= 0 else None
-        self._format = max(_PLAIN, 1 if doc is None else doc.get("format", 1))
+        self._format = _PLAIN if doc is None else doc.get("format", 1)
         for name in names:
             if name.endswith(".tmp"):
                 os.unlink(os.path.join(self.path, name))
@@ -617,6 +622,8 @@ class Storage:
         if "IDENTITY" in names:
             if data:
                 return None
+            if self._half_restored():
+                return self._restore_again()
             return (f"{self.path} has an IDENTITY but no checkpoint: the data of server {self.node_id} is gone. "
                     f"{self._remedy()}")
         if not data:
@@ -636,6 +643,16 @@ class Storage:
         m, p = _NAME.match(name), os.path.join(self.path, name)
         return bool(m and m.group(1) == "log" and os.path.isfile(p) and os.path.getsize(p) == 0)
 
+    def _half_restored(self) -> bool:
+        """Whether a restore was cut off here before its checkpoint, so that no server ever ran on it: one that did left a log, or a promise."""
+        names = os.listdir(self.path)
+        doc = self._read_one("IDENTITY")
+        return type(doc) is dict and "first" in doc and not {"PEERS", "PROMISE"} & set(names) and not any(
+            (m := _NAME.match(n)) and (m.group(1) == "checkpoint" or os.path.getsize(os.path.join(self.path, n)) > 0) for n in names)
+
+    def _restore_again(self) -> str:
+        return f"{self.path} is what a restore that was cut off left, and holds nothing: delete it, and restore again"
+
     def _remedy(self) -> str:
         return (f"Do not initialize it again under this id: remove {self.node_id} from the cluster and add the "
                 f"machine under a new id")
@@ -648,11 +665,14 @@ class Storage:
                 f"directory, do not: remove {self.node_id} from the cluster and add the machine under a new id")
 
     @_says_full
-    def init(self) -> str:
+    def init(self, state: Optional[PersistentState] = None) -> str:
         """Make this a data directory for a server that has never run: its first checkpoint, then
         its id in IDENTITY, each durable before the next. Refuses, changing nothing, a directory
         holding anything but what an interrupted init leaves (_leftover): an initialized one, a
-        server's data, or someone else's files. Returns the id."""
+        server's data, or someone else's files. Returns the id.
+
+        With `state`, that of a backup (raft_kv.backup), it is the first checkpoint's, and IDENTITY goes first: cut off between
+        the two, the directory does not open, where the other way round a server would take it for one from before IDENTITY."""
         made: list[str] = []
         d = os.path.abspath(self.path)
         while not os.path.exists(d):
@@ -665,11 +685,22 @@ class Storage:
         try:
             names = os.listdir(self.path)
             if "IDENTITY" in names:
+                if self._half_restored():
+                    raise StorageError(self._restore_again())
                 raise StorageError(f"{self.path} is initialized already: not initializing it again")
             held = sorted(n for n in names if not self._leftover(n))
             if held:
                 raise StorageError(f"{self.path} is not empty ({', '.join(held[:3])}{', …' if len(held) > 3 else ''}): "
                                    "not initializing it")
+            if state is not None:
+                for n in names:
+                    if n != "LOCK":
+                        os.unlink(os.path.join(self.path, n))
+                frame = encode_frame(_dumps({"format": FORMAT, "node": self.node_id, "state": state}))
+                self.first_voters = [self.node_id]
+                dir_id = self._write_identity(os.urandom(16).hex())
+                self._log_fd = self._new_generation(0, frame)
+                return dir_id
             self._open_locked()  # clears the .tmp files and makes checkpoint-0, durably
             return self._write_identity(os.urandom(16).hex())
         finally:
@@ -680,6 +711,8 @@ class Storage:
         doc: dict[str, Any] = {"node": self.node_id, "dir": dir_id}
         if self._cluster is not None:
             doc["cluster"] = self._cluster
+        if self.first_voters is not None:
+            doc["first"] = self.first_voters
         self._replace(os.path.join(self.path, "IDENTITY"), encode_frame(_dumps(doc)))
         self.cluster = self._cluster
         return dir_id
@@ -700,6 +733,7 @@ class Storage:
         if doc is None:
             return self._write_identity(os.urandom(16).hex())
         self.cluster = doc.get("cluster")
+        self.first_voters = doc.get("first")
         dir_id: str = doc["dir"]
         return dir_id
 
@@ -710,7 +744,8 @@ class Storage:
             return None
         if not (type(doc) is dict and type(doc.get("dir")) is str and _HEX_ID.fullmatch(doc["dir"])
                 and type(doc.get("node")) is int
-                and ("cluster" not in doc or type(doc["cluster"]) is str and _CLUSTER.fullmatch(doc["cluster"]))):
+                and ("cluster" not in doc or type(doc["cluster"]) is str and _CLUSTER.fullmatch(doc["cluster"]))
+                and ("first" not in doc or type(doc["first"]) is list and all(type(i) is int for i in doc["first"]))):
             raise StorageError(f"{self.path}: IDENTITY is damaged. Its peers know this directory by the id in it: "
                                "the directory cannot be used again under this server's id")
         if doc["node"] != self.node_id:
@@ -744,6 +779,7 @@ class Storage:
             if has is not None and old is None:
                 raise StorageError(f"{self.path} belongs to cluster {has}. If that name is wrong, and the directory is not, "
                                    f"say so with --from {has}")
+            self.first_voters = None if doc is None else doc.get("first")
             self._write_identity(os.urandom(16).hex() if doc is None else doc["dir"])
         finally:
             self.close()
@@ -866,7 +902,7 @@ class Storage:
         if "snapshot" in record:
             _dumps({k: v for k, v in record.items() if k != "snapshot"})
             state = _fold(None if self._state is None else {**self._state, "log": list(self._state["log"])}, record)
-            fmt = FORMAT if self._format < FORMAT and _names_an_owner(record) else self._format
+            fmt = max(self._format, FORMAT if _names_an_origin(record) else _OWNED if _names_an_owner(record) else _PLAIN)
             frame = encode_frame(_dumps({"format": fmt, "node": self.node_id, "state": state}))
             self.writes += 1
             self._format = fmt
@@ -882,18 +918,18 @@ class Storage:
             self._state = _fold(self._state, record)  # a ValueError, changing nothing, if it does not meet the log
             self.writes += 1
             self._size += len(frame)
-            if self._format < FORMAT and _names_an_owner(record):
-                self._format = FORMAT
+            if self._format < _OWNED and _names_an_owner(record):
+                self._format = _OWNED
                 gen = self._gen
                 self._io(lambda: self._say_format(gen))  # first, or an older server would open the directory and take the record for none
             self._io(lambda: _write_all(self._log_fd, frame))
 
     def _say_format(self, gen: int) -> None:
-        """checkpoint-gen, the newest, again in FORMAT: its log is about to hold what an older server cannot read."""
+        """checkpoint-gen, the newest, again in _OWNED: its log is about to hold what an older server cannot read."""
         path = self._file("checkpoint", gen)
         with open(path, "rb") as f:
             doc = _loads(read_frames(f.read())[0][0])
-        self._replace(path, encode_frame(_dumps({**doc, "format": FORMAT})))
+        self._replace(path, encode_frame(_dumps({**doc, "format": _OWNED})))
 
     def sync(self) -> Any:
         """Make every earlier persist() durable, then append a sync mark saying so."""
@@ -986,6 +1022,12 @@ class Storage:
 
     def _file(self, kind: str, gen: int) -> str:
         return os.path.join(self.path, f"{kind}-{gen:020d}")
+
+
+def _names_an_origin(record: PersistRecord) -> bool:
+    """Whether a record's snapshot is of a cluster made from a backup (raft_kv.backup)."""
+    data = record["snapshot"].get("data") if record.get("snapshot") else None
+    return type(data) is dict and "origin" in data
 
 
 def _names_an_owner(record: PersistRecord) -> bool:

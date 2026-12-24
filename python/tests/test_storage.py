@@ -1641,7 +1641,7 @@ class StorageTest(unittest.TestCase):
         return out
 
     def test_checkpoints_are_written_with_the_format(self) -> None:
-        self.assertEqual(storage.FORMAT, 3)
+        self.assertEqual(storage.FORMAT, 4)
         self.open()
         _, doc = self.checkpoint()  # init's checkpoint-0
         self.assertEqual(list(doc), ["format", "node", "state"])
@@ -1752,7 +1752,7 @@ class StorageTest(unittest.TestCase):
             self.assertEqual(self.checkpoint(f"s{k}")[1]["format"], want, data)
 
     def test_a_newer_format_is_refused_before_anything_is_deleted_or_written(self) -> None:
-        for fmt in (4, 10 ** 30):
+        for fmt in (5, 10 ** 30):
             name = f"f{fmt % 1000}"
             self.snapshot_dir(name)
             path, doc = self.checkpoint(name)
@@ -1769,7 +1769,7 @@ class StorageTest(unittest.TestCase):
             self.addCleanup(s.close)
             with self.assertRaises(StorageError) as e:
                 s.open()
-            self.assertEqual(str(e.exception), f"{path} is in format {fmt}, and this server opens formats 1 to 3: a newer "
+            self.assertEqual(str(e.exception), f"{path} is in format {fmt}, and this server opens formats 1 to 4: a newer "
                                                f"raft_kv wrote it. Run that version or a later one; nothing in "
                                                f"{self.path(name)} was changed")
             self.assertEqual(self.files(name), before)
@@ -1783,19 +1783,19 @@ class StorageTest(unittest.TestCase):
         # format may keep it elsewhere or mean something else by it.
         def newer(name: str, change: Any) -> None:
             path, doc = self.checkpoint(name)
-            doc["format"] = 4
+            doc["format"] = 5
             change(doc)
             with open(path, "wb") as f:
                 f.write(encode_frame(json.dumps(doc).encode()))
 
         def refused(name: str) -> None:
             before = self.files(name)
-            with self.assertRaisesRegex(StorageError, r"is in format 4, and this server opens formats 1 to 3") as e:
+            with self.assertRaisesRegex(StorageError, r"is in format 5, and this server opens formats 1 to 4") as e:
                 Storage(self.path(name), 1, sync_mode=SYNC).open()
             self.assertTrue(str(e.exception).endswith(f"nothing in {self.path(name)} was changed"))
             self.assertEqual(self.files(name), before, name)
 
-        # The fixture's shape, in format 4: no IDENTITY to draw, no LOCK to create.
+        # The fixture's shape, in format 5: no IDENTITY to draw, no LOCK to create.
         shutil.copytree(os.path.join(FIX, "dir-d7285c7", "1"), self.path("nolock"))
         newer("nolock", lambda d: None)
         self.assertNotIn("LOCK", self.files("nolock"))
@@ -1815,17 +1815,17 @@ class StorageTest(unittest.TestCase):
         self.snapshot_dir("nostate")
         newer("nostate", lambda d: d.pop("state"))
         refused("nostate")
-        # An older checkpoint in format 4 beside a newest in 3 is not looked at: only the newest says.
+        # An older checkpoint in format 5 beside a newest in 2 is not looked at: only the newest says.
         self.snapshot_dir("older")
         path, doc = self.checkpoint("older")
         with open(path.replace("-00000000000000000001", "-00000000000000000000"), "wb") as f:
-            f.write(encode_frame(json.dumps({**doc, "format": 4}).encode()))
+            f.write(encode_frame(json.dumps({**doc, "format": 5}).encode()))
         s = Storage(self.path("older"), 1, sync_mode=SYNC)
         self.addCleanup(s.close)
         self.assertIsNotNone(s.open())
 
     def test_the_format_must_be_a_whole_number_from_1(self) -> None:
-        for k, fmt in enumerate([1, 2, 3, "absent"]):
+        for k, fmt in enumerate([1, 2, 3, 4, "absent"]):
             name = f"ok{k}"
             self.snapshot_dir(name)
             path, doc = self.checkpoint(name)

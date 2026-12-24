@@ -37,6 +37,7 @@ INPUTS = {
     "holdsLease": "holds_lease",
     "cancelRead": "cancel_read",
     "applyMore": "apply_more",
+    "takeSnapshot": "take_snapshot",
 }
 
 

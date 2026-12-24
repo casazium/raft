@@ -21,7 +21,7 @@ import type { Host, NodeId, PersistentState } from '../src/types.ts';
 /** Every method that changes a node or asks its host anything. Others only inspect. */
 export const INPUTS = [
   'start', 'onMessage', 'onTimer', 'propose', 'read', 'changeConfig', 'addServer',
-  'transferLeadership', 'endBatch', 'holdsLease', 'cancelRead', 'applyMore',
+  'transferLeadership', 'endBatch', 'holdsLease', 'cancelRead', 'applyMore', 'takeSnapshot',
 ] as const;
 
 export interface RecordingHeader {

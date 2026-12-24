@@ -244,8 +244,9 @@ class ReportsTest(_Servers):
         self.assertNotIn("raft_leader_commit_index", m)
         self.assertNotIn(f'raft_peer_connected{{peer="{lead.id}"}}', m)
         for s in others:
-            for k, v in {"connected": 1, "match_index": n, "lag_entries": 0, "connects_total": 1, "queue_bytes": 0, "dropped_total": 0}.items():
+            for k, v in {"connected": 1, "match_index": n, "lag_entries": 0, "queue_bytes": 0, "dropped_total": 0}.items():
                 self.assertEqual(m[f'raft_peer_{k}{{peer="{s.id}"}}'], v, k)
+            self.assertIn(m[f'raft_peer_connects_total{{peer="{s.id}"}}'], (1, 2))  # again if the first was while it held nothing
             self.assertLess(m[f'raft_peer_silent_seconds{{peer="{s.id}"}}'], 2)
             f = self.of(s)
             self.assertEqual((f['raft_role{role="follower"}'], f[f'raft_leader{{peer="{lead.id}"}}'], f[f'raft_leader{{peer="{s.id}"}}']), (1, 1, 0))

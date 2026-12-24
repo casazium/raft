@@ -83,6 +83,16 @@ export const profiles = {
     applyPauses: true,
     nemesis: { reconfigure: true },
   },
+  /**
+   * The pauses mix, with servers asked at random to snapshot at once (takeSnapshot), as an operator
+   * does before a backup: wherever they are in applying, leading, following or catching up.
+   */
+  asked: {
+    spares: 2,
+    followerReads: true,
+    applyPauses: true,
+    nemesis: { reconfigure: true, snapshot: true },
+  },
 } as const satisfies Record<string, SoakOptions>;
 
 export type ProfileName = keyof typeof profiles;
@@ -103,6 +113,8 @@ export interface SoakResult {
   powerFailures: number;
   blackouts: number;
   snapshotsTaken: number;
+  /** Of those, how many an operator asked for (the asked profile). */
+  snapshotsAsked: number;
   snapshotsInstalled: number;
   /** Client operations in the history, those never answered, and reads answered. */
   clientOps: number;
@@ -182,6 +194,7 @@ export function soak(seed: number, opts: SoakOptions = {}, onSim?: (sim: Simulat
     powerFailures: sim.powerFailures,
     blackouts: sim.blackouts,
     snapshotsTaken: sim.snapshotsTaken,
+    snapshotsAsked: sim.snapshotsAsked,
     snapshotsInstalled: sim.snapshotsInstalled,
     clientOps: lin.ops,
     openOps: lin.open,

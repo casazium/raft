@@ -356,7 +356,12 @@ class Server:
         self._strangers: dict[NodeId, str] = {}
         #: The peers whose last hello said that they take addresses in the log. An older server would lose them.
         self.takes_addresses: set[NodeId] = set()
-        self.transport.takes = ["addresses"]
+        self.transport.takes = ["addresses", "origin"]
+        # The id of the backup's restore that this server's cluster began with, as its snapshots say, or None: any other cluster.
+        self._origin: Optional[str] = None
+        self.transport.origin_of = self._holds_of
+        # Each peer's last hello, until it is judged by what this server holds: it may have come while that was nothing.
+        self._unjudged: dict[NodeId, dict[str, Any]] = {}
         # For metrics() and health() alone. When each peer was last heard (loop time); the last (term, commit index) a leader sent;
         # the last leader known, and since when none is (loop time; None: one is).
         self.heard_at: dict[NodeId, float] = {}
@@ -538,6 +543,10 @@ class Server:
         self.transport.on_version = self._other_version
         self._heard = dict(self.storage.heard)
         self.transport.heard_of = self._heard_of
+        if self.storage.first_voters is not None and self.transport.voters != self.storage.first_voters:
+            self.storage.close()
+            raise ValueError(f"{self.storage.path} was made from a backup, for a cluster whose first voter is {self.storage.first_voters}: start it, and every "
+                             f"server added to it, with RaftConfig(initial_voters={self.storage.first_voters}), not {self.transport.voters}")
         self._peer_pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix=f"raft-peers-{self.id}")
         try:
             await self._keep_promise()
@@ -1019,6 +1028,7 @@ class Server:
 
     def _addresses_restored(self, snap: Optional[Snapshot]) -> None:
         if snap is not None:
+            self._origin = snap["data"].get("origin")
             self._placed_at = {a["server"]: a for a in snap["data"].get("addresses", [])}
             self._placing_at = [(i, a) for i, a in self._placing_at if i > snap["lastIncludedIndex"]]
         self._learn_addresses()
@@ -1129,6 +1139,29 @@ class Server:
         fut = place(change)
         await self._wait(fut, timeout / 2, OutcomeUnknown, lambda: self._drop_proposal(fut))
 
+    async def confirmed_index(self, timeout: Optional[float] = 5.0) -> int:
+        """An index that holds every command answered before the call, for take_snapshot() on another server. On the leader. Raises as read() does."""
+        return cast(int, await self.read(lambda _: self._node().view().last_applied, timeout))
+
+    async def take_snapshot(self, upto: int = 0, timeout: float = 5.0) -> int:
+        """Snapshot now, once this server has applied the entry at `upto`, and return the last index in it when it is on the disk:
+        raft_kv.backup can copy it from there. With nothing applied since the last one, that one stays. Any server will do, and one that
+        does not lead is better: the event loop is held while the state machine's snapshot() runs. Raises ChangeRefused if it
+        took none, or OutcomeUnknown (on timeout) or ServerStopped."""
+        end = self.now() + timeout
+        while self._running and self._node().view().last_applied < max(1, upto):
+            if self.now() >= end:
+                raise ChangeRefused(f"server {self.id} took no snapshot: within {timeout:g} s it applied {self._node().view().last_applied} entries of the {max(1, upto)} to be in it")
+            await asyncio.sleep(0.01)
+        fut = self._future()
+
+        def go() -> None:
+            if not fut.done():
+                self._after_sync(fut, self._node().take_snapshot())
+
+        self._enqueue(go)
+        return cast(int, await self._wait(fut, max(0.001, end - self.now()), OutcomeUnknown, lambda: None))
+
     def status(self) -> dict[str, Any]:
         """What an administrator wants to know of this server, ready for JSON (raft_kv.admin shows it)."""
         v, now, h = self._node().view(), self.now(), self.health()
@@ -1145,7 +1178,7 @@ class Server:
             "match": {str(i): n for i, n in self._node().progress().items()},
         }
 
-    async def _admin(self, client: Optional[str], do: Any, id: Any, timeout: float, address: Any = None) -> Any:
+    async def _admin(self, client: Optional[str], do: Any, id: Any, timeout: float, address: Any = None, upto: Any = None) -> Any:
         """A remote administrator's request. Raises ChangeRefused, saying why, where the calls above return False."""
         if self.admins != "anyone" and (client is None or client not in self.admins):
             raise Forbidden("not one of this server's admins")
@@ -1155,6 +1188,11 @@ class Server:
             if self.node is None or not self._running:
                 raise ServerStopped(f"server {self.id} is not running")
             return self.status()
+        if do == "commit" and id is None:
+            return await self.confirmed_index(timeout)
+        if do == "snapshot" and id == self.id and type(id) is int and (upto is None or type(upto) is int):
+            self._events.admin(client, do, id)
+            return await self.take_snapshot(upto or 0, timeout)
         if do not in ("add", "remove", "transfer") or type(id) is not int:
             raise BadRequest(f"unknown or malformed admin request {_short(do)}")
         self._events.admin(client, do, id)
@@ -1319,6 +1357,8 @@ class Server:
     # --- What the host does -----------------------------------------------------
 
     def _on_message(self, frm: NodeId, msg: Message) -> None:
+        if self._foreign(frm):
+            return
         self.heard_at[frm] = self.now()
         said = self._leader_said
         if msg["type"] == "AppendEntries" and (said is None or msg["term"] >= said[0]):
@@ -1333,7 +1373,7 @@ class Server:
                 self._heard[frm] = (d, h)
             elif h != had[1]:
                 self._heard[frm] = (d, most(had[1], h))
-        self._enqueue(lambda: self._node().on_message(frm, msg))
+        self._enqueue(lambda: None if self._foreign(frm) else self._node().on_message(frm, msg))  # again: what is queued before it may be a snapshot
 
     def _tell(self, to: NodeId, msg: Message) -> None:
         """Send msg, keeping the most this server has told `to` it holds."""
@@ -1425,6 +1465,8 @@ class Server:
         snap = self.sessions.snapshot()
         if self._placed_at:
             snap["addresses"] = [a for _, a in sorted(self._placed_at.items())]
+        if self._origin is not None:
+            snap["origin"] = self._origin
         return _json_copy(snap)
 
     def _restore(self, snap: Snapshot) -> None:
@@ -1644,7 +1686,7 @@ class Server:
                 why = (f"refused server {peer}: its initial voters are {theirs}, and this server's are {mine}, so a "
                        "majority of each can be found with no server in common, and each could elect a leader in "
                        "the same term. initial_voters must be the same on every server. This server stops; correct "
-                       "the misconfigured servers and start them again")
+                       "the misconfigured servers and start them again, on directories made afresh if they had taken any entries")
                 self.mismatched_voters[peer] = theirs
                 if self.failure is None and self._running:
                     self._fail(VotersMismatch(why))
@@ -1655,6 +1697,18 @@ class Server:
                             "of the one shares a server with every majority of the other, so this is taken, but "
                             "initial_voters must be the same on every server", self.id, peer, theirs, mine,
                             extra=fields("voters_differ", self.id, peer=peer, theirs=theirs, mine=mine))
+        self._unjudged[peer] = hello
+        why = self._check_origin(peer, hello)
+        if why is not None:
+            return why
+        if voters is not None and self.storage.first_voters is not None and disjoint_majorities(voters, self.storage.first_voters):
+            # This server's cluster began from a backup, so it is not on its initial voters. One that could elect a leader of
+            # its own, on an empty log, is not to have a word with it.
+            why = (f"refused server {peer}: its initial voters are {sorted(voters)}, and it could elect a leader of its own. This cluster was made from a backup: "
+                   f"start that server with RaftConfig(initial_voters={self.storage.first_voters}), on a directory made afresh")
+            if self._say("voters", peer, sorted(voters)):
+                log.error("server %s: %s", self.id, why, extra=fields("peer_refused", self.id, peer=peer, why="voters", theirs=sorted(voters)))
+            return why
         why = self._check_heard(peer, hello.get("heard")) or self._check_heard(peer, hello.get("since"))
         if why is not None:
             return why
@@ -1670,6 +1724,49 @@ class Server:
             # replace that before this server's hello to it is made (_heard_of).
             self._boots[peer] = boot
             self._claims[peer] = self._heard.get(peer)
+        return why
+
+    def _holds_of(self) -> Optional[str]:
+        """The transport's origin_of."""
+        if self._origin is not None:
+            return self._origin
+        return "" if self.node is not None and self.node.view().last_log_index > 0 else None
+
+    def _foreign(self, peer: NodeId) -> bool:
+        """Whether a peer that was taken holds another cluster's entries, as is found once this server holds some itself."""
+        hello = self._unjudged.get(peer)
+        if hello is None or self._holds_of() is None:
+            return False
+        if self._check_origin(peer, hello) is not None:
+            return True
+        del self._unjudged[peer]
+        return False
+
+    def _check_origin(self, peer: NodeId, hello: dict[str, Any]) -> Optional[str]:
+        """Refuse a peer that holds another cluster's entries, where either cluster was made from a backup (raft_kv.backup). Two logs of
+        one cluster agree up to where an index and term agree; of two clusters they need not, and a restored one's begin where any
+        other's may have come: a server's own entries were taken for the backup's, silently, and it led with them. One that holds nothing yet may join."""
+        mine, theirs = self._origin, hello.get("origin")
+        takes = hello.get("takes")
+        if mine is None:
+            if not theirs or self._holds_of() is None:
+                return None
+            why = "it is of a cluster made from a backup, and this server holds entries of another"
+        elif theirs == mine:
+            return None
+        elif theirs is None:
+            if type(takes) is list and "origin" in takes:
+                return None
+            why = "this cluster was made from a backup, and it runs an older version, which cannot be in one"
+        else:
+            why = ("this cluster was made from a backup, and it holds entries of another, made from one too. A backup is restored for one server alone"
+                   if theirs else "this cluster was made from a backup, and it holds entries of another")
+        if theirs is not None:
+            why += ". Whichever of the two is to join the other starts on a directory made afresh (python -m raft_kv init), and is then added"
+        why = f"refused server {peer}: {why}"
+        self._strangers[peer] = why
+        if self._say("origin", peer, why):
+            log.error("server %s: %s", self.id, why, extra=fields("peer_refused", self.id, peer=peer, why="origin"))
         return why
 
     def _check_heard(self, peer: NodeId, heard: Optional[dict[str, Any]]) -> Optional[str]:
@@ -1876,8 +1973,8 @@ class Server:
                     return text
 
                 return {"id": rid, "ok": await self.read(query, timeout)}
-            if op == "admin" and req.keys() <= {"id", "op", "do", "server", "address", "timeout"}:
-                return {"id": rid, "ok": await self._admin(client, req.get("do"), req.get("server"), timeout, req.get("address"))}
+            if op == "admin" and req.keys() <= {"id", "op", "do", "server", "address", "upto", "timeout"}:
+                return {"id": rid, "ok": await self._admin(client, req.get("do"), req.get("server"), timeout, req.get("address"), req.get("upto"))}
             # Not str(op): of one nested 100,000 deep, which 3.15 reads, it holds the loop for a second.
             raise BadRequest(f"unknown or malformed request {_short(op)}")
         except RaftError as e:

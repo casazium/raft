@@ -6414,7 +6414,7 @@ on-disk format has changed three times with nothing in a directory to say which 
 server could only misread a directory from another version, never refuse it.
 
 - **The number lives in the checkpoint** (`"format"` in the checkpoint frame's object;
-  `storage.FORMAT`, now 2; 3 since "Sessions, quotas and rights by name"), not in every file as the plan put it. Log-N is only ever read with
+  `storage.FORMAT`, now 2; 3 since "Sessions, quotas and rights by name", and 4 since "Backup and restore"), not in every file as the plan put it. Log-N is only ever read with
   checkpoint-N, and `PROMISE`, `IDENTITY` and `PEERS` only beside the newest checkpoint, so one
   number per generation says what all of them are. A header frame in each log would have added a
   new torn-write case to the one place crashes are hardest (a log holding only a header would no
@@ -7871,7 +7871,7 @@ the leader stepped down, and no write was possible after. An operator at a shell
 - **Done means committed.** `add` waits for the promotion, and `transfer` for the other to lead. Unknown is an outcome of its own (exit 3).
 
 **Not covered.**
-- **Snapshot now:** it needs the node to take one when asked, in both languages, and comes with backup.
+- **Snapshot now:** it needs the node to take one when asked, in both languages, and comes with backup. (Fixed since: "Backup and restore".)
 - **A new server's address** must be known to every server already. That is the next part of the phase.
 - **The check before a removal is of a moment.** A server that goes down between the entry and the change is not seen.
 - **A transfer not taken up in time** may be yet, if the message is only late: exit 3.
@@ -7958,3 +7958,63 @@ snapshots the same for each index; an upgrade one server at a time; TLS. An oper
 The first passed 14 of 14 runs, on both Pythons, 6 of them with 20 other busy processes, and 3 of 3 with 60 ms added to each sync.
 
 **Mutants:** 92 in Python and 2 in TypeScript, all caught. Older ones whose code moved were re-anchored, with the same intent and tests.
+
+## Backup and restore
+
+Dated 2026-12-24; phase 4 of `PRODUCTION_PLAN.md` ("a consistent checkpoint copy, and a documented, tested restore into a new cluster under new ids").
+
+**Measured** on `ed87625`:
+
+- Of 100 copies (`cp -R`) of the directory of a running server that snapshots often, 32 did not open: 25 had an `IDENTITY` and no checkpoint, 7 a log without its checkpoint. In 48 `cp` itself failed.
+- A good copy, of a stopped server, is refused under a new id ("belongs to node 1, not 11"), and under its own the server never leads: its voters are still 1, 2 and 3.
+
+So there was no way to back up a running server, and none to restore.
+
+**The design:**
+
+- **A snapshot when asked** (`RaftNode.takeSnapshot`, `take_snapshot`), in both languages: of what is applied, unless the last one holds that already. The simulator asks for them at random (profile `asked`).
+- **`snapshot ID`** has the leader confirm with a majority how far it has applied, and server ID apply that far, snapshot, and answer once that is on its disk. So everything answered to anyone before the
+  command is in it, though that server follows. `--stale` leaves out the first step, for when there is no leader.
+- **`backup DIR FILE`** copies the snapshot of the newest checkpoint. A checkpoint gets its name when it is whole, so this needs no lock, and works while the server runs. The log is left out, as an entry in it
+  may never have been committed. The file is one checksummed frame, readable by its owner only, synced before it has its name, and never put over another.
+- **`restore FILE DIR ID --cluster NAME`** makes the directory of the one voter of a new cluster. The name must differ from the old one, and the id from each that the backup shows. The other servers begin empty and are
+  added, so there is one way for a server to get its state. The old addresses are dropped.
+- **Session ids go on far from the old ones** (2^62 and a random number added). Counted on from the backup, the next id given out would be one that the old cluster gave out after it. Whoever held that would
+  have been told that a command was done which never was.
+- **`IDENTITY` is written before the checkpoint,** unlike in `init`. Cut off between the two, the directory does not open, and says to delete it and restore again. The other way round it would pass for a directory from before there was an `IDENTITY`.
+- **It starts only with `initial_voters=[ID]`** (kept in `IDENTITY` as `"first"`).
+- **The new cluster has a random id, its origin,** in its state and so in each server's snapshots. A hello says whose entries a server holds: that id, `""` for any other cluster, or nothing while it holds none. A
+  server refuses one that holds another's where either was made from a backup. A hello goes stale when a server gets its first entry, so it then connects again before it sends anything else, and judges again
+  the hellos that it took while empty. Directories with an origin are in format 4, as an older server would drop it at its next snapshot.
+
+**Not covered:**
+
+- **Entries after the last checkpoint,** if the cluster can no longer commit. On a server that still runs, `snapshot --stale` gets what it has applied.
+- **`backup` runs on the server's machine,** and the file is not encrypted.
+- **Ids that the old cluster removed** before the backup are not in it, and an old cluster without a name cannot be told from the new one by name. The origin still keeps their entries out.
+- **Whether the state machine takes the data** is known only when the restored server starts.
+- **A leader that snapshots by itself** (`snapshot_threshold`) stops for as long as one that is asked to, and then has no log left for those that are behind. It did so before this change.
+- **Every new cluster connects once more** than before, at its first entry.
+
+**Review.** One independent review, in its own copy, which changed the design. What `backup` copies held (3,481 backups in 45 s of snapshots and kills, none bad), and so did what `snapshot` promises (175 of 175), sessions, and the old
+cluster beside the new one. That the restored state cannot be lost did not hold:
+
+| found | then | now |
+| --- | --- | --- |
+| 12 and 13 started with all three as `initial_voters` led on their own and wrote, were corrected as the message says, and were added: their entry at the backup's index and term passed for the backup's | voters, `status` well, and they led with their own data, 6 of 6 | refused, 0 of 4 |
+| the same after they had made a snapshot, which says that all three vote | one led and sent 11 its state, over the restored one, 4 of 5 | refused, 0 of 4 |
+| `snapshot` of a leader with 98 MB | no writes for 33 and 14 s (7 s here), as each next leader had to send a whole snapshot | refused without `--leading`; of a follower, 0.0 s |
+| the file restored on all three machines | three leaders, and `status` exits 0 | `restore` says not to; each refuses the others; `status` names them and exits 1 |
+| a restore cut off, or out of space | "the data of server 11 is gone", add it under a new id | delete it, and restore again |
+| `backup` without `snapshot` | dated the day it was copied | dated when the snapshot was made, and says that what came after is not in it |
+| malformed session rows in a well-framed file | restored, and the server did not start | refused |
+
+The first fix it tried, a random term for the restored state, cured the first and not the second. Writing the tests for these found one more: a restored server that had run and lost its checkpoint was told to delete its
+directory. Only one on which no server ever ran is, now.
+
+7 of the 33 bugs it planted in Python lived, and 1 of 3 in TypeScript. The tests now cover those that change what a server does.
+
+**Tests:** `python/tests/test_backup.py` (42), and more in `test_node_paths.py`, `test_admin.py` and `test/snapshots.test.ts`; a recording of the `asked` profile, replayed in Python.
+4,000 seeds of that profile, with 13,130 snapshots asked for, broke no rule. The first passed 14 of 14 runs, on both Pythons, 6 of them with 20 other busy processes, and 3 of 3 with 60 ms added to each sync.
+
+**Mutants:** 113 in Python and 5 in TypeScript, all caught. Older ones whose code moved were re-anchored, with the same intent and tests.

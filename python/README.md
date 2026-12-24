@@ -194,7 +194,7 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   forms) and snapshots carry the session table. Data directories from phase 5 do not open as
   intended; there is no migration.
 - A data directory says which format it is in: a number in each checkpoint
-  (`raft_kv.storage.FORMAT`: 2 since 2026-12-15, and since 2026-12-22 3 once a client with a name has written). A server refuses a directory in a newer format,
+  (`raft_kv.storage.FORMAT`: 2 since 2026-12-15, since 2026-12-22 3 once a client with a name has written, and since 2026-12-24 4 in a cluster made from a backup). A server refuses a directory in a newer format,
   naming both, first: before it takes the lock or changes anything there. A directory written by d7285c7
   (2026-12-14) or later carries no number and is format 1: it opens as it is, and takes format 2
   at its next snapshot, which every version opens. A directory goes to format 3 just before the first session of a client with a name (`tls`) is written to it, for good: a version from before
@@ -386,6 +386,7 @@ python -m raft_kv status   --servers 10.0.0.1:7001,10.0.0.2:7001,10.0.0.3:7001 -
 python -m raft_kv add 4      --servers ...   # a new server, running: caught up, then made a voter
 python -m raft_kv remove 1   --servers ...   # then stop it
 python -m raft_kv transfer 2 --servers ...   # server 2 leads
+python -m raft_kv snapshot 3 --servers ...   # server 3 writes a snapshot to its disk, for a backup (below)
 ```
 
 **Nobody may unless the servers say so:** `Server(..., admins=["ops"])` names the clients that may, by their certificates. Without TLS there are no names, and
@@ -404,6 +405,45 @@ python -m raft_kv transfer 2 --servers ...   # server 2 leads
 - Changes asked for are in the log, with who asked (`admin`), within the limits below: for each client that `admins` names, or for all with `"anyone"`.
 
 In a program, `raft_kv.admin.Admin` does the same.
+
+## Backup and restore
+
+A backup is one file with what the cluster held at one index. Take one from a server that does not lead:
+
+```
+python -m raft_kv snapshot 3 --servers ...        # from anywhere: server 3 writes all that was answered so far to its disk
+python -m raft_kv backup /var/lib/raft/3 FILE     # on server 3's machine, while it runs: copies that to FILE, which must not exist
+```
+
+- **Do not copy the directory of a running server.** A third of such copies did not open (DECISIONS.md, "Backup and restore").
+- A leader that others follow is refused, unless with `--leading`: it does nothing else while it makes the snapshot. With 98 MB of state in a million keys and election timeouts of 300 to 600 ms, it lost its office, and
+  writes stopped for 7 to 33 s. On a follower they went on.
+- `backup` alone copies the newest snapshot there is, which can be old: a server makes one by itself only when its log has grown. It says when that one was made. It changes nothing in the directory, and works on that of a stopped server too.
+- With no leader, `snapshot --stale` has a server write what it has applied, and says nothing of what it may lack.
+- FILE holds all of the application's data, in the clear, and only its owner may read it. Copy it to another machine.
+
+**To restore,** make a new cluster. Its servers have new ids, and it has a name of its own, so that nothing left of the old one can mix with it:
+
+```
+python -m raft_kv restore FILE /var/lib/raft/11 11 --cluster counter-2     # server 11, alone, has what FILE holds
+python -m raft_kv init /var/lib/raft/12 12 --cluster counter-2             # the others begin empty
+python -m raft_kv init /var/lib/raft/13 13 --cluster counter-2
+```
+
+**Restore for one server alone:** the same file restored for three makes three clusters. If `restore` is cut off, the directory does not open: delete it and restore again.
+
+Start each with `RaftConfig(initial_voters=[11])` (server 11 does not start with any other), server 11 first; then `add 12 --at HOST:PORT` and `add 13 --at HOST:PORT`. Until both are added a
+write is on one disk alone, or needs both servers there are: keep clients away until then if you can. Then point the clients at the new addresses.
+
+- The new cluster has an id of its own in its state, and a server that holds entries of any other is refused, whatever its name says. If 12 or 13 was started with other `initial_voters` and
+  has led or written, correct them, delete its directory and `init` it again before it is added.
+- Every server of it must be of 2026-12-24 or later: older ones are refused, and do not open its directories (format 4).
+- What was answered after the backup is gone. Stop what is left of the old cluster first: clients that still reach it write there.
+- A client's session goes on, and a command it repeats is still done once. One whose session is from after the backup is told `SessionExpired`.
+- **Try it before you need it:** `restore` checks that the file is whole, and only your state machine's `restore()` can say that it takes what is in it. A restore under another name and other ids disturbs nobody.
+- Never put a backup in place of the directory of a server of a cluster that goes on: a server that is lost is replaced by a new one (`add`).
+
+In a program: `Server.take_snapshot`, `Admin.snapshot`, `raft_kv.backup.backup` and `restore`.
 
 ## Metrics and health
 
@@ -457,7 +497,7 @@ Without `JsonLines` the message says the same, and a record's `raft` attribute h
 | `snapshot_taken`, `snapshot_sending`, `snapshot_sent`, `snapshot_received` | snapshots |
 | `peer_gone`, `peer_silent`, `peer_back` | no connection to a peer; one on which nothing comes; and the end of either |
 | `disk_slow`, `disk_hung`, `disk_answers`, `loop_held` | a sync as long as an election timeout; one past `copy_limit`; and this process itself doing nothing for that long |
-| `admin` | who asked from outside for a change of members or leader |
+| `admin` | who asked from outside for a change of members or leader, or for a snapshot |
 | `peer_refused`, `client_refused`, `client_limited`, `connection_refused`, `tls_refused`, `authorize_failed` | who was not let in, or not allowed, and why |
 | `voters_differ`, `cluster_unnamed` | a peer that is taken, though its settings are not as they should be |
 | `log_cut`, `start_waits`, `heard_unrecorded`, `directory_unmarked` | what a server found or could not write of its own directory |

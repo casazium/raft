@@ -226,6 +226,7 @@ class _Peer:
             closed: Optional[asyncio.Task[bytes]] = None
             opened = 0.0
             why: Optional[str] = None  # what ended this connection, or kept it from being made
+            again = False  # to dial at once: the hello sent is out of date
             try:
                 # asyncio.timeout, not wait_for: 3.11's wait_for drops a cancellation that arrives as
                 # the connection completes, and stop() then waits on this task forever.
@@ -252,6 +253,9 @@ class _Peer:
                     hello["cluster"] = self.t.cluster
                 if self.t.takes:
                     hello["takes"] = self.t.takes
+                origin = self.t.origin_of() if self.t.origin_of is not None else None
+                if origin is not None:
+                    hello["origin"] = origin
                 # Asked now, not before the dial: more may have been heard while it connected.
                 heard = self.t.heard_of(self.id) if self.t.heard_of is not None else []
                 hello.update(zip(("heard", "since"), heard))
@@ -270,6 +274,10 @@ class _Peer:
                     if self.asks and self.unanswered is None:
                         self.unanswered = loop.time()
                     self.asks = False
+                    if origin is None and self.t.origin_of is not None and self.t.origin_of() is not None:
+                        # It held nothing when it said so, and now does: nothing it sends from here on is to go out under that hello.
+                        again = True
+                        break
                     # Not to one that has broken, which asyncio tells only once this waits: it logged a line for each message, and lost them.
                     while self.queue and not writer.transport.is_closing():
                         writer.write(self.pop())
@@ -306,6 +314,8 @@ class _Peer:
                     closed.cancel()  # which also marks a reset as seen, so it is not logged
                 if writer is not None:
                     writer.close()
+            if again:
+                continue
             if why is not None and self.t.on_gone is not None:
                 self.t.on_gone(self.id, why)
             # Back to the shortest wait only after a connection that lasted: a listener that accepts
@@ -411,6 +421,9 @@ class Transport:
         #: What this server takes that those of the same protocol version from before it do not, sent in every hello as
         #: "takes" (older servers ignore it), so that nobody sends it to one that does not.
         self.takes: list[str] = []
+        #: Which cluster what this server holds is of, asked for each hello, as "origin": the id a cluster made from a backup has (raft_kv.backup), "" if it
+        #: holds entries of any other, and None (not sent) while it holds none. Once it holds some, a connection whose hello said none is made afresh.
+        self.origin_of: Optional[Callable[[], Optional[str]]] = None
         #: What this server has heard a peer hold, at most two, for the hello that dials it as "heard" and "since".
         self.heard_of: Optional[Callable[[NodeId], list[dict[str, Any]]]] = None
         #: Called with a client's connection as it is accepted (on a shared port, once its hello says it is one): False

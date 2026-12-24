@@ -1432,6 +1432,17 @@ class RaftNode:
         threshold = self._config.snapshot_threshold
         if threshold <= 0 or self._last_applied - self._snap_index < threshold:
             return
+        self._compact()
+
+    def take_snapshot(self) -> int:
+        """Snapshot now, whatever snapshot_threshold says: the host asks, for a backup. Returns the
+        index the snapshot then reaches, that of the last entry applied; with nothing applied since
+        the last one, that one stays."""
+        if self._last_applied > self._snap_index:
+            self._compact()
+        return self._snap_index
+
+    def _compact(self) -> None:
         index = self._last_applied
         term = self._current_term if self._bugs.get("snapshotWrongTerm") else self._term_at(index)
         config = list(self._initial_voters) if self._bugs.get("snapshotDropsConfig") else self._config_at(index)

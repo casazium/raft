@@ -26,6 +26,8 @@ export interface NemesisOptions {
   bounce?: boolean;
   /** Ask the leader to hand leadership to another voter (dissertation 3.10). */
   transfer?: boolean;
+  /** Ask a server to snapshot at once, as an operator does before a backup. */
+  snapshot?: boolean;
 }
 
 /** What the nemesis can break. The simulator implements it. */
@@ -39,6 +41,7 @@ export interface FaultTarget {
   blackout(): void;
   reconfigure(rng: Rng): string;
   transfer(rng: Rng): string;
+  askSnapshot(rng: Rng): string;
 }
 
 export const defaultNemesis: NemesisOptions = {
@@ -71,7 +74,9 @@ export class Nemesis {
     const extra = this.options.reconfigure ? 5 : 0;
     const bounce = this.options.bounce && this.options.crashes ? 3 : 0;
     const transfer = this.options.transfer ? 4 : 0;
-    const roll = this.rng.int(0, base + extra + bounce + transfer);
+    const snapshot = this.options.snapshot ? 8 : 0;
+    const roll = this.rng.int(0, base + extra + bounce + transfer + snapshot);
+    if (roll > base + extra + bounce + transfer) return target.askSnapshot(this.rng);
     if (roll > base + extra + bounce) return target.transfer(this.rng);
     if (roll > base + extra) {
       const live = ids.filter((i) => target.isUp(i));

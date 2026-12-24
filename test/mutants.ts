@@ -1724,4 +1724,43 @@ const REPORTS: Mutant[] = [
   },
 ];
 
-export const MUTANTS: readonly Mutant[] = [...COVERAGE, ...UNCOVERED, ...APPLY_PAUSES, ...REPORTS];
+/** DECISIONS.md, "Backup and restore". */
+const ASKED: readonly Mutant[] = [
+  {
+    name: "asked-snapshot-not-taken",
+    path: "src/node.ts",
+    edits: [["if (this.lastApplied > this.snapIndex) this.compact();", ""]],
+    file: "test/snapshots.test.ts",
+    tests: ["takeSnapshot: all that is applied and no more, whatever the threshold, and nothing twice"],
+  },
+  {
+    name: "asked-snapshot-again",
+    path: "src/node.ts",
+    edits: [["if (this.lastApplied > this.snapIndex) this.compact();", "this.compact();"]],
+    file: "test/snapshots.test.ts",
+    tests: ["takeSnapshot: all that is applied and no more, whatever the threshold, and nothing twice"],
+  },
+  {
+    name: "asked-snapshot-waits-for-two",
+    path: "src/node.ts",
+    edits: [["if (this.lastApplied > this.snapIndex) this.compact();", "if (this.lastApplied > this.snapIndex + 1) this.compact();"]],
+    file: "test/snapshots.test.ts",
+    tests: ["takeSnapshot: one entry more than the last one held is enough for another"],
+  },
+  {
+    name: "asked-snapshot-returns-applied",
+    path: "src/node.ts",
+    edits: [["if (this.lastApplied > this.snapIndex) this.compact();\n    return this.snapIndex;", "if (this.lastApplied > this.snapIndex) this.compact();\n    return this.lastLogIndex();"]],
+    file: "test/snapshots.test.ts",
+    tests: ["takeSnapshot: all that is applied and no more, whatever the threshold, and nothing twice"],
+  },
+  {
+    name: "asked-snapshots-not-asked",
+    path: "sim/nemesis.ts",
+    edits: [["const snapshot = this.options.snapshot ? 8 : 0;", "const snapshot = 0;"]],
+    file: "test/snapshots.test.ts",
+    tests: ["servers asked at random to snapshot: invariants hold, and the nemesis did ask"],
+  },
+];
+
+export const MUTANTS: readonly Mutant[] = [...COVERAGE, ...UNCOVERED, ...APPLY_PAUSES, ...REPORTS, ...ASKED];

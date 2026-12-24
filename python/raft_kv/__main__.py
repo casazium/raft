@@ -13,6 +13,11 @@ python -m raft_kv status|add|remove|transfer [ID] --servers HOST:PORT,... [--cer
 they are; or have their leader catch a new server up and make it a voter, take a voter out, or hand over to another. Only for
 those the servers take as `admins` (raft_kv.admin). Exits 0 once it is done, 1 if it was refused, was lost or (status) something
 is wrong, 2 for bad arguments, and 3 if it is not known to be done.
+
+python -m raft_kv snapshot ID --servers ... [--stale] [--leading]: have server ID write a snapshot of all that was answered so far to its disk.
+python -m raft_kv backup DIR FILE: copy the newest snapshot in a server's directory, running or not, to FILE. On its machine.
+python -m raft_kv restore FILE DIR ID --cluster NAME: make DIR the directory of server ID, the one voter of a new cluster that
+begins with what FILE holds (raft_kv.backup).
 """
 
 from __future__ import annotations
@@ -21,9 +26,11 @@ import argparse
 import asyncio
 import json
 import sys
+import time
 from typing import Any, Optional, Sequence, Union
 
 from .admin import Admin, leading
+from .backup import backup, restore
 from .errors import OutcomeUnknown, RaftError
 from .storage import SYNC_MODES, StorageError, init_directory, name_directory
 from .tls import TLS
@@ -77,6 +84,10 @@ def _show(said: Sequence[tuple[tuple[str, int], Union[dict[str, Any], Exception]
     out = ["  ".join([*(r[i].ljust(wide[i]) for i in range(8)), r[8]]).rstrip() for r in rows]
     if led is None:
         return [*out, "no server says that it leads"], False
+    leads = [s["id"] for _, s in said if isinstance(s, dict) and s["role"] == "leader"]
+    if len(leads) > 1:  # one was cut off and does not know it yet, or they are not one cluster
+        well = False
+        out.append(f"servers {_ids(leads)} each say that they lead")
     out.append(f"voters {_ids(led['voters'])}{'' if led['voters_committed'] else ' (not committed yet)'}, as server {led['id']} has them, which leads"
                + (f" cluster {led['cluster']}" if led["cluster"] else ""))
     quiet = [i for i in led["voters"] if i != led["id"] and (led["silent"].get(str(i)) is None or led["silent"][str(i)] > 2)]
@@ -101,6 +112,10 @@ async def _administer(a: argparse.Namespace, tls: Optional[TLS]) -> int:
             else:
                 print("\n".join(map(_plain, lines)))
             return 0 if well else 1
+        if a.command == "snapshot":
+            index = await admin.snapshot(a.id, a.timeout, a.stale, a.leading)
+            print(f"server {a.id} has a snapshot up to entry {index} on its disk: on its machine, python -m raft_kv backup copies it")
+            return 0
         if a.command == "add":
             await admin.add(a.id, a.timeout, a.at, a.clients_at)
         else:
@@ -108,6 +123,10 @@ async def _administer(a: argparse.Namespace, tls: Optional[TLS]) -> int:
         print({"add": f"server {a.id} is a voter", "remove": f"server {a.id} is no longer a voter, and still runs: stop it",
                "transfer": f"server {a.id} leads"}[a.command])
         return 0
+
+
+def _when(at: int) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(at))
 
 
 def _seconds(text: str) -> float:
@@ -130,16 +149,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     name.add_argument("id", type=int)
     name.add_argument("cluster", metavar="name")
     name.add_argument("--from", dest="old", metavar="OLD", help="the name it has, to change one given by mistake")
-    for p in (init, name):
+    back = sub.add_parser("backup", help="copy the newest snapshot in a server's data directory, running or not, to a file")
+    back.add_argument("dir")
+    back.add_argument("file")
+    rest = sub.add_parser("restore", help="make the data directory of the first server of a new cluster from a backup")
+    rest.add_argument("file")
+    rest.add_argument("dir")
+    rest.add_argument("id", type=int, help="an id that the old cluster did not use")
+    rest.add_argument("--cluster", metavar="NAME", required=True, help="the new cluster's name, which is not the old one's")
+    for p in (init, name, back, rest):
         p.add_argument("--sync-mode", choices=SYNC_MODES, default="full")
     for command, does in (("status", "ask the servers how they are"), ("add", "catch a new, running server up and make it a voter"),
-                          ("remove", "take a voter out"), ("transfer", "have another voter lead")):
+                          ("remove", "take a voter out"), ("transfer", "have another voter lead"),
+                          ("snapshot", "have a server write a snapshot to its disk, for a backup")):
         p = sub.add_parser(command, help=does)
         if command == "status":
             p.add_argument("--json", action="store_true", help="all that they say, as JSON")
         else:
             p.add_argument("id", type=int)
             p.add_argument("--timeout", type=_seconds, default=60.0, metavar="S", help="seconds to wait until it is done (60)")
+        if command == "snapshot":
+            p.add_argument("--stale", action="store_true", help="what that server has applied, without asking a leader if it lacks something: for when there is none")
+            p.add_argument("--leading", action="store_true", help="even if it leads, though writes then wait for it")
         if command == "add":
             p.add_argument("--at", type=_one, metavar="HOST:PORT", help="where the new server's peers reach it, if the others were not started with that")
             p.add_argument("--clients-at", type=_one, metavar="HOST:PORT", help="and its clients, if those have a port of their own")
@@ -147,11 +178,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for f, what in (("cert", "this client's certificate"), ("key", "its key"), ("ca", "the CA of the servers' certificates")):
             p.add_argument(f"--{f}", metavar="FILE", help=f"{what}, for servers with TLS")
     a = parser.parse_args(argv)
-    if a.command != "status" and a.id < 0:  # ids go on the wire as natural numbers (raft_kv.wire)
+    if a.command not in ("status", "backup") and a.id < 0:  # ids go on the wire as natural numbers (raft_kv.wire)
         parser.error(f"id must be 0 or more, not {a.id}")
     if a.command == "add" and a.clients_at is not None and a.at is None:
         parser.error("--clients-at goes with --at")
     try:
+        if a.command == "backup":
+            b = backup(a.dir, a.file, a.sync_mode)
+            print(f"{a.file} holds all up to entry {b.index}" + (f" of cluster {b.cluster}" if b.cluster is not None else "") + f", from server {b.node}, as of {_when(b.taken)}. "
+                  "What came after is not in it: snapshot has the server take a new one")
+            return 0
+        if a.command == "restore":
+            b = restore(a.file, a.dir, a.id, a.cluster, a.sync_mode)
+            print(f"{a.dir} is server {a.id}'s, the one voter of cluster {a.cluster}, with all up to entry {b.index} of the old one, as of {_when(b.taken)}. Start it with "
+                  f"RaftConfig(initial_voters=[{a.id}]). Do not restore for any other server: init their directories, start them with the same initial_voters, and add them")
+            return 0
         if a.command not in ("init", "name"):
             files = [f for f in (a.cert, a.key, a.ca) if f is not None]
             if len(files) not in (0, 3):

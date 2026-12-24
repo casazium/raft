@@ -336,6 +336,13 @@ class StatusTest(PlainServers):
         self.assertEqual((lines[-1], well), ("no server says that it leads", False))
         self.assertIn("no status: TimeoutError", lines[-2])
 
+    def test_two_that_lead_are_not_well(self) -> None:
+        """One was cut off, or a backup was restored for each server: three clusters of one name, and status said that all was well."""
+        at = ("h", 1)
+        lines, well = _show([(at, self.said(voters=[1])), (at, self.said(id=2, voters=[2]))])
+        self.assertFalse(well)
+        self.assertIn("servers 1, 2 each say that they lead", lines)
+
     async def test_what_a_server_says_moves_no_cursor(self) -> None:
         async def status(self: Admin) -> Any:
             return [(("h", 1), RaftError("a\x1b[2Jb\nserver 9 leads"))]

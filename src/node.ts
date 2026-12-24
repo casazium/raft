@@ -1691,6 +1691,20 @@ export class RaftNode {
   private maybeCompact(): void {
     const threshold = this.config.snapshotThreshold;
     if (threshold <= 0 || this.lastApplied - this.snapIndex < threshold) return;
+    this.compact();
+  }
+
+  /**
+   * Snapshot now, whatever snapshotThreshold says: the host asks, for a backup. Returns the index
+   * the snapshot then reaches, that of the last entry applied; with nothing applied since the last
+   * one, that one stays.
+   */
+  takeSnapshot(): number {
+    if (this.lastApplied > this.snapIndex) this.compact();
+    return this.snapIndex;
+  }
+
+  private compact(): void {
     const index = this.lastApplied;
     const term = this.bugs.snapshotWrongTerm ? this.currentTerm : this.termAt(index);
     const config = this.bugs.snapshotDropsConfig ? this.initialVoters.slice() : this.configAt(index);
