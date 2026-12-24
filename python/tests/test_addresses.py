@@ -419,7 +419,9 @@ class AddressesTest(PlainServers):
         one._strangers[2] = "as it was before"
         with mock.patch.object(one.transport, "hears", return_value=False):  # while the log holds no address, it is a peer as ever
             self.assertIsNone(await one._check_hello(2, old))
-            self.assertFalse(one._held_from(2))
+            holds = one.transport.holds  # what the connection itself asks
+            assert holds is not None
+            self.assertFalse(holds(2))
         self.assertEqual(one._strangers, {})
         with self.assertRaises(ChangeRefused):
             await one.add_server(2, self.ports[2], timeout=0.6)
@@ -429,7 +431,7 @@ class AddressesTest(PlainServers):
         for says, up, waits in ((False, False, True), (False, True, True), (True, False, True), (True, True, False)):
             with mock.patch.object(one.transport, "hears", return_value=up):
                 one.takes_addresses = {2} if says else set()
-                self.assertEqual(one._held_from(2), waits)  # until this run of it has said that it takes them
+                self.assertEqual(holds(2), waits)  # until this run of it has said that it takes them
         for takes, taken in ((None, False), ("addresses", False), (["other"], False), ([], False), ({"addresses": 1}, False), (5, False), ([["addresses"]], False),
                              (["other", "addresses"], True)):
             one.takes_addresses = {2} if not taken else set()

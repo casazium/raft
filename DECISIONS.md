@@ -8099,3 +8099,6 @@ asked it of a peer that is now refused: two have another test, and the third has
 - `test_answers_slow_to_encode_leave_the_loop_to_others` allowed no turn of the loop over 0.1 s, and one took 0.116 s. It counts the answers written in a turn now, 4 at most, which a stall does not change. With one of 0.12 s put in, it failed before and passes now.
 
 3 mutants more, under the sections of what they test.
+
+On `b87b8c0` (Mutants run 51676580585) `old_peer_still_sent_to` lived, once: its only test was a race of real processes, which a slow machine can miss, though here it was caught in 15 of 15 runs. It has a test now that asks what the
+connection asks (`transport.holds`), with no race in it, and `held_and_sent` has the transport's own. Both: 10 of 10.
