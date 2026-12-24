@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import io
 import json
+import logging
 import os
 import random
 import shutil
@@ -35,11 +36,18 @@ PY = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 def run(*argv: str) -> tuple[int, str, str]:
     out, err = io.StringIO(), io.StringIO()
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        try:
+    # The servers run in this process too, and so do their event loops: what they log is not the command's to say, and with no handler it goes to
+    # whatever sys.stderr is then.
+    logs = logging.StreamHandler(sys.stderr)
+    logs.setLevel(logging.WARNING)
+    logging.getLogger().addHandler(logs)
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = main(argv)
-        except SystemExit as e:
-            code = e.code if isinstance(e.code, int) else 1
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else 1
+    finally:
+        logging.getLogger().removeHandler(logs)
     return code, out.getvalue(), err.getvalue()
 
 

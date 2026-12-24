@@ -8027,3 +8027,5 @@ directory. Only one on which no server ever ran is, now.
   start a cluster (`led`) now ask the next leader: with syncs of 100 to 250 ms, 3 of 125 starts failed before and 0 of 125 after.
 - Found while that was tested: the mutant `reload_keeps_what_it_dialed` lived in 9 of 125 runs on a busy machine (0 of 125 on the parent), as a connection made again at the first entry passed for one that was dropped.
   Its test now has that behind it, and waits at the end for the server to be dialed again: 0 of 75, and 0 of 75 for `dialed_server_may_be_revoked`, which lived once the test was quicker.
+- On `f1e6443` (run 51634856483) a test of `status` failed: asyncio's line about a callback of 0.121 s came into the stderr that the test had caught from the command, as the servers run in the same process. While a command runs, what is
+  logged now goes to the real stderr. With every callback over 0.5 ms reported, 11 checks in three files failed before, and none after.
