@@ -7898,3 +7898,63 @@ Of the 24 bugs it planted 19 lived. Each has a test now, but for those in code t
 failed 20 of 20; it ends its side alone now, 0 of 20.
 
 **Mutants:** 87, all caught. Three older ones whose code moved were re-anchored, with the same intent and tests.
+
+## Addresses in the log
+
+Dated 2026-12-23; phase 4 of `PRODUCTION_PLAN.md` ("Addresses in the replicated configuration, so a new server can be added without restarting the others"). Each server was given
+the address of every server there may ever be when it was made.
+
+**Measured** on `86855f0`, three servers and a fourth that they were not told of:
+
+- `add 4`: refused, "was given no address for server 4", and the three reject each of its connections. Only a restart of all three with a longer list would let it in.
+- **A server that lacks a voter's address stops.** With the address given to the leader alone, `change_config([1, 2, 3, 4])` commits. When that leader stopped, both others stopped too
+  (3 of 3 runs): the first message that they had for server 4, on standing for election, raised `ValueError: no address for server 4`.
+
+**The design:**
+
+- **`add 4 --at HOST:PORT`** (`Server.add_server(4, address)`, `Admin.add`), with `--clients-at` where clients have a port of their own. The leader first places an entry that says where the server is,
+  `{"address": {"server": 4, "peer": [host, port], "client": [host, port] or null}}`. Once that is committed and the new server has been heard, it is caught up and made a voter as before.
+- **In an entry of its own, not in the configuration's.** The node, in both languages, the messages and the recordings go on as they were: the node only learns that there is one more server
+  a change may name (`set_cluster`, `setCluster`). A log that holds a configuration made this way holds the address too, as it comes before it.
+- **An address counts from when it is in the log,** as voters do, not from when it is applied. After a power cut nobody knows what was committed until somebody is elected, and that may take the
+  vote of the server whose address it is. Snapshots hold the addresses applied.
+- **The log's word goes over what a server was given,** as it is the same everywhere; where they differ a warning says so (`address_differs`). To move a server that was added this way: remove it, and
+  add it at the new address. A server listens where it was itself told to. An entry that was never committed gives way to what the server was given.
+- **If they all moved while stopped,** nobody can elect the leader it takes to correct the log. `Server(..., prefer_given_addresses=True)` has a server's own list go over the log, for the servers in it.
+  Keep it, with full lists, until each server in the log has been removed and added again at its new address.
+- **The protocol's version stays 1.** Older servers would take such an entry for a bad one, and lose the addresses at their next snapshot. So nobody sends them any: a server says in its hello that it
+  takes them (`"takes": ["addresses"]`, which older ones ignore), and the leader refuses to place one until every voter has said so. Once the log holds any, no server is made a voter that has not said so, by `add_server`, with an address or without, or `change_config`.
+- **An address is refused** if it is a voter's or the leader's own (one that was removed leaves its place to others), if it cannot be looked up or is a wildcard, if it is the same for peers and for clients, or if clients have a port of their own and the new server's is not given.
+- **A new server whose `initial_voters` could elect a leader of their own** is refused, and stops nobody else. A server that is in this one's own list still stops it (`VotersMismatch`), as before.
+- **A message to a server whose address is not known is dropped,** and said once (`no_address`, at ERROR), where it stopped the sender.
+
+**Not covered:**
+
+- **A voter put back to an older version** after an address was placed: it loses the addresses at its next snapshot, and hands such snapshots on if it leads. Before that,
+  it stops as soon as it stands for election, if it was not itself given the addresses of all voters.
+- **An add that is refused, or not known to be done, can leave the address in the log.** It does no harm, and stays until another is given for that server.
+- **An entry that was never committed,** of a server this one was not given, leaves its address known, and dialled, until this one is started again.
+- **The new server is given the others' addresses** when it is made, as ever, with the `initial_voters` they have. `status --json` lists them. One that lacks a voter's address
+  is added all the same, says `no_address` once it has something for that voter, and does not get its vote.
+- **The first servers' addresses** are still each server's own list. To move one of them, start all with the new list, or remove it and add it again. Once it has been
+  added by address, it is in the log like the others.
+
+**Review.** One independent review, in its own copy, which changed the design. The log's side held: 12 seeds of 70 s with kills, over 1,400 adds, and no voter with a wrong or missing address at the end; replicas'
+snapshots the same for each index; an upgrade one server at a time; TLS. An operator's mistakes did not (each made to happen again here before it was fixed):
+
+| found | then | now |
+| --- | --- | --- |
+| a new server with its own `initial_voters`, added at a wrong address: the others now took its hello, and stopped for the mismatch | all three stopped, 5 of 5; at the right address, 3 of 25 | refused, 0 of 5 and 0 of 25 |
+| a host that cannot be looked up (`a..b`) ended the task that dials, on every server | the right address did not help until all were restarted | refused; and such an error ends nothing |
+| the address of a server that was removed counted as taken | a replaced machine could not take its place under a new id | only a voter's does |
+| all servers moved while stopped | no leader, 3 of 3, whatever lists they were given | `prefer_given_addresses` |
+| `add` without an address, and `change_config`, took a server of an older version | it lost the addresses, stopped when it was to lead, or handed on a snapshot without them | refused |
+| an entry cut from the log left its address, over a right one that was given | that voter not reached until a restart | what was given holds again |
+| a leader deposed while it waited for the new server | blamed the new server, after the whole wait | `NotLeader` at once |
+
+18 of the 24 bugs it planted lived. What was missing has tests now. Three that take away a check the node makes again still live.
+
+**Tests:** `python/tests/test_addresses.py` (29), and one more in `test_node_paths.py` and in `test/catchup.test.ts`.
+The first passed 14 of 14 runs, on both Pythons, 6 of them with 20 other busy processes, and 3 of 3 with 60 ms added to each sync.
+
+**Mutants:** 92 in Python and 2 in TypeScript, all caught. Older ones whose code moved were re-anchored, with the same intent and tests.

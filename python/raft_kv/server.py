@@ -73,7 +73,7 @@ from .status import Status
 from .storage import OLD_REMEDY, DiskFull, Storage, StorageError
 from .tls import TLS, Keys, name_of
 from .transport import MAX_FRAME, TLS_VERSION, Address, Transport, encode
-from .types import LogEntry, Message, NodeId, PersistRecord, Snapshot, TimerKind, _short, is_config_command
+from .types import LogEntry, Message, NodeId, PersistRecord, Snapshot, TimerKind, _short, is_address_entry, is_config_command
 
 #: Room for an InstallSnapshot's fields besides its piece of text (term, indices, the configuration).
 SNAPSHOT_PIECE_SLACK = 64 << 10
@@ -169,8 +169,8 @@ def _valid_idle(v: Any) -> bool:
 
 
 class Server:
-    """One server of a cluster. `addresses` maps every server id that may ever be in the cluster to
-    its (host, port); the initial voters are all of them unless config.initial_voters says otherwise.
+    """One server of a cluster. `addresses` maps the id of every server now in the cluster, this one too, to
+    its (host, port), and of any that may be added without an address (add_server); the initial voters are all of them unless config.initial_voters says otherwise.
     """
 
     def __init__(
@@ -190,6 +190,7 @@ class Server:
         copy_limit: Optional[float] = 5.0,
         cluster: Optional[str] = None,
         client_addresses: Optional[dict[NodeId, Address]] = None,
+        prefer_given_addresses: bool = False,
         client_limits: Optional[ClientLimits] = None,
         tls: Optional[TLS] = None,
         client_quota: Optional[ClientQuota] = None,
@@ -199,7 +200,8 @@ class Server:
         admins: Union[Collection[str], str] = (),
     ) -> None:
         self.id = id
-        self.addresses = dict(addresses)
+        #: Where each server is: as given, and for those whose address is in the log, as it says there (learn_addresses).
+        self.addresses = {i: (a[0], a[1]) for i, a in addresses.items()}
         if client_addresses is not None:
             if id not in client_addresses:
                 raise ValueError(f"client_addresses has no address for this server, {id}")
@@ -340,6 +342,21 @@ class Server:
                 raise ValueError("metrics_address is where peers or clients connect: it is a port of its own")
             #: Serves metrics_text() and health() over HTTP (raft_kv.status), in the clear: for a network of the operator's. None: nobody does.
             self._status = Status(at, self.metrics_text, self.health)
+        # The addresses the log gives: as applied, by server, which a snapshot holds; and in entries not applied yet, by index. They
+        # count from when they are in the log, as voters do: after a restart nobody knows what was committed, and the vote of a
+        # server whose address is there may be needed to elect whoever would find out.
+        self._placed_at: dict[NodeId, dict[str, Any]] = {}
+        self._placing_at: list[tuple[int, dict[str, Any]]] = []
+        self._given = dict(self.addresses)
+        self._given_clients = dict(self.client_addresses or {})
+        #: Whether the addresses given to this server go over those in the log: for a cluster that moved while it was stopped, which
+        #: cannot elect the leader it takes to say so in the log.
+        self.prefer_given_addresses = prefer_given_addresses
+        #: Peers known from the log alone, no voters, whose initial voters could elect a leader of their own: id -> why each is refused.
+        self._strangers: dict[NodeId, str] = {}
+        #: The peers whose last hello said that they take addresses in the log. An older server would lose them.
+        self.takes_addresses: set[NodeId] = set()
+        self.transport.takes = ["addresses"]
         # For metrics() and health() alone. When each peer was last heard (loop time); the last (term, commit index) a leader sent;
         # the last leader known, and since when none is (loop time; None: one is).
         self.heard_at: dict[NodeId, float] = {}
@@ -532,7 +549,11 @@ class Server:
             self._disk = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix=f"raft-disk-{self.id}")
             self.storage.run_on(self._disk.submit)
         try:
-            self.node = RaftNode(self.id, sorted(self.addresses), _Host(self), self.config, persisted)
+            self.node = RaftNode(self.id, sorted(self._given), _Host(self), self.config, persisted)
+            if persisted is not None:
+                snap = persisted["snapshot"]
+                self._addresses_restored(snap)
+                self._addresses_logged(snap["lastIncludedIndex"] + 1 if snap is not None else 1, persisted["log"])
             v = self.node.view()
             self._opened = Heard(v.term, v.last_log_index, v.voted_for)
             await self.transport.start()
@@ -841,7 +862,8 @@ class Server:
 
     async def change_config(self, voters: Sequence[NodeId], timeout: Optional[float] = 5.0) -> None:
         """Make `voters` the voting members (one server added or removed at a time), and wait until the
-        change commits. Raises NotLeader if this server cannot start it now.
+        change commits. Raises NotLeader if this server cannot start it now, and ChangeRefused if one added
+        would lose the addresses that are in the log.
         """
         unknown = [v for v in voters if v not in self.addresses]
         if unknown:
@@ -851,6 +873,11 @@ class Server:
         def go() -> None:
             if fut.done():
                 return
+            lost = [why for i in voters if i not in self._node().view().voters and (why := self._loses_addresses(i)) is not None]
+            if lost and self._node().view().role == "leader":
+                self._events.change_refused("change_config", list(voters), lost[0])
+                fut.set_exception(ChangeRefused(lost[0]))
+                return
             self._place(lambda node: node.change_config(list(voters)), fut)
             if fut.done() and isinstance(fut.exception(), NotLeader):
                 self._events.change_refused("change_config", list(voters))
@@ -858,11 +885,177 @@ class Server:
         self._enqueue(go)
         await self._wait(fut, timeout, OutcomeUnknown, lambda: self._drop_proposal(fut))
 
-    async def add_server(self, id: NodeId) -> bool:
-        """Start catching a new server up; it is promoted to voter when caught up (node.add_server)."""
+    async def add_server(self, id: NodeId, address: Optional[Address] = None, client_address: Optional[Address] = None, timeout: float = 5.0) -> bool:
+        """Start catching a new server up; it is promoted to voter when caught up (node.add_server). With an address, every server is told
+        it first, in the log, so none need have been given it: raises ChangeRefused where that cannot be, NotLeader, or OutcomeUnknown
+        (including on timeout). After any of them the address may be in the log, with the server not added: it stays until another is given.
+        Without one, ChangeRefused is raised if there are addresses in the log, and the new server would lose them."""
+        if address is not None:
+            await self._add_at(id, address, client_address, timeout)
+            return True
+        if client_address is not None:
+            raise ValueError("client_address needs address")
         if id not in self.addresses:
             raise ValueError(f"no address for {id}")
-        return await self._change("add_server", id, lambda n: n.add_server(id))
+
+        def go(n: RaftNode) -> Union[bool, ChangeRefused]:
+            why = self._loses_addresses(id) if n.view().role == "leader" else None
+            if why is None:
+                return n.add_server(id)
+            self._events.change_refused("add_server", id, why)
+            return ChangeRefused(why)
+
+        begun = await self._call(go)
+        if isinstance(begun, ChangeRefused):
+            raise begun
+        if not begun:
+            self._events.change_refused("add_server", id)
+        return cast(bool, begun)
+
+    def _loses_addresses(self, id: NodeId) -> Optional[str]:
+        """Why server `id` is not to be a voter, if the log holds addresses and it has not said that it takes them."""
+        if not self._addressed() or id == self.id or id in self.takes_addresses:
+            return None
+        return self._strangers.get(id) or (f"server {id} has not said that it takes addresses from the log, which holds some. It is not up, is not where it is looked for "
+                                           f"({self.addresses[id][0]}:{self.addresses[id][1]}), does not know this server's address, or runs an older version")
+
+    async def _add_at(self, id: NodeId, address: Address, client_address: Optional[Address], timeout: float) -> None:
+        end = self.now() + timeout
+        where: dict[str, Any] = {"server": id, "peer": list(address), "client": None if client_address is None else list(client_address)}
+        entry = {"address": where}
+        if not is_address_entry(entry) or {address[0], (client_address or address)[0]} & {"0.0.0.0", "::"}:
+            raise ValueError(f"not where a server can be: {_short(where)}")
+
+        def refuse(why: str) -> ChangeRefused:
+            self._events.change_refused("add_server", id, why)
+            return ChangeRefused(why)
+
+        def check(node: RaftNode) -> Optional[RaftError]:
+            """Why it cannot be added now."""
+            v = node.view()
+            if v.role != "leader":
+                return self._not_leader()
+            if id in v.voters:
+                return refuse(f"server {id} is a voter already")
+            if v.transfer_target is not None or v.catch_up is not None or v.config_index > v.commit_index or not node.committed_in_term():
+                return refuse(self._events.why_not("add_server", id))
+            return None
+
+        def place(node: RaftNode) -> Union[RaftError, dict[str, int], None]:
+            bad = check(node)
+            if bad is not None:
+                return bad
+            if (client_address is None) != (self.client_addresses is None):
+                return refuse("this cluster's clients connect to a port of their own: the new server's is needed too" if client_address is None else
+                              "this cluster's clients connect to the peers' ports, so a new server has no other address for them")
+            mine = {tuple(where["peer"]), tuple(where["client"] or where["peer"])}
+            here = {*node.view().voters, self.id}  # one that was taken out has left its place to others
+            taken = {i for m in (self.addresses, self.client_addresses or {}) for i, a in m.items() if i in here and tuple(a) in mine}
+            if taken or client_address is not None and len(mine) == 1:
+                return refuse(f"{address[0]}:{address[1]} is no address for server {id} alone" + (f": server {min(taken)} has it, or the one for clients" if taken else ""))
+            old = [i for i in node.view().voters if i != self.id and i not in self.takes_addresses]
+            if old:
+                return refuse(f"servers {old} have not said that they take addresses from the log. They run an older version, or have not been up since "
+                              f"server {self.id} started: upgrade them, or bring them up")
+            try:
+                check_config(self.config, sorted({*self.addresses, id}))
+            except ValueError as e:  # what a server alone may have, and two may not
+                return refuse(f"this server's settings are not for more than one server: {e}")
+            if self._addressed().get(id) == where:
+                return None  # asked again: it is in the log, before whatever comes now
+            return node.propose(entry)
+
+        def go() -> None:
+            if fut.done():
+                return
+            said: Union[RaftError, dict[str, int], None] = None
+
+            def propose(node: RaftNode) -> Optional[dict[str, int]]:
+                nonlocal said
+                said = place(node)
+                if said is None:
+                    raise _Nothing
+                if isinstance(said, RaftError):
+                    raise said
+                return said
+
+            try:
+                self._place(propose, fut)
+            except _Nothing:
+                fut.set_result(None)
+            except (ChangeRefused, NotLeader) as e:
+                fut.set_exception(e)
+
+        fut = self._future()
+        self._enqueue(go)
+        await self._wait(fut, timeout, OutcomeUnknown, lambda: self._drop_proposal(fut))
+        self._strangers.pop(id, None)  # it may have been put right since; if not, it says so again
+        # From one that would lose what the log says of addresses, once it leads or has a snapshot, nothing is wanted.
+        while self._running and id not in self.takes_addresses:
+            if self._node().view().role != "leader":
+                raise self._not_leader()
+            why = self._strangers.get(id)
+            if why is not None or self.now() >= end:
+                raise refuse(f"{why or self._loses_addresses(id)}. Its address stays in the log until another is given")
+            await asyncio.sleep(0.02)
+
+        def begin(node: RaftNode) -> Optional[RaftError]:
+            bad = check(node)
+            if bad is None and self._addressed().get(id) != where:
+                bad = refuse(f"server {id} was given another address meanwhile")
+            if bad is None and not node.add_server(id):
+                bad = refuse(self._events.why_not("add_server", id))
+            return bad
+
+        bad = await self._wait(self._call(begin), max(0.001, end - self.now()), OutcomeUnknown, lambda: None)
+        if bad is not None:
+            raise bad
+
+    # --- Addresses in the log ---
+
+    def _addressed(self) -> dict[NodeId, dict[str, Any]]:
+        """Where the log says that servers are, in all of its entries."""
+        return {**self._placed_at, **{a["server"]: a for _, a in self._placing_at}}
+
+    def _addresses_restored(self, snap: Optional[Snapshot]) -> None:
+        if snap is not None:
+            self._placed_at = {a["server"]: a for a in snap["data"].get("addresses", [])}
+            self._placing_at = [(i, a) for i, a in self._placing_at if i > snap["lastIncludedIndex"]]
+        self._learn_addresses()
+
+    def _addresses_logged(self, first: int, entries: Sequence[LogEntry]) -> None:
+        """The log is `entries` from index `first` on."""
+        kept = [(i, a) for i, a in self._placing_at if i < first]
+        new = [(first + n, e["command"]["address"]) for n, e in enumerate(entries) if is_address_entry(e["command"])]
+        if new or len(kept) < len(self._placing_at):
+            self._placing_at = kept + new
+            self._learn_addresses()
+
+    def _learn_addresses(self) -> None:
+        """Take up what the log says. Where it no longer says anything, as an entry was never committed, what this server was given holds
+        again; if that is nothing, the address stays known until this server is started again: somebody may still have to be answered there."""
+        said = self._addressed()
+        for i in sorted({*said, *self._given} - {self.id}):  # this server listens where it was told to
+            a = said.get(i)
+            given = self._given.get(i)
+            if a is None or given is not None and self.prefer_given_addresses:
+                assert given is not None
+                peer, client = given, self._given_clients.get(i)
+            else:
+                peer = (a["peer"][0], a["peer"][1])
+                client = None if a["client"] is None else (a["client"][0], a["client"][1])
+            if self.addresses.get(i) != peer:
+                if given is not None and given != peer:
+                    log.warning("server %s: server %s is at %s:%s, as the log says, not at %s:%s, as this server was given (unless it is made with "
+                                "prefer_given_addresses)", self.id, i, *peer, *given,
+                                extra=fields("address_differs", self.id, peer=i, address=list(peer), given=list(given)))
+                self.addresses[i] = peer
+                self.transport.learn(i, peer)
+                self._events.learned(i, peer)
+            if self.client_addresses is not None and client is not None:
+                self.client_addresses[i] = client
+        if self.node is not None:
+            self.node.set_cluster(sorted(self.addresses))
 
     async def transfer_leadership(self, target: NodeId) -> bool:
         return await self._change("transfer_leadership", target, lambda n: n.transfer_leadership(target))
@@ -943,6 +1136,7 @@ class Server:
         return {
             "id": self.id, "cluster": self.storage.cluster, "protocol": self.transport.version, "role": v.role, "term": v.term, "leader": v.leader_id,
             "leader_address": list(where[v.leader_id]) if v.leader_id in where else None,
+            "addresses": {str(i): list(a) for i, a in sorted(self.addresses.items())},
             "voters": list(v.voters), "voters_committed": v.config_index <= v.commit_index,
             "settled": self._node().committed_in_term(),  # until then, a leader does not know what the ones before it committed
             "catching_up": v.catch_up[0] if v.catch_up is not None else None, "transferring_to": v.transfer_target,
@@ -951,10 +1145,12 @@ class Server:
             "match": {str(i): n for i, n in self._node().progress().items()},
         }
 
-    async def _admin(self, client: Optional[str], do: Any, id: Any, timeout: float) -> Any:
+    async def _admin(self, client: Optional[str], do: Any, id: Any, timeout: float, address: Any = None) -> Any:
         """A remote administrator's request. Raises ChangeRefused, saying why, where the calls above return False."""
         if self.admins != "anyone" and (client is None or client not in self.admins):
             raise Forbidden("not one of this server's admins")
+        if address is not None and (do != "add" or type(address) is not dict or address.keys() != {"peer", "client"}):
+            raise BadRequest("an address is for a server to add: {\"peer\": [host, port], \"client\": [host, port] or null}")
         if do == "status" and id is None:
             if self.node is None or not self._running:
                 raise ServerStopped(f"server {self.id} is not running")
@@ -964,9 +1160,14 @@ class Server:
         self._events.admin(client, do, id)
         if do == "remove":
             return await self.remove_server(id, timeout)
+        if address is not None:
+            return await self._add_at(id, address["peer"], address["client"], timeout)
         if id not in self.addresses:
-            raise ChangeRefused(f"server {self.id}, the leader, was given no address for server {id}")
+            raise ChangeRefused(f"server {self.id}, the leader, was given no address for server {id}" + (": say where it is (--at)" if do == "add" else ""))
         what = "add_server" if do == "add" else "transfer_leadership"
+        if do == "add" and self._node().view().role == "leader" and id not in self._node().view().voters and (lost := self._loses_addresses(id)) is not None:
+            self._events.change_refused(what, id, lost)
+            raise ChangeRefused(lost)
 
         def go(n: RaftNode) -> Optional[RaftError]:
             v = n.view()
@@ -1145,7 +1346,11 @@ class Server:
                 del told[first]
                 if first >= self._opened.term:  # what was heard up to that term can no longer be judged
                     self._opened = Heard(first + 1)
-        self.transport.send(to, msg)
+        if to in self.addresses:
+            self.transport.send(to, msg)
+        elif self._say("address", to, None):  # a voter by change_config on a server that was told where it is; not a reason to stop
+            log.error("server %s: server %s is in the cluster, and this server was not given its address: nothing is sent to it", self.id, to,
+                      extra=fields("no_address", self.id, peer=to))
 
     def _set_timer(self, kind: TimerKind, ms: int) -> None:
         old = self._timers.pop(kind, None)
@@ -1172,7 +1377,11 @@ class Server:
             self._applied_term = entry["term"]
         cmd = entry["command"] if entry is not None else None
         out = Outcome()
-        if cmd is not None and not is_config_command(cmd):
+        if cmd is not None and is_address_entry(cmd):
+            where = cmd["address"]
+            self._placed_at[where["server"]] = where
+            self._placing_at = [(i, a) for i, a in self._placing_at if i > index]
+        elif cmd is not None and not is_config_command(cmd):
             out = self.sessions.apply(_json_copy(cmd))  # a copy: the log's entry must not change
         self._since_snapshot += 1
         self._set_snapshot_threshold()
@@ -1213,10 +1422,14 @@ class Server:
 
     def _snapshot(self) -> Any:
         self._since_snapshot = 0
-        return _json_copy(self.sessions.snapshot())
+        snap = self.sessions.snapshot()
+        if self._placed_at:
+            snap["addresses"] = [a for _, a in sorted(self._placed_at.items())]
+        return _json_copy(snap)
 
     def _restore(self, snap: Snapshot) -> None:
         self.sessions.restore(_json_copy(snap["data"]))
+        self._addresses_restored(snap)
         self._since_snapshot = 0
         self._applied_term = snap["lastIncludedTerm"]
         self._events.restored = snap["lastIncludedIndex"]
@@ -1315,6 +1528,8 @@ class Server:
         self._dirty = True
         if "termVote" in record:
             self._terms.append((self._sync_asked + 1, record["termVote"]["currentTerm"]))
+        if "log" in record and self.node is not None:
+            self._addresses_logged(record["log"]["from"], record["log"]["entries"])
 
     def _request_sync(self) -> None:
         if self._sync_asked == self._sync_done:
@@ -1416,6 +1631,15 @@ class Server:
         if (voters is not None and mine is not None and sorted(voters) != mine and self.node is not None
                 and self.node.on_initial_voters()):
             theirs = sorted(voters)
+            if disjoint_majorities(theirs, mine) and peer in self.addresses and peer not in {*self._given, *self.node.view().voters}:
+                # Nobody told this server of it but an administrator's add: a mistake there is not to stop this cluster.
+                why = (f"refused server {peer}: its initial voters are {theirs}, and this server's are {mine}, so it could elect a leader of its own. "
+                       "initial_voters must be the same on every server: start it again, on a directory made afresh, with this cluster's")
+                self._strangers[peer] = why
+                self.mismatched_voters[peer] = theirs
+                if self._say("voters", peer, theirs):
+                    log.error("server %s: %s", self.id, why, extra=fields("peer_refused", self.id, peer=peer, why="voters", theirs=theirs))
+                return why
             if disjoint_majorities(theirs, mine):
                 why = (f"refused server {peer}: its initial voters are {theirs}, and this server's are {mine}, so a "
                        "majority of each can be found with no server in common, and each could elect a leader in "
@@ -1435,6 +1659,10 @@ class Server:
         if why is not None:
             return why
         why = await self._check_peer(peer, hello.get("dir"))
+        if why is None:
+            self._strangers.pop(peer, None)
+            takes = hello.get("takes")
+            (self.takes_addresses.add if type(takes) is list and "addresses" in takes else self.takes_addresses.discard)(peer)
         boot = hello.get("boot")
         if why is None and type(boot) is int and self._boots.get(peer) != boot:
             # A new run of the peer, maybe on a copy: what was heard of the runs before is what it is
@@ -1648,8 +1876,8 @@ class Server:
                     return text
 
                 return {"id": rid, "ok": await self.read(query, timeout)}
-            if op == "admin" and req.keys() <= {"id", "op", "do", "server", "timeout"}:
-                return {"id": rid, "ok": await self._admin(client, req.get("do"), req.get("server"), timeout)}
+            if op == "admin" and req.keys() <= {"id", "op", "do", "server", "address", "timeout"}:
+                return {"id": rid, "ok": await self._admin(client, req.get("do"), req.get("server"), timeout, req.get("address"))}
             # Not str(op): of one nested 100,000 deep, which 3.15 reads, it holds the loop for a second.
             raise BadRequest(f"unknown or malformed request {_short(op)}")
         except RaftError as e:
@@ -1849,6 +2077,10 @@ class _Host:
 
     def read_refused(self, token: int) -> None:
         self._s._read_refused(token)
+
+
+class _Nothing(Exception):
+    """There is nothing to place: the log has it."""
 
 
 async def _finished(w: "concurrent.futures.Future[Any]") -> None:

@@ -1708,6 +1708,20 @@ const REPORTS: Mutant[] = [
     file: "test/reads.test.ts",
     tests: ["a leader says what each other server is known to hold, and no other server does"],
   },
+  {
+    name: "servers-told-of-later-forgotten",
+    path: "src/node.ts",
+    edits: [["this.cluster = cluster.slice();\n  }\n\n  onTimer", "\n  }\n\n  onTimer"]],
+    file: "test/catchup.test.ts",
+    tests: ["setCluster: a server told of later can be added, and votes only then"],
+  },
+  {
+    name: "servers-told-of-later-not-copied",
+    path: "src/node.ts",
+    edits: [["this.cluster = cluster.slice();\n  }\n\n  onTimer", "this.cluster = cluster;\n  }\n\n  onTimer"]],
+    file: "test/catchup.test.ts",
+    tests: ["setCluster: a server told of later can be added, and votes only then"],
+  },
 ];
 
 export const MUTANTS: readonly Mutant[] = [...COVERAGE, ...UNCOVERED, ...APPLY_PAUSES, ...REPORTS];

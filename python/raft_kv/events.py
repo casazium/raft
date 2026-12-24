@@ -176,6 +176,12 @@ class Events:
                  term=v.term, last=v.last_log_index, snapshot=v.snapshot_index, voters=list(v.voters), dir=s.storage.dir_id, cluster=s.storage.cluster)
 
     @_harmless
+    def learned(self, i: NodeId, address: Any) -> None:
+        if self._v is not None and i not in self._peers:
+            self._peers[i] = _Peer(self._s.now())
+        self.say(logging.INFO, "address", f"server {i} is looked for at {address[0]}:{address[1]} from now on", peer=i, address=list(address))
+
+    @_harmless
     def stopped(self) -> None:
         if self._v is None:
             return  # it never started

@@ -394,9 +394,13 @@ python -m raft_kv transfer 2 --servers ...   # server 2 leads
 - They find the leader from the servers given, one of which is enough if it knows who leads. `--timeout` (60 s) is how long they wait until a change is committed.
 - They exit 0 once it is done; 1 if it was refused or lost, and say why; 2 for bad arguments; 3 if it is not known to be done, and may be yet: ask for the `status`; and 130 if stopped with Ctrl-C, as little known. `status`
   exits 1 if a server given does not answer or is not ready, a voter is not heard, or none leads; `--json` has all that they say.
+- `add 4 --at 10.0.0.4:7000` adds a server that the others were not told of: the leader tells them, in the log, and they still know after a restart. Add `--clients-at HOST:PORT` if clients have a
+  port of their own. Start the new server first, with everyone's addresses, its own too, and the same `initial_voters` as the others. All voters must be of a version that takes this, and have been
+  heard since the leader started; it says if one is not. If the add is refused after that, the address may stay in the log: it does no harm, and the next one given for that server replaces it. To move a server added like this, remove it and add it at its new address. If all moved while they were stopped,
+  start each with the new list and `Server(..., prefer_given_addresses=True)`.
 - `remove` is refused unless a majority of the voters that stay take an entry to their disks first. With one of three servers down, or its disk hung, taking out one that is
   well would leave the cluster without a leader until the other is back. `Server.remove_server` does the same; `Server.change_config` does as it is told.
-- A new server must be in the `addresses` of every server, which means a restart of each if it was not.
+- Without `--at`, a new server must be in the `addresses` of every server.
 - Changes asked for are in the log, with who asked (`admin`), within the limits below: for each client that `admins` names, or for all with `"anyone"`.
 
 In a program, `raft_kv.admin.Admin` does the same.
@@ -446,6 +450,7 @@ Without `JsonLines` the message says the same, and a record's `raft` attribute h
 
 | event | says |
 | --- | --- |
+| `address`, `address_differs`, `no_address` | where the log says a server is; that this one was told otherwise; that it does not know where a voter is, and sends it nothing |
 | `started`, `stopped`, `failed` | with what it began, and why it ended |
 | `elected`, `stepped_down`, `leader_known`, `leader_lost`, `no_leader` | who leads, why one no longer does, and for how long nobody has (after 2 s, then ever more seldom) |
 | `voters_changed`, `voters_committed`, `catch_up_started`, `catch_up_ended`, `transfer_started`, `transfer_failed`, `change_refused` | changes of members and of leader |

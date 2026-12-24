@@ -54,6 +54,20 @@ def is_config_command(c: Any) -> TypeGuard[dict[str, Any]]:
     return isinstance(c, dict) and isinstance(c.get("config"), list)
 
 
+def _is_address(a: Any) -> bool:
+    return (type(a) is list and len(a) == 2 and type(a[0]) is str and len(a[0]) <= 255 and a[0].isascii() and a[0].isprintable()
+            and all(0 < len(part) < 64 for part in a[0].removesuffix(".").split("."))  # or it cannot be looked up
+            and type(a[1]) is int and 0 < a[1] < 65536)
+
+
+def is_address_entry(c: Any) -> bool:
+    """Where a server is: {"address": {"server": NodeId, "peer": [host, port], "client": [host, port] or null}}. What passes here is in logs,
+    so it must go on passing, and what does not must go on not doing so."""
+    a = c["address"] if type(c) is dict and c.keys() == {"address"} else None
+    return (type(a) is dict and a.keys() == {"server", "peer", "client"} and type(a["server"]) is int and a["server"] >= 0
+            and _is_address(a["peer"]) and (a["client"] is None or _is_address(a["client"])))
+
+
 def _is_int(v: Any) -> bool:
     return type(v) is int  # not bool, a subclass: True would stand for 1
 

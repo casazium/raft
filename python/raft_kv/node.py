@@ -562,6 +562,10 @@ class RaftNode:
             self._send_append_entries(p)
         return {"index": index, "term": self._current_term}
 
+    def set_cluster(self, cluster: Sequence[NodeId]) -> None:
+        """Every server that a change may name from now on. Which of them vote is the log's to say."""
+        self._cluster = list(cluster)
+
     def on_timer(self, kind: TimerKind) -> None:
         if self._bugs.get("lazySync"):
             self._flush(True)

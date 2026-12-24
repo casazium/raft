@@ -479,6 +479,18 @@ class RefusalTest(unittest.TestCase):
         self.assertIsNone(m.change_config([0]))  # the first is not committed yet
         self.assertEqual(m.view().voters, (0, 1))
 
+    def test_servers_it_is_told_of_later(self) -> None:
+        ids = [0, 1, 2, 9]
+        n, _ = committed_leader([0, 1, 2])
+        n.set_cluster(ids)
+        ids.append(8)
+        self.assertEqual(n.view().voters, (0, 1, 2))
+        self.assertFalse(n.add_server(8))  # the list was copied
+        self.assertTrue(n.add_server(9))
+        m, _ = committed_leader([0, 1, 2])
+        m.set_cluster([0, 1, 2, 9])
+        self.assertIsNotNone(m.change_config([0, 1, 2, 9]))
+
     def test_add_server_refusals(self) -> None:
         f, _ = follower([0, 1, 2, 3], initial_voters=[0, 1, 2])
         self.assertFalse(f.add_server(3))  # not the leader

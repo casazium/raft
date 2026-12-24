@@ -85,7 +85,7 @@ class Admin:
         if kind == NotLeader.kind:
             raise NotLeader(resp.get("leader"), None)
         if kind == BadRequest.kind and "unknown or malformed request" in said:
-            said = "it runs a version that cannot be administered from outside"
+            said = "it runs a version that " + ("takes no address for a server to add" if "address" in req else "cannot be administered from outside")
         raise BY_KIND.get(kind, RaftError)(said)
 
     async def _status(self, at: Address, wait: float) -> Union[Status, Exception]:
@@ -104,16 +104,18 @@ class Admin:
         more = sorted(named - set(self.addresses))
         return out + list(zip(more, await asyncio.gather(*[self._status(a, wait) for a in more])))
 
-    async def add(self, id: NodeId, timeout: float = 60.0) -> None:
-        """Have the leader catch server `id` up and make it a voter. It must be running, and in every server's `addresses`."""
+    async def add(self, id: NodeId, timeout: float = 60.0, address: Optional[Address] = None, client_address: Optional[Address] = None) -> None:
+        """Have the leader catch server `id` up and make it a voter. It must be running, and either in every server's `addresses`, or be
+        given its address here, and its client_address if the others have one: the leader then tells the others."""
 
         def look(s: Status) -> Optional[bool]:
             if id in s["voters"]:
                 return True if s["voters_committed"] else None
             return None if s["catching_up"] == id else False
 
+        extra = {} if address is None else {"address": {"peer": list(address), "client": None if client_address is None else list(client_address)}}
         await self._change("add", id, look, timeout, f"server {id} is not a voter, and is no longer being caught up: it did not answer, or another "
-                           "server leads now. The log of the server that led says which")
+                           "server leads now. The log of the server that led says which", extra)
 
     async def remove(self, id: NodeId, timeout: float = 60.0) -> None:
         """Take server `id` out of the voters. It goes on running: stop it afterwards."""
@@ -131,9 +133,10 @@ class Admin:
 
         await self._change("transfer", id, look, timeout, f"server {id} does not lead: another was elected")
 
-    async def _change(self, do: str, id: NodeId, look: Callable[[Status], Optional[bool]], timeout: float, lost: str) -> None:
+    async def _change(self, do: str, id: NodeId, look: Callable[[Status], Optional[bool]], timeout: float, lost: str,
+                      extra: Optional[dict[str, Any]] = None) -> None:
         """Ask the leader once, then look at the leader until it is done (True) or not to be (False). ChangeRefused: nothing was, or will
-        be, changed. OutcomeUnknown: that cannot be told."""
+        be, changed, but that an address given for a server to add may be in the log, until another is given for it. OutcomeUnknown: that cannot be told."""
         loop = asyncio.get_running_loop()
         end = loop.time() + timeout
         asked: Optional[int] = None  # the term of the leader that was asked
@@ -149,7 +152,7 @@ class Admin:
                 at = next(a for a, s in said if s is led)
                 wait = min(end - now, ASK)
                 try:
-                    await self._ask(at, {"do": do, "server": id}, wait)
+                    await self._ask(at, {"do": do, "server": id, **(extra or {})}, wait)
                     if do == "remove":
                         return  # answered once it was committed; the others, once begun
                     asked = led["term"]

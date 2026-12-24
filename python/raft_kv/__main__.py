@@ -41,6 +41,13 @@ def _servers(text: str) -> list[tuple[str, int]]:
     return out
 
 
+def _one(text: str) -> tuple[str, int]:
+    at = _servers(text)
+    if len(at) != 1:
+        raise argparse.ArgumentTypeError(f"{text!r} is not one HOST:PORT")
+    return at[0]
+
+
 def _plain(text: str) -> str:
     """What came from a server, with nothing in it that moves a terminal's cursor."""
     return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
@@ -94,7 +101,10 @@ async def _administer(a: argparse.Namespace, tls: Optional[TLS]) -> int:
             else:
                 print("\n".join(map(_plain, lines)))
             return 0 if well else 1
-        await getattr(admin, a.command)(a.id, a.timeout)
+        if a.command == "add":
+            await admin.add(a.id, a.timeout, a.at, a.clients_at)
+        else:
+            await getattr(admin, a.command)(a.id, a.timeout)
         print({"add": f"server {a.id} is a voter", "remove": f"server {a.id} is no longer a voter, and still runs: stop it",
                "transfer": f"server {a.id} leads"}[a.command])
         return 0
@@ -130,12 +140,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             p.add_argument("id", type=int)
             p.add_argument("--timeout", type=_seconds, default=60.0, metavar="S", help="seconds to wait until it is done (60)")
+        if command == "add":
+            p.add_argument("--at", type=_one, metavar="HOST:PORT", help="where the new server's peers reach it, if the others were not started with that")
+            p.add_argument("--clients-at", type=_one, metavar="HOST:PORT", help="and its clients, if those have a port of their own")
         p.add_argument("--servers", type=_servers, required=True, metavar="HOST:PORT,...", help="where the servers take clients")
         for f, what in (("cert", "this client's certificate"), ("key", "its key"), ("ca", "the CA of the servers' certificates")):
             p.add_argument(f"--{f}", metavar="FILE", help=f"{what}, for servers with TLS")
     a = parser.parse_args(argv)
     if a.command != "status" and a.id < 0:  # ids go on the wire as natural numbers (raft_kv.wire)
         parser.error(f"id must be 0 or more, not {a.id}")
+    if a.command == "add" and a.clients_at is not None and a.at is None:
+        parser.error("--clients-at goes with --at")
     try:
         if a.command not in ("init", "name"):
             files = [f for f in (a.cert, a.key, a.ca) if f is not None]

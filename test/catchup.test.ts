@@ -65,6 +65,19 @@ test('addServer: refused for a voter, an unknown server, a non-leader, or while 
   assert.equal(f.addServer(3), false);
 });
 
+test('setCluster: a server told of later can be added, and votes only then', () => {
+  const ids = [0, 1, 2, 3, 9];
+  const n = leader(rig());
+  n.setCluster(ids);
+  ids.push(8);
+  assert.deepEqual(n.view().voters, [0, 1, 2]);
+  assert.equal(n.addServer(8), false, 'the list was copied');
+  assert.equal(n.addServer(9), true);
+  const m = leader(rig());
+  m.setCluster([0, 1, 2, 3, 9]);
+  assert.notEqual(m.changeConfig([0, 1, 2, 9]), null);
+});
+
 test('addServer: refused before the term commits an entry, and while an earlier change is uncommitted', () => {
   const n = new RaftNode(0, [0, 1, 2, 3], rig().host, cfg());
   n.start();

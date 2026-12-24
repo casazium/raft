@@ -250,6 +250,8 @@ class _Peer:
                     hello["voters"] = self.t.voters
                 if self.t.cluster is not None:
                     hello["cluster"] = self.t.cluster
+                if self.t.takes:
+                    hello["takes"] = self.t.takes
                 # Asked now, not before the dial: more may have been heard while it connected.
                 heard = self.t.heard_of(self.id) if self.t.heard_of is not None else []
                 hello.update(zip(("heard", "since"), heard))
@@ -292,7 +294,7 @@ class _Peer:
                 self.t.refuse(self.id, f"no connection to server {self.id}: {e}", self.address)
             except asyncio.TimeoutError as e:
                 why = str(e) or f"it did not answer within {self.t.connect_timeout:g} s"  # the system can time out too, and says so
-            except OSError as e:
+            except (OSError, UnicodeError) as e:  # the second: a host that is no name
                 why = self.why if self.stale else str(e) or type(e).__name__
             finally:
                 self.secure = None
@@ -406,6 +408,9 @@ class Transport:
         self.voters: Optional[list[NodeId]] = None
         #: The name of this server's cluster, sent in every hello as "cluster" (None: not sent).
         self.cluster: Optional[str] = None
+        #: What this server takes that those of the same protocol version from before it do not, sent in every hello as
+        #: "takes" (older servers ignore it), so that nobody sends it to one that does not.
+        self.takes: list[str] = []
         #: What this server has heard a peer hold, at most two, for the hello that dials it as "heard" and "since".
         self.heard_of: Optional[Callable[[NodeId], list[dict[str, Any]]]] = None
         #: Called with a client's connection as it is accepted (on a shared port, once its hello says it is one): False
@@ -519,6 +524,18 @@ class Transport:
     def peer(self, id: NodeId) -> _Peer:
         """The connection to a peer, to read its counts."""
         return self._peers[id]
+
+    def learn(self, id: NodeId, address: Address) -> None:
+        """Where a peer is, from now on: one more, or one that moved."""
+        self.addresses[id] = address
+        p = self._peers.get(id)
+        if p is None:
+            p = self._peers[id] = _Peer(self, id, address)
+            if self._server is not None and not self._stopping:
+                p.task = asyncio.create_task(p.run(), name=f"raft-dial-{self.id}-{id}")
+        elif p.address != address:
+            p.address = address
+            p.redial("its address changed")
 
     def send(self, to: NodeId, msg: Message) -> None:
         peer = self._peers.get(to)

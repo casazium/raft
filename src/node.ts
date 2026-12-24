@@ -273,7 +273,7 @@ export interface NodeStats {
 export class RaftNode {
   readonly id: NodeId;
   /** Every server that exists, voting or not. */
-  private readonly cluster: readonly NodeId[];
+  private cluster: readonly NodeId[];
   private readonly initialVoters: readonly NodeId[];
   private readonly host: Host;
   private readonly config: RaftConfig;
@@ -691,6 +691,11 @@ export class RaftNode {
     this.advanceCommitIndex();
     for (const p of this.peers()) this.sendAppendEntries(p);
     return { index, term: this.currentTerm };
+  }
+
+  /** Every server that a change may name from now on. Which of them vote is the log's to say. */
+  setCluster(cluster: readonly NodeId[]): void {
+    this.cluster = cluster.slice();
   }
 
   onTimer(kind: TimerKind): void {

@@ -110,7 +110,7 @@ class ChangesTest(PlainServers):
 
     async def test_what_is_refused_says_why_and_changes_nothing(self) -> None:
         lead = await self.cluster(3, 1)
-        for argv, why in ((("add", "2"), "server 2 is a voter already"), (("add", "9"), f"server {lead.id}, the leader, was given no address for server 9"),
+        for argv, why in ((("add", "2"), "server 2 is a voter already"), (("add", "9"), f"server {lead.id}, the leader, was given no address for server 9: say where it is (--at)"),
                           (("remove", "4"), "server 4 is not a voter: they are [1, 2, 3]"), (("transfer", "4"), "server 4 is not another voter"),
                           (("transfer", str(lead.id)), f"server {lead.id} is not another voter")):
             with self.subTest(argv=argv):
@@ -692,7 +692,11 @@ class ArgumentsTest(unittest.TestCase):
         with mock.patch.object(Admin, "add") as add:
             self.assertEqual(run("add", "4", "--servers", "a:1", "--timeout", "7")[0], 0)
             run("add", "4", "--servers", "a:1")
-        self.assertEqual([c.args for c in add.await_args_list], [(4, 7.0), (4, 60.0)])
+        self.assertEqual([c.args for c in add.await_args_list], [(4, 7.0, None, None), (4, 60.0, None, None)])
+        for do in ("remove", "transfer"):
+            with mock.patch.object(Admin, do) as asked:
+                self.assertEqual(run(do, "4", "--servers", "a:1", "--timeout", "7")[0], 0)
+            self.assertEqual([c.args for c in asked.await_args_list], [(4, 7.0)])
         code, _, err = run("status", "--servers", "a:1", "--cert", "/nonexistent", "--key", "/nonexistent", "--ca", "/nonexistent")
         self.assertEqual(code, 1)
         self.assertTrue(err.startswith("python -m raft_kv: "), err)
