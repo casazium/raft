@@ -74,6 +74,7 @@ from .storage import OLD_REMEDY, DiskFull, Storage, StorageError
 from .tls import TLS, Keys, name_of
 from .transport import MAX_FRAME, TLS_VERSION, Address, Transport, encode
 from .types import LogEntry, Message, NodeId, PersistRecord, Snapshot, TimerKind, _short, is_address_entry, is_config_command
+from .version import __version__
 
 #: Room for an InstallSnapshot's fields besides its piece of text (term, indices, the configuration).
 SNAPSHOT_PIECE_SLACK = 64 << 10
@@ -166,6 +167,12 @@ def _valid_idle(v: Any) -> bool:
     except OverflowError:  # an int too large for a float
         return False
     return bool(v == 0 or 0.001 <= v <= MAX_MS // 1000)
+
+
+def _takes_addresses(hello: dict[str, Any]) -> bool:
+    """Whether a peer's hello says that it takes addresses in the log."""
+    takes = hello.get("takes")
+    return type(takes) is list and "addresses" in takes
 
 
 class Server:
@@ -357,6 +364,7 @@ class Server:
         #: The peers whose last hello said that they take addresses in the log. An older server would lose them.
         self.takes_addresses: set[NodeId] = set()
         self.transport.takes = ["addresses", "origin"]
+        self.transport.holds = self._held_from
         # The id of the backup's restore that this server's cluster began with, as its snapshots say, or None: any other cluster.
         self._origin: Optional[str] = None
         self.transport.origin_of = self._holds_of
@@ -1167,7 +1175,7 @@ class Server:
         v, now, h = self._node().view(), self.now(), self.health()
         where = self.addresses if self.client_addresses is None else self.client_addresses
         return {
-            "id": self.id, "cluster": self.storage.cluster, "protocol": self.transport.version, "role": v.role, "term": v.term, "leader": v.leader_id,
+            "id": self.id, "version": __version__, "cluster": self.storage.cluster, "protocol": self.transport.version, "role": v.role, "term": v.term, "leader": v.leader_id,
             "leader_address": list(where[v.leader_id]) if v.leader_id in where else None,
             "addresses": {str(i): list(a) for i, a in sorted(self.addresses.items())},
             "voters": list(v.voters), "voters_committed": v.config_index <= v.commit_index,
@@ -1698,7 +1706,7 @@ class Server:
                             "initial_voters must be the same on every server", self.id, peer, theirs, mine,
                             extra=fields("voters_differ", self.id, peer=peer, theirs=theirs, mine=mine))
         self._unjudged[peer] = hello
-        why = self._check_origin(peer, hello)
+        why = self._check_origin(peer, hello) or self._check_addressed(peer, hello)
         if why is not None:
             return why
         if voters is not None and self.storage.first_voters is not None and disjoint_majorities(voters, self.storage.first_voters):
@@ -1715,8 +1723,8 @@ class Server:
         why = await self._check_peer(peer, hello.get("dir"))
         if why is None:
             self._strangers.pop(peer, None)
-            takes = hello.get("takes")
-            (self.takes_addresses.add if type(takes) is list and "addresses" in takes else self.takes_addresses.discard)(peer)
+            if _takes_addresses(hello):
+                self.takes_addresses.add(peer)
         boot = hello.get("boot")
         if why is None and type(boot) is int and self._boots.get(peer) != boot:
             # A new run of the peer, maybe on a copy: what was heard of the runs before is what it is
@@ -1768,6 +1776,26 @@ class Server:
         if self._say("origin", peer, why):
             log.error("server %s: %s", self.id, why, extra=fields("peer_refused", self.id, peer=peer, why="origin"))
         return why
+
+    def _check_addressed(self, peer: NodeId, hello: dict[str, Any]) -> Optional[str]:
+        """Refuse a peer that does not take addresses while the log holds some: one put back to an older version, after they came or
+        while it was down. It would take the entries, and lack the addresses from its next snapshot on, for good. Nor is it sent any (_held_from)."""
+        if _takes_addresses(hello):
+            return None
+        self.takes_addresses.discard(peer)
+        if not self._addressed():
+            return None
+        why = (f"refused server {peer}: it runs an older version, which would lose the addresses that the log holds (add --at). "
+               "Start it with this server's version, or a later one")
+        self._strangers[peer] = why
+        if self._say("addressed", peer, why):
+            log.error("server %s: %s", self.id, why, extra=fields("peer_refused", self.id, peer=peer, why="addresses"))
+        return why
+
+    def _held_from(self, peer: NodeId) -> bool:
+        """The transport's holds: whether what there is to send to a peer waits. Once the log holds addresses, until the peer's run of now has
+        said that it takes them: what was meant for the run before, waiting, would else reach an older version before its hello is here."""
+        return bool(self._placed_at or self._placing_at) and not (peer in self.takes_addresses and self.transport.hears(peer))
 
     def _check_heard(self, peer: NodeId, heard: Optional[dict[str, Any]]) -> Optional[str]:
         """Stop this server if `peer` has heard its directory hold more than it did when it was opened, or

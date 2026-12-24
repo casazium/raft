@@ -271,22 +271,24 @@ class _Peer:
                 closed.add_done_callback(lambda _: self.wake.set())
                 # What is still queued waits for the next connection.
                 while not closed.done() and not self.stale:
-                    if self.asks and self.unanswered is None:
-                        self.unanswered = loop.time()
-                    self.asks = False
+                    held = self.t.holds is not None and self.t.holds(self.id)
+                    if not held:
+                        if self.asks and self.unanswered is None:
+                            self.unanswered = loop.time()
+                        self.asks = False
                     if origin is None and self.t.origin_of is not None and self.t.origin_of() is not None:
                         # It held nothing when it said so, and now does: nothing it sends from here on is to go out under that hello.
                         again = True
                         break
                     # Not to one that has broken, which asyncio tells only once this waits: it logged a line for each message, and lost them.
-                    while self.queue and not writer.transport.is_closing():
+                    while self.queue and not held and not writer.transport.is_closing():
                         writer.write(self.pop())
                     self.draining = writer
                     try:
                         await writer.drain()
                     finally:
                         self.draining = None
-                    if self.queue or closed.done() or self.stale:
+                    if self.queue and not held or closed.done() or self.stale:
                         continue
                     self.wake.clear()
                     await self.wake.wait()
@@ -424,6 +426,8 @@ class Transport:
         #: Which cluster what this server holds is of, asked for each hello, as "origin": the id a cluster made from a backup has (raft_kv.backup), "" if it
         #: holds entries of any other, and None (not sent) while it holds none. Once it holds some, a connection whose hello said none is made afresh.
         self.origin_of: Optional[Callable[[], Optional[str]]] = None
+        #: Whether what there is to send to a peer waits, connected or not. Asked again when the peer's hello has come.
+        self.holds: Optional[Callable[[NodeId], bool]] = None
         #: What this server has heard a peer hold, at most two, for the hello that dials it as "heard" and "since".
         self.heard_of: Optional[Callable[[NodeId], list[dict[str, Any]]]] = None
         #: Called with a client's connection as it is accepted (on a shared port, once its hello says it is one): False
@@ -537,6 +541,10 @@ class Transport:
     def peer(self, id: NodeId) -> _Peer:
         """The connection to a peer, to read its counts."""
         return self._peers[id]
+
+    def hears(self, id: NodeId) -> bool:
+        """Whether a connection from a peer is open, its hello taken. A process that ended closes its own."""
+        return bool(self._inbound_from.get(id))
 
     def learn(self, id: NodeId, address: Address) -> None:
         """Where a peer is, from now on: one more, or one that moved."""

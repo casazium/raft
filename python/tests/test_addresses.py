@@ -336,7 +336,7 @@ class AddressesTest(PlainServers):
         self.root += "x"
         os.mkdir(self.root)
         self.assertIn("its initial voters are [4]", str(lead._loses_addresses(4)))
-        self.assertIsNone(await lead._check_hello(4, {"raft": 1, "from": 4}))
+        self.assertIn("older version", await lead._check_hello(4, {"raft": 1, "from": 4}) or "")
         self.assertIn("older version", str(lead._loses_addresses(4)))
         self.assertIsNotNone(await lead._check_hello(4, {"raft": 1, "from": 4, "voters": [4]}))
         add = asyncio.ensure_future(lead.add_server(4, self.ports[4], timeout=15))
@@ -403,7 +403,7 @@ class AddressesTest(PlainServers):
         await until(lambda: lead.transport.peer(5).connected, 5)
         await asyncio.sleep(0.2)
         for ask in (lambda: lead.add_server(5), lambda: lead.change_config([1, 2, 3, 4, 5]), lambda: lead._admin(None, "add", 5, 5.0)):
-            with self.assertRaisesRegex(ChangeRefused, "server 5 has not said that it takes addresses"):
+            with self.assertRaisesRegex(ChangeRefused, "refused server 5: it runs an older version, which would lose the addresses"):
                 await ask()
         other = next(s for s in self.servers.values() if s is not lead and s.id != 5)
         self.assertFalse(await other.add_server(5))
@@ -415,12 +415,25 @@ class AddressesTest(PlainServers):
 
     async def test_takes_of_other_forms(self) -> None:
         one = await self.some(1, 2)
+        old = {"raft": 1, "from": 2}
+        one._strangers[2] = "as it was before"
+        with mock.patch.object(one.transport, "hears", return_value=False):  # while the log holds no address, it is a peer as ever
+            self.assertIsNone(await one._check_hello(2, old))
+            self.assertFalse(one._held_from(2))
+        self.assertEqual(one._strangers, {})
         with self.assertRaises(ChangeRefused):
             await one.add_server(2, self.ports[2], timeout=0.6)
+        with mock.patch.object(one, "_check_peer", return_value="another directory"):  # refused for something else: it has said nothing yet
+            self.assertEqual(await one._check_hello(2, {**old, "takes": ["addresses"]}), "another directory")
+        self.assertNotIn(2, one.takes_addresses)
+        for says, up, waits in ((False, False, True), (False, True, True), (True, False, True), (True, True, False)):
+            with mock.patch.object(one.transport, "hears", return_value=up):
+                one.takes_addresses = {2} if says else set()
+                self.assertEqual(one._held_from(2), waits)  # until this run of it has said that it takes them
         for takes, taken in ((None, False), ("addresses", False), (["other"], False), ([], False), ({"addresses": 1}, False), (5, False), ([["addresses"]], False),
                              (["other", "addresses"], True)):
             one.takes_addresses = {2} if not taken else set()
-            self.assertIsNone(await one._check_hello(2, {"raft": 1, "from": 2, "takes": takes}))
+            self.assertEqual(await one._check_hello(2, {"raft": 1, "from": 2, "takes": takes}) is None, taken, takes)
             self.assertEqual(2 in one.takes_addresses, taken, takes)
 
     async def test_no_longer_than_asked(self) -> None:

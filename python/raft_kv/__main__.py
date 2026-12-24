@@ -82,6 +82,12 @@ def _show(said: Sequence[tuple[tuple[str, int], Union[dict[str, Any], Exception]
         rows.append((*(str(x) for x in (s["id"], at, s["role"], s["term"], s["last_log"], s["commit"], s["applied"], s["snapshot"])), note))
     wide = [max(len(r[i]) for r in rows) for i in range(8)]
     out = ["  ".join([*(r[i].ljust(wide[i]) for i in range(8)), r[8]]).rstrip() for r in rows]
+    runs: dict[Optional[str], list[int]] = {}
+    for _, s in said:
+        if isinstance(s, dict):
+            runs.setdefault(s.get("version"), []).append(s["id"])
+    if len(runs) > 1:  # as in the middle of an upgrade, which is no fault
+        out.append("versions differ: " + "; ".join(f"{v or 'one too old to say'} on {_ids(ids)}" for v, ids in runs.items()))
     if led is None:
         return [*out, "no server says that it leads"], False
     leads = [s["id"] for _, s in said if isinstance(s, dict) and s["role"] == "leader"]

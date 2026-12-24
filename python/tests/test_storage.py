@@ -1740,7 +1740,8 @@ class StorageTest(unittest.TestCase):
 
     def test_a_snapshot_with_an_owner_says_so_and_one_without_does_not(self) -> None:
         cases: list[tuple[Any, int]] = [(None, 2), ([1], 2), ({"sessions": 5}, 2), ({"sessions": [["1", 0, None, 5], 7]}, 2),
-                                          ({"sessions": [["1", 0, None, 5], ["2", 0, None, 5, "a"]]}, 3)]
+                                          ({"sessions": [["1", 0, None, 5], ["2", 0, None, 5, "a"]]}, 3), ({"addresses": []}, 2),
+                                          ({"addresses": [{"server": 4, "peer": ["h", 1], "client": None}]}, 4)]
         for k, (data, want) in enumerate(cases):
             self.snapshot_dir(f"s{k}")
             s = Storage(self.path(f"s{k}"), 1, sync_mode=SYNC)
@@ -1750,6 +1751,92 @@ class StorageTest(unittest.TestCase):
             s.sync()
             s.close()
             self.assertEqual(self.checkpoint(f"s{k}")[1]["format"], want, data)
+
+    def test_a_directory_says_so_before_it_holds_an_address(self) -> None:
+        """As with owners above: older servers would drop the address at their next snapshot, and open the directory after that."""
+        placed: Any = {"address": {"server": 4, "peer": ["h", 1], "client": None}}
+
+        def log(at: int, *commands: Any) -> Any:
+            return {"log": {"from": at, "entries": [{"term": 9, "command": c} for c in commands]}}
+
+        self.snapshot_dir("d")
+        s = Storage(self.path("d"), 1, sync_mode=SYNC)
+        self.addCleanup(s.close)
+        state = s.open()
+        assert state is not None and state["snapshot"] is not None
+        at = state["snapshot"]["lastIncludedIndex"] + len(state["log"]) + 1
+        path, was = self.checkpoint("d")
+        s.persist(log(at, {"command": placed}, {"address": 5}))  # a client's own command is none, whatever it holds
+        self.assertEqual(self.checkpoint("d"), (path, was))
+        writes: list[Any] = []
+        real = storage._write_all
+
+        def write(fd: int, data: bytes) -> None:
+            with open(path, "rb") as f:
+                writes.append(json.loads(read_frames(f.read())[0][0])["format"])
+            real(fd, data)
+
+        with mock.patch.object(storage, "_write_all", write):
+            s.persist(log(at + 2, "x", placed))
+            s.persist(log(at + 4, placed))
+        self.assertEqual(writes, [2, 4, 4])
+        self.assertEqual(self.checkpoint("d"), (path, {**was, "format": 4}))
+        s.sync()
+        s.close()
+
+    def test_a_directory_that_held_an_address_before_it_would_say_so_does_once_opened(self) -> None:
+        """As versions of 2026-12-24 left them, in the log or in the snapshot. One in format 3, with owners in it too, goes to 4 as well."""
+        placed: Any = {"address": {"server": 4, "peer": ["h", 1], "client": None}}
+        owned = {"session": {"client": "2", "seq": 1, "at": 5, "idle": 9, "command": "x", "owner": "ann"}}
+        snap = {"lastIncludedIndex": 9, "lastIncludedTerm": 9, "config": [1], "data": {"addresses": [placed["address"]]}}
+        for name, fmt, state, want in (("log", 2, {"log": [{"term": 1, "command": placed}], "snapshot": None}, 4), ("snap", 2, {"log": [], "snapshot": snap}, 4),
+                                       ("both", 3, {"log": [{"term": 1, "command": c} for c in (owned, placed)], "snapshot": None}, 4),
+                                       ("owner", 3, {"log": [{"term": 1, "command": owned}], "snapshot": None}, 3),
+                                       ("once", 3, {"log": [{"term": 1, "command": "x"}], "snapshot": None}, 3),  # never back
+                                       ("none", 2, {"log": [{"term": 1, "command": "x"}], "snapshot": {**snap, "data": {"addresses": []}}}, 2)):
+            with self.subTest(name):
+                self.snapshot_dir(name)
+                path, doc = self.checkpoint(name)
+                doc = {**doc, "format": fmt, "state": {"currentTerm": 9, "votedFor": None, **state}}
+                with open(path, "wb") as f:
+                    f.write(encode_frame(json.dumps(doc, separators=(",", ":")).encode()))
+                for x in os.listdir(self.path(name)):
+                    if x.startswith("log-"):
+                        os.truncate(os.path.join(self.path(name), x), 0)
+                s = Storage(self.path(name), 1, sync_mode=SYNC)
+                self.addCleanup(s.close)
+                self.assertEqual(s.open(), doc["state"])
+                self.assertEqual(self.checkpoint(name), (path, {**doc, "format": want}))
+                s.persist({"snapshot": {**snap, "lastIncludedIndex": 20, "data": {}}})  # and so does its next checkpoint
+                s.sync()
+                s.close()
+                self.assertEqual(self.checkpoint(name)[1]["format"], want)
+
+    def test_a_directory_with_owners_says_so_before_it_holds_an_address(self) -> None:
+        placed: Any = {"address": {"server": 4, "peer": ["h", 1], "client": None}}
+        owned = {"session": {"client": "2", "seq": 1, "at": 5, "idle": 9, "command": "x", "owner": "ann"}}
+        self.snapshot_dir("o")
+        s = Storage(self.path("o"), 1, sync_mode=SYNC)
+        self.addCleanup(s.close)
+        state = s.open()
+        assert state is not None and state["snapshot"] is not None
+        at = state["snapshot"]["lastIncludedIndex"] + len(state["log"]) + 1
+        for commands, want in (([owned], 3), ([owned, placed], 4), ([owned], 4)):
+            s.persist({"log": {"from": at, "entries": [{"term": 9, "command": c} for c in commands]}})
+            self.assertEqual(self.checkpoint("o")[1]["format"], want)
+
+    def test_the_format_is_said_without_reading_the_rest(self) -> None:
+        """What a large state took to decode and encode again stopped writes, on every voter at once."""
+        placed: Any = {"address": {"server": 4, "peer": ["h", 1], "client": None}}
+        self.snapshot_dir("q")
+        s = Storage(self.path("q"), 1, sync_mode=SYNC)
+        self.addCleanup(s.close)
+        state = s.open()
+        assert state is not None and state["snapshot"] is not None
+        path, was = self.checkpoint("q")
+        with mock.patch.object(storage, "_loads", side_effect=AssertionError("decoded")):
+            s.persist({"log": {"from": state["snapshot"]["lastIncludedIndex"] + len(state["log"]) + 1, "entries": [{"term": 9, "command": placed}]}})
+        self.assertEqual(self.checkpoint("q"), (path, {**was, "format": 4}))
 
     def test_a_newer_format_is_refused_before_anything_is_deleted_or_written(self) -> None:
         for fmt in (5, 10 ** 30):

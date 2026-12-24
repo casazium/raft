@@ -275,6 +275,8 @@ def _sound(s: Any) -> Status:
     if type(s) is not dict:
         raise RaftError("its answer is no status")
     bad = [k for k, is_ in shape.items() if k not in s or not is_(s[k])]
+    if not maybe(text)(s.get("version")):  # servers from before "A rolling upgrade" (DECISIONS.md) say none
+        bad.append("version")
     if bad:
         raise RaftError(f"its status cannot be read: {', '.join(bad)}")
     return s

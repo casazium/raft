@@ -44,10 +44,9 @@ OFFSET = 0.2
 DRIFT = 1e-3
 
 
-# The sync journal (kv_server.py) needs a directory's path from its fd and a file's birth time:
-# tests/fileid.py has them for macOS and Linux.
-@unittest.skipUnless(sys.platform in ("darwin", "linux"), "needs macOS or Linux (tests/fileid.py)")
-class ProcessTest(unittest.IsolatedAsyncioTestCase):
+class Processes(unittest.IsolatedAsyncioTestCase):
+    """Clusters of real processes and their clients, ended after each test."""
+
     async def asyncSetUp(self) -> None:
         self.clusters: list[ProcCluster] = []
         self.clients: list[Client] = []
@@ -83,6 +82,11 @@ class ProcessTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(r["inconclusive"])
         return r
 
+
+# The sync journal (kv_server.py) needs a directory's path from its fd and a file's birth time:
+# tests/fileid.py has them for macOS and Linux.
+@unittest.skipUnless(sys.platform in ("darwin", "linux"), "needs macOS or Linux (tests/fileid.py)")
+class ProcessTest(Processes):
     async def test_overlapping_kills_power_cuts_pauses_and_partitions_leave_the_history_linearizable(self) -> None:
         try:
             await self.fault_run()

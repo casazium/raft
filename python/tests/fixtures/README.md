@@ -38,6 +38,16 @@ with the asked profile, added on 2026-12-24 for "Backup and restore" (on top of 
 Any change to `src/node.ts` that changes what a node does makes these stale: regenerate them from
 the TypeScript side and replay them here before merging the change.
 
+# Older versions
+
+`raft_kv-<commit>.zip`: the package as it was, which `test_upgrade.py` runs servers of, from the zip. Written with
+`git archive --format=zip -9 -o raft_kv-C.zip C:python raft_kv`:
+
+- `86855f0` (2026-12-23), before addresses in the log and backups: it opens directories up to format 3.
+- `fed3025` (2026-12-24), the last before the procedure for upgrades (DECISIONS.md, "A rolling upgrade").
+
+There are no releases yet. With each one, add its package here, for the next to be tested from.
+
 # Data directory fixtures
 
 - `dir-d7285c7/1`, `/2`, `/3`: the data directories of a three-server cluster written by commit

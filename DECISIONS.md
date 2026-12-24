@@ -7932,6 +7932,7 @@ the address of every server there may ever be when it was made.
 
 - **A voter put back to an older version** after an address was placed: it loses the addresses at its next snapshot, and hands such snapshots on if it leads. Before that,
   it stops as soon as it stands for election, if it was not itself given the addresses of all voters.
+  (Fixed since: it does not open a directory that holds one, and is refused by the others if its own does not yet. "A rolling upgrade".)
 - **An add that is refused, or not known to be done, can leave the address in the log.** It does no harm, and stays until another is given for that server.
 - **An entry that was never committed,** of a server this one was not given, leaves its address known, and dialled, until this one is started again.
 - **The new server is given the others' addresses** when it is made, as ever, with the `initial_voters` they have. `status --json` lists them. One that lacks a voter's address
@@ -8029,3 +8030,64 @@ directory. Only one on which no server ever ran is, now.
   Its test now has that behind it, and waits at the end for the server to be dialed again: 0 of 75, and 0 of 75 for `dialed_server_may_be_revoked`, which lived once the test was quicker.
 - On `f1e6443` (run 51634856483) a test of `status` failed: asyncio's line about a callback of 0.121 s came into the stderr that the test had caught from the command, as the servers run in the same process. While a command runs, what is
   logged now goes to the real stderr. With every callback over 0.5 ms reported, 11 checks in three files failed before, and none after.
+
+## A rolling upgrade
+
+Dated 2026-12-24; phase 4 of `PRODUCTION_PLAN.md` ("a rolling-upgrade procedure, tested from the previous release"). There are no releases: "older versions" are commits.
+
+**Measured** on `fed3025`: three real processes, four clients writing without pause, each server in turn replaced by `fed3025` and then all put back, with a snapshot every 200 entries.
+
+- From `d7285c7`, `9549842`, `7ebef0f`, `33788a4`, `a63a248`, `9ab52d4`, `86855f0` and `ed87625`, without TLS or leases, 24 runs: no write lost, no error at a client, and the replicas' states the same each time. So too with SIGKILL for SIGTERM,
+  with 100 MB of state, with a server that was down long enough to need a snapshot from the other version, and in a hurry (the next stopped as soon as the last was started).
+- The longest time without a write was 0.21 to 0.46 s where the leader was just stopped (0.92 s in a hurry with 100 MB), and 0.01 to 0.06 s where it handed over first.
+- **Going back lost an address.** With server 4 added by `add 4 --at`, a server was put on `86855f0` and then on `fed3025` again. It had written a snapshot without the address, and lacked server 4's for good, while
+  `status` said that all were ready and exited 0, during and after. All three put back stopped, one after the other: `no address for server 4`. "Addresses in the log" had this as not covered. An operator whose
+  upgrade goes wrong does just this.
+- `status` did not say which version a server runs.
+
+**The design:**
+
+- **The procedure** is in `python/README.md`, "Upgrading": followers first, each stopped only when `status` exits 0, and the leader last, once it has handed over. `status` was already the check it takes. No command does it all, since raft_kv neither installs nor starts servers.
+- **A directory that holds an address is in format 4,** which versions from before addresses do not open. As with format 3, that is said before the first such entry is written.
+  It is 4 and not a number of its own because `86855f0` opens up to 3, and 4 is out already, in `7d58768`.
+- **One written by a version that did not say so** (`ed87625` to `fed3025`) says it once it is opened.
+- **A peer that does not take addresses is refused while the log holds some:** one put back while its own directory holds none yet. `status` then exits 1.
+- **And it is sent nothing.** While the log holds addresses, what there is to send to a peer waits until that peer's present run has said that it takes them, that is, until a connection from it is open and its hello
+  taken (`Transport.holds`). Refusing its hello was not enough: messages wait in a queue while a server is down, and go out as soon as it can be reached. Nothing is lost by waiting: every answer comes by the peer's own connection.
+- **Only the number is changed** in the checkpoint, not decoded and encoded again: all voters do it at the same moment, and writes wait.
+- **`status` has each server's `version`,** from `raft_kv.version`, which `pyproject.toml` reads too. The table shows them only if they differ, and that is not a fault: `status` must exit 0 in the middle of an upgrade.
+  A server that says none is an older one.
+
+**Not covered:**
+
+- **`ed87625` does not open such a directory either,** though it could have read it. It was the newest for 11 hours, and nothing was released.
+- **`add --at` raises the format even if the add is then refused,** as the address may stay in the log.
+- **With a large state, writes still wait for the checkpoint to be written again** the first time: 0.04 s with 56 MB, 0.12 to 0.14 s with 104 MB.
+- **A server that lost its power, and is then put back:** its old connection may still look open, so what waited for it can reach it before its hello does.
+- **The procedure's own commands** need servers from `86855f0` on, and the measurements from older ones went by each server's `view()`.
+- **Versions from before 2026-12-15** do not look at the format.
+- **All commits so far say `0.1.0`.** Versions that mean something are phase 6.
+- **Upgrades with TLS or leases on** are not in the test. What is known of them is in the README's notes.
+
+**Tests:** `python/tests/test_upgrade.py` rolls a cluster of processes from `86855f0` and from `fed3025` to this version and back, as the procedure says, through the command itself, with a load whose history is checked for
+linearizability. The older versions are zips in `tests/fixtures`, and each release is to add its own. Also there: `86855f0` refuses a directory with an address and changes nothing in it, and `fed3025` opens it; and one put back while an address comes is refused, and has it once on this version again. Five more in `test_storage.py`, one in `test_admin.py` and one in `test_transport.py`.
+
+**Review.** One independent review, in its own copy, which changed the design. The procedure held in all of its drills: with TLS, leases and a client port, about 1,550 writes a run and none lost; and with an operator's mistakes.
+So did the format's mark: 674 simulated cuts and 358 full disks, and no directory with an address in an older format. What did not hold, each seen or read at its source here before it was fixed:
+
+| found | then | now |
+| --- | --- | --- |
+| a server put back while an address came: its directory held none, so it opened, was sent the address, and dropped it | gone for good, `status` 0; 5 of 5 runs, and in the parent | refused, `status` 1, and sent nothing; 0 of 3 |
+| marking a directory decoded and encoded its whole state, on every voter at once | no write for 0.57 s with 56 MB, 1.08 s with 104 MB (parent: 0.01 to 0.03 s) | 0.04 s, and 0.12 to 0.14 s |
+| a directory from `fed3025` was marked at its first write, which an idle cluster may not make | an older version could still open it | marked when opened |
+| the README: no versions named for its commands, and "none is part of an upgrade" | untrue for older servers, and for `ed87625` | said |
+| a re-anchored mutant failed with a `TypeError`, whatever the test looked at | proved nothing | mended |
+
+The first answer to the first of these was itself wrong. It dropped what was sent to such a peer once its hello was refused, and this text said that anything before that was a matter of milliseconds, and had not happened. The full run failed the
+new test, on both Pythons: `status` had exited 0 for a moment. Counted, the older server was given the entry in 15 of 15 runs, from the queue. Held at the connection instead: 0 of 15, and never ready in 120 looks. In a cluster with an address, a server
+killed and started again ten times was ready in as long as before (0.12 to 0.26 s; parent 0.15 to 0.24 s), and writes waited as long for the next leader (0.21 to 0.32 s, both).
+
+3 of the 14 bugs it planted lived, all of a directory with named clients that then takes an address. There are tests of that now.
+
+**Mutants:** 35 in Python, all caught. Eleven older ones whose code moved were re-anchored, with the same intent. Three lived in the full run, as what they break is now put right on opening, or their test
+asked it of a peer that is now refused: two have another test, and the third has its own asking before the directory is opened.

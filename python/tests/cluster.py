@@ -224,11 +224,18 @@ def cut_to_journal(data: str, journal: str, rnd: Optional[random.Random] = None)
     return kinds
 
 
+def run_with(package: Optional[str], module: str = "tests.kv_server") -> list[str]:
+    """Python's arguments to run a module with the raft_kv in a zip, or without one with this one."""
+    if package is None:
+        return ["-m", module]
+    return ["-c", f"import runpy, sys; sys.path.insert(0, {package!r}); runpy.run_module({module!r}, run_name='__main__', alter_sys=True)"]
+
+
 class ProcCluster:
     def __init__(self, n: int = 3, *, sync_mode: str = "fsync", planted_bugs: Optional[list[str]] = None,
                  skip_sync: bool = False, torn: bool = True, cut_seed: Optional[int] = None, sync_delay_ms: int = 0,
                  clocks: Optional[dict[int, tuple[float, float]]] = None, max_sessions: Optional[int] = None,
-                 session_idle: Optional[float] = None) -> None:
+                 session_idle: Optional[float] = None, snapshot_threshold: Optional[int] = None, admins: Optional[str] = None) -> None:
         self.ids = list(range(1, n + 1))
         self.root = tempfile.mkdtemp(prefix="raft-proc-")
         ports = free_ports(3 * n)
@@ -260,6 +267,10 @@ class ProcCluster:
         self.epoch = time.time()
         self.max_sessions = max_sessions
         self.session_idle = session_idle
+        self.snapshot_threshold = snapshot_threshold
+        self.admins = admins
+        #: The raft_kv that a server is started with next: id -> a zip of an older one (tests/fixtures), or None or absent for this one.
+        self.package: dict[int, Optional[str]] = {}
 
     def clock_spread(self) -> float:
         """The most any two servers' wall clocks have disagreed so far, in seconds. Each clock is
@@ -291,12 +302,13 @@ class ProcCluster:
                 # Often, so a server restarted here knows what its peers held, and one that a power cut left
                 # with less than it ever said, or that said more than it held, stops (OldDirectory).
                 "heard_every": 0.2, "metrics": self.metrics[i], "log": self.log(i),
-                "max_sessions": self.max_sessions, "session_idle": self.session_idle}
+                "max_sessions": self.max_sessions, "session_idle": self.session_idle,
+                "snapshot_threshold": self.snapshot_threshold, "admins": self.admins}
         if i in self.clocks:
             spec["clock"] = {"offset": self.clocks[i][0], "drift": self.clocks[i][1], "epoch": self.epoch}
         err = open(os.path.join(self.root, f"stderr-{i}.log"), "ab")
         p = await asyncio.create_subprocess_exec(
-            sys.executable, "-m", "tests.kv_server", json.dumps(spec), cwd=PYTHON_DIR,
+            sys.executable, *run_with(self.package.get(i)), json.dumps(spec), cwd=PYTHON_DIR,
             stdout=asyncio.subprocess.PIPE, stderr=err,
         )
         err.close()
@@ -328,12 +340,16 @@ class ProcCluster:
         if i not in self._killing:
             self.unexpected_exits.append((i, code))
 
-    async def kill(self, i: int) -> None:
+    async def terminate(self, i: int) -> None:
+        """Stop server i as an operator does: SIGTERM, and wait until it is gone."""
+        await self.kill(i, signal.SIGTERM)
+
+    async def kill(self, i: int, how: signal.Signals = signal.SIGKILL) -> None:
         p = self.procs.pop(i)
         self._killing.add(i)
         if p.returncode is None:
             try:
-                p.send_signal(signal.SIGKILL)
+                p.send_signal(how)
             except ProcessLookupError:
                 pass  # exited on its own just now: _watch records it
         await p.wait()
@@ -341,7 +357,7 @@ class ProcCluster:
         self._killing.discard(i)
         self.paused.discard(i)
         self.roles.pop(i, None)
-        self.faults.append(f"kill {i}")
+        self.faults.append(f"{'kill' if how == signal.SIGKILL else 'stop'} {i}")
 
     def truncations(self) -> list[str]:
         """Every log tail a server cut on opening, from its warning (raft_kv.server), by server id."""

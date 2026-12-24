@@ -3,7 +3,7 @@
 SPEC is JSON: {"id", "addresses": {id: [host, port]}, "dir", "sync_mode", "planted_bugs": [...],
 "journal": path of the sync journal (see journal_syncs), "skip_sync": bool (a planted storage bug),
 "sync_delay_ms": added to every log sync (a slower disk), "slow_file": path of a file with such a delay, looked at before each sync,
-"max_sessions", "session_idle", "snapshot_expansion" (Server's; null for a fixed threshold), "disk_thread" (Server's), "tls" (the paths of raft_kv.tls.TLS), "metrics" (the port of its metrics_address), "log": path of a log of everything from INFO up, as raft_kv.events.JsonLines writes it, "clock": {"offset": s, "drift": r, "epoch": t} (skewed_clock),
+"max_sessions", "session_idle", "snapshot_expansion" (Server's; null for a fixed threshold), "disk_thread" (Server's), "tls" (the paths of raft_kv.tls.TLS), "admins" (Server's), "metrics" (the port of its metrics_address), "log": path of a log of everything from INFO up, as raft_kv.events.JsonLines writes it, "clock": {"offset": s, "drift": r, "epoch": t} (skewed_clock),
 "trace": path of a timing trace (trace_to), and RaftConfig's "election_timeout_min_ms",
 "election_timeout_max_ms" and "snapshot_threshold" (the defaults if absent)}.
 Prints "ready" once listening, then "role ROLE TERM" whenever either changes, and runs until
@@ -213,6 +213,8 @@ async def main(spec: dict[str, Any]) -> None:
         limits["tls"] = TLS(**spec["tls"])
     if spec.get("metrics"):
         limits["metrics_address"] = ("127.0.0.1", spec["metrics"])
+    if spec.get("admins"):
+        limits["admins"] = spec["admins"]
     if spec.get("log"):
         out = logging.FileHandler(spec["log"])
         out.setFormatter(JsonLines())

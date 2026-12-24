@@ -18,9 +18,9 @@ import unittest
 from typing import Any, Optional
 from unittest import mock
 
-from raft_kv import RaftConfig, admin
+from raft_kv import RaftConfig, __version__, admin
 from raft_kv.__main__ import _servers, _show, main
-from raft_kv.admin import Admin
+from raft_kv.admin import Admin, _sound
 from raft_kv.client import Client, _Conn
 from raft_kv.errors import ChangeRefused, Forbidden, NotLeader, OutcomeUnknown, RaftError, ServerStopped
 from raft_kv.server import Server
@@ -307,6 +307,27 @@ class StatusTest(PlainServers):
         other = next(i for i in (1, 2, 3) if i != lead.id)
         lines = (await self.cli("status", at="%s:%d" % self.addrs[other]))[1].splitlines()
         self.assertEqual([x.split()[0] for x in lines[1:3]], [str(other), str(lead.id)])
+
+    async def test_versions_that_differ_are_shown_and_are_no_fault(self) -> None:
+        def says(**versions: Any) -> tuple[list[str], bool]:
+            lines, well = _show([(("h", 1), self.said(id=int(i[1:]), role="leader" if i == "s1" else "follower", **({} if v is ... else {"version": v}))) for i, v in versions.items()])
+            return [x for x in lines if "version" in x], well
+        self.assertEqual(says(s1="0.2.0", s2="0.2.0"), ([], True))
+        self.assertEqual(says(s1=..., s2=...), ([], True))
+        self.assertEqual(says(s1="0.2.0", s2="0.1.0", s3="0.2.0"), (["versions differ: 0.2.0 on 1, 3; 0.1.0 on 2"], True))
+        self.assertEqual(says(s1=..., s2="0.2.0"), (["versions differ: one too old to say on 1; 0.2.0 on 2"], True))
+        lines, well = _show([(("h", 1), self.said(role="follower", version="0.1.0")), (("h", 2), self.said(id=2, role="follower"))])  # and with no leader
+        self.assertEqual((lines[3:], well), (["versions differ: 0.1.0 on 1; one too old to say on 2", "no server says that it leads"], False))
+        lead = await self.cluster(1)
+        self.assertEqual(lead.status()["version"], __version__)
+        for v, ok in (("0.1.0", True), (None, True), (1, False), (["0"], False)):
+            with self.subTest(v):
+                s = {**lead.status(), "version": v}
+                if ok:
+                    self.assertEqual(_sound(s), s)
+                else:
+                    with self.assertRaisesRegex(RaftError, "cannot be read: version$"):
+                        _sound(s)
 
     async def test_a_server_that_is_down_is_named_and_makes_it_exit_1(self) -> None:
         lead = await self.cluster()

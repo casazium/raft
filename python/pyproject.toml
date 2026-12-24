@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "raft-kv"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Raft consensus for Python: a pure state-machine node, a server over TCP with a log on disk, and a client with sessions"
 readme = "README.md"
 # asyncio.timeout() is new in 3.11; client, server and transport use it (3.11's wait_for can drop a
@@ -35,6 +35,9 @@ Documentation = "https://github.com/casazium/raft/tree/main/python#readme"
 
 [tool.setuptools]
 packages = ["raft_kv"]
+
+[tool.setuptools.dynamic]
+version = { attr = "raft_kv.version.__version__" }
 
 [tool.setuptools.package-data]
 raft_kv = ["py.typed"]

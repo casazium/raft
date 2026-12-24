@@ -31,7 +31,8 @@ and every commit after it until format 2 wrote; format 2 differs only in carryin
 session entries and the snapshot's session table may name a session's owner (raft_kv.session), which an older server takes for
 no entries at all, or does not look at. A directory is put in it before the first such
 entry is written, so an older server refuses it rather than lose what it cannot read; until then, as without TLS, it stays in format 2. In
-format 4 the snapshot says which backup its cluster began from ("origin", raft_kv.backup), which an older server would drop at its next one. Log-N
+format 4 the snapshot says which backup its cluster began from ("origin", raft_kv.backup), or the log or the snapshot says where a server is
+(raft_kv.types.is_address_entry): an older server would drop either at its next snapshot. It too is said before the first such entry is written. Log-N
 is read only with checkpoint-N, so the checkpoint's format is the log's too, and so are the other
 files'. Opening refuses a format newer than FORMAT first, before it takes the lock or reads
 anything else, so it creates, deletes and writes nothing; an older one opens, and its next
@@ -93,7 +94,7 @@ from typing import Any, Callable, Iterator, Optional, TypeVar, cast
 
 from .heard import Heard
 from .metrics import Histogram
-from .types import NodeId, PersistentState, PersistRecord, _check_entries, _check_record, _check_snapshot, _check_term_vote, _short
+from .types import NodeId, PersistentState, PersistRecord, _check_entries, _check_record, _check_snapshot, _check_term_vote, _short, is_address_entry
 
 _LEN = struct.Struct(">II")  # payload length, payload CRC-32
 _LEN_CRC = struct.Struct(">I")  # CRC-32 of the eight bytes before it
@@ -106,9 +107,10 @@ _DAMAGED = object()  # _read_one: a file that is not one valid frame of JSON
 _ABSENT = object()  # _read_one: no such file (a file holding null is damaged, not absent)
 #: The largest frame read back: a sanity bound on a length field, not a limit the node knows about.
 MAX_FRAME = 1 << 31
-#: The newest format this code opens, and writes in a cluster made from a backup; _OWNED once a session has an owner, and until then _PLAIN (module docstring). Raise it with any change
+#: The newest format this code opens, and writes in a cluster made from a backup or with addresses in its log; _OWNED once a session has an owner, and until then _PLAIN (module docstring). Raise it with any change
 #: to what a directory holds that an older server would misread, and say there what changed.
 FORMAT = 4
+_FORMAT_FIRST = re.compile(rb'\{"format":[0-9]+,')
 _OWNED = 3
 _PLAIN = 2
 
@@ -488,6 +490,11 @@ class Storage:
         # place but not durable; a record synced to this log from now on would go with them. One
         # directory sync per open makes them, and the deletions above, durable first.
         _sync_dir(self.path, self.sync_mode)
+        if state is not None:
+            fmt = _format_for({"log": {"from": 1, "entries": state["log"]}, "snapshot": state["snapshot"]})
+            if fmt > max(self._format, _PLAIN):  # a version wrote it that did not say so
+                self._say_format(gen, fmt)
+                self._format = fmt
         self._open = True
         return _copy_state(state)
 
@@ -902,7 +909,7 @@ class Storage:
         if "snapshot" in record:
             _dumps({k: v for k, v in record.items() if k != "snapshot"})
             state = _fold(None if self._state is None else {**self._state, "log": list(self._state["log"])}, record)
-            fmt = max(self._format, FORMAT if _names_an_origin(record) else _OWNED if _names_an_owner(record) else _PLAIN)
+            fmt = max(self._format, _format_for(record))
             frame = encode_frame(_dumps({"format": fmt, "node": self.node_id, "state": state}))
             self.writes += 1
             self._format = fmt
@@ -918,18 +925,20 @@ class Storage:
             self._state = _fold(self._state, record)  # a ValueError, changing nothing, if it does not meet the log
             self.writes += 1
             self._size += len(frame)
-            if self._format < _OWNED and _names_an_owner(record):
-                self._format = _OWNED
+            if self._format < FORMAT and (fmt := _format_for(record)) > max(self._format, _PLAIN):
+                self._format = fmt
                 gen = self._gen
-                self._io(lambda: self._say_format(gen))  # first, or an older server would open the directory and take the record for none
+                self._io(lambda: self._say_format(gen, fmt))  # first, or an older server would open the directory and take the record for none
             self._io(lambda: _write_all(self._log_fd, frame))
 
-    def _say_format(self, gen: int) -> None:
-        """checkpoint-gen, the newest, again in _OWNED: its log is about to hold what an older server cannot read."""
+    def _say_format(self, gen: int, fmt: int) -> None:
+        """checkpoint-gen, the newest, again in format fmt: its log is about to hold what an older server cannot read. Only the
+        number is changed where it stands first, as every version since format 2 writes it: a large one takes long to decode, and everything waits."""
         path = self._file("checkpoint", gen)
         with open(path, "rb") as f:
-            doc = _loads(read_frames(f.read())[0][0])
-        self._replace(path, encode_frame(_dumps({**doc, "format": _OWNED})))
+            payload = read_frames(f.read())[0][0]
+        m = _FORMAT_FIRST.match(payload)
+        self._replace(path, encode_frame(b'{"format":%d,' % fmt + payload[m.end():] if m else _dumps({**_loads(payload), "format": fmt})))
 
     def sync(self) -> Any:
         """Make every earlier persist() durable, then append a sync mark saying so."""
@@ -1022,6 +1031,18 @@ class Storage:
 
     def _file(self, kind: str, gen: int) -> str:
         return os.path.join(self.path, f"{kind}-{gen:020d}")
+
+
+def _format_for(record: PersistRecord) -> int:
+    """The first format whose servers read all that a record holds."""
+    return FORMAT if _names_an_origin(record) or _names_an_address(record) else _OWNED if _names_an_owner(record) else _PLAIN
+
+
+def _names_an_address(record: PersistRecord) -> bool:
+    """Whether a record says where a server is (raft_kv.types.is_address_entry), in an entry or in its snapshot."""
+    data = record["snapshot"].get("data") if record.get("snapshot") else None
+    return (type(data) is dict and bool(data.get("addresses"))
+            or any(is_address_entry(e.get("command")) for e in (record["log"]["entries"] if record.get("log") else ())))
 
 
 def _names_an_origin(record: PersistRecord) -> bool:

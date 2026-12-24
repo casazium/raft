@@ -251,6 +251,35 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
         for t in self.t.values():
             await t.stop()
 
+    async def test_what_is_held_goes_out_once_it_may(self) -> None:
+        one = self.t[1]
+        await self.t[2].stop()
+        hold, asked = True, 0
+
+        def holds(peer: int) -> bool:
+            nonlocal asked
+            self.assertEqual(peer, 2)
+            asked += 1
+            if asked > 1000:
+                raise AssertionError("asked without end")  # a loop that never waits would hang this test
+            return hold
+
+        one.holds = holds
+        await until(lambda: not one.hears(2))
+        ask = {"type": "AppendEntries", "term": 1, "leaderId": 1, "prevLogIndex": 0, "prevLogTerm": 0, "entries": [], "leaderCommit": 0, "round": 1}
+        one.send(2, ask)  # one that waited while the other was down
+        self.t[2] = self.make(2)
+        await self.t[2].start()
+        await until(lambda: one.hears(2) and one.peer(2).connected)
+        one.send(2, ask)
+        await asyncio.sleep(0.2)
+        self.assertEqual((self.got[2], one.peer(2).unanswered), ([], None))  # nor is it silent, that was asked nothing
+        self.assertLess(asked, 20)
+        hold = False
+        one.peer(2).wake.set()
+        await until(lambda: len(self.got[2]) == 2)
+        self.assertIsNotNone(one.peer(2).unanswered)
+
     def make(self, i: int) -> Transport:
         def deliver(frm: int, m: Any) -> None:
             self.got[i].append((frm, m))

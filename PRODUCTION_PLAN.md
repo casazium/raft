@@ -170,7 +170,9 @@ named from the logs and from the metrics pages by code that is not told them ("W
   restarting the others. (Done: `DECISIONS.md`, "Addresses in the log".)
 - **Backup and restore**: a consistent checkpoint copy, and a documented, tested restore into a
   new cluster under new ids. (Done: `DECISIONS.md`, "Backup and restore".)
-- A **rolling-upgrade procedure**, tested from the previous release.
+- A **rolling-upgrade procedure**, tested from the previous release. (Done: `DECISIONS.md`, "A rolling upgrade". There are no releases yet: from earlier commits.)
+
+Done (2026-12-24).
 
 ### Phase 5: evidence at scale
 

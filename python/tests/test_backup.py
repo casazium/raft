@@ -224,6 +224,7 @@ class FilesTest(unittest.TestCase):
         self.assertEqual((st.cluster, st.first_voters), ("new", [11]))
         self.assertEqual(unframed(os.path.join(d, "checkpoint-" + "0" * 20))["format"], 4)  # an older server would drop the origin: it does not open it
         restore(f, self.at("12"), 12, "other", "fsync")  # another cluster from the same one hands out other ids
+        self.assertEqual(unframed(os.path.join(self.at("12"), "checkpoint-" + "0" * 20))["format"], 4)  # before it is opened, too
         again = unframed(os.path.join(self.at("12"), "checkpoint-" + "0" * 20))["state"]["snapshot"]["data"]
         self.assertGreater(abs(again["issued"] - issued), 1 << 32)
         self.assertNotEqual(again["origin"], origin)

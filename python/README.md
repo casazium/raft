@@ -194,7 +194,7 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   forms) and snapshots carry the session table. Data directories from phase 5 do not open as
   intended; there is no migration.
 - A data directory says which format it is in: a number in each checkpoint
-  (`raft_kv.storage.FORMAT`: 2 since 2026-12-15, since 2026-12-22 3 once a client with a name has written, and since 2026-12-24 4 in a cluster made from a backup). A server refuses a directory in a newer format,
+  (`raft_kv.storage.FORMAT`: 2 since 2026-12-15, since 2026-12-22 3 once a client with a name has written, and since 2026-12-24 4 in a cluster made from a backup, or once a server was added with `--at`). A server refuses a directory in a newer format,
   naming both, first: before it takes the lock or changes anything there. A directory written by d7285c7
   (2026-12-14) or later carries no number and is format 1: it opens as it is, and takes format 2
   at its next snapshot, which every version opens. A directory goes to format 3 just before the first session of a client with a name (`tls`) is written to it, for good: a version from before
@@ -405,6 +405,31 @@ python -m raft_kv snapshot 3 --servers ...   # server 3 writes a snapshot to its
 - Changes asked for are in the log, with who asked (`admin`), within the limits below: for each client that `admins` names, or for all with `"anyone"`.
 
 In a program, `raft_kv.admin.Admin` does the same.
+
+## Upgrading
+
+One server at a time, with clients at work throughout. It takes three servers or more: with one or two, writes wait while a server is down.
+`status` and `transfer` need servers of 2026-12-23 or later (`86855f0`), started with `admins` (above).
+
+1. **Read the notes on versions** above ("Server") for all between the old version and the new: a few changes need every server stopped at once. Take a backup (below); `snapshot` needs `7d58768` or later.
+2. **Take a server that does not lead** (`status` shows the roles). Ask for the `status` of all of them, and go on only if it exits 0: with another server down or behind, stopping this one can stop the cluster.
+3. **Stop it** (SIGTERM, if your program then calls `Server.stop()`), install the new version, and start it with the same directory and arguments.
+4. **Wait until `status` exits 0 again.** Then the next. In between it says `versions differ`, which is no fault.
+5. **The leader last:** `transfer` to another first, so writes do not wait for an election (measured: 0.06 s or less without a write, and 0.2 to 0.5 s if it is just stopped).
+
+Until all have the new version, add and remove no server and use nothing new.
+
+**From a version before `86855f0`,** `status` exits 1 until the last server is done, as the old ones cannot answer it. Go by what the new ones say (`ready`, and which voters the leader hears) and by the old ones' own
+`view()`, and simply stop the leader when its turn comes.
+
+**If a server does not come up well,** stop there: the others go on. Put the old version back on it, the same way. That works for as long as its directory's format is one that the old version opens. If not, the
+old version says so and changes nothing: go forward, with the new version or a later one. Three things raise the format, for good: a client with a name writing for the first time (3), `add --at` (4), even if the add was then refused, and
+a cluster made from a backup (4). An upgrade by itself does not, with one exception: `ed87625`, `7d58768` and `fed3025` did not raise it for `add --at`, so if that was used with one of them, the new version raises it as it starts, and
+`ed87625` cannot be put back. A version from before 2026-12-15 does not look at the format: do not put one back once any of the three was done.
+
+A server put back to a version that would lose addresses, while its directory holds none yet, is refused by the others: `status` shows it as not ready, and exits 1.
+
+`status` says each server's `version`, unless it is older than this section. There are no releases yet, so commits share one, and it only tells those from older ones: note which servers you have done.
 
 ## Backup and restore
 
