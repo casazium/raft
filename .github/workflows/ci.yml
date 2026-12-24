@@ -16,7 +16,7 @@ concurrency:
 jobs:
   typescript:
     runs-on: ubuntu-latest
-    # About 2.5 times the job's usual 8-10 minutes, as the Python jobs' 20 is of their 6-8. At 15 a
+    # About 2.5 times the job's usual 8-10 minutes, as the Python jobs' 50 is of their 17-20. At 15 a
     # runner twice as slow as usual ran out mid-mutants (DECISIONS.md, "Tests that outlast a slow
     # runner").
     timeout-minutes: 25
@@ -55,7 +55,8 @@ jobs:
         os: [macos-latest, ubuntu-latest]
         python: ["3.11", "3.15"]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    # They run the suite twice, 9-10 minutes each. At 20 one ran out on 2026-12-24, with every test passed.
+    timeout-minutes: 50
     defaults:
       run:
         working-directory: python

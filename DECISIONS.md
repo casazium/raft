@@ -5517,7 +5517,7 @@ line is unchanged after a write.
 
 **The TypeScript job's limit** is 25 minutes, not 15: about 2.5 times its usual 503-598 s, as the
 Python jobs' 20 minutes is of their 352-472 s. At 15 it allowed a runner 1.5 times slower; the one
-in run 49171300622 was about 2 times slower.
+in run 49171300622 was about 2 times slower. (Fixed since: the Python jobs' limit is 50 minutes; see "Backup and restore".)
 
 **Not done** (from the review): seven more places in `test_server.py` set 150-300 ms timeouts, for
 tests that by the review's reading assert a leader keeps its term. Under 60 ms stalls, 8 runs each, two failed once
@@ -8018,3 +8018,12 @@ directory. Only one on which no server ever ran is, now.
 4,000 seeds of that profile, with 13,130 snapshots asked for, broke no rule. The first passed 14 of 14 runs, on both Pythons, 6 of them with 20 other busy processes, and 3 of 3 with 60 ms added to each sync.
 
 **Mutants:** 113 in Python and 5 in TypeScript, all caught. Older ones whose code moved were re-anchored, with the same intent and tests.
+
+**In CI,** after the push (run 51622233734), two things that this change did not cause but its tests made likelier:
+
+- A Python job runs the suite twice, and by now that takes 17 to 20 minutes of its 20. One ran out with all 910 tests passed twice. The limit is 50.
+- `test_one_ca_replaces_another` failed as its cluster started: a disk took 0.18 s for a sync, a leader lost its office 0.05 s after it was asked for the first write, and the test waited out its 5 s with that one. The
+  parent does the same with syncs of 0 to 200 ms: 1 of 550 starts, and 1 of about 630 with this change. The helpers that
+  start a cluster (`led`) now ask the next leader: with syncs of 100 to 250 ms, 3 of 125 starts failed before and 0 of 125 after.
+- Found while that was tested: the mutant `reload_keeps_what_it_dialed` lived in 9 of 125 runs on a busy machine (0 of 125 on the parent), as a connection made again at the first entry passed for one that was dropped.
+  Its test now has that behind it, and waits at the end for the server to be dialed again: 0 of 75, and 0 of 75 for `dialed_server_may_be_revoked`, which lived once the test was quicker.

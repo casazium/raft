@@ -27,7 +27,7 @@ from raft_kv.transport import encode, read_frame
 
 from .dirs import ready
 from .test_events import keep
-from .test_tls import Store, WithServers
+from .test_tls import Store, WithServers, led
 from .test_transport import free_ports, until
 
 PY = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -70,9 +70,8 @@ class PlainServers(unittest.IsolatedAsyncioTestCase):
     async def led(self) -> Server:
         def lead() -> list[Server]:
             return [s for s in self.servers.values() if s.running and s.view().role == "leader"]
-        await until(lambda: bool(lead()), 20)
-        await lead()[0].propose({"k": "a", "v": 1}, timeout=20)
-        await until(lambda: all(s.view().leader_id == lead()[0].id for s in self.servers.values() if s.running and s.id in lead()[0].view().voters), 20)
+        await led(self.servers, {"k": "a", "v": 1})
+        await until(lambda: bool(lead()) and all(s.view().leader_id == lead()[0].id for s in self.servers.values() if s.running and s.id in lead()[0].view().voters), 20)
         return lead()[0]
 
     async def cli(self, *argv: str, at: Optional[str] = None) -> tuple[int, str, str]:

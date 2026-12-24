@@ -18,7 +18,7 @@ from unittest import mock
 from raft_kv import RaftConfig
 from raft_kv.client import Client
 from raft_kv.clients import ClientLimits
-from raft_kv.errors import OutcomeUnknown, ReadAborted
+from raft_kv.errors import NotLeader, OutcomeUnknown, ReadAborted
 from raft_kv.server import Server
 from raft_kv.tls import TLS, Keys, Refused, Secure, Side, Turns, _groups, name_of
 from raft_kv.transport import TLS_VERSION, encode, read_frame
@@ -333,6 +333,21 @@ class SecureTest(WithCerts):
         b._tls = real
 
 
+async def led(servers: dict[int, Server], command: Any) -> Server:
+    """Who leads, once it has answered `command`, which may be done more than once. One whose disk is slow as it is elected can lose its office at once,
+    and whether the command it took is done is then not known: the next one is asked."""
+    end = time.monotonic() + 20
+    while True:
+        await until(lambda: any(s.running and s.view().role == "leader" for s in servers.values()), 20)
+        lead = next(s for s in servers.values() if s.running and s.view().role == "leader")
+        try:
+            await lead.propose(command, timeout=2)
+            return lead
+        except (NotLeader, OutcomeUnknown):
+            if time.monotonic() > end:
+                raise
+
+
 class WithServers(WithCerts):
     async def asyncSetUp(self) -> None:
         self.root = tempfile.mkdtemp()
@@ -353,10 +368,7 @@ class WithServers(WithCerts):
         self.front = {i: ("127.0.0.1", ports[n + i - 1]) for i in ids}
         for i in ids:
             await self.make(i, client_port=client_port, **kw).start()
-        await until(lambda: any(s.view().role == "leader" for s in self.servers.values()), 10)
-        lead = next(s for s in self.servers.values() if s.view().role == "leader")
-        await lead.propose({"k": "a", "v": 7})
-        return lead
+        return await led(self.servers, {"k": "a", "v": 7})
 
     async def dial(self, address: tuple[str, int], tls: Optional[TLS], hello: bytes = HELLO) -> Conn:
         """Connect as whoever tls says, and say hello, whatever that is."""
@@ -827,6 +839,13 @@ class ServersTest(WithServers):
     async def test_a_revoked_server_is_heard_no_more(self) -> None:
         lead = await self.cluster()
         two, three = (i for i in self.peers if i != lead.id)
+        # A connection made before there were entries is made again once something is sent on it. That is to be over, or it would pass for being dropped.
+        await until(lambda: all(self.servers[i].view().last_applied > 0 for i in self.peers))
+        for i in (lead.id, three):
+            p = self.servers[i].transport._peers[two]
+            p.wake.set()  # as a message to send does
+            await asyncio.sleep(0.05)
+            await until(lambda: p.secure is not None)
         no = self.file("revoked", f"raft://server/{two}\n")
         self.assertIn(("server", two), [c.name for c in lead.transport._secured.values()])
         for i in (lead.id, three):
@@ -838,6 +857,7 @@ class ServersTest(WithServers):
         await until(lambda: any(self.servers[i].view().role == "leader" for i in (lead.id, three)), 10)
         now = next(self.servers[i] for i in (lead.id, three) if self.servers[i].view().role == "leader")
         await now.propose({"k": "b", "v": 1})
+        await asyncio.sleep(0.5)  # time to dial it again, more than once
         self.assertNotIn("b", self.servers[two].state_machine.d)  # type: ignore[attr-defined]
         self.assertEqual(connects, {i: self.servers[i].transport._peers[two].connects for i in (lead.id, three)})  # nor dialed
         self.assertEqual(received, {i: self.servers[i].transport._peers[two].boot for i in (lead.id, three)})
