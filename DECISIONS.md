@@ -7838,3 +7838,13 @@ Of its 23 mutants 18 lived, most of them in why a connection ended, which only a
 **Tests:** `python/tests/test_events.py` (52), one in `test_wire.py`, and two in `test_server.py` that count log lines, changed for the limit of one a minute.
 
 **Mutants:** 101, all caught. Twelve older ones whose code moved were re-anchored, with the same intent and tests.
+
+**Two tests that timed the disk** (2026-12-24). On `98c80d5` CI's Ubuntu 3.15 job failed in two tests, and the other four jobs passed. In each the test was wrong, and the server right.
+
+- `test_commands_go_on_through_leader_failures_and_none_applies_twice` wanted more than 50 commands in about 2 s, and had 32. How many there are is the disk's to say: about 850 on an idle Mac, 100 with
+  20 ms added to each sync, and the same on the parent, so it is not from the logs. With 60 ms it failed 9 of 9, with 25 to 48. It now waits for 8 more commands after each leader stops, before
+  it is back, and after: 0 of 9 failed, and 0 of 12 on an idle disk. Of the 48 mutants of the client it catches the one it caught, and `stays_on_a_dead_server` too.
+- The soak in `test_events.py` lets a machine have a slow disk of its own beside the fault, but not when the fault was a slow disk; there, server 3 had one as well. Now it does. A fault not found, or a server
+  blamed for more, still fails it.
+
+With 30 and 60 ms added to each sync, the client's tests and the event tests on real servers passed on both Pythons.

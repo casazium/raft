@@ -525,15 +525,20 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
                 except OutcomeUnknown:
                     unknown.append(t)
 
+        async def more() -> None:
+            """Commands go on: counted, not timed, since how many a second is the disk's to say."""
+            n = len(done)
+            await until(lambda: len(done) >= n + 8, 30)
+
         tasks = [asyncio.create_task(writer(w)) for w in range(4)]
         for _ in range(3):
-            await asyncio.sleep(0.3)
+            await more()
             old = await self.leader()
             await old.stop()
             del self.servers[old.id]
-            await asyncio.sleep(0.3)
+            await more()  # without it
             await self.start(old.id)
-        await asyncio.sleep(0.3)
+        await more()
         stop = True
         await asyncio.gather(*tasks)
         await until(lambda: len({len(self.tokens(i)) for i in self.servers}) == 1, 10)
@@ -541,7 +546,6 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(applied), len(set(applied)), "a token applied twice")
         self.assertTrue(set(done) <= set(applied), "an acknowledged command is missing")
         self.assertTrue(set(applied) <= set(done) | set(unknown), "a command nobody sent")
-        self.assertGreater(len(done), 50)
         for i in self.servers:
             self.assertEqual(self.tokens(i), applied)
 

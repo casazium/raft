@@ -800,8 +800,8 @@ class SoakTest(unittest.IsolatedAsyncioTestCase):
         for kind, was, pages, logs in await soak.soak(kinds, 1):
             with self.subTest(kind=kind):
                 # A slow machine may add a slow disk that it had; what was done must be found, and no server blamed for more.
-                self.assertEqual(was, {f for f in pages if f[0] != "slow disk" or kind == "slow disk"})
-                self.assertEqual(was, {f for f in logs if f[0] != "slow disk" or kind == "slow disk"})
+                self.assertEqual(was, {f for f in pages if f[0] != "slow disk" or f in was})
+                self.assertEqual(was, {f for f in logs if f[0] != "slow disk" or f in was})
 
     def test_nothing_is_found_where_nothing_was(self) -> None:
         page = {"raft_leader_known": 1.0, "raft_leaderless_seconds": 0.0, "raft_sync_running_seconds": 0.0, "raft_disk_hung_withheld_total": 4.0}
