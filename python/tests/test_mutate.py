@@ -4,11 +4,12 @@ import contextlib
 import io
 import os
 import re
+import tempfile
 import unittest
 from unittest import mock
 
 from . import mutate
-from .mutants import MUTANTS
+from .mutants import MUTANTS, Mutant
 
 WORKFLOW = os.path.join(os.path.dirname(mutate.HERE), ".github", "workflows", "mutants.yml")
 
@@ -43,3 +44,17 @@ class PartTest(unittest.TestCase):
         of = re.findall(r"--part \$\{\{ matrix\.part \}\}/(\d+)$", text, re.M)
         self.assertEqual((len(parts), len(of)), (1, 1))
         self.assertEqual([int(x) for x in parts[0].split(",")], list(range(1, int(of[0]) + 1)))
+
+
+class PlantTest(unittest.TestCase):
+    def test_a_page_is_no_program(self) -> None:
+        """A bug can be planted in a page, which no compiler takes; one in a program that no longer compiles is still refused."""
+        with tempfile.TemporaryDirectory() as root:
+            for name in ("page.md", "program.py"):
+                with open(os.path.join(root, name), "w") as f:
+                    f.write("x = 1\n")
+            why = {name: mutate.apply(root, Mutant("m", name, (("x = 1", "Do not do it."),), (), "")) for name in ("page.md", "program.py")}
+            self.assertIsNone(why["page.md"])
+            self.assertIn("does not compile", why["program.py"] or "")
+            with open(os.path.join(root, "page.md")) as f:
+                self.assertEqual(f.read(), "Do not do it.\n")

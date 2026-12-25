@@ -55,7 +55,7 @@ def copy_tree(into: str) -> str:
 def apply(root: str, m: Mutant) -> Optional[str]:
     """Plant m in the copy at root; the reason it cannot be, if it cannot."""
     p = os.path.join(root, m.path)
-    with open(p) as f:
+    with open(p, encoding="utf-8") as f:
         text = f.read()
     for old, new in m.edits:
         n = text.count(old)
@@ -63,10 +63,11 @@ def apply(root: str, m: Mutant) -> Optional[str]:
             return f"{m.path}: found {n} times: {old.strip()[:60]!r}"
         text = text.replace(old, new)
     try:
-        compile(text, p, "exec")
+        if p.endswith(".py"):  # OPERATIONS.md has mutants too
+            compile(text, p, "exec")
     except SyntaxError as e:  # no test would run, and it would be reported as surviving
         return f"{m.path}: does not compile once planted: {e}"
-    with open(p, "w") as f:
+    with open(p, "w", encoding="utf-8") as f:
         f.write(text)
     return None
 

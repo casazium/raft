@@ -8146,3 +8146,49 @@ format, the tests fail.
 
 **In CI,** on `991e2db` (run 51695750925, macOS 3.15), the roll of "A rolling upgrade" failed once: it asked for more than 100 operations of the clients while it lasted, and a slow machine did 84. With clients that wait 0.05 or 0.1 s between operations it failed here every
 time (19 to 41). It now waits for 35 around the replacement of each server, and for every server's snapshot, however long they take.
+
+## An operations guide
+
+Dated 2026-12-24; the second piece of phase 6 of `PRODUCTION_PLAN.md`.
+
+**Measured on `c782b20`.** The README says what each part does; nothing said what to do, in order. It had no whole server program (the example stops at `start()`: no signals, no log, no exit codes), no service file and no alerts. The first draft of the guide, written from the README and the code by
+someone who knew both, was wrong wherever it had not been run: the review of it alone has sixteen findings. A guide that nobody runs would have been worth little.
+
+**The design:**
+
+- **`python/OPERATIONS.md`** follows one example, three servers with TLS, from the CA to a restored cluster, and is in the sdist. It holds the files in full.
+- **The test takes the files and the commands from the page** and runs them against real server processes. A command that the test does not run fails it. Each "machine" is a directory and a port range, and the administrator has one of their own, so a command typed where its files are not fails.
+- **Exit codes.** A server that did not start exits 1 and systemd tries it again every 5 s: whatever kept it from it (a file it cannot read, a clock, a port, a mount) it comes up once that is put right. One that ran and stopped for a fault exits 3 and stays down until somebody has looked.
+- **Longer election timeouts** than the library's, 500 to 1000 ms. With 150 to 300, on a loaded machine, leaders changed in the middle of the steps.
+- **`tests.mutate` plants errors in the page too,** which is no program to compile.
+
+**What running it showed, before the review:**
+
+- An alert on `raft_peer_silent_seconds` alone fires on a healthy cluster once the leader has changed, as servers that follow do not talk to each other, and for ever for a removed server.
+- `add` and `remove` pasted together removed the old server though the new one had been refused.
+
+**Review.** One, independent, with real processes. It found that two pieces of advice lost confirmed writes, and that the test had hidden what does not work on a real machine. It changed the design:
+
+- **`VotersMismatch`:** "correct it, and start again what stopped" brought back a server that had led by itself, and its writes replaced a confirmed one, in silence. It is to be replaced now, and the test does that and finds the confirmed write. The README said the same as the draft, and is corrected.
+- **Restoring:** what a survivor has is *not* always newer than a backup. One restarted without a majority knows only its last snapshot to be confirmed: here entry 32, of 62 confirmed, with a backup at 42. The guide says to compare, and not to restart it first.
+- On the old machines `restore` and `init` refuse a directory in use. The test moved it away by itself; the guide does now.
+- The commands gave no users, owners or modes, and one waited for ever on a machine without the administrator's certificate. The test had put that on every machine.
+- `ServerNotHeard` missed a server that this leader had never heard, and the alert on a nearly full table of sessions fires for ever on a healthy cluster, as a full one makes room. It goes by refused sessions now.
+- A new machine let in the clients that had been shut out, as it had an empty `revoked`.
+- A reload in the first 0.1 s of a start killed the server, and systemd takes that for a clean end (by its manual).
+- A mistake in the settings gave a traceback, and a certificate not valid yet kept the server down though the clock was put right.
+- The backup moved the leader for any failure, not only when it had to.
+- Of the 12 errors that it planted, 10 lived. Of its kinds, those in the service file, the owners, the exit codes, the alerts and the backup's failure are caught now. Those in the prose are not.
+
+**Then the test, made stricter, found one more:** with a server down and the others restarted since, `add` with an address is refused, as the leader has not heard the dead voter say that it takes addresses. The guide says to `remove` a dead server first now, which needs no more servers up than before; one that still runs is
+removed after the `add`. Both ways are tested.
+
+**What it does not cover:**
+
+- systemd, `sudo`, real users, the installing of Python, Linux itself by hand, and the rules inside Prometheus. The page says so at its top. The stand-ins check what they are asked for, not what it does.
+- The prose and most of the table of symptoms. Four rows were tried by the reviewer or are in the test (`DiskFull`, `OldDirectory`, `VotersMismatch`, `not started`); a hung disk, `SessionLimit`, `OverRate` and leaders that change often were not.
+- Clusters of five, and old servers that come back after a restore.
+
+**Tests:** `test_operations.py` (3, about 60 s together), and one in `test_mutate.py`. 16 of 16 runs passed with four at a time on both Pythons.
+
+**Mutants:** 21 in Python, 20 of them errors in the page, all caught.

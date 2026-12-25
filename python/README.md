@@ -57,7 +57,7 @@ languages; `apply_record` folds storage records into the state a restarting node
 
 `raft_kv.server.Server` is that host, on asyncio: TCP between servers (`raft_kv.transport`, messages
 checked against their shapes by `raft_kv.wire`), a log and checkpoints on disk (`raft_kv.storage`), timers
-on the event loop's monotonic clock, and your state machine.
+on the event loop's monotonic clock, and your state machine. To run a cluster of them, from the first certificate to a lost machine, follow `OPERATIONS.md`: it has a whole server program, and every step in order.
 
 ```python
 from raft_kv.server import Server
@@ -249,7 +249,8 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   snapshot or a membership change). If a majority of one list and a majority of the other can be
   found with no server in common, both could lead in the same term: each server that sees it
   refuses the peer, logs why at ERROR and stops (`Server.failure` is a `VotersMismatch`); correct
-  the lists and start them again. Lists that differ but always overlap, such as one server added
+  the lists and start again those that had it right. One that had it wrong and has taken any entry is not to come back on its
+  directory, or what it took can replace what the others confirmed: replace it (`OPERATIONS.md`). Lists that differ but always overlap, such as one server added
   to the addresses to replace a machine, are taken with a warning. What this cannot undo: writes
   either side committed before the two met (cut off from the start, or started apart). What it
   cannot see: servers from before 2026-12-15, which send no list, and two sides that have both

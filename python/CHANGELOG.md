@@ -18,6 +18,6 @@ The first version. What it has:
 - **For clients that are not trusted:** a port of their own, limits on what they hold, TLS with a certificate at both ends, and quotas and
   rights by name.
 - **To run it:** `python -m raft_kv` (`init`, `name`, `status`, `add`, `remove`, `transfer`, `snapshot`, `backup`, `restore`), metrics,
-  health and readiness over HTTP, and logs as JSON.
+  health and readiness over HTTP, and logs as JSON; and `OPERATIONS.md`, which says what to do with them, in order.
 
 **Upgrading** from a commit before the first release: `README.md`, "Server", "TLS" and "Upgrading", name the few that need every server stopped.

@@ -89,7 +89,7 @@ class VersionTest(unittest.TestCase):
             project = tomllib.load(f)
         self.assertEqual((project["project"]["dynamic"], project["tool"]["setuptools"]["dynamic"]["version"]), (["version"], {"attr": "raft_kv.version.__version__"}))
         with open(os.path.join(PYTHON_DIR, "MANIFEST.in"), encoding="utf-8") as g:
-            self.assertIn("include CHANGELOG.md\n", g.readlines())
+            self.assertIn("include CHANGELOG.md OPERATIONS.md\n", g.readlines())
 
     def test_what_is_wrong_with_a_changelog_is_found(self) -> None:
         def log(*heads: str, says: str = "Opens 1.", before: str = "Opens 1.", more: str = "**Upgrading**: nothing.") -> str:

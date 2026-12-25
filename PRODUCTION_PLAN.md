@@ -191,7 +191,7 @@ failure found on the way has a test and a fix.
 ### Phase 6: release
 
 - Semantic versioning, a changelog, a support statement for the data format and protocol. (Done: `DECISIONS.md`, "Versions and support".)
-- An operations guide (deploy, monitor, back up, upgrade, replace a machine).
+- An operations guide (deploy, monitor, back up, upgrade, replace a machine). (Done: `python/OPERATIONS.md`; `DECISIONS.md`, "An operations guide".)
 - A threat model: what the server defends against (hostile clients, an attacker on the network)
   and what it does not (a compromised server or its disk).
 - PyPI upload and a security policy with a contact for reports, on the operator's yes
