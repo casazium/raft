@@ -6,7 +6,7 @@
 //   npm run mutate -- --find test/sim.test.ts some-mutant   # which tests in that file fail
 //   npm run mutate -- --list
 //
-// Each mutant is planted in a fresh copy of src/, sim/, test/ and scripts/ (the working tree is
+// Each mutant is planted in a fresh copy of what the tests read (COPIED; the working tree is
 // never touched) and its test file run there. It is caught only if one of the tests named for it
 // fails: a failure elsewhere does not count. Its tests are first run once unmutated; if one fails,
 // is skipped or does not finish there, the mutant is reported NOT CHECKED. If none of its tests
@@ -26,7 +26,8 @@ import { fileURLToPath } from 'node:url';
 import { MUTANTS, type Mutant } from '../test/mutants.ts';
 
 const ROOT = resolve(import.meta.dirname, '..');
-const COPIED = ['src', 'sim', 'test', 'scripts', 'package.json'];
+const COPIED = ['src', 'sim', 'test', 'scripts', 'package.json', 'viz', 'site', // the rest is what the site is made from
+  ...['README.md', 'OPERATIONS.md', 'THREAT_MODEL.md', 'CHANGELOG.md', 'raft_kv/version.py'].map((f) => `python/${f}`)];
 
 export type Status = 'pass' | 'fail' | 'skip';
 

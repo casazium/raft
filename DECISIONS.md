@@ -8249,3 +8249,31 @@ Dated 2026-12-25; the third piece of phase 6 of `PRODUCTION_PLAN.md`.
 **Tests:** `test_threats.py` (18), and one each in `test_node_paths.py`, `test_storage.py` and `test/snapshots.test.ts`; `test_operations.py` sends the example what it must refuse. **Mutants:** 38 in Python and 2 in TypeScript, all caught.
 
 **An older test, seen to fail once in the full run:** `test_apply_slices.py` makes a server that is alone a follower by hand, and its election timer made it the leader again before the last check. With a second's wait there the parent fails 3 of 3 times, and 0 of 3 with the timers stopped, as the test does now.
+
+## A site
+
+Dated 2026-12-25. The operator asked for `raft.casazium.com`, with the guides and the visualizer, deployed by Coolify from this repository.
+
+**The design:**
+
+- **One copy of each guide.** `scripts/build-site.ts` renders `python/README.md`, `OPERATIONS.md`, `THREAT_MODEL.md` and `CHANGELOG.md`; the program on the first page is the README's, the version is `raft_kv/version.py`'s, and the seeds that it links to are
+  those of `viz/app.js`. So an edit of any of them is an edit of the site at its next build.
+- **A renderer of our own** (`scripts/markdown.ts`), of what the guides use and no more. A package would be the first dependency outside the types and the compiler. All text is escaped, and only `http`, `https`, `mailto` and relative addresses become links.
+- **The names of files are links:** `README.md` with a section's name after it goes to that section. A test follows every link inside the site, so a section that is renamed is found there.
+- **The picture on the first page is a run of the simulator,** seed 28 of the default profile: the leader crashes, another is elected, the first returns. The build stops if that seed no longer shows it.
+- **Nothing is asked of another host:** no fonts, scripts or counters, and the visualizer runs in the page.
+- **`site/Dockerfile`** builds it with Node and serves it with Caddy, as `nobody`, over plain HTTP on port 80: the certificate is the proxy's in front of it. The builder is given only what the site is made from (`Dockerfile.dockerignore`). A content policy, on error pages too, forbids all but the pages' own.
+
+**What it does not cover:** the container is not built in CI, and was tried on one machine, not in Coolify. The site shows `main`, not a release. The policy allows inline scripts, which the pages are made of. A guide that uses Markdown the renderer does not know shows it as text, which a test looks for in part.
+
+**Review.** One independent review, in its own copy. It compared the four guides with what pandoc makes of them and found no difference but the newline at a fence's end; 400,000 made-up inputs gave no markup that should not be there; and nothing outside the site could be fetched. But:
+
+| found | now |
+| --- | --- |
+| the first page said that every planted bug stops the replay where it is caught, that a leader had answered with old data, and that a listing with a server and a client in it was the whole program | one is found at the end, from the clients' history; the leader had not asked whether it still leads, and only a no-op was newer; the page links to the program in the operations guide |
+| error pages had none of the headers | the same as the others |
+| of 19 errors that it planted, 15 lived: rows, columns and lines of the guides lost, links to the demo without their bug, a script that does not parse | each word and each line of code is compared with the source, and each link with the visualizer's list |
+| a link with a control character before `javascript:` was made | none is |
+| on a phone three of the bar's seven links were out of sight, with no sign of it | the bar wraps |
+
+**Tests:** `test/site.test.ts` (14). **Mutants:** 32 in TypeScript, all caught; the copies that `scripts/mutate.ts` makes now have the site's sources too.

@@ -24,7 +24,9 @@
     "replay": "node scripts/replay.ts",
     "record": "node scripts/record.ts",
     "viz": "node --no-warnings scripts/build-viz.ts",
-    "viz:serve": "node --no-warnings scripts/serve-viz.ts"
+    "viz:serve": "node --no-warnings scripts/serve-viz.ts",
+    "site": "node --no-warnings scripts/build-site.ts",
+    "site:serve": "node --no-warnings scripts/serve-site.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

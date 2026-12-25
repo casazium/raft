@@ -1,0 +1,28 @@
+{
+	admin off
+	persist_config off
+}
+
+# Error pages are answered on a route of their own, which has none of the site's headers unless it is told.
+(headers) {
+	header {
+		# Everything is in the pages themselves; the visualizer's modules are data: addresses.
+		Content-Security-Policy "default-src 'none'; script-src 'unsafe-inline' data:; style-src 'self' 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+		Cache-Control no-cache
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		-Server
+	}
+}
+
+:80 {
+	root * /srv
+	encode zstd gzip
+	import headers
+	file_server
+	handle_errors {
+		import headers
+		rewrite * /404.html
+		file_server
+	}
+}

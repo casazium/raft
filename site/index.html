@@ -1,0 +1,50 @@
+<main id="main">
+<section class="hero">
+  <div>
+    <h1>A replicated state machine you can call from Python</h1>
+    <p>Write a class that applies commands. <code>raft_kv</code> keeps a copy of it on three or five machines and goes on working while a majority of them is up. It needs nothing but the standard library.</p>
+    <div class="go"><a href="guide/">Read the guide</a><a href="demo/">Open the live demo</a></div>
+  </div>
+  <div class="run">
+    <svg id="ring" viewBox="0 0 560 420" role="img" aria-label="Five servers of a simulated cluster. The leader crashes, another is elected, and the first comes back as a follower."></svg>
+    <div><output id="say" aria-live="off"></output><button id="play" type="button">Pause</button></div>
+    <p class="key">Green dots are log entries, white ones ask for votes or give them, and small ones are answers and heartbeats.</p>
+  </div>
+</section>
+
+<section class="band split">
+  <div>
+    <h2>What you write</h2>
+    <p>Your class has <code>apply</code>, <code>snapshot</code> and <code>restore</code>, and <code>query</code> if clients read. <code>Server</code> runs it over TCP with a log on disk. <code>Client</code> finds the leader, tries again when one fails, and has each call applied once.</p>
+    <p>It needs Python 3.11 or newer, on macOS or Linux. <a href="guide/#server">The guide</a> goes through the options, and <a href="operations/#the-files">Operations</a> has a whole server program to start from.</p>
+  </div>
+  <!--EXAMPLE-->
+</section>
+
+<section class="band">
+  <h2>Break it yourself</h2>
+  <p>The demo runs the project's simulator in your browser: the code that its tests run, with the same crashes, cuts and lost messages. Each of these is one exact run. The first is sound; the others have a bug planted, and the page says which rule it broke.</p>
+  <ul class="rows"><!--RUNS--></ul>
+</section>
+
+<section class="band">
+  <h2>Before you rely on it</h2>
+  <ul class="rows">
+    <li><b>It is an alpha</b><span>Version <!--VERSION-->. It has never run in production, and nobody outside the project has reviewed it.</span></li>
+    <li><b>It is not on PyPI</b><span>Build it from <a href="https://github.com/casazium/raft/tree/main/python">the repository</a>. A package of that name on PyPI would be somebody else's.</span></li>
+    <li><b>TLS is off until you set it up</b><span>Without it, anyone who reaches a server's port can act as a server. <a href="security/">The threat model</a> says what is defended against and what is not.</span></li>
+  </ul>
+</section>
+
+<section class="band">
+  <h2>Documentation</h2>
+  <ul class="rows">
+    <li><a href="guide/">Guide</a><span>The server, the client, TLS, quotas, administration, backups, metrics and logs</span></li>
+    <li><a href="operations/">Operations</a><span>Run a cluster of three from the first certificate to a lost machine, with every file and command</span></li>
+    <li><a href="security/">Threat model</a><span>Who may try what, what stops them, and what nothing stops</span></li>
+    <li><a href="changelog/">Changelog</a><span>What changes for whoever runs or calls it</span></li>
+    <li><a href="https://github.com/casazium/raft/blob/main/DECISIONS.md">Decisions</a><span>Each change, with what was measured, what it does not cover and what its review found (on GitHub)</span></li>
+  </ul>
+</section>
+</main>
+<!--HERO-->

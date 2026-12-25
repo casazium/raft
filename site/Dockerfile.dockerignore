@@ -1,0 +1,15 @@
+# Only what the site is made from: nothing else, a key or a note of the machine that builds it say, goes to the builder.
+*
+!package.json
+!src
+!sim
+!viz
+!scripts
+!site
+!python/README.md
+!python/OPERATIONS.md
+!python/THREAT_MODEL.md
+!python/CHANGELOG.md
+!python/raft_kv/version.py
+viz/dist
+site/dist

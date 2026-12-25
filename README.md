@@ -25,6 +25,8 @@ npm run coverage:uncovered             # then every uncovered line, branch and f
 npm run mutate                         # the planted bugs in test/mutants.ts are still caught (also CI)
 npm run viz                            # build viz/dist/raft-viz.html; open it in a browser
 npm run viz:serve                      # or build and serve it at http://localhost:4180/
+npm run site                           # build the project's site, guides and visualizer, in site/dist
+npm run site:serve                     # or build and serve it at http://localhost:4181/
 ```
 
 The visualizer runs the real simulator in the page. Pick a seed, profile and planted bug (or
@@ -55,6 +57,8 @@ servers outside the configuration are drawn dashed.
 - `python/` — the core ported to Python (`raft` package), tested by replaying recordings of this one,
   and a server for it: TCP transport, log on disk, timers (`python/README.md`).
 - `viz/` — the visualizer page (`index.html`, `app.js`); `npm run viz` inlines the simulator into it.
+- `site/` — the site for raft.casazium.com: `scripts/build-site.ts` makes it from the guides in `python/` and the visualizer, and
+  `site/Dockerfile` serves it over HTTP on port 80 (in Coolify: base directory `/`, Dockerfile location `/site/Dockerfile`; DECISIONS.md, "A site").
 
 ## Status
 

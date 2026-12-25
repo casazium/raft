@@ -2,6 +2,7 @@ node_modules/
 *.log
 lcov.info
 viz/dist/
+site/dist/
 recordings/
 __pycache__/
 *.egg-info/
