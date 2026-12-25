@@ -59,7 +59,8 @@ servers outside the configuration are drawn dashed.
   and a server for it: TCP transport, log on disk, timers (`python/README.md`).
 - `viz/` — the visualizer page (`index.html`, `app.js`); `npm run viz` inlines the simulator into it.
 - `site/` — the site for raft.casazium.com: `scripts/build-site.ts` makes it from the guides in `python/` and the visualizer, and
-  `site/Dockerfile` serves it over HTTP on port 80 (in Coolify: base directory `/`, Dockerfile location `/site/Dockerfile`; DECISIONS.md, "A site").
+  `site/Dockerfile` serves it over HTTP on port 80 (in Coolify: base directory `/`, Dockerfile location `/site/Dockerfile`; DECISIONS.md, "A site"). Its look and its fonts
+  (IBM Plex, OFL 1.1, `site/fonts/`) are casazium.com's.
 
 ## Status
 

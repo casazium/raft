@@ -2,7 +2,7 @@
 // and the visualizer. Static files with relative links, so it works from any folder of any host. It publishes nothing.
 // Usage: node --no-warnings scripts/build-site.ts [--out site/dist]
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -23,13 +23,19 @@ const DOCS = [
   { file: 'CHANGELOG.md', path: 'changelog', name: 'Changelog', about: 'What changes for whoever runs or calls raft_kv.' },
 ];
 
-function nav(here: string, up: string): string {
+const ICON = `<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2316150f'/%3E%3Ccircle cx='16' cy='16' r='7' fill='%23f7f6f3'/%3E%3C/svg%3E">`;
+
+const brand = (up: string): string => `<span class="brand"><a href="${up || './'}">Raft</a> <a href="https://casazium.com/">by Casazium</a></span>`;
+
+/** The bar and the footer of a page whose links go `up` to the first one. */
+function shell(here: string, up: string, body: string): string {
   const links = [...DOCS.map((d) => [d.path, d.name]), ['demo', 'Live demo']] as [string, string][];
-  return `<a href="${up || './'}">Raft</a>${links.map(([p, n]) => `<a href="${up}${p}/"${p === here ? ' aria-current="page"' : ''}>${n}</a>`).join('')}<a href="${REPO}">GitHub</a>`;
+  return `<nav class="top" aria-label="Site">${brand(up)}${links.map(([p, n]) => `<a href="${up}${p}/"${p === here ? ' aria-current="page"' : ''}>${n}</a>`).join('')}<a href="${REPO}">GitHub</a></nav>
+${body}
+<footer class="foot">${brand(up)}<div><a href="${REPO}">Source on GitHub</a><a href="${REPO}/issues">Report a problem</a></div><small>MIT licence</small></footer>`;
 }
 
-function page(title: string, about: string, here: string, body: string): string {
-  const up = here ? '../' : '';
+function page(title: string, about: string, here: string, body: string, up = here ? '../' : ''): string {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -37,14 +43,13 @@ function page(title: string, about: string, here: string, body: string): string 
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(title)}</title>
 <meta name="description" content="${escapeHtml(about)}">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23f5c13d'/%3E%3Ccircle cx='16' cy='16' r='8' fill='%23176a40'/%3E%3C/svg%3E">
+${ICON}
+<link rel="stylesheet" href="${up}shell.css">
 <link rel="stylesheet" href="${up}style.css">
 </head>
 <body>
 <a class="skip" href="#main">To the text</a>
-<nav class="top" aria-label="Site">${nav(here, up)}</nav>
-${body}
-<footer><span>MIT licence</span><a href="${REPO}">Source on GitHub</a><a href="${REPO}/issues">Report a problem</a></footer>
+${shell(here, up, body)}
 </body>
 </html>
 `;
@@ -152,12 +157,19 @@ write('index.html', page('Raft for Python', 'raft_kv: a Raft server and client f
 // --- The demo, and the rest ----------------------------------------------------
 
 execFileSync(process.execPath, ['--no-warnings', resolve(root, 'scripts/build-viz.ts'), '--out', resolve(out, 'demo/index.html')], { stdio: 'pipe' });
-const bar = `<style>.top{display:flex;gap:4px 22px;padding:0 16px;overflow-x:auto;background:#f5c13d;font-size:15px}.top a{color:#191917;text-decoration:none;flex:none;padding:12px 0;border-bottom:3px solid transparent}
-.top a:hover,.top a[aria-current]{border-color:#191917}.top a:first-child{font-weight:800}.top a:last-child{margin-left:auto}@media(max-width:700px){.top{flex-wrap:wrap}.top a{padding:9px 0}.top a:last-child{margin-left:0}}</style><nav class="top" aria-label="Site">${nav('demo', '../')}</nav>`;
-const demo = readFileSync(resolve(out, 'demo/index.html'), 'utf8');
-if (!demo.includes('<body>\n<header>')) throw new Error('viz/index.html no longer begins with its header');
-write('demo/index.html', demo.replace('<body>\n<header>', () => `<body>\n${bar}\n<header>`));
-write('style.css', read('site/style.css'));
-write('404.html', page('Not found · Raft', 'There is no such page.', '', '<main class="band" id="main"><h1>There is no such page</h1><p><a href="/">Go to the first page</a></p></main>')
-  .replaceAll('href="style.css"', 'href="/style.css"').replace(/<nav class="top"[\s\S]*?<\/nav>/, `<nav class="top" aria-label="Site">${nav('', '/')}</nav>`));
+// Its own page follows the reader's theme (npm run viz); the site has one.
+let demo = readFileSync(resolve(out, 'demo/index.html'), 'utf8');
+for (const [from, to] of [
+  ['<html lang="en">', '<html lang="en" data-theme="light">'],
+  ['</style>\n</head>\n<body>\n<header>', `</style>\n${ICON}\n<link rel="stylesheet" href="../shell.css">\n<link rel="stylesheet" href="../demo.css">\n</head>\n<body>\n<!--SITE-->\n<header>`],
+] as const) {
+  if (demo.split(from).length !== 2) throw new Error(`viz/index.html no longer has ${JSON.stringify(from)} once`);
+  demo = demo.replace(from, () => to);
+}
+const [top = '', foot = ''] = shell('demo', '../', '<!--SITE-->').split('\n<!--SITE-->\n');
+write('demo/index.html', demo.replace('<!--SITE-->', () => top).replace(/<\/body>\s*<\/html>\s*$/, () => `${foot}\n</body>\n</html>\n`));
+for (const f of ['shell.css', 'style.css', 'demo.css']) write(f, read(`site/${f}`));
+cpSync(resolve(root, 'site/fonts'), resolve(out, 'fonts'), { recursive: true });
+write('404.html', page('Not found · Raft', 'There is no such page.', '',
+  '<main class="band wrong" id="main"><h1>There is no such page</h1><p class="lead">The address may be mistyped, or the page may have moved.</p><div class="go"><a href="/">Go to the first page</a></div></main>', '/'));
 console.log(`wrote ${relative(process.cwd(), out) || '.'}`);

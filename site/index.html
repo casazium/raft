@@ -2,7 +2,7 @@
 <section class="hero">
   <div>
     <h1>A replicated state machine you can call from Python</h1>
-    <p>Write a class that applies commands. <code>raft_kv</code> keeps a copy of it on three or five machines and goes on working while a majority of them is up. It needs nothing but the standard library.</p>
+    <p class="lead">Write a class that applies commands. <code>raft_kv</code> keeps a copy of it on three or five machines and goes on working while a majority of them is up. It needs nothing but the standard library.</p>
     <div class="go"><a href="guide/">Read the guide</a><a href="demo/">Open the live demo</a></div>
   </div>
   <div class="run">
@@ -13,8 +13,8 @@
 </section>
 
 <section class="band split">
+  <h2>What you write</h2>
   <div>
-    <h2>What you write</h2>
     <p>Your class has <code>apply</code>, <code>snapshot</code> and <code>restore</code>, and <code>query</code> if clients read. <code>Server</code> runs it over TCP with a log on disk. <code>Client</code> finds the leader, tries again when one fails, and has each call applied once.</p>
     <p>It needs Python 3.11 or newer, on macOS or Linux. <a href="guide/#server">The guide</a> goes through the options, and <a href="operations/#the-files">Operations</a> has a whole server program to start from.</p>
   </div>

@@ -15,11 +15,11 @@ createServer((req, res) => {
   const path = (req.url ?? '/').replace(/[?#].*$/, '');
   const file = resolve(dist, `.${path.endsWith('/') ? `${path}index.html` : path}`);
   if (file.startsWith(dist + sep) && existsSync(resolve(file, 'index.html'))) return void res.writeHead(308, { location: `${path.replace(/^\/+/, '/')}/` }).end();
-  const type = file.endsWith('.css') ? 'text/css' : 'text/html';
+  const type = { css: 'text/css; charset=utf-8', woff2: 'font/woff2', txt: 'text/plain; charset=utf-8' }[file.replace(/.*\./, '')] ?? 'text/html; charset=utf-8';
   try {
     if (!file.startsWith(dist + sep)) throw new Error('outside the site');
     const body = readFileSync(file);
-    res.writeHead(200, { 'content-type': `${type}; charset=utf-8`, 'cache-control': 'no-store' }).end(body);
+    res.writeHead(200, { 'content-type': type, 'cache-control': 'no-store' }).end(body);
   } catch {
     res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' }).end('There is no such page.');
   }

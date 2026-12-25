@@ -1,0 +1,14 @@
+/* The visualizer (viz/index.html) in the site's look: its ground, type and corners. What its colors of states and messages say stays. */
+:root[data-theme="light"] { --bg: var(--cz-paper); --panel: var(--cz-paper-3); --ink: var(--cz-ink); --muted: var(--cz-muted); --line: var(--cz-rule); }
+body { font: 14px/1.5 var(--cz-sans); }
+.top + header { background: none; padding: 16px var(--side); }
+header h1 { font-size: 18px; font-weight: 600; letter-spacing: -.015em; }
+main { padding: 24px var(--side) 64px; }
+input, select, button { border-color: var(--cz-rule-strong); border-radius: 4px; }
+input[type=range] { accent-color: var(--cz-ink); }
+#reads { width: 14em; }
+button.primary { font-weight: 500; padding-inline: 14px; }
+.verdict.ok { color: #176a40; }
+.panel, .verdict { border-radius: 6px; }
+.panel h2 { font-size: 14px; font-weight: 600; text-transform: none; letter-spacing: 0; color: var(--cz-ink); }
+.trace { font: 12px/1.5 var(--cz-mono); }

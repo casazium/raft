@@ -7,8 +7,8 @@
 (headers) {
 	header {
 		# Everything is in the pages themselves; the visualizer's modules are data: addresses.
-		Content-Security-Policy "default-src 'none'; script-src 'unsafe-inline' data:; style-src 'self' 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-		Cache-Control no-cache
+		Content-Security-Policy "default-src 'none'; script-src 'unsafe-inline' data:; style-src 'self' 'unsafe-inline'; img-src data:; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+		?Cache-Control no-cache
 		X-Content-Type-Options nosniff
 		Referrer-Policy strict-origin-when-cross-origin
 		-Server
@@ -19,9 +19,11 @@
 	root * /srv
 	encode zstd gzip
 	import headers
+	header /fonts/* Cache-Control max-age=604800
 	file_server
 	handle_errors {
 		import headers
+		header Cache-Control no-cache
 		rewrite * /404.html
 		file_server
 	}

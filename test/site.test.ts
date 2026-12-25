@@ -73,7 +73,7 @@ test('the site has its pages, and each link in it leads somewhere', () => {
     const ids = [...page(f).matchAll(/ id="([^"]+)"/g)].map((m) => m[1]);
     assert.equal(new Set(ids).size, ids.length, `${f} has an id twice`);
     for (const [, href = ''] of page(f).replace(/<script\b[\s\S]*?<\/script>/g, '').matchAll(/ (?:href|src)="([^"]+)"/g)) {
-      if (/^(https:\/\/github\.com\/casazium\/raft|data:)/.test(href)) continue;
+      if (/^(https:\/\/github\.com\/casazium\/raft|https:\/\/casazium\.com\/$|data:)/.test(href)) continue;
       assert.doesNotMatch(href, /^[a-z]+:/, `${f}: ${href}`);
       const [path = '', anchor] = href.split('#') as [string, string?];
       let to = path === '' ? join(dir, f) : path.startsWith('/') ? join(dir, path) : resolve(dir, dirname(f), path);
@@ -141,7 +141,8 @@ test('the first page shows the README\'s own program, and a run in which the lea
 
 test('the demo is the visualizer, with the way back', () => {
   const demo = page('demo/index.html');
-  assert.match(demo, /<nav class="top"[^>]*><a href="\.\.\/">/);
+  assert.match(demo, /<body>\n<nav class="top"[^>]*><span class="brand"><a href="\.\.\/">Raft<\/a>[\s\S]*<\/nav>\n<header>/);
+  assert.match(demo, /<\/main>[\s\S]*<footer class="foot">[\s\S]*<\/footer>\n<\/body>/);
   assert.match(demo, /type="importmap"/);
   const links = [...page('index.html').matchAll(/demo\/#([^"]+)">([^<]+)</g)].map(([, hash = '', label]) => [label, decode(hash)]);
   assert.deepEqual(links.map(([label]) => label), ['Clean run', 'Reply before sync', 'Read without quorum', 'Retry applied twice']);
@@ -159,8 +160,48 @@ test('each page says where it is, and the one for a wrong address works from any
   for (const [, href = ''] of page('404.html').matchAll(/<(?:a|link rel="stylesheet") [^>]*?href="([^"]+)"/g)) assert.match(href, /^(\/|https:|#main)/);
 });
 
+test('every page is of casazium.com\'s family: its name in the bar and the footer, its fonts, and one theme', () => {
+  const css = readdirSync(dir).filter((f) => f.endsWith('.css')).sort();
+  assert.deepEqual(css, ['demo.css', 'shell.css', 'style.css']);
+  for (const f of files) {
+    const up = f === '404.html' ? '/' : f === 'index.html' ? './' : '../';
+    for (const part of ['nav class="top"', 'footer class="foot"']) {
+      assert.equal(page(f).split(`<${part}`).length, 2, `${f}: ${part}`);
+      assert.ok(page(f).split(`<${part}`)[1]?.replace(/^[^>]*>/, '').startsWith(`<span class="brand"><a href="${up}">Raft</a> <a href="https://casazium.com/">by Casazium</a></span>`), `${f}: ${part}`);
+    }
+    const sheets = [...page(f).matchAll(/<link rel="stylesheet" href="([^"]+)">/g)].map((m) => m[1]);
+    const root = up === './' ? '' : up;
+    assert.deepEqual(sheets, [`${root}shell.css`, `${root}${f.startsWith('demo/') ? 'demo' : 'style'}.css`], f);
+    assert.match(page(f), /<link rel="icon" href="data:/, f);
+  }
+  for (const f of [...files, ...css]) assert.doesNotMatch(page(f), /f5c13d|light-dark\(/i, f);
+  assert.match(page('demo/index.html'), /<html lang="en" data-theme="light">/); // or it is dark where the reader's system is
+  const all = css.map(page).join('\n');
+  assert.doesNotMatch(all, /prefers-color-scheme/);
+  assert.doesNotMatch(all, /outline(-width)?: *(0|none)/);
+  const defined = new Set([...all.matchAll(/(--[\w-]+):/g)].map((m) => m[1]));
+  for (const [, name] of all.matchAll(/var\((--[\w-]+)/g)) assert.ok(defined.has(name), `${name} is not defined`);
+  // casazium.com's (its shared/styles/shell.css), as of 2026-12-25.
+  const shell = page('shell.css');
+  const colors = { ink: '16150f', 'ink-2': '43413a', 'ink-3': '5b584c', muted: '6b6858', paper: 'f7f6f3', 'paper-2': 'f2f0ec', 'paper-3': 'fdfcfa', rule: 'e0ded7', 'rule-strong': 'c9c6bb', 'on-dark': 'f7f6f3', 'on-dark-2': 'cfcdc3', 'on-dark-3': 'a5a294' };
+  for (const [name, value] of Object.entries(colors)) assert.ok(shell.includes(`--cz-${name}: #${value};`), name);
+  assert.match(shell, /--side: max\(24px, calc\(50% - 536px\)\);/); // 1120 = 2 * (536 + 24)
+  assert.match(shell, /html \{ scroll-padding-top: 76px; \}/); // on the demo too, whose bar also stays
+  assert.match(page('style.css'), /^h1 \{ font-size: clamp\(34px, 4\.8vw, 56px\); line-height: 1\.08; letter-spacing: -\.03em;/m);
+  // Any other color is one of the picture's or the demo's, which say something.
+  const known = new Set([...Object.values(colors), '176a40']);
+  for (const [, color = ''] of all.matchAll(/#([0-9a-f]{3,8})\b/gi)) assert.ok(known.has(color.toLowerCase()), `#${color}`);
+  assert.doesNotMatch(all.replace(/\/\*[\s\S]*?\*\//g, ''), /\b(yellow|gold|orange|amber)\b/);
+  for (const [, family, weight, file] of shell.matchAll(/font-family: "IBM Plex (\w+)"; font-weight: (\d+);[^}]*url\("([^"]+)"\)/g)) assert.equal(file, `fonts/ibm-plex-${family?.toLowerCase()}-latin-${weight}.woff2`);
+  const fonts = [...page('shell.css').matchAll(/@font-face \{[^}]*url\("([^"]+)"\)/g)].map((m) => m[1] as string);
+  assert.equal(fonts.length, 5);
+  // Relative to the stylesheet, so a page at any address has them.
+  for (const f of fonts) assert.equal(readFileSync(join(dir, f)).subarray(0, 4).toString(), 'wOF2', f);
+  assert.match(page('fonts/IBM-Plex-LICENSE.txt'), /SIL OPEN FONT LICENSE/i);
+});
+
 test('nothing on it is asked of another host', () => {
-  for (const f of [...files, 'style.css']) assert.doesNotMatch(page(f).replace(/<a [^>]*>/g, ''), /(?:src|href)="(?:https?:)?\/\/|@import|url\(\s*["']?https?:/, f);
+  for (const f of [...files, 'shell.css', 'style.css', 'demo.css']) assert.doesNotMatch(page(f).replace(/<a [^>]*>/g, ''), /(?:src|href)="(?:https?:)?\/\/|@import|url\(\s*["']?https?:/, f);
 });
 
 test('the container is given what the site is made from, and nothing else of the repository', () => {
@@ -173,6 +214,10 @@ test('the container is given what the site is made from, and nothing else of the
   for (const [, from = ''] of at('Dockerfile').matchAll(/^COPY (?!--from)(\S+)/gm)) assert.ok(kept.some((k) => k === from || k.startsWith(`${from}/`) || from.startsWith(`${k}/`)), from);
   assert.match(at('Dockerfile'), /^USER 65534$/m);
   const caddy = at('Caddyfile');
-  assert.match(caddy, /default-src 'none'; script-src 'unsafe-inline' data:; style-src 'self' 'unsafe-inline'; img-src data:/);
+  assert.match(caddy, /default-src 'none'; script-src 'unsafe-inline' data:; style-src 'self' 'unsafe-inline'; img-src data:; font-src 'self';/);
+  // Fonts are kept for a week; what else there is, and the answer to a wrong address, is asked for again.
+  assert.match(caddy, /^\t\t\?Cache-Control no-cache$/m);
+  assert.match(caddy, /^\theader \/fonts\/\* Cache-Control max-age=604800$/m);
+  assert.match(caddy, /handle_errors \{\n\t\timport headers\n\t\theader Cache-Control no-cache\n/);
   assert.equal((caddy.match(/^\t+import headers$/gm) ?? []).length, 2, 'the pages and the errors have the headers');
 });

@@ -8261,7 +8261,7 @@ Dated 2026-12-25. The operator asked for `raft.casazium.com`, with the guides an
 - **A renderer of our own** (`scripts/markdown.ts`), of what the guides use and no more. A package would be the first dependency outside the types and the compiler. All text is escaped, and only `http`, `https`, `mailto` and relative addresses become links.
 - **The names of files are links:** `README.md` with a section's name after it goes to that section. A test follows every link inside the site, so a section that is renamed is found there.
 - **The picture on the first page is a run of the simulator,** seed 28 of the default profile: the leader crashes, another is elected, the first returns. The build stops if that seed no longer shows it.
-- **Nothing is asked of another host:** no fonts, scripts or counters, and the visualizer runs in the page.
+- **Nothing is asked of another host:** no fonts, scripts or counters, and the visualizer runs in the page. (Since then it has fonts, its own copies: "The site in casazium.com's look".)
 - **`site/Dockerfile`** builds it with Node and serves it with Caddy, as `nobody`, over plain HTTP on port 80: the certificate is the proxy's in front of it. The builder is given only what the site is made from (`Dockerfile.dockerignore`). A content policy, on error pages too, forbids all but the pages' own.
 
 **What it does not cover:** the container is not built in CI, and was tried on one machine, not in Coolify. The site shows `main`, not a release. The policy allows inline scripts, which the pages are made of. A guide that uses Markdown the renderer does not know shows it as text, which a test looks for in part.
@@ -8351,3 +8351,32 @@ At a million keys one snapshot takes longer than the shortest election timeout, 
 **Tests:** `test_big_snapshots.py` (30), 10 in `test/snapshots.test.ts`, a row in each `config` test, and a simulator profile, `kept`, with a recording replayed in Python. 4,000 seeds of it broke no rule and all settled.
 
 **Mutants:** 65 in Python and 20 in TypeScript, all caught. Older ones whose code moved were re-anchored, with the same intent and tests.
+
+## The site in casazium.com's look
+
+Dated 2026-12-25. The operator asked, through their casazium.com session, that `raft.casazium.com` match casazium.com and say "by Casazium" in its bar.
+
+**The design:**
+
+- **`site/shell.css` is what every page has, the demo too:** the fonts, the colors, the bar and the footer. The bar's styles were in two places before. The values are those of casazium.com's `shared/styles/shell.css`, copied: the two repositories share no build, so a change there is made here by hand.
+- **One theme, light,** as casazium.com has. `site/style.css` has the first page and the guides: ink on paper, one full-strength rule under each section's name, code on ink.
+- **The demo** takes the site's ground, type and corners from `site/demo.css`, laid over the visualizer's own styles, and its light theme. The colors of states and messages stay, as they mean something. `npm run viz` is as it was, dark theme included.
+- **In the picture on the first page** green is still the leader and red a crash. A server that is down is no longer yellow.
+- **The fonts are IBM Plex, served from here** (`site/fonts`, casazium.com's own files, with their licence, OFL 1.1), so still nothing is asked of another host. The content policy allows fonts from the site alone. They may be kept for a week, all else is asked for again each time.
+
+**What differs from casazium.com:** the first page has the picture beside its title; the bar has six links and wraps under the name below 780 px, not 600; there is no logo, as there is none for Raft; a narrow screen has a guide's list of contents above its title; and the small print of the footer is lighter, to be read more easily.
+
+**What it does not cover:** nothing notices when casazium.com changes its look. How it looks was seen by eye, at 375 and 1,280 px in one browser.
+
+The demo keeps the amber of a candidate, which is a state's color.
+
+**Review.** One independent review, in its own copy. The measures, the links, the fonts under the content policy, the headers, 17 widths from 320 to 1,600 px and a system in dark mode were as they should be, and `npm run viz` makes the same page to the byte. But:
+
+| found | now |
+| --- | --- |
+| the demo's bar stays in place now, and what had the focus could be under it | what gets the focus is kept clear of the bar on every page |
+| of 14 errors that it planted, 13 lived: another ground or column, a stylesheet not linked, a dark theme, a weight with another's file, no outline, fonts not kept | the values, the links between pages and stylesheets, and the caching are tested; what it looks like is still for the eye |
+| 56 px above the title on a phone, not 96, and a bar that nothing shows through | both as casazium.com has them |
+| the corners of a button changed as it got the focus; the outline was cut off in the list of contents (as before); the demo's green verdict had a contrast of 3.3 to 1 (as before) | they do not; it is whole; a darker green |
+
+**Tests:** 1 new in `test/site.test.ts` (15), and the others know the new links and files. **Mutants:** 19 in TypeScript, all caught; three of "A site" were re-anchored.

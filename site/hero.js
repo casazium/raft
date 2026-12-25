@@ -16,21 +16,21 @@
     const out = [];
     for (let a = 0; a < n; a++) for (let b = a + 1; b < n; b++) {
       const [p, q] = [at(a), at(b)];
-      out.push(`<line x1="${p[0]}" y1="${p[1]}" x2="${q[0]}" y2="${q[1]}" stroke="#191917" stroke-opacity=".17"/>`);
+      out.push(`<line x1="${p[0]}" y1="${p[1]}" x2="${q[0]}" y2="${q[1]}" stroke="#c9c6bb"/>`);
     }
     for (const [a, b, sent, due, kind] of messages) {
       if (sent > now || due < now) continue;
       const [p, q] = [at(a), at(b)], u = due > sent ? (now - sent) / (due - sent) : 1;
       const x = p[0] + (q[0] - p[0]) * u, y = p[1] + (q[1] - p[1]) * u;
-      out.push(kind === 'vote' ? `<circle cx="${x}" cy="${y}" r="7" fill="#fff" stroke="#191917" stroke-width="2.5"/>`
-        : `<circle cx="${x}" cy="${y}" r="${kind === 'entries' ? 7 : 3.5}" fill="${kind === 'entries' ? '#176a40' : '#191917'}"/>`);
+      out.push(kind === 'vote' ? `<circle cx="${x}" cy="${y}" r="7" fill="#fdfcfa" stroke="#16150f" stroke-width="2.5"/>`
+        : `<circle cx="${x}" cy="${y}" r="${kind === 'entries' ? 7 : 3.5}" fill="${kind === 'entries' ? '#176a40' : '#16150f'}"/>`);
     }
     for (let i = 0; i < n; i++) {
       const [x, y] = at(i), role = f.role[i], up = role !== 'down', leads = role === 'leader';
-      out.push(`<circle cx="${x}" cy="${y}" r="42" fill="${leads ? '#176a40' : up ? '#fff' : '#f5c13d'}" stroke="${up ? '#191917' : '#c8382e'}"
+      out.push(`<circle cx="${x}" cy="${y}" r="42" fill="${leads ? '#176a40' : up ? '#fdfcfa' : '#f2f0ec'}" stroke="${up ? '#16150f' : '#c8382e'}"
         stroke-width="${leads ? 4 : 2.5}" ${up ? '' : 'stroke-dasharray="7 6"'}/>
-        <text x="${x}" y="${y - 1}" text-anchor="middle" font-size="19" font-weight="800" fill="${leads ? '#fff' : '#191917'}">${i}</text>
-        <text x="${x}" y="${y + 17}" text-anchor="middle" class="small" fill="${leads ? '#fff' : up ? '#191917' : '#7d1710'}">${up ? leads ? 'leader' : role === 'candidate' ? 'asks' : `log ${f.last[i]}` : 'down'}</text>`);
+        <text x="${x}" y="${y - 1}" text-anchor="middle" font-size="19" font-weight="600" fill="${leads ? '#fff' : '#16150f'}">${i}</text>
+        <text x="${x}" y="${y + 17}" text-anchor="middle" class="small" fill="${leads ? '#fff' : up ? '#16150f' : '#7d1710'}">${up ? leads ? 'leader' : role === 'candidate' ? 'asks' : `log ${f.last[i]}` : 'down'}</text>`);
     }
     svg.innerHTML = out.join('');
     const text = latest(story, now).text;

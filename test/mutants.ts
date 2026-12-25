@@ -2021,7 +2021,7 @@ const SITE: readonly Mutant[] = [
   {
     name: "site-demo-without-a-way-back",
     path: "scripts/build-site.ts",
-    edits: [["`<body>\\n${bar}\\n<header>`", "'<body>\\n<header>'"]],
+    edits: [["'<!--SITE-->', () => top", "'<!--SITE-->', () => ''"]],
     file: "test/site.test.ts",
     tests: ["the demo is the visualizer, with the way back"],
   },
@@ -2126,14 +2126,14 @@ const SITE: readonly Mutant[] = [
   {
     name: "site-error-page-has-relative-links",
     path: "scripts/build-site.ts",
-    edits: [["${nav('', '/')}", "${nav('', '')}"]],
+    edits: [["</div></main>', '/'));", "</div></main>'));"]],
     file: "test/site.test.ts",
     tests: ["each page says where it is, and the one for a wrong address works from any"],
   },
   {
     name: "site-error-page-has-a-relative-style",
     path: "scripts/build-site.ts",
-    edits: [[".replaceAll('href=\"style.css\"', 'href=\"/style.css\"')", ""]],
+    edits: [["href=\"${up}shell.css\"", "href=\"shell.css\""]],
     file: "test/site.test.ts",
     tests: ["each page says where it is, and the one for a wrong address works from any"],
   },
@@ -2153,4 +2153,141 @@ const SITE: readonly Mutant[] = [
   },
 ];
 
-export const MUTANTS: readonly Mutant[] = [...COVERAGE, ...UNCOVERED, ...APPLY_PAUSES, ...REPORTS, ...ASKED, ...UNCAPTURED, ...SITE, ...KEPT];
+/** DECISIONS.md, "The site in casazium.com's look". */
+const LOOK: readonly Mutant[] = [
+  {
+    name: "site-fonts-left-behind",
+    path: "scripts/build-site.ts",
+    edits: [["cpSync(resolve(root, 'site/fonts'), resolve(out, 'fonts'), { recursive: true });\n", ""]],
+    file: "test/site.test.ts",
+    tests: ["every page is of casazium.com's family: its name in the bar and the footer, its fonts, and one theme"],
+  },
+  {
+    name: "site-fonts-forbidden",
+    path: "site/Caddyfile",
+    edits: [[" font-src 'self';", ""]],
+    file: "test/site.test.ts",
+    tests: ["the container is given what the site is made from, and nothing else of the repository"],
+  },
+  {
+    name: "site-font-of-another-host",
+    path: "site/shell.css",
+    edits: [["url(\"fonts/ibm-plex-mono-latin-500.woff2\")", "url(\"https://cdn.example/ibm-plex-mono-latin-500.woff2\")"]],
+    file: "test/site.test.ts",
+    tests: ["nothing on it is asked of another host"],
+  },
+  {
+    name: "site-demo-follows-the-system",
+    path: "scripts/build-site.ts",
+    edits: [["'<html lang=\"en\" data-theme=\"light\">'", "'<html lang=\"en\">'"]],
+    file: "test/site.test.ts",
+    tests: ["every page is of casazium.com's family: its name in the bar and the footer, its fonts, and one theme"],
+  },
+  {
+    name: "site-demo-without-a-footer",
+    path: "scripts/build-site.ts",
+    edits: [["`${foot}\\n</body>", "`</body>"]],
+    file: "test/site.test.ts",
+    tests: ["the demo is the visualizer, with the way back"],
+  },
+  {
+    name: "site-without-its-maker",
+    path: "scripts/build-site.ts",
+    edits: [[" <a href=\"https://casazium.com/\">by Casazium</a>", ""]],
+    file: "test/site.test.ts",
+    tests: ["every page is of casazium.com's family: its name in the bar and the footer, its fonts, and one theme"],
+  },
+  {
+    name: "site-demo-without-its-look",
+    path: "scripts/build-site.ts",
+    edits: [["\\n<link rel=\"stylesheet\" href=\"../demo.css\">", ""]],
+    file: "test/site.test.ts",
+    tests: ["every page is of casazium.com's family: its name in the bar and the footer, its fonts, and one theme"],
+  },
+  {
+    name: "site-pages-without-their-look",
+    path: "scripts/build-site.ts",
+    edits: [["<link rel=\"stylesheet\" href=\"${up}style.css\">\n", ""]],
+    file: "test/site.test.ts",
+    tests: ["every page is of casazium.com's family: its name in the bar and the footer, its fonts, and one theme"],
+  },
+  {
+    name: "site-another-ground",
+    path: "site/shell.css",
+    edits: [["--cz-paper: #f7f6f3;", "--cz-paper: #ffffff;"]],
+    file: "test/site.test.ts",
+    tests: ["every page is of casazium.com's family: its name in the bar and the footer, its fonts, and one theme"],
+  },
+  {
+    name: "site-another-column",
+    path: "site/shell.css",
+    edits: [["50% - 536px", "50% - 636px"]],
+    file: "test/site.test.ts",
+    tests: ["every page is of casazium.com's family: its name in the bar and the footer, its fonts, and one theme"],
+  },
+  {
+    name: "site-color-of-no-name",
+    path: "site/demo.css",
+    edits: [["--bg: var(--cz-paper);", "--bg: var(--cz-papr);"]],
+    file: "test/site.test.ts",
+    tests: ["every page is of casazium.com's family: its name in the bar and the footer, its fonts, and one theme"],
+  },
+  {
+    name: "site-weight-of-another-file",
+    path: "site/shell.css",
+    edits: [["ibm-plex-sans-latin-600.woff2", "ibm-plex-sans-latin-400.woff2"]],
+    file: "test/site.test.ts",
+    tests: ["every page is of casazium.com's family: its name in the bar and the footer, its fonts, and one theme"],
+  },
+  {
+    name: "site-dark-in-the-dark",
+    path: "site/shell.css",
+    edits: [["body { margin: 0; min-height", "@media (prefers-color-scheme: dark) { :root { --cz-paper: #16150f; } }\nbody { margin: 0; min-height"]],
+    file: "test/site.test.ts",
+    tests: ["every page is of casazium.com's family: its name in the bar and the footer, its fonts, and one theme"],
+  },
+  {
+    name: "site-focus-under-the-bar",
+    path: "site/shell.css",
+    edits: [["html { scroll-padding-top: 76px; }", "html { }"]],
+    file: "test/site.test.ts",
+    tests: ["every page is of casazium.com's family: its name in the bar and the footer, its fonts, and one theme"],
+  },
+  {
+    name: "site-focus-not-seen",
+    path: "site/shell.css",
+    edits: [["outline: 2px solid var(--cz-ink);", "outline: 0;"]],
+    file: "test/site.test.ts",
+    tests: ["every page is of casazium.com's family: its name in the bar and the footer, its fonts, and one theme"],
+  },
+  {
+    name: "site-a-yellow-card",
+    path: "site/style.css",
+    edits: [[".run { background: var(--cz-paper-3);", ".run { background: gold;"]],
+    file: "test/site.test.ts",
+    tests: ["every page is of casazium.com's family: its name in the bar and the footer, its fonts, and one theme"],
+  },
+  {
+    name: "site-fonts-asked-for-each-time",
+    path: "site/Caddyfile",
+    edits: [["\theader /fonts/* Cache-Control max-age=604800\n", ""]],
+    file: "test/site.test.ts",
+    tests: ["the container is given what the site is made from, and nothing else of the repository"],
+  },
+  {
+    name: "site-fonts-never-kept",
+    path: "site/Caddyfile",
+    edits: [["?Cache-Control", "Cache-Control"]],
+    file: "test/site.test.ts",
+    tests: ["the container is given what the site is made from, and nothing else of the repository"],
+  },
+  {
+    name: "site-missing-font-kept-missing",
+    path: "site/Caddyfile",
+    edits: [["\t\theader Cache-Control no-cache\n", ""]],
+    file: "test/site.test.ts",
+    tests: ["the container is given what the site is made from, and nothing else of the repository"],
+  },
+];
+
+export const MUTANTS: readonly Mutant[] = [...COVERAGE, ...UNCOVERED, ...APPLY_PAUSES, ...REPORTS, ...ASKED, ...UNCAPTURED, ...SITE, ...LOOK, ...KEPT];
