@@ -2288,6 +2288,41 @@ const LOOK: readonly Mutant[] = [
     file: "test/site.test.ts",
     tests: ["the container is given what the site is made from, and nothing else of the repository"],
   },
+  {
+    name: "site-demo-without-the-icon",
+    path: "scripts/build-site.ts",
+    edits: [["\\n${icons('../')}", ""]],
+    file: "test/site.test.ts",
+    tests: ["every page is of casazium.com's family: its name in the bar and the footer, its fonts, and one theme"],
+  },
+  {
+    name: "site-icons-left-behind",
+    path: "scripts/build-site.ts",
+    edits: [["for (const f of ICONS) cpSync(resolve(root, 'site', f), resolve(out, f));\n", ""]],
+    file: "test/site.test.ts",
+    tests: ["every page is of casazium.com's family: its name in the bar and the footer, its fonts, and one theme"],
+  },
+  {
+    name: "site-icons-forbidden",
+    path: "site/Caddyfile",
+    edits: [[" img-src 'self';", ""]],
+    file: "test/site.test.ts",
+    tests: ["the container is given what the site is made from, and nothing else of the repository"],
+  },
+  {
+    name: "site-icon-of-another-type",
+    path: "scripts/build-site.ts",
+    edits: [["type=\"image/svg+xml\"", "type=\"image/png\""]],
+    file: "test/site.test.ts",
+    tests: ["every page is of casazium.com's family: its name in the bar and the footer, its fonts, and one theme"],
+  },
+  {
+    name: "site-icon-blank",
+    path: "site/favicon.svg",
+    edits: [["<path d=\"M42.40 41.37A14 14 0 1 1 42.40 22.63L39.06 25.64A9.5 9.5 0 1 0 39.06 38.36Z\" fill=\"#f7f6f3\"/>\n", ""]],
+    file: "test/site.test.ts",
+    tests: ["every page is of casazium.com's family: its name in the bar and the footer, its fonts, and one theme"],
+  },
 ];
 
 export const MUTANTS: readonly Mutant[] = [...COVERAGE, ...UNCOVERED, ...APPLY_PAUSES, ...REPORTS, ...ASKED, ...UNCAPTURED, ...SITE, ...LOOK, ...KEPT];

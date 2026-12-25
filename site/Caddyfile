@@ -6,8 +6,8 @@
 # Error pages are answered on a route of their own, which has none of the site's headers unless it is told.
 (headers) {
 	header {
-		# Everything is in the pages themselves; the visualizer's modules are data: addresses.
-		Content-Security-Policy "default-src 'none'; script-src 'unsafe-inline' data:; style-src 'self' 'unsafe-inline'; img-src data:; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+		# Everything is the site's own: its scripts are in the pages, and the visualizer's modules are data: addresses.
+		Content-Security-Policy "default-src 'none'; script-src 'unsafe-inline' data:; style-src 'self' 'unsafe-inline'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 		?Cache-Control no-cache
 		X-Content-Type-Options nosniff
 		Referrer-Policy strict-origin-when-cross-origin

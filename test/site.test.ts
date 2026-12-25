@@ -1,6 +1,7 @@
 // The site (scripts/build-site.ts) and the Markdown it is made from (scripts/markdown.ts).
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -73,7 +74,7 @@ test('the site has its pages, and each link in it leads somewhere', () => {
     const ids = [...page(f).matchAll(/ id="([^"]+)"/g)].map((m) => m[1]);
     assert.equal(new Set(ids).size, ids.length, `${f} has an id twice`);
     for (const [, href = ''] of page(f).replace(/<script\b[\s\S]*?<\/script>/g, '').matchAll(/ (?:href|src)="([^"]+)"/g)) {
-      if (/^(https:\/\/github\.com\/casazium\/raft|https:\/\/casazium\.com\/$|data:)/.test(href)) continue;
+      if (/^(https:\/\/github\.com\/casazium\/raft|https:\/\/casazium\.com\/$)/.test(href)) continue;
       assert.doesNotMatch(href, /^[a-z]+:/, `${f}: ${href}`);
       const [path = '', anchor] = href.split('#') as [string, string?];
       let to = path === '' ? join(dir, f) : path.startsWith('/') ? join(dir, path) : resolve(dir, dirname(f), path);
@@ -172,7 +173,8 @@ test('every page is of casazium.com\'s family: its name in the bar and the foote
     const sheets = [...page(f).matchAll(/<link rel="stylesheet" href="([^"]+)">/g)].map((m) => m[1]);
     const root = up === './' ? '' : up;
     assert.deepEqual(sheets, [`${root}shell.css`, `${root}${f.startsWith('demo/') ? 'demo' : 'style'}.css`], f);
-    assert.match(page(f), /<link rel="icon" href="data:/, f);
+    assert.deepEqual(page(f).match(/<link rel="(icon|apple-touch-icon)"[^>]*>/g), [`<link rel="icon" href="${root}favicon.ico" sizes="32x32">`,
+      `<link rel="icon" href="${root}favicon.svg" type="image/svg+xml">`, `<link rel="apple-touch-icon" href="${root}apple-touch-icon.png">`], f);
   }
   for (const f of [...files, ...css]) assert.doesNotMatch(page(f), /f5c13d|light-dark\(/i, f);
   assert.match(page('demo/index.html'), /<html lang="en" data-theme="light">/); // or it is dark where the reader's system is
@@ -181,6 +183,12 @@ test('every page is of casazium.com\'s family: its name in the bar and the foote
   assert.doesNotMatch(all, /outline(-width)?: *(0|none)/);
   const defined = new Set([...all.matchAll(/(--[\w-]+):/g)].map((m) => m[1]));
   for (const [, name] of all.matchAll(/var\((--[\w-]+)/g)) assert.ok(defined.has(name), `${name} is not defined`);
+  // Its icon, to the byte: website/public there.
+  for (const [f, sum] of [
+    ['favicon.ico', 'fbc4dc61cff4144ce791206340c351e9f02ef89d15b83391c4e6cfa4f0c4fded'],
+    ['favicon.svg', '75215d928392d0234ff6dbb7079004388f4dd199e21dc1daa5dcb3377541a948'],
+    ['apple-touch-icon.png', '7220540211139cf795c897a3ded43a3a46da2dff21cc99861335fe742caacb34'],
+  ] as const) assert.equal(createHash('sha256').update(readFileSync(join(dir, f))).digest('hex'), sum, f);
   // casazium.com's (its shared/styles/shell.css), as of 2026-12-25.
   const shell = page('shell.css');
   const colors = { ink: '16150f', 'ink-2': '43413a', 'ink-3': '5b584c', muted: '6b6858', paper: 'f7f6f3', 'paper-2': 'f2f0ec', 'paper-3': 'fdfcfa', rule: 'e0ded7', 'rule-strong': 'c9c6bb', 'on-dark': 'f7f6f3', 'on-dark-2': 'cfcdc3', 'on-dark-3': 'a5a294' };
@@ -214,7 +222,7 @@ test('the container is given what the site is made from, and nothing else of the
   for (const [, from = ''] of at('Dockerfile').matchAll(/^COPY (?!--from)(\S+)/gm)) assert.ok(kept.some((k) => k === from || k.startsWith(`${from}/`) || from.startsWith(`${k}/`)), from);
   assert.match(at('Dockerfile'), /^USER 65534$/m);
   const caddy = at('Caddyfile');
-  assert.match(caddy, /default-src 'none'; script-src 'unsafe-inline' data:; style-src 'self' 'unsafe-inline'; img-src data:; font-src 'self';/);
+  assert.match(caddy, /default-src 'none'; script-src 'unsafe-inline' data:; style-src 'self' 'unsafe-inline'; img-src 'self'; font-src 'self';/);
   // Fonts are kept for a week; what else there is, and the answer to a wrong address, is asked for again.
   assert.match(caddy, /^\t\t\?Cache-Control no-cache$/m);
   assert.match(caddy, /^\theader \/fonts\/\* Cache-Control max-age=604800$/m);

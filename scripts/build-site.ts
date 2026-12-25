@@ -23,7 +23,11 @@ const DOCS = [
   { file: 'CHANGELOG.md', path: 'changelog', name: 'Changelog', about: 'What changes for whoever runs or calls raft_kv.' },
 ];
 
-const ICON = `<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2316150f'/%3E%3Ccircle cx='16' cy='16' r='7' fill='%23f7f6f3'/%3E%3C/svg%3E">`;
+/** casazium.com's own icon, in the three forms that it has it in. */
+const ICONS = ['favicon.ico', 'favicon.svg', 'apple-touch-icon.png'];
+const icons = (up: string): string => `<link rel="icon" href="${up}favicon.ico" sizes="32x32">
+<link rel="icon" href="${up}favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="${up}apple-touch-icon.png">`;
 
 const brand = (up: string): string => `<span class="brand"><a href="${up || './'}">Raft</a> <a href="https://casazium.com/">by Casazium</a></span>`;
 
@@ -43,7 +47,7 @@ function page(title: string, about: string, here: string, body: string, up = her
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(title)}</title>
 <meta name="description" content="${escapeHtml(about)}">
-${ICON}
+${icons(up)}
 <link rel="stylesheet" href="${up}shell.css">
 <link rel="stylesheet" href="${up}style.css">
 </head>
@@ -161,7 +165,7 @@ execFileSync(process.execPath, ['--no-warnings', resolve(root, 'scripts/build-vi
 let demo = readFileSync(resolve(out, 'demo/index.html'), 'utf8');
 for (const [from, to] of [
   ['<html lang="en">', '<html lang="en" data-theme="light">'],
-  ['</style>\n</head>\n<body>\n<header>', `</style>\n${ICON}\n<link rel="stylesheet" href="../shell.css">\n<link rel="stylesheet" href="../demo.css">\n</head>\n<body>\n<!--SITE-->\n<header>`],
+  ['</style>\n</head>\n<body>\n<header>', `</style>\n${icons('../')}\n<link rel="stylesheet" href="../shell.css">\n<link rel="stylesheet" href="../demo.css">\n</head>\n<body>\n<!--SITE-->\n<header>`],
 ] as const) {
   if (demo.split(from).length !== 2) throw new Error(`viz/index.html no longer has ${JSON.stringify(from)} once`);
   demo = demo.replace(from, () => to);
@@ -169,6 +173,7 @@ for (const [from, to] of [
 const [top = '', foot = ''] = shell('demo', '../', '<!--SITE-->').split('\n<!--SITE-->\n');
 write('demo/index.html', demo.replace('<!--SITE-->', () => top).replace(/<\/body>\s*<\/html>\s*$/, () => `${foot}\n</body>\n</html>\n`));
 for (const f of ['shell.css', 'style.css', 'demo.css']) write(f, read(`site/${f}`));
+for (const f of ICONS) cpSync(resolve(root, 'site', f), resolve(out, f));
 cpSync(resolve(root, 'site/fonts'), resolve(out, 'fonts'), { recursive: true });
 write('404.html', page('Not found · Raft', 'There is no such page.', '',
   '<main class="band wrong" id="main"><h1>There is no such page</h1><p class="lead">The address may be mistyped, or the page may have moved.</p><div class="go"><a href="/">Go to the first page</a></div></main>', '/'));

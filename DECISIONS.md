@@ -8363,10 +8363,11 @@ Dated 2026-12-25. The operator asked, through their casazium.com session, that `
 - **The demo** takes the site's ground, type and corners from `site/demo.css`, laid over the visualizer's own styles, and its light theme. The colors of states and messages stay, as they mean something. `npm run viz` is as it was, dark theme included.
 - **In the picture on the first page** green is still the leader and red a crash. A server that is down is no longer yellow.
 - **The fonts are IBM Plex, served from here** (`site/fonts`, casazium.com's own files, with their licence, OFL 1.1), so still nothing is asked of another host. The content policy allows fonts from the site alone. They may be kept for a week, all else is asked for again each time.
+- **The icon in the browser's tab is casazium.com's,** its own three files (`favicon.svg`, `favicon.ico`, `apple-touch-icon.png`), as the operator asked after the first version had one of its own.
 
-**What differs from casazium.com:** the first page has the picture beside its title; the bar has six links and wraps under the name below 780 px, not 600; there is no logo, as there is none for Raft; a narrow screen has a guide's list of contents above its title; and the small print of the footer is lighter, to be read more easily.
+**What differs from casazium.com:** the first page has the picture beside its title; the bar has six links and wraps under the name below 780 px, not 600; there is no logo in the bar; a narrow screen has a guide's list of contents above its title; and the small print of the footer is lighter, to be read more easily.
 
-**What it does not cover:** nothing notices when casazium.com changes its look. How it looks was seen by eye, at 375 and 1,280 px in one browser.
+**What it does not cover:** nothing notices when casazium.com changes its look or its icon. How it looks was seen by eye, at 375 and 1,280 px in one browser.
 
 The demo keeps the amber of a candidate, which is a state's color.
 
@@ -8379,4 +8380,6 @@ The demo keeps the amber of a candidate, which is a state's color.
 | 56 px above the title on a phone, not 96, and a bar that nothing shows through | both as casazium.com has them |
 | the corners of a button changed as it got the focus; the outline was cut off in the list of contents (as before); the demo's green verdict had a contrast of 3.3 to 1 (as before) | they do not; it is whole; a darker green |
 
-**Tests:** 1 new in `test/site.test.ts` (15), and the others know the new links and files. **Mutants:** 19 in TypeScript, all caught; three of "A site" were re-anchored.
+The icon came later, with a short review of its own: it worked, but a blank or cut icon, or a link with the wrong type, would have passed. The files are now compared by their hashes, and the links whole.
+
+**Tests:** 1 new in `test/site.test.ts` (15), and the others know the new links and files. **Mutants:** 24 in TypeScript, all caught; three of "A site" were re-anchored.
