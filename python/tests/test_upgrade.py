@@ -18,7 +18,7 @@ from .cluster import PYTHON_DIR, History, ProcCluster, run_with, workload
 from .earlier import packages, version_in
 from .test_admin import PlainServers, run
 from .test_processes import Processes
-from .test_transport import free_ports, until
+from .test_transport import free_ports, until, until_moving
 
 OLD = {name: path for name, (path, _) in packages().items()}
 
@@ -38,7 +38,7 @@ class RollTest(Processes):
                         return said
                 await asyncio.sleep(0.05)
 
-    async def roll(self, c: ProcCluster, package: Optional[str]) -> None:
+    async def roll(self, c: ProcCluster, package: Optional[str], h: History) -> None:
         """README.md, "Upgrading": the ones that follow first, each once all is well, and the leader once it has handed over."""
         said = await self.well(c)
         lead = next(s["id"] for s in said if s["role"] == "leader")
@@ -50,6 +50,8 @@ class RollTest(Processes):
             await c.terminate(i)
             c.package[i] = package
             await c.start_server(i)
+            before = len(h.ops)  # clients are at work all along, on a machine of any speed
+            await until_moving(lambda: len(h.ops) >= before + 35, lambda: len(h.ops), 20, 60)
         said = await self.well(c)
         self.assertEqual({s.get("version") for s in said}, {__version__ if package is None else version_in(package)})
 
@@ -65,19 +67,17 @@ class RollTest(Processes):
                 clients = [self.traced(c.addresses(1 + k), attempt_timeout=0.5) for k in range(3)]
                 load = [asyncio.create_task(workload(h, x, ["a", "b"], stop, random.Random(rnd.random()), pause=(0.002, 0.01))) for x in clients]
                 try:
-                    await self.roll(c, None)
-                    up = len(h.ops)
-                    await self.roll(c, old)
+                    await self.roll(c, None, h)
+                    await self.roll(c, old, h)
+                    async with asyncio.timeout(60):
+                        while not all(s["snapshot"] > 0 for s in await self.well(c)):
+                            await asyncio.sleep(0.1)
                 finally:
                     stop.set()
                     await asyncio.gather(*load)
                 for k in ("a", "b"):
                     self.assertIsNotNone(await h.read(clients[0], k, timeout=20))
-                self.assertGreater(up, 100)
-                self.assertGreater(len(h.ops), up + 100)
                 self.assert_linearizable(h, c)
-                said = await self.well(c)
-                self.assertGreater(min(s["snapshot"] for s in said), 0)
 
 
 @unittest.skipUnless(sys.platform in ("darwin", "linux"), "needs macOS or Linux (tests/fileid.py)")

@@ -8143,3 +8143,6 @@ format, the tests fail.
 - Of 14 bugs that it planted, 5 lived. A backup with owned sessions refused, the changelog left out of the sdist, a version of its own in `pyproject.toml`, and a changelog without "Upgrading" each fail a test now. The last, the kind of backup written as a number, is no fault while it is 1.
 
 **Mutants:** 24 in Python, all caught.
+
+**In CI,** on `991e2db` (run 51695750925, macOS 3.15), the roll of "A rolling upgrade" failed once: it asked for more than 100 operations of the clients while it lasted, and a slow machine did 84. With clients that wait 0.05 or 0.1 s between operations it failed here every
+time (19 to 41). It now waits for 35 around the replacement of each server, and for every server's snapshot, however long they take.
