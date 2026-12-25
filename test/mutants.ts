@@ -247,7 +247,7 @@ const COVERAGE: Mutant[] = [
   {
     name: "installed-transfer-dropped-after-the-send",
     path: "src/node.ts",
-    edits: [["    if (sent && (match >= sent.snapshot.lastIncludedIndex || (named && m.offset === 0))) this.snapshotSent.delete(from);\n    this.advanceCommitIndex();\n    const next = this.nextIndex.get(from) ?? 1;\n    if (next <= this.lastLogIndex() && (next > this.snapIndex || moved || match > before)) this.sendAppendEntries(from);\n", "    this.advanceCommitIndex();\n    const next = this.nextIndex.get(from) ?? 1;\n    if (next <= this.lastLogIndex() && (next > this.snapIndex || moved || match > before)) this.sendAppendEntries(from);\n    if (sent && (match >= sent.snapshot.lastIncludedIndex || (named && m.offset === 0))) this.snapshotSent.delete(from);\n"]],
+    edits: [["    if (sent && (match >= sent.snapshot.lastIncludedIndex || (named && m.offset === 0))) this.snapshotSent.delete(from);\n    this.advanceCommitIndex();\n    const next = this.nextIndex.get(from) ?? 1;\n    if (next <= this.lastLogIndex() && (next > this.keptBase || moved || match > before)) this.sendAppendEntries(from);\n", "    this.advanceCommitIndex();\n    const next = this.nextIndex.get(from) ?? 1;\n    if (next <= this.lastLogIndex() && (next > this.keptBase || moved || match > before)) this.sendAppendEntries(from);\n    if (sent && (match >= sent.snapshot.lastIncludedIndex || (named && m.offset === 0))) this.snapshotSent.delete(from);\n"]],
     file: "test/paths.test.ts",
     tests: ["a transfer installed after the leader compacts goes straight on to the newer snapshot"],
   },
@@ -1293,7 +1293,7 @@ const COVERAGE: Mutant[] = [
   {
     name: "termat-compacted-no-throw",
     path: "src/node.ts",
-    edits: [["    if (index < base) throw new Error(`node ${this.id}: term of index ${index} asked for, compacted into snapshot ${base}`);", ""]],
+    edits: [["    if (index < kept) throw new Error(`node ${this.id}: term of index ${index} asked for, compacted into snapshot ${base}`);", ""]],
     file: "test/paths.test.ts",
     tests: ["a term asked for inside the snapshot is an error; the snapshot index itself is known"],
   },
@@ -1781,6 +1781,150 @@ const UNCAPTURED: readonly Mutant[] = [
   },
 ];
 
+/** DECISIONS.md, "Snapshots that do not stop writes". */
+const KEPT: readonly Mutant[] = [
+  {
+    name: "kept-entries-never-sent",
+    path: "src/node.ts",
+    edits: [["if (next <= this.keptBase) return", "if (next <= this.snapIndex) return"]],
+    file: "test/snapshots.test.ts",
+    tests: ["a server that lacks only what was kept is sent entries, and one that lacks more the snapshot"],
+  },
+  {
+    name: "kept-entries-sent-one-too-far-back",
+    path: "src/node.ts",
+    edits: [["if (next <= this.keptBase) return", "if (next < this.keptBase) return"]],
+    file: "test/snapshots.test.ts",
+    tests: ["a server that lacks only what was kept is sent entries, and one that lacks more the snapshot"],
+  },
+  {
+    name: "kept-term-of-the-snapshot",
+    path: "src/node.ts",
+    edits: [["this.keptTerm = this.termAt(index - keep);", "this.keptTerm = this.termAt(index);"]],
+    file: "test/snapshots.test.ts",
+    tests: ["a server that lacks only what was kept is sent entries, and one that lacks more the snapshot"],
+  },
+  {
+    name: "kept-more-than-were-cut",
+    path: "src/node.ts",
+    edits: [["const keep = Math.min(cut, this.config.trailingEntries ?? 0);", "const keep = this.config.trailingEntries ?? 0;"]],
+    file: "test/snapshots.test.ts",
+    tests: ["a server that lacks only what was kept is sent entries, and one that lacks more the snapshot"],
+  },
+  {
+    name: "kept-from-the-front",
+    path: "src/node.ts",
+    edits: [["this.kept = this.log.slice(cut - keep, cut);", "this.kept = this.log.slice(0, keep);"]],
+    file: "test/snapshots.test.ts",
+    tests: ["a server that lacks only what was kept is sent entries, and one that lacks more the snapshot"],
+  },
+  {
+    name: "kept-terms-off-by-one",
+    path: "src/node.ts",
+    edits: [["this.kept[index - kept - 1] as LogEntry", "this.kept[index - kept] as LogEntry"]],
+    file: "test/snapshots.test.ts",
+    tests: ["a server that lacks only what was kept is sent entries, and one that lacks more the snapshot"],
+  },
+  {
+    name: "message-ends-with-what-was-kept",
+    path: "src/node.ts",
+    edits: [["return kept.concat(this.log.slice(0, most - kept.length));", "return kept;"]],
+    file: "test/snapshots.test.ts",
+    tests: ["one message goes on from what was kept into the log, and is no longer than any other"],
+  },
+  {
+    name: "message-too-long-past-what-was-kept",
+    path: "src/node.ts",
+    edits: [["this.log.slice(0, most - kept.length)", "this.log.slice(0, most)"]],
+    file: "test/snapshots.test.ts",
+    tests: ["one message goes on from what was kept into the log, and is no longer than any other"],
+  },
+  {
+    name: "message-of-all-that-was-kept",
+    path: "src/node.ts",
+    edits: [["const kept = this.kept.slice(at, at + most);", "const kept = this.kept.slice(at);"]],
+    file: "test/snapshots.test.ts",
+    tests: ["one message goes on from what was kept into the log, and is no longer than any other"],
+  },
+  {
+    name: "kept-past-a-snapshot-installed",
+    path: "src/node.ts",
+    edits: [["    this.kept = []; // the snapshot need not follow on from them\n", ""]],
+    file: "test/snapshots.test.ts",
+    tests: ["a snapshot from another leader leaves nothing kept"],
+  },
+  {
+    name: "kept-entries-not-taken-for-news",
+    path: "src/node.ts",
+    edits: [["(next > this.keptBase || moved || match > before)", "(next > this.snapIndex || moved || match > before)"]],
+    file: "test/snapshots.test.ts",
+    tests: ["without pipelining, a repeated answer to a snapshot has entries that were cut sent again, as those in the log are"],
+  },
+  {
+    name: "trailing-entries-below-nothing",
+    path: "src/node.ts",
+    edits: [["(positive(trailing) || trailing === 0) && Number", "Number"]],
+    file: "test/config.test.ts",
+    tests: ["a node refuses each setting that cannot work, naming it and its value"],
+  },
+  {
+    name: "simulated-servers-keep-nothing",
+    path: "sim/simulator.ts",
+    edits: [["c.trailingEntries = trailingRng.int(0, 64);", "c.trailingEntries = 0 * trailingRng.int(0, 64);"]],
+    file: "test/snapshots.test.ts",
+    tests: ["servers that keep entries: invariants hold, and far fewer snapshots are sent"],
+  },
+  {
+    name: "silence-sends-the-snapshot",
+    path: "src/node.ts",
+    edits: [["busy && match === 0 ? Math.min(next, this.keptBase + 1) : match + 1", "match + 1"]],
+    file: "test/snapshots.test.ts",
+    tests: ["a server that a new leader has not heard from is sent the first of what was kept, for a while, or until it says that it lacks more"],
+  },
+  {
+    name: "silence-forgets-what-a-server-lacks",
+    path: "src/node.ts",
+    edits: [["busy && match === 0 ? Math.min(next, this.keptBase + 1) : match + 1", "busy && match === 0 ? this.keptBase + 1 : match + 1"]],
+    file: "test/snapshots.test.ts",
+    tests: ["a server that a new leader has not heard from is sent the first of what was kept, for a while, or until it says that it lacks more"],
+  },
+  {
+    name: "silence-of-a-server-known-to-lack-it",
+    path: "src/node.ts",
+    edits: [["busy && match === 0 ? Math.min(next, this.keptBase + 1) : match + 1", "busy ? Math.min(next, this.keptBase + 1) : match + 1"]],
+    file: "test/snapshots.test.ts",
+    tests: ["a server that a new leader has not heard from is sent the first of what was kept, for a while, or until it says that it lacks more"],
+  },
+  {
+    name: "silence-taken-for-busy-for-ever",
+    path: "src/node.ts",
+    edits: [["const busy = this.kept.length > 0 && this.heartbeats * this.config.heartbeatIntervalMs < 2 * this.config.electionTimeoutMaxMs;", "const busy = this.kept.length > 0;"]],
+    file: "test/snapshots.test.ts",
+    tests: ["a server that a new leader has not heard from is sent the first of what was kept, for a while, or until it says that it lacks more"],
+  },
+  {
+    name: "silence-counted-over-all-offices",
+    path: "src/node.ts",
+    edits: [["    this.matchAtHeartbeat.clear();\n    this.heartbeats = 0;\n", "    this.matchAtHeartbeat.clear();\n"]],
+    file: "test/snapshots.test.ts",
+    tests: ["a server that a new leader has not heard from is sent the first of what was kept, for a while, or until it says that it lacks more"],
+  },
+  {
+    name: "kept-past-a-snapshot-that-keeps-the-log",
+    path: "src/node.ts",
+    edits: [["    this.kept = []; // the snapshot need not follow on from them\n", "    if (!keep) this.kept = [];\n"]],
+    file: "test/snapshots.test.ts",
+    tests: ["a snapshot from another leader that keeps the end of the log leaves nothing kept either"],
+  },
+  {
+    name: "piece-sent-for-another-snapshots-answer",
+    path: "src/node.ts",
+    edits: [["(next > this.keptBase || moved", "(next >= this.keptBase || moved"]],
+    file: "test/snapshots.test.ts",
+    tests: ["an answer about another snapshot has nothing sent to a server that lacks one entry more than was kept"],
+  },
+];
+
 /** DECISIONS.md, "A site". */
 const SITE: readonly Mutant[] = [
   {
@@ -2009,4 +2153,4 @@ const SITE: readonly Mutant[] = [
   },
 ];
 
-export const MUTANTS: readonly Mutant[] = [...COVERAGE, ...UNCOVERED, ...APPLY_PAUSES, ...REPORTS, ...ASKED, ...UNCAPTURED, ...SITE];
+export const MUTANTS: readonly Mutant[] = [...COVERAGE, ...UNCOVERED, ...APPLY_PAUSES, ...REPORTS, ...ASKED, ...UNCAPTURED, ...SITE, ...KEPT];

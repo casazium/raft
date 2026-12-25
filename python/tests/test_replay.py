@@ -17,7 +17,7 @@ from raft_kv.replay import THROW, ReplayMismatch, _Replay, find, incarnations, r
 from raft_kv.replay import main as replay_main
 
 FIX = os.path.join(os.path.dirname(__file__), "fixtures")
-PROFILES = ["default", "sparse", "membership", "lease", "catchup", "transfer", "follower", "inflight", "pauses", "asked"]
+PROFILES = ["default", "sparse", "membership", "lease", "catchup", "transfer", "follower", "inflight", "pauses", "asked", "kept"]
 # Further seeds, for paths seed 1 does not reach: catchup 45 keeps a catch-up through a check that
 # found no progress, and catchup 20 gives one up after CATCH_UP_PATIENCE such checks, so a patience
 # of 9 or 11 diverges from it (node.CATCH_UP_PATIENCE).

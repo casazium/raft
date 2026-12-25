@@ -1,6 +1,7 @@
 """Server paths the cluster tests do not reach: refusals, start-up failure, timeouts, and failing safe."""
 
 import asyncio
+import json
 import concurrent.futures
 import errno
 import gc
@@ -293,7 +294,7 @@ class ServerPathsTest(unittest.IsolatedAsyncioTestCase):
         gone.cancel()
         s._proposals = {5: [_Proposal(1, gone, True), _Proposal(1, waiting, True)], 7: [_Proposal(1, last, True)],
                         9: [_Proposal(1, later, True)]}
-        s._restore({"lastIncludedIndex": 7, "lastIncludedTerm": 1, "config": [1], "data": s._snapshot()})
+        s._restore({"lastIncludedIndex": 7, "lastIncludedTerm": 1, "config": [1], "data": json.loads(s._snapshot().json)})
         self.assertTrue(gone.cancelled())
         with self.assertRaisesRegex(OutcomeUnknown, "index 5 arrived inside a snapshot"):
             waiting.result()

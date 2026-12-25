@@ -70,7 +70,7 @@ from .node import NodeView, RaftConfig, RaftNode, check_config
 from .session import MAX_MS, Outcome, Sessions, StateMachine, error_text, message, valid_client_id
 from .wire import MAX_DEPTH, within_depth
 from .status import Status
-from .storage import OLD_REMEDY, DiskFull, Storage, StorageError, snapshot_copy
+from .storage import OLD_REMEDY, DiskFull, Storage, StorageError, encode_snapshot
 from .tls import TLS, Keys, name_of
 from .transport import MAX_FRAME, TLS_VERSION, Address, Transport, encode
 from .types import NO_SNAPSHOT, LogEntry, Message, NodeId, PersistRecord, Snapshot, TimerKind, _short, is_address_entry, is_config_command
@@ -96,6 +96,10 @@ READ_SLICE = 0.005
 APPLY_SLICE = 0.005
 #: Seconds until a snapshot that could not be taken is tried again.
 SNAPSHOT_AGAIN = 60.0
+#: Bytes a second at which a server that has taken no snapshot since it started expects to take one.
+SNAPSHOT_RATE = 100e6
+#: Where snapshots are slow each server takes its next one after this much to all of the log that snapshot_expansion allows, at random.
+SNAPSHOT_SPREAD = 0.75
 #: With more than this many committed entries still to apply, a leader places no more commands, and
 #: APPLY_LONG is the slice: well under an election timeout, as the loop is held for all of it.
 APPLY_BEHIND = 64
@@ -280,6 +284,11 @@ class Server:
         self.snapshot_failure: Optional[str] = None
         self._snapshot_again = 0.0  # after a failure, not tried before then unless asked for
         self._snapshot_asked = False
+        self._snapshot_took: Optional[float] = None  # seconds for which the last one held the event loop
+        self._snapshot_share = 1.0  # of snapshot_expansion, at which the next one is due (SNAPSHOT_SPREAD)
+        self._handing_over: Optional[float] = None  # a leader whose snapshot is due has asked another to lead, and waits until then
+        self._asked_to_lead = False  # whether it has asked: not while a transfer that someone else began is under way
+        self._leads_since: Optional[float] = None
         max_frame = (transport_options or {}).get("max_frame", MAX_FRAME)
         # A snapshot piece is ASCII JSON text, which JSON-encodes to at most 2 bytes a character
         # (a quote or backslash gains a backslash), plus the message's other fields.
@@ -1324,6 +1333,12 @@ class Server:
             self._commits.append((self._sync_asked, v.commit_index))
         self._note_leader(v.leader_id)
         self._events.seen(v)
+        if v.role != "leader":
+            self._leads_since = None
+            if self._handing_over is not None and v.leader_id is not None:
+                self._enqueue(self._handed_over)
+        elif self._leads_since is None:
+            self._leads_since = self.now()
         seen = (v.term, v.role)
         if seen == self._seen:
             return
@@ -1496,21 +1511,79 @@ class Server:
         that the log is not cut. Tried again only after a while, as it holds the event loop."""
         if self.snapshot_failure is not None and not self._snapshot_asked and self.now() < self._snapshot_again:
             return NO_SNAPSHOT
+        if not self._snapshot_asked and self.snapshot_failure is None and self._another_first():
+            return NO_SNAPSHOT
+        self._handing_over = None
+        began = time.monotonic()
         try:
             snap = self.sessions.snapshot()
             if self._placed_at:
                 snap["addresses"] = [a for _, a in sorted(self._placed_at.items())]
             if self._origin is not None:
                 snap["origin"] = self._origin
-            data = snapshot_copy(snap)
+            data = encode_snapshot(snap)
         except Exception as e:
             self.snapshot_failure = error_text(e)[:300]
             self._snapshot_again = self.now() + SNAPSHOT_AGAIN
             self._events.snapshot_failed(self.snapshot_failure)
             return NO_SNAPSHOT
+        # The node keeps the end of the log that it is about to cut, for a server that lacks only that: about as many bytes as
+        # the snapshot has, past which the snapshot is the less to send, and no more than the log had in memory until now.
+        share = min(1.0, len(data.json) / max(1, self.storage.log_bytes))
+        self.config.trailing_entries = math.ceil(self._since_snapshot * share)
         self._since_snapshot = 0
         self.snapshot_failure = None
+        self._snapshot_took = time.monotonic() - began
+        self._snapshot_share = _random.uniform(SNAPSHOT_SPREAD, 1.0) if self._snapshot_slow() else 1.0
         return data
+
+    def _snapshot_slow(self) -> bool:
+        """Whether a snapshot is likely to hold the event loop for long enough that a leader could lose its office."""
+        took = self._snapshot_took if self._snapshot_took is not None else self.storage.checkpoint_bytes / SNAPSHOT_RATE
+        return took > (self.config.election_timeout_min_ms - self.config.heartbeat_interval_ms) / 2000
+
+    def _another_first(self) -> bool:
+        """Whether to put off a snapshot that is due, as this server leads and it would be slow: no write is answered while a leader
+        takes one, and with a follower that does, they go on. So another server is asked to lead first, once; if none does in time, or
+        there is none to ask, the snapshot is taken as it is. The one that led before is likely to be taking its own just now, so a new
+        leader leaves it the time to."""
+        if not self._snapshot_slow() or self._node().view().role != "leader":
+            return False
+        v, now, patience = self._node().view(), self.now(), self.config.election_timeout_max_ms / 1000
+        if self._handing_over is None:
+            if v.transfer_target is None and (v.catch_up is not None or self._successor() is None):
+                return False
+            if self._leads_since is None:
+                self._leads_since = now
+            if now - self._leads_since < max(patience, 2 * (self._snapshot_took or 0)):
+                return True
+            self._handing_over, self._asked_to_lead = now + 2 * patience, False
+        if now >= self._handing_over:
+            return False
+        if not self._asked_to_lead and v.transfer_target is None:
+            self._enqueue(self._hand_over)  # not from here: the node is applying entries
+        return True
+
+    def _successor(self) -> Optional[NodeId]:
+        """The voter that is likely to lead soonest, if this leader hands over: the one that holds the most, of those heard from at about
+        the time of the last that was heard. Not of now: while a slow command holds the event loop nobody is heard."""
+        node = self._node()
+        held, recent = node.progress(), 2 * self.config.heartbeat_interval_ms / 1000
+        heard = {i: self.heard_at[i] for i in node.view().voters if i != self.id and i in self.heard_at}
+        near = [i for i, at in heard.items() if max(heard.values()) - at <= recent]
+        return max(near, key=lambda i: held.get(i, 0), default=None)
+
+    def _hand_over(self) -> None:
+        to = self._successor()
+        if to is not None and self._handing_over is not None and not self._asked_to_lead and self._node().transfer_leadership(to):
+            self._asked_to_lead = True
+            self._events.handing_over(to)
+
+    def _handed_over(self) -> None:
+        """Another leads: the snapshot that waited for that is taken now, or this server might lead again before it is."""
+        if self._handing_over is not None and self._node().view().role != "leader":
+            self._handing_over = None
+            self._node().take_snapshot()
 
     def _restore(self, snap: Snapshot) -> None:
         self.sessions.restore(_json_copy(snap["data"]))
@@ -1529,7 +1602,7 @@ class Server:
         snapshot_expansion times the checkpoint's, and not before."""
         if self.snapshot_expansion is None or self.min_snapshot_threshold <= 0:
             return
-        if self.storage.log_bytes >= self.snapshot_expansion * self.storage.checkpoint_bytes:
+        if self.storage.log_bytes >= self._snapshot_share * self.snapshot_expansion * self.storage.checkpoint_bytes:
             self.config.snapshot_threshold = max(self.min_snapshot_threshold, self._since_snapshot)
         else:
             self.config.snapshot_threshold = sys.maxsize

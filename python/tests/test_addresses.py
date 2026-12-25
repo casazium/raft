@@ -1,6 +1,7 @@
 """Servers added by address, which the log tells the others (DECISIONS.md, "Addresses in the log")."""
 
 import asyncio
+import json
 import os
 import random
 import unittest
@@ -286,7 +287,7 @@ class AddressesTest(PlainServers):
             self.assertEqual((said(), [i for i, _ in one._placing_at]), ({3: 7, 2: 9}, [101, 102]))
             one._apply(101, log[1])
             self.assertEqual(said(), {3: 7, 2: 9})
-            self.assertEqual([a["server"] for a in one._snapshot()["addresses"]], [2, 3])  # in one order everywhere, whatever the log's
+            self.assertEqual([a["server"] for a in json.loads(one._snapshot().json)["addresses"]], [2, 3])  # in one order everywhere, whatever the log's
             one._addresses_logged(102, [])
             self.assertEqual(said(), {3: 7, 2: 8})
             one._addresses_logged(110, [log[0], log[2]])

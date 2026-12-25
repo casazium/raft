@@ -314,6 +314,10 @@ class Events:
         self.say(logging.ERROR, "snapshot_failed", f"took no snapshot, and keeps its whole log, which grows until it can: {why}", why=why)
 
     @_harmless
+    def handing_over(self, to: NodeId) -> None:
+        self.say(logging.INFO, "handing_over", f"asks server {to} to lead, as its own snapshot is due and may take too long for a leader", peer=to)
+
+    @_harmless
     def snapshot_to(self, peer: NodeId, index: int) -> None:
         since = self.sending.get(peer)
         if since is not None:  # said: a newer one, or a piece more

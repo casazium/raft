@@ -94,7 +94,7 @@ from typing import Any, Callable, Iterator, Optional, TypeVar, cast
 
 from .heard import Heard
 from .metrics import Histogram
-from .types import NodeId, PersistentState, PersistRecord, _check_entries, _check_record, _check_snapshot, _check_term_vote, _short, is_address_entry
+from .types import Encoded, NodeId, PersistentState, PersistRecord, _check_entries, _check_record, _check_snapshot, _check_term_vote, _short, is_address_entry
 
 _LEN = struct.Struct(">II")  # payload length, payload CRC-32
 _LEN_CRC = struct.Struct(">I")  # CRC-32 of the eight bytes before it
@@ -203,13 +203,14 @@ def _dumps(v: Any, limit: int = MAX_STORED_DEPTH) -> bytes:
     return out
 
 
-def snapshot_copy(data: Any) -> Any:
-    """A snapshot's data as it will be read back. Raises ValueError or TypeError for what could not be written, which persist() would
-    find too late: the node has cut its log by then. A checkpoint holds it 3 levels down (checkpoint, state, snapshot)."""
+def encode_snapshot(data: Any) -> Encoded:
+    """A snapshot's data as it will be written, for the node to keep. Raises ValueError or TypeError for what could not be written, which persist() would
+    find too late: the node has cut its log by then. A checkpoint holds it 3 levels down (checkpoint, state, snapshot).
+    What the server itself puts in it must be plain dicts and lists, as the format is told from those."""
     out = _dumps(data, MAX_STORED_DEPTH - 3)
     if len(out) > SNAPSHOT_MAX:
         raise ValueError(f"a snapshot of {len(out)} bytes, over the most that is written ({SNAPSHOT_MAX})")
-    return json.loads(out)
+    return Encoded(out, _format_for({"snapshot": {"data": data}}))
 
 
 #: How sync() reaches the disk. "full": F_FULLFSYNC where the OS has it (macOS), else fsync. "fsync":
@@ -928,7 +929,7 @@ class Storage:
             _dumps({k: v for k, v in record.items() if k != "snapshot"})
             state = _fold(None if self._state is None else {**self._state, "log": list(self._state["log"])}, record)
             fmt = max(self._format, _format_for(record))
-            frame = encode_frame(_dumps({"format": fmt, "node": self.node_id, "state": state}))
+            frame = encode_frame(_checkpoint_json(fmt, self.node_id, state))
             self.writes += 1
             self._format = fmt
             self._state = state
@@ -1051,8 +1052,21 @@ class Storage:
         return os.path.join(self.path, f"{kind}-{gen:020d}")
 
 
+def _checkpoint_json(fmt: int, node_id: NodeId, state: PersistentState) -> bytes:
+    snap = state["snapshot"]
+    if snap is None or type(snap["data"]) is not Encoded:
+        return _dumps({"format": fmt, "node": node_id, "state": state})
+    # The data, by far the most of it, goes in as it is, last in the snapshot, and that last in the state.
+    rest = _dumps({"format": fmt, "node": node_id, "state": {k: v for k, v in state.items() if k != "snapshot"}})
+    about = _dumps({k: v for k, v in snap.items() if k != "data"})
+    return b"".join((rest[:-2], b',"snapshot":', about[:-1], b',"data":', snap["data"].json, b"}}}"))
+
+
 def _format_for(record: PersistRecord) -> int:
     """The first format whose servers read all that a record holds."""
+    data = record["snapshot"].get("data") if record.get("snapshot") else None
+    if type(data) is Encoded:
+        return max(data.format, _format_for({k: v for k, v in record.items() if k != "snapshot"}))
     return FORMAT if _names_an_origin(record) or _names_an_address(record) else _OWNED if _names_an_owner(record) else _PLAIN
 
 

@@ -7698,7 +7698,7 @@ sparse with pauses. A read must now see what any server knew to be committed, th
 - **A follower slower than its leader** still falls behind without limit: it acknowledges what it has stored. With commands that cost it twice what they cost the leader, up to 2,983 entries in 30 s, and with the leader then killed the
   next write took 1.1 to 1.3 s (0.6 to 0.9 s before, when such a load kept deposing leaders instead).
 - **One command** still holds the loop for as long as it takes.
-- **A snapshot** copies every session's recorded results in one go: 300 of 500 KB hold the loop for 0.39 s, as before.
+- **A snapshot** copies every session's recorded results in one go: 300 of 500 KB hold the loop for 0.39 s, as before. (Since "Snapshots that do not stop writes" the state is encoded once, and a leader has another lead first.)
 - **Fairness:** the client writing one at a time gets about 9 writes a second beside that load, not 1,150. Quotas are for that.
 
 **Review.** One independent review, in its own copy. It found no violation in 2,250 seeds of eight mixes with pauses, and nothing left behind in 79 runs of clients that hang up, time out or are cut off. It changed the design:
@@ -7994,7 +7994,7 @@ So there was no way to back up a running server, and none to restore.
 - **`backup` runs on the server's machine,** and the file is not encrypted.
 - **Ids that the old cluster removed** before the backup are not in it, and an old cluster without a name cannot be told from the new one by name. The origin still keeps their entries out.
 - **Whether the state machine takes the data** is known only when the restored server starts.
-- **A leader that snapshots by itself** (`snapshot_threshold`) stops for as long as one that is asked to, and then has no log left for those that are behind. It did so before this change.
+- **A leader that snapshots by itself** (`snapshot_threshold`) stops for as long as one that is asked to, and then has no log left for those that are behind. It did so before this change. (Fixed since: "Snapshots that do not stop writes".)
 - **Every new cluster connects once more** than before, at its first entry.
 
 **Review.** One independent review, in its own copy, which changed the design. What `backup` copies held (3,481 backups in 45 s of snapshots and kills, none bad), and so did what `snapshot` promises (175 of 175), sessions, and the old
@@ -8211,7 +8211,7 @@ Dated 2026-12-25; the third piece of phase 6 of `PRODUCTION_PLAN.md`.
 - **`python/THREAT_MODEL.md`** has who is trusted with what, what is defended against, what is only slowed, and what is not defended against. Each defence names the test that tries it, and a test checks that they exist. It is in the sdist.
 - **A server that cannot take a snapshot goes on without it.** What would have stopped it stops the same on every server and after every restart, so stopping protects nothing: the state in memory is as good as it was, and so is the log. The price is a log that is not cut.
   - `Host.snapshot()` may give nothing (`undefined`; `NO_SNAPSHOT` in Python, as `None` is a state). The node asks before it cuts anything, and then changes nothing. This is in both languages. The recordings replay as before.
-  - The server looks at what it is given as the storage will: `storage.snapshot_copy` writes it and reads it back, to the depth that a checkpoint leaves it. After the node has cut its log would be too late. It also refuses more than 1 GiB, as a checkpoint past 2 GiB would be written and never read back (known from the code, not tried).
+  - The server looks at what it is given as the storage will: `storage.snapshot_copy` writes it and reads it back, to the depth that a checkpoint leaves it. After the node has cut its log would be too late. (Since "Snapshots that do not stop writes" it is `encode_snapshot`, which keeps what it wrote rather than read it back.) It also refuses more than 1 GiB, as a checkpoint past 2 GiB would be written and never read back (known from the code, not tried).
   - It says so: `snapshot_failed` at ERROR, `raft_snapshot_failing`, and an alert and a row in the guide. It tries again after 60 s, whether or not anything is applied, as trying holds the event loop; one that is asked for is tried at once, and refused with the reason.
   - An `apply()` that raises after it changed something, or whose result cannot be written, is as before: the change stays, on every server.
 - **An exception's text is made in one place,** `session.error_text`, which cannot raise: for a refused command, a failed query and a failed snapshot.
@@ -8277,3 +8277,77 @@ Dated 2026-12-25. The operator asked for `raft.casazium.com`, with the guides an
 | on a phone three of the bar's seven links were out of sight, with no sign of it | the bar wraps |
 
 **Tests:** `test/site.test.ts` (14). **Mutants:** 32 in TypeScript, all caught; the copies that `scripts/mutate.ts` makes now have the site's sources too.
+
+## Snapshots that do not stop writes
+
+*2026-12-25, on top of `5ddcd2e`. Both languages for the node, Python for the server.*
+
+**The problem.** "Backup and restore" left this open: a leader that snapshots a large state by itself stops for as long as that takes, and then has no log left for those that are behind. Three server processes, 16 clients that write without a
+pause, 3.11, election timeouts of 300 to 600 ms, snapshots made frequent by a small `snapshot_expansion` (0.1 and 0.04). "Stopped" is the sum of the gaps over 0.1 s between answers. Three runs each, of 15 s before and 12 s now:
+
+| state | | stopped | longest gap | elections | whole snapshots sent | writes a second |
+| --- | --- | --- | --- | --- | --- | --- |
+| 400,000 keys (38 MB) | before | 4.3, 4.5, 5.3 s | 0.59, 0.57, 1.63 s | 8, 6, 9 | 1, 3, 5 | 5.0, 4.3, 3.7 thousand |
+| | now | 0.4, 0.5, 0.5 s | 0.15, 0.21, 0.16 s | the first, and one for each of 8, 9, 7 hand-overs | 0 | 7.7, 7.7, 7.6 thousand |
+| 1,000,000 keys (96 MB) | before | 22, 38, 20 s, past the end of the 15 | 4.5, 8.0, 6.1 s | 13, 16, 13 | 20, 38, 19 | 0.1, 1.6, 1.7 thousand |
+| | now | 1.2, 1.8, 1.6 s | 0.41, 0.66, 0.46 s | the first, for 8, 6, 6 hand-overs, and 0, 2, 1 others | 0 | 7.1, 6.8, 6.8 thousand |
+
+At a million keys one snapshot takes longer than the shortest election timeout, so a hand-over cannot always spare an election: in 10 more runs there were 0 to 2 besides, and never a whole snapshot sent.
+
+**Two causes, and each makes the other worse.**
+
+- *A snapshot cut the whole log.* A server that lacked one entry was then sent the whole state, which it had. So was one that a new leader had not heard from: silent for a heartbeat, it was sent what follows the last entry it was known to have, which was none.
+- *A snapshot held the event loop.* The state was encoded, read back (to see that it can be), and encoded again for the disk: 0.81 and 0.36 s of a million keys on 3.11. The leader lost its office, the next had to send the state, and then took a snapshot of its own, as all servers come to theirs at about the same entry.
+
+**What changed in the node:**
+
+- `trailingEntries` (`trailing_entries`): that many of the last entries that a server's own snapshot cuts are kept in memory, and sent to a server that lacks no more. 0 by default, and then a node does what it did, to the byte: 60 seeds of each of the 10 older profiles, and all recordings.
+  - Only from the log that this snapshot cuts, so what is kept is never more than the log just was. They are not stored, and gone after a snapshot from a leader, which need not follow on from them.
+- A new leader that has not heard from a server sends it the first of what was kept, not the snapshot, for two election timeouts. The server may only be busy, with its own snapshot, for which it has just handed over. If it lacks more it says so, and gets the snapshot.
+  - *Not for ever.* A first version had no limit, and 403 of 4,000 simulated runs never settled: a server that has matched its leader holds a request that comes before its turn and says nothing, until what goes before it comes ("A new leader's first requests"). If the leader has not heard that it matched, both wait. With the limit, and only for a server never heard from, 0 of 4,000.
+
+**What changed in the server:**
+
+- **The state is encoded once.** `encode_snapshot` gives the text (`types.Encoded`), and the checkpoint and what a leader sends are made of it. A checkpoint is the same to the byte. It is not read back: what `_dumps` takes can be read, which the depth and size limits see to.
+- **A leader has another lead first.** When a snapshot is due that would take over half of what a leader can be silent for (the shortest election timeout less a heartbeat), it asks the server that holds the most, of those last heard at about the same time, and takes the snapshot once that one leads. So writes wait for a hand-over, mostly under 0.1 s, not for the snapshot.
+  - It asks once, and waits for two election timeouts, in which a transfer that someone else began may end first. If nobody took over it takes the snapshot all the same. At once if there is nobody to ask, if a new server is being caught up (which a hand-over would end), after one that failed, or if it was asked for.
+  - A new leader waits before it does the same, for an election timeout or twice what a snapshot takes: the last leader is likely to be at its own just then.
+  - How long one takes is what the last one took. Before the first since a start it is taken to be 100 MB/s of the checkpoint.
+- **Not all at once.** Where snapshots are slow each is due at 75 to 100% of `snapshot_expansion`, at random, as two of three servers at it at the same time commit nothing.
+- **It keeps about as many bytes of entries as the snapshot has:** past that the snapshot is the less to send.
+- `handing_over` in the log says when, and to whom.
+
+**Rejected:**
+
+- *Encoding in a thread or a forked process.* A thread holds the interpreter's lock while it encodes. A fork of a process with threads (syncs run in them) is not safe, and doubles the memory as it is written to.
+- *Encoding a slice at a time.* The state machine may change what it gave with the next entry.
+- *Keeping entries over several snapshots.* Then what a server holds has no bound but a setting.
+- *A fixed share for each server,* rather than a random one: they drift, and meet again after a snapshot is sent.
+
+**Not covered:**
+
+- **The hand-over itself, and followers that stall.** Writes still paused for up to 0.86 s with a million keys at 300 ms: two servers at a snapshot at the same time, or a leader's first after a start, which is only guessed at.
+- **A state that has grown a lot since the last snapshot,** up to 5 times with `snapshot_expansion=4`. Slow is what the last one was, so the first that is slow is taken by the leader, and by all servers at about the same entry: up to 0.23 s for
+  56 MB after one of 11 MB, 2 of 4 runs, and one lost office. Once for each such step. To count the log as growth would have a state that is only overwritten change its leader for snapshots that take 0.03 s.
+- **A server that is heard but cannot take over** costs up to one election timeout without writes, and then the snapshot's.
+- **One server alone, or with no other that answers,** stops for as long as a snapshot takes, as before. So does a leader that is asked for one (0.43 to 0.45 s with a million keys, from 1.17 to 1.22 s before, 3 runs of each), and a server that is sent one, which reads, writes and restores it in one go.
+- **`snapshot_expansion=None`** keeps its threshold exactly, so servers come to theirs at the same entry.
+- **`propose()` on the leader** ends in `NotLeader` more often with a large state. The client goes on by itself.
+
+**Review.** One independent review, in its own copy. In the node it found no fault: 20,000 simulated runs of its own in 10 configurations broke no rule and all settled, and 120 recordings of them replayed in Python to the byte. In the server and the tests it did:
+
+| found | then | now |
+| --- | --- | --- |
+| commands of 0.12 s hold the event loop, so that no server had been heard "just now", and the leader took the snapshot itself | 3 of 3 runs; with processes 6 of 12 and 7 of 15 snapshots | 0 of 3; 0 of 12 |
+| a snapshot due during someone's transfer to a dead server: nobody was asked after that failed | the leader took it, 3 of 3 | a follower did, 3 of 3 |
+| at least 64 entries were kept, however large | 16 MB beside a checkpoint of 0.5 MB | as many bytes as the snapshot |
+| entries kept past a snapshot that leaves the end of the log go out under wrong indexes: the code was right, and no test would have noticed otherwise | the mutant lived, in both languages | caught |
+| `test_a_lagging_follower_gets_one_snapshot_per_interval_not_one_per_heartbeat` failed, as a new leader now asks first | 20 of 24 | it lets that time pass: 0 of 60 |
+
+11 of the 41 bugs it planted lived; those that change what a server does have tests now. It also saw that `encode_snapshot` tells the format from plain dicts and lists only, which is what the server gives it; its docstring says so.
+
+*Tried and dropped:* not to ask a server that is silent until half the time is gone, as it may be at its own snapshot. Five runs each at a million keys were no better, and with slow commands the leader took 2 of 12 snapshots again.
+
+**Tests:** `test_big_snapshots.py` (30), 10 in `test/snapshots.test.ts`, a row in each `config` test, and a simulator profile, `kept`, with a recording replayed in Python. 4,000 seeds of it broke no rule and all settled.
+
+**Mutants:** 65 in Python and 20 in TypeScript, all caught. Older ones whose code moved were re-anchored, with the same intent and tests.

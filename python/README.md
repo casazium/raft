@@ -289,9 +289,20 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   section 5.1.2). `RaftConfig.snapshot_threshold` (32 by default) is the fewest entries between
   snapshots, and 0 still turns them off; `snapshot_expansion=None` snapshots every
   `snapshot_threshold` entries instead. The log on disk, its entries in memory, and the replay
-  after a restart grow to at most about 4 times the snapshot. To do this the server changes
+  after a restart grow to at most about 4 times the snapshot. (A snapshot that is put off, below, lets
+  them grow a little longer.) To do this the server changes
   `snapshot_threshold` in `server.config`, its own copy of the `RaftConfig` it was given, which
   reads `sys.maxsize` while the log is short of the limit.
+- A server answers nothing while it takes a snapshot: about 0.4 s for 100 MB in a million keys. When one is
+  due that would take over half of what a leader can be silent for (`election_timeout_min_ms` less a
+  heartbeat), a leader first asks another server to lead (`handing_over` in the log), and takes it as a
+  follower, so writes wait for a change of leader rather than for the snapshot. If none takes over it
+  takes it all the same. Such servers snapshot at 75 to 100% of `snapshot_expansion`, at random, so that
+  they do not all do so at once; with `snapshot_expansion=None` they may. So with a large state the leader
+  changes now and then, and `propose()` on one server ends in `NotLeader`: use the client, or ask who leads.
+- A server keeps in memory the last entries that its snapshot cut from the log, about as many bytes as the
+  snapshot, and sends those to a follower that lacks no more, rather than the whole state. It sets
+  `trailing_entries` in `server.config` for that, whatever it was given.
 
 Design, tests and measurements: `DECISIONS.md`, "Python host".
 
@@ -485,8 +496,8 @@ python -m raft_kv backup /var/lib/raft/3 FILE     # on server 3's machine, while
 ```
 
 - **Do not copy the directory of a running server.** A third of such copies did not open (DECISIONS.md, "Backup and restore").
-- A leader that others follow is refused, unless with `--leading`: it does nothing else while it makes the snapshot. With 98 MB of state in a million keys and election timeouts of 300 to 600 ms, it lost its office, and
-  writes stopped for 7 to 33 s. On a follower they went on.
+- A leader that others follow is refused, unless with `--leading`: it does nothing else while it makes the snapshot. With 96 MB of state in a million keys and election
+  timeouts of 300 to 600 ms, writes stopped for 0.45 s, and it can lose its office. On a follower they go on.
 - `backup` alone copies the newest snapshot there is, which can be old: a server makes one by itself only when its log has grown. It says when that one was made. It changes nothing in the directory, and works on that of a stopped server too.
 - With no leader, `snapshot --stale` has a server write what it has applied, and says nothing of what it may lack.
 - FILE holds all of the application's data, in the clear, and only its owner may read it. Copy it to another machine.
@@ -564,6 +575,7 @@ Without `JsonLines` the message says the same, and a record's `raft` attribute h
 | `elected`, `stepped_down`, `leader_known`, `leader_lost`, `no_leader` | who leads, why one no longer does, and for how long nobody has (after 2 s, then ever more seldom) |
 | `voters_changed`, `voters_committed`, `catch_up_started`, `catch_up_ended`, `transfer_started`, `transfer_failed`, `change_refused` | changes of members and of leader |
 | `snapshot_taken`, `snapshot_failed`, `snapshot_sending`, `snapshot_sent`, `snapshot_received` | snapshots; and one that could not be taken, for what the state machine holds |
+| `handing_over` | a leader whose own snapshot is due, and slow, asks another to lead first |
 | `peer_gone`, `peer_silent`, `peer_back` | no connection to a peer; one on which nothing comes; and the end of either |
 | `disk_slow`, `disk_hung`, `disk_answers`, `loop_held` | a sync as long as an election timeout; one past `copy_limit`; and this process itself doing nothing for that long |
 | `admin` | who asked from outside for a change of members or leader, or for a snapshot |

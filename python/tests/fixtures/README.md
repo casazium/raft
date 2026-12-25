@@ -16,7 +16,8 @@ and the bugs `followerSkipsApplyWait`, `leaseAfterAbortedTransfer`, `multiServer
 snapshot kept from its first piece" (on top of `8f645d3`), every profile but sparse, and the bug
 `leaseAfterAbortedTransfer`. The pauses profile was added on 2026-12-23, for "Entries applied a slice at
 a time" (on top of `7d641f7`); the others, whose nodes do not pause, still replay as they were. So do all of them
-with the asked profile, added on 2026-12-24 for "Backup and restore" (on top of `ed87625`), whose servers are asked for snapshots.
+with the asked profile, added on 2026-12-24 for "Backup and restore" (on top of `ed87625`), whose servers are asked for snapshots, and with the
+kept profile, added on 2026-12-25 for "Snapshots that do not stop writes" (on top of `5ddcd2e`), whose servers keep entries that their snapshots cut.
 
 - `profile-<name>-seed1.jsonl.gz`: seed 1 of each fault profile, from
   `npm run record -- --seeds 20 --out DIR` (the file `DIR/<name>/1.jsonl.gz`). Every node

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { KvStore, type KvCommand } from '../src/kv.ts';
-import { CATCH_UP_PATIENCE, RaftNode, defaultTimings, type PlantedBugs } from '../src/node.ts';
+import { CATCH_UP_PATIENCE, RaftNode, defaultTimings, type PlantedBugs, type RaftConfig } from '../src/node.ts';
 import type { Host, InstallSnapshot, LogEntry, Message, NodeId, PersistentState, Snapshot } from '../src/types.ts';
 import { snapshotText } from '../src/types.ts';
 import { SimDisk } from '../sim/disk.ts';
@@ -569,4 +569,205 @@ test('servers asked at random to snapshot: invariants hold, and the nemesis did 
   }
   assert.ok(asked >= 20, `asked ${asked} times`);
   assert.equal(soak(201, profiles.pauses).snapshotsAsked, 0);
+});
+
+// --- Entries kept from before a snapshot (DECISIONS.md, "Snapshots that do not stop writes") ----
+
+type Kept = { host: Host; sent: { to: NodeId; msg: Message }[] };
+
+/** Node 0 leading {0,1,2} in term 3 with entries 1 to `last` (terms 1, 1, 2, then 3) committed by server 1, keeping `trailingEntries`. */
+function keeper(trailingEntries: number | undefined, last = 8, more: Partial<RaftConfig> = {}): { n: RaftNode; r: Kept } {
+  const sent: Kept['sent'] = [];
+  const r: Kept = { sent, host: { ...recorder().host, persist: () => {}, send: (to, msg) => void sent.push({ to, msg }) } };
+  const n = new RaftNode(0, [0, 1, 2], r.host,
+    { ...defaultTimings, random: () => 0.5, preVote: false, noopOnElection: false, snapshotThreshold: 0, trailingEntries, ...more },
+    { currentTerm: 2, votedFor: null, log: [entry(1, 'e1'), entry(1, 'e2'), entry(2, 'e3')], snapshot: null });
+  n.start();
+  n.onTimer('election');
+  n.onMessage(1, { type: 'RequestVoteReply', term: 3, voteGranted: true });
+  for (let i = 4; i <= last; i++) n.propose(`e${i}`);
+  taken(n, 1, last);
+  assert.equal(n.view().commitIndex, last);
+  return { n, r };
+}
+
+const taken = (n: RaftNode, from: NodeId, matchIndex: number): void =>
+  n.onMessage(from, { type: 'AppendEntriesReply', term: 3, success: true, matchIndex, round: 0, prevLogIndex: matchIndex });
+
+/** Server 2 says that its log ends at `at`: what it is sent next. */
+function next(n: RaftNode, r: Kept, at: number, prevLogIndex = at + 1): Message {
+  r.sent.length = 0;
+  n.onMessage(2, { type: 'AppendEntriesReply', term: 3, success: false, matchIndex: at, round: 0, prevLogIndex });
+  assert.equal(r.sent.length, 1);
+  return (r.sent[0] as Kept['sent'][number]).msg;
+}
+
+const names = (m: Message): unknown[] => {
+  assert.ok(m.type === 'AppendEntries', m.type);
+  return [m.prevLogIndex, m.prevLogTerm, ...m.entries.map((e) => e.command)];
+};
+
+test('a server that lacks only what was kept is sent entries, and one that lacks more the snapshot', () => {
+  for (const [at, keep, want] of [
+    [5, 3, [5, 3, 'e6', 'e7', 'e8']], // exactly what was kept, after an entry that was not
+    [6, 3, [6, 3, 'e7', 'e8']],
+    [4, 3, null],
+    [2, 6, [2, 1, 'e3', 'e4', 'e5', 'e6', 'e7', 'e8']], // the term before them is that entry's own
+    [3, 6, [3, 2, 'e4', 'e5', 'e6', 'e7', 'e8']],
+    [0, 8, [0, 0, 'e1', 'e2', 'e3', 'e4', 'e5', 'e6', 'e7', 'e8']], // all that there ever was
+    [0, 100, [0, 0, 'e1', 'e2', 'e3', 'e4', 'e5', 'e6', 'e7', 'e8']],
+    [0, 7, null],
+    [7, 0, null],
+    [7, undefined, null],
+  ] as const) {
+    const { n, r } = keeper(keep);
+    assert.equal(n.takeSnapshot(), 8);
+    assert.equal(n.logEntries().length, 0, 'the log itself is cut');
+    const m = next(n, r, at);
+    if (want === null) assert.equal(m.type, 'InstallSnapshot', `at ${at}, keeping ${keep}`);
+    else assert.deepEqual(names(m), want, `at ${at}, keeping ${keep}`);
+  }
+});
+
+test('one message goes on from what was kept into the log, and is no longer than any other', () => {
+  for (const [most, want] of [[64, ['e7', 'e8', 'e9', 'e10']], [3, ['e7', 'e8', 'e9']], [2, ['e7', 'e8']], [1, ['e7']]] as const) {
+    const { n, r } = keeper(4, 8, { maxEntriesPerMessage: most });
+    n.takeSnapshot();
+    n.propose('e9');
+    n.propose('e10');
+    assert.deepEqual(names(next(n, r, 6)), [6, 3, ...want]);
+  }
+});
+
+test('only what the last snapshot cut is kept', () => {
+  const { n, r } = keeper(5);
+  n.takeSnapshot();
+  n.propose('e9');
+  n.propose('e10');
+  taken(n, 1, 10);
+  assert.equal(n.takeSnapshot(), 10);
+  assert.deepEqual(names(next(n, r, 8)), [8, 3, 'e9', 'e10'], 'two were cut');
+  assert.equal(next(n, r, 7, 8).type, 'InstallSnapshot');
+});
+
+test('a snapshot from another leader leaves nothing kept', () => {
+  const { n, r } = keeper(5);
+  n.takeSnapshot(); // keeps 4 to 8
+  // Another leads, and this server lacks what it has: its snapshot reaches 20.
+  n.onMessage(1, { type: 'InstallSnapshot', term: 4, leaderId: 1, lastIncludedIndex: 20, lastIncludedTerm: 4, config: [0, 1, 2], offset: 0, data: 'null', done: true, round: 0 });
+  assert.equal(n.view().snapshotIndex, 20);
+  n.onTimer('election');
+  n.onMessage(1, { type: 'RequestVoteReply', term: 5, voteGranted: true });
+  r.sent.length = 0;
+  n.onMessage(2, { type: 'AppendEntriesReply', term: 5, success: false, matchIndex: 17, round: 0, prevLogIndex: 20 });
+  assert.deepEqual(r.sent.map((s) => s.msg.type), ['InstallSnapshot'], 'not e4 to e8 as if they were 16 to 20');
+});
+
+test('a snapshot sent whole goes straight on with entries that the leader has cut since', () => {
+  const { n, r } = keeper(8, 8);
+  n.takeSnapshot();
+  assert.equal(names(next(n, r, 0)).length, 10);
+  // Restarted, it has kept nothing, and sends the snapshot; while it does, it takes another.
+  const m = new RaftNode(0, [0, 1, 2], r.host, { ...defaultTimings, random: () => 0.5, preVote: false, noopOnElection: false, snapshotThreshold: 0, trailingEntries: 8 },
+    { currentTerm: 2, votedFor: null, log: [], snapshot: n.snapshotInfo() });
+  m.start();
+  m.onTimer('election');
+  m.onMessage(1, { type: 'RequestVoteReply', term: 3, voteGranted: true });
+  assert.equal(next(m, r, 0, 8).type, 'InstallSnapshot');
+  m.propose('e9');
+  m.propose('e10');
+  taken(m, 1, 10);
+  assert.equal(m.takeSnapshot(), 10);
+  r.sent.length = 0;
+  m.onMessage(2, { type: 'InstallSnapshotReply', term: 3, matchIndex: 8, lastIncludedIndex: 8, offset: 4, round: 0 });
+  assert.deepEqual(r.sent.map((s) => names(s.msg)), [[8, 3, 'e9', 'e10']]);
+});
+
+test('a snapshot from another leader that keeps the end of the log leaves nothing kept either', () => {
+  const { n, r } = keeper(5);
+  n.takeSnapshot();
+  const entries = [9, 10, 11, 12].map((i) => ({ term: 4, command: `f${i}` }));
+  n.onMessage(1, { type: 'AppendEntries', term: 4, leaderId: 1, prevLogIndex: 8, prevLogTerm: 3, entries, leaderCommit: 8, round: 0 });
+  n.onMessage(1, { type: 'InstallSnapshot', term: 4, leaderId: 1, lastIncludedIndex: 10, lastIncludedTerm: 4, config: [0, 1, 2], offset: 0, data: 'null', done: true, round: 0 });
+  assert.deepEqual(n.logEntries().map((e) => e.command), ['f11', 'f12']);
+  n.onTimer('election');
+  n.onMessage(1, { type: 'RequestVoteReply', term: 5, voteGranted: true });
+  r.sent.length = 0;
+  n.onMessage(2, { type: 'AppendEntriesReply', term: 5, success: false, matchIndex: 6, round: 0, prevLogIndex: 12 });
+  assert.deepEqual(r.sent.map((s) => s.msg.type), ['InstallSnapshot']);
+});
+
+test('an answer about another snapshot has nothing sent to a server that lacks one entry more than was kept', () => {
+  const { n, r } = keeper(3);
+  n.takeSnapshot();
+  r.sent.length = 0;
+  n.onMessage(2, { type: 'AppendEntriesReply', term: 3, success: false, matchIndex: 4, round: 0, prevLogIndex: 5 });
+  assert.deepEqual(r.sent.map((s) => s.msg.type), ['InstallSnapshot']);
+  r.sent.length = 0;
+  n.onMessage(2, { type: 'InstallSnapshotReply', term: 3, matchIndex: 0, lastIncludedIndex: 7, offset: 0, round: 0 });
+  assert.deepEqual(r.sent, []);
+});
+
+test('without pipelining, a repeated answer to a snapshot has entries that were cut sent again, as those in the log are', () => {
+  const { n, r } = keeper(4, 8, { pipeline: false });
+  n.takeSnapshot();
+  const at6 = (): Message[] => {
+    r.sent.length = 0;
+    n.onMessage(2, { type: 'InstallSnapshotReply', term: 3, matchIndex: 6, lastIncludedIndex: 6, offset: 4, round: 0 });
+    return r.sent.map((s) => s.msg);
+  };
+  for (const time of ['first', 'again']) assert.deepEqual(at6().map(names), [[6, 3, 'e7', 'e8']], time);
+});
+
+test('a server that a new leader has not heard from is sent the first of what was kept, for a while, or until it says that it lacks more', () => {
+  const kept = [3, 2, 'e4', 'e5', 'e6', 'e7', 'e8'];
+  for (const pipeline of [true, false]) {
+    const set = (): [RaftNode, () => Message[]] => {
+      const { n, r } = keeper(5, 8, { pipeline }); // server 2 has not answered it at all
+      n.takeSnapshot();
+      return [n, () => {
+        r.sent.length = 0;
+        n.onTimer('heartbeat');
+        return r.sent.filter((s) => s.to === 2).map((s) => s.msg);
+      }];
+    };
+    const [silent, beat] = set();
+    const beats = 2 * defaultTimings.electionTimeoutMaxMs / defaultTimings.heartbeatIntervalMs;
+    beat();
+    for (let i = 1; i < beats; i++) assert.deepEqual(beat().map(names), [kept], `${pipeline} ${i}`);
+    assert.deepEqual(beat().map((m) => m.type), ['InstallSnapshot']); // it may be holding all that, and wait for what is before it
+
+    const [says, beat2] = set();
+    beat2();
+    assert.deepEqual(beat2().map(names), [kept]);
+    says.onMessage(2, { type: 'AppendEntriesReply', term: 3, success: false, matchIndex: 2, round: 0, prevLogIndex: 3 });
+    assert.deepEqual(beat2().map((m) => m.type), ['InstallSnapshot']);
+
+    const [known, beat3] = set();
+    beat3();
+    known.onMessage(2, { type: 'AppendEntriesReply', term: 3, success: true, matchIndex: 1, round: 0, prevLogIndex: 1 });
+    beat3();
+    assert.deepEqual(beat3().map((m) => m.type), ['InstallSnapshot'], 'where it is known to be, it goes on from there');
+
+    // Elected again, it has heard from nobody again.
+    silent.onMessage(1, { type: 'AppendEntries', term: 4, leaderId: 1, prevLogIndex: 8, prevLogTerm: 3, entries: [], leaderCommit: 8, round: 0 });
+    silent.onTimer('election');
+    silent.onMessage(1, { type: 'RequestVoteReply', term: 5, voteGranted: true });
+    silent.propose('e9');
+    beat();
+    if (pipeline) assert.deepEqual(beat().map(names), [[...kept, 'e9']]);
+  }
+});
+
+test('servers that keep entries: invariants hold, and far fewer snapshots are sent', () => {
+  let kept = 0, installed = 0, without = 0;
+  for (let seed = 301; seed <= 330; seed++) {
+    const r = soak(seed, profiles.kept);
+    assert.deepEqual([r.violation, r.settled], [null, true], `seed ${seed}`);
+    kept += r.keptSent;
+    installed += r.snapshotsInstalled;
+    without += soak(seed, profiles.asked).snapshotsInstalled;
+  }
+  assert.ok(kept > 300, `entries kept were sent ${kept} times`);
+  assert.ok(installed < without / 2, `${installed} snapshots installed, and ${without} with nothing kept`);
 });

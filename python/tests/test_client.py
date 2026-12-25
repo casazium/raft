@@ -823,6 +823,8 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         # On every server, so it holds for whichever leads by now.
         for s in self.servers.values():
             s.transport.snapshot_resend = 60.0
+        # By then whoever leads sends it the snapshot at each heartbeat; a new leader first asks what it lacks.
+        await asyncio.sleep(2.2 * leader.config.election_timeout_max_ms / 1000)
         # Its address is unreachable while it is down, so nothing is "sent on this connection"
         # yet; bring it back and let it catch up.
         await self.start(lagging)

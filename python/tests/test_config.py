@@ -26,6 +26,7 @@ CASES: list[tuple[str, list[Any], list[Any], str]] = [
     ("snapshot_threshold", [0, -1, 1, 2.5, INF, 10**400], NOT_NUMBERS, "a number (0: no snapshots)"),
     ("max_clock_drift", [0, 0.01, 0.999], [-0.01, -1, 1, 20, INF, *NOT_NUMBERS], "a fraction from 0 up to, not including, 1"),
     ("snapshot_chunk_size", [1, MOST], [0, -1, 1.5, 2.0, INF, MOST + 1, *NOT_NUMBERS], "a positive integer"),
+    ("trailing_entries", [0, 1, 1 << 60], [-1, 1.5, 2.0, INF, *NOT_NUMBERS], "a whole number, 0 or more"),
     ("initial_voters", [[0], [3, 1], (0, 1, 2, 3), None], [[], [0, 0], [0, 1, 2, 1], ["a", "a"]],
      "distinct servers, at least one"),
 ]

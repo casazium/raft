@@ -138,6 +138,8 @@ export interface SimOptions {
    * goes on up to APPLY_DELAY_MAX_MS later, handling whatever comes in between. Default false.
    */
   applyPauses?: boolean;
+  /** RaftConfig.trailingEntries: a number of its own for each server, drawn per seed, 0 to 64. Default false: none. */
+  trailingEntries?: boolean;
   /**
    * Record every node at its boundary (sim/recording.ts): one recording per node incarnation, in
    * `recordings`, for replaying into a port. Off by default; it costs memory and time. Given a
@@ -297,6 +299,8 @@ export class Simulator implements FaultTarget {
   snapshotsTaken = 0;
   /** Of those, how many the nemesis asked for. */
   snapshotsAsked = 0;
+  /** AppendEntries that began with entries the sender's snapshot had cut (trailingEntries). */
+  keptSent = 0;
   snapshotsInstalled = 0;
   /** Client attempts after the first, and log entries a replica skipped as repeats. */
   retries = 0;
@@ -472,6 +476,10 @@ export class Simulator implements FaultTarget {
 
     this.applyRng = opts.applyPauses ? root.fork() : null;
     this.applyDue = this.ids.map(() => false);
+    if (opts.trailingEntries) {
+      const trailingRng = root.fork();
+      for (const c of this.configs) c.trailingEntries = trailingRng.int(0, 64);
+    }
 
     this.nodeList = this.ids.map((id) => this.makeNode(id));
     for (const node of this.nodeList) node.start();
@@ -1119,6 +1127,7 @@ export class Simulator implements FaultTarget {
         this.messagesSent++;
         if (msg.type === 'TimeoutNow') this.timeoutNows++;
         if (msg.type === 'ReadIndex') this.readIndexRequests++;
+        if (msg.type === 'AppendEntries' && msg.entries.length > 0 && msg.prevLogIndex < this.node(id).view().snapshotIndex) this.keptSent++;
         for (const delay of this.network.plan(id, to)) {
           if (this.held?.node === id) this.held.sends.push({ to, msg: structuredClone(msg), delay });
           else this.queue.push(this.now + delay, { kind: 'deliver', from: id, to, msg: structuredClone(msg), sentAt: this.now });

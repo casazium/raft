@@ -176,6 +176,13 @@ export interface RaftConfig {
    * each heartbeat. Default 1 MiB.
    */
   snapshotChunkSize?: number;
+  /**
+   * Most entries kept in memory from the log that a snapshot of this server's cuts, for a server that
+   * lacks only those: it is sent them, not the whole snapshot (DECISIONS.md, "Snapshots that do not
+   * stop writes"). Read at each cut, so a host may change it. They are not stored: after a restart, or
+   * a snapshot from a leader, there are none. Default 0.
+   */
+  trailingEntries?: number;
   /** Uniform in [0, 1). Seeded in the simulator. */
   random: () => number;
   plantedBugs?: PlantedBugs;
@@ -227,6 +234,8 @@ export function checkConfig(config: RaftConfig, cluster: readonly NodeId[]): voi
   need(typeof drift === 'number' && drift >= 0 && drift < 1, 'maxClockDrift', 'a fraction from 0 up to, not including, 1', drift);
   const chunk = config.snapshotChunkSize ?? DEFAULT_SNAPSHOT_CHUNK;
   need(positive(chunk) && Number.isInteger(chunk), 'snapshotChunkSize', 'a positive integer', chunk);
+  const trailing = config.trailingEntries ?? 0;
+  need((positive(trailing) || trailing === 0) && Number.isInteger(trailing), 'trailingEntries', 'a whole number, 0 or more', trailing);
   // A repeated voter votes once, but what it acknowledges would count once per copy, so too few
   // servers could commit an entry, and a later leader could lack it. With none, no server leads.
   const voters = config.initialVoters ?? cluster;
@@ -286,6 +295,10 @@ export class RaftNode {
   private snapshot: Snapshot | null = null;
 
   // Volatile state on all servers.
+  /** The last entries that this server's own latest snapshot cut from the log (trailingEntries); the last is the snapshot's. */
+  private kept: readonly LogEntry[] = [];
+  /** The term of the entry before them, at keptBase. */
+  private keptTerm = 0;
   /** snapshotText of `snapshot`, made when it is first sent. */
   private snapshotTextCache: { snapshot: Snapshot; text: string } | null = null;
   /**
@@ -312,6 +325,8 @@ export class RaftNode {
   private matchIndex = new Map<NodeId, number>();
   /** Each server's matchIndex at the previous heartbeat, to tell when it has stalled. */
   private matchAtHeartbeat = new Map<NodeId, number>();
+  /** Heartbeats since this server was elected. */
+  private heartbeats = 0;
   /**
    * Pipelining: the prevLogIndex of the resend a server's last refusal brought about. Refusals of
    * later sends were on the way already, or follow from the same gap: answering each with a resend
@@ -938,6 +953,7 @@ export class RaftNode {
     this.nextIndex.clear();
     this.matchIndex.clear();
     this.matchAtHeartbeat.clear();
+    this.heartbeats = 0;
     this.backedTo.clear();
     this.snapshotSent.clear();
     this.ackedRound.clear();
@@ -970,7 +986,7 @@ export class RaftNode {
       return;
     }
     const next = this.nextIndex.get(peer) ?? this.lastLogIndex() + 1;
-    if (next <= this.snapIndex) return this.sendSnapshotPiece(peer);
+    if (next <= this.keptBase) return this.sendSnapshotPiece(peer);
     const prevLogIndex = next - 1;
     const from = prevLogIndex - this.snapIndex;
     const msg: AppendEntries = {
@@ -979,13 +995,21 @@ export class RaftNode {
       leaderId: this.id,
       prevLogIndex,
       prevLogTerm: this.termAt(prevLogIndex),
-      entries: this.log.slice(from, from + this.config.maxEntriesPerMessage),
+      entries: this.entriesFrom(from, this.config.maxEntriesPerMessage),
       leaderCommit: this.commitIndex,
       round: this.round,
     };
     // Pipelining: assume these arrive, and send whatever comes next after them.
     if (this.config.pipeline !== false) this.nextIndex.set(peer, next + msg.entries.length);
     this.send(peer, msg);
+  }
+
+  /** Up to `most` entries from log[from] on; below 0, `from` counts back into those kept from before the snapshot. */
+  private entriesFrom(from: number, most: number): LogEntry[] {
+    if (from >= 0) return this.log.slice(from, from + most);
+    const at = this.kept.length + from;
+    const kept = this.kept.slice(at, at + most);
+    return kept.concat(this.log.slice(0, most - kept.length));
   }
 
   /**
@@ -1027,11 +1051,15 @@ export class RaftNode {
    * this leader may not). Send again from just past what it is known to hold.
    */
   private rewindStalled(): void {
+    // A server that a new leader has not heard from yet may only be busy, and not lack what was kept: sent the first of that,
+    // it says so if it does. Not for longer, as one that holds requests for a gap (holdEarly) says nothing either.
+    const busy = this.kept.length > 0 && this.heartbeats * this.config.heartbeatIntervalMs < 2 * this.config.electionTimeoutMaxMs;
+    this.heartbeats++;
     for (const p of this.replicaTargets()) {
       const match = this.matchIndex.get(p) ?? 0;
       const next = this.nextIndex.get(p);
       if (next !== undefined && next > match + 1 && this.matchAtHeartbeat.get(p) === match) {
-        this.nextIndex.set(p, match + 1);
+        this.nextIndex.set(p, busy && match === 0 ? Math.min(next, this.keptBase + 1) : match + 1);
         this.backedTo.delete(p);
       }
       this.matchAtHeartbeat.set(p, match);
@@ -1224,6 +1252,7 @@ export class RaftNode {
     this.markDirty(Math.min(this.commitIndex, index) + 1);
     this.log = keep ? this.log.slice(index - this.snapIndex) : [];
     this.termRun = null;
+    this.kept = []; // the snapshot need not follow on from them
     this.snapshot = snap;
     this.commitIndex = index;
     this.lastApplied = index;
@@ -1269,7 +1298,7 @@ export class RaftNode {
     if (sent && (match >= sent.snapshot.lastIncludedIndex || (named && m.offset === 0))) this.snapshotSent.delete(from);
     this.advanceCommitIndex();
     const next = this.nextIndex.get(from) ?? 1;
-    if (next <= this.lastLogIndex() && (next > this.snapIndex || moved || match > before)) this.sendAppendEntries(from);
+    if (next <= this.lastLogIndex() && (next > this.keptBase || moved || match > before)) this.sendAppendEntries(from);
     this.serveReads();
     this.maybeSendTimeoutNow();
     this.catchUpProgress(from);
@@ -1710,7 +1739,11 @@ export class RaftNode {
     const index = this.lastApplied;
     const term = this.bugs.snapshotWrongTerm ? this.currentTerm : this.termAt(index);
     const config = this.bugs.snapshotDropsConfig ? this.initialVoters.slice() : this.configAt(index);
-    this.log = this.log.slice(index - this.snapIndex);
+    const cut = index - this.snapIndex;
+    const keep = Math.min(cut, this.config.trailingEntries ?? 0);
+    this.keptTerm = this.termAt(index - keep);
+    this.kept = this.log.slice(cut - keep, cut);
+    this.log = this.log.slice(cut);
     this.snapshot = { lastIncludedIndex: index, lastIncludedTerm: term, config, data };
     this.persist();
   }
@@ -1933,11 +1966,18 @@ export class RaftNode {
     return this.snapshot?.lastIncludedTerm ?? 0;
   }
 
-  /** Term of the entry at index; 0 past the end. A compacted index has no term to give. */
+  /** The entries above this can be sent as entries; a server that lacks this one needs the snapshot. */
+  private get keptBase(): number {
+    return this.snapIndex - this.kept.length;
+  }
+
+  /** Term of the entry at index; 0 past the end. A compacted index below keptBase has no term to give. */
   private termAt(index: number): number {
     const base = this.snapIndex;
     if (index === base) return this.snapTerm;
-    if (index < base) throw new Error(`node ${this.id}: term of index ${index} asked for, compacted into snapshot ${base}`);
+    const kept = this.keptBase;
+    if (index < kept) throw new Error(`node ${this.id}: term of index ${index} asked for, compacted into snapshot ${base}`);
+    if (index < base) return index === kept ? this.keptTerm : (this.kept[index - kept - 1] as LogEntry).term;
     return this.log[index - base - 1]?.term ?? 0;
   }
 

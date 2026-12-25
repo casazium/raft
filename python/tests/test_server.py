@@ -988,7 +988,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         inside, after = loop.create_future(), loop.create_future()
         s._track({"index": 5, "term": 1}, inside)
         s._track({"index": 9, "term": 1}, after)
-        s._restore({"lastIncludedIndex": 7, "lastIncludedTerm": 1, "config": c.ids, "data": s._snapshot()})
+        s._restore({"lastIncludedIndex": 7, "lastIncludedTerm": 1, "config": c.ids, "data": json.loads(s._snapshot().json)})
         with self.assertRaises(OutcomeUnknown):
             inside.result()
         self.assertFalse(after.done())
@@ -1406,7 +1406,7 @@ class SnapshotExpansionTest(unittest.IsolatedAsyncioTestCase):
         s = self.server()
         big = {"d": {str(i): "x" * 100 for i in range(40)}}
         s.storage.persist({"snapshot": {"lastIncludedIndex": 0, "lastIncludedTerm": 0, "config": [1], "data": big}})
-        s._restore({"lastIncludedIndex": 0, "lastIncludedTerm": 0, "config": [1], "data": s._snapshot()})
+        s._restore({"lastIncludedIndex": 0, "lastIncludedTerm": 0, "config": [1], "data": json.loads(s._snapshot().json)})
         checkpoint = self.on_disk(s, "checkpoint")
         self.assertGreater(checkpoint, 4000)
         entry = {"log": {"from": 1, "entries": [{"term": 1, "command": {"command": {"k": "a", "v": "y" * 50}}}]}}
@@ -1421,7 +1421,7 @@ class SnapshotExpansionTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(s.config.snapshot_threshold, sys.maxsize, f"log {log} of {4 * checkpoint}")
         self.assertGreater(applied, 32)
         self.assertEqual(s.config.snapshot_threshold, applied)  # the node snapshots at its next check
-        data = s._snapshot()  # as the node does: take it, then persist it, starting a new log
+        data = json.loads(s._snapshot().json)  # as the node does: take it, then persist it, starting a new log
         s.storage.persist({"snapshot": {"lastIncludedIndex": applied, "lastIncludedTerm": 1, "config": [1], "data": data}})
         self.assertEqual(self.crossing(s, applied + 1), max(32, self.crossing_count))  # counted from this snapshot
         # And from a snapshot restored (InstallSnapshot): the node's count starts there too, however

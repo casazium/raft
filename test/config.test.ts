@@ -19,6 +19,7 @@ const CASES: { name: keyof RaftConfig; good: unknown[]; bad: unknown[]; says: Re
   // null and undefined are the default for the last three.
   { name: 'maxClockDrift', good: [0, 0.01, 0.999, null, undefined], bad: [-0.01, -1, 1, 20, Infinity, NaN, '0.1', true], says: /a fraction from 0 up to, not including, 1/ },
   { name: 'snapshotChunkSize', good: [1, MOST, null, undefined], bad: [0, -1, 1.5, Infinity, MOST + 1, NaN, '10', true], says: /a positive integer/ },
+  { name: 'trailingEntries', good: [0, 1, MOST, null, undefined], bad: [-1, 1.5, Infinity, MOST + 1, NaN, '10', true], says: /a whole number, 0 or more/ },
   { name: 'initialVoters', good: [[0], [3, 1], [0, 1, 2, 3], null, undefined], bad: [[], [0, 0], [0, 1, 2, 1], ['a', 'a']], says: /distinct servers, at least one/ },
 ];
 

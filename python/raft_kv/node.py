@@ -99,6 +99,11 @@ class RaftConfig:
     apply_pauses: bool = False
     #: Figure 13: the most characters of snapshot text (snapshot_text) one InstallSnapshot carries.
     snapshot_chunk_size: int = DEFAULT_SNAPSHOT_CHUNK
+    #: Most entries kept in memory from the log that a snapshot of this server's cuts, for a server
+    #: that lacks only those: it is sent them, not the whole snapshot (DECISIONS.md, "Snapshots that do
+    #: not stop writes"). Read at each cut, so a host may change it, as Server does. They are not
+    #: stored: after a restart, or a snapshot from a leader, there are none.
+    trailing_entries: int = 0
     planted_bugs: dict[str, bool] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -151,6 +156,8 @@ def check_config(config: RaftConfig, cluster: Sequence[NodeId]) -> None:
     need(type(drift) in (int, float) and 0 <= drift < 1, "max_clock_drift", "a fraction from 0 up to, not including, 1", drift)
     chunk = config.snapshot_chunk_size
     need(positive(chunk) and type(chunk) is int, "snapshot_chunk_size", "a positive integer", chunk)
+    trailing = config.trailing_entries
+    need(type(trailing) is int and trailing >= 0, "trailing_entries", "a whole number, 0 or more", trailing)
     # A repeated voter votes once, but what it acknowledges would count once per copy, so too few
     # servers could commit an entry, and a later leader could lack it. With none, no server leads.
     voters = list(config.initial_voters if config.initial_voters is not None else cluster)
@@ -283,6 +290,10 @@ class RaftNode:
         self._voted_for: Optional[NodeId] = None
         self._log: list[LogEntry] = []
         self._snapshot: Optional[Snapshot] = None
+        # The last entries that this server's own latest snapshot cut from the log (trailing_entries),
+        # the last of them the snapshot's, and the term of the entry before them, at _kept_base.
+        self._kept: list[LogEntry] = []
+        self._kept_term = 0
 
         # snapshot_text of _snapshot, made when it is first sent.
         self._snapshot_text_cache: Optional[tuple[Snapshot, str]] = None
@@ -304,6 +315,7 @@ class RaftNode:
         self._next_index: dict[NodeId, int] = {}
         self._match_index: dict[NodeId, int] = {}
         self._match_at_heartbeat: dict[NodeId, int] = {}
+        self._heartbeats = 0  # since this server was elected
         # Pipelining: the prevLogIndex of the resend a server's last refusal brought about; refusals
         # of later sends add nothing, and a resend for each would repeat the backlog.
         self._backed_to: dict[NodeId, int] = {}
@@ -782,6 +794,7 @@ class RaftNode:
         self._next_index.clear()
         self._match_index.clear()
         self._match_at_heartbeat.clear()
+        self._heartbeats = 0
         self._backed_to.clear()
         self._snapshot_sent.clear()
         self._acked_round.clear()
@@ -809,7 +822,7 @@ class RaftNode:
             self._append_owed[peer] = None
             return
         nxt = self._next_index.get(peer, self._last_log_index() + 1)
-        if nxt <= self._snap_index:
+        if nxt <= self._kept_base:
             return self._send_snapshot_piece(peer)
         prev_log_index = nxt - 1
         frm = prev_log_index - self._snap_index
@@ -819,7 +832,7 @@ class RaftNode:
             "leaderId": self.id,
             "prevLogIndex": prev_log_index,
             "prevLogTerm": self._term_at(prev_log_index),
-            "entries": self._log[frm : frm + self._config.max_entries_per_message],
+            "entries": self._entries_from(frm, self._config.max_entries_per_message),
             "leaderCommit": self._commit_index,
             "round": self._round,
         }
@@ -828,11 +841,16 @@ class RaftNode:
         self._send(peer, msg)
 
     def _rewind_stalled(self) -> None:
+        # A server that a new leader has not heard from yet may only be busy, and not lack what was kept: sent the first of that,
+        # it says so if it does. Not for longer, as one that holds requests for a gap (_hold_early) says nothing either.
+        c = self._config
+        busy = len(self._kept) > 0 and self._heartbeats * c.heartbeat_interval_ms < 2 * c.election_timeout_max_ms
+        self._heartbeats += 1
         for p in self._replica_targets():
             match = self._match_index.get(p, 0)
             nxt = self._next_index.get(p)
             if nxt is not None and nxt > match + 1 and self._match_at_heartbeat.get(p) == match:
-                self._next_index[p] = match + 1
+                self._next_index[p] = min(nxt, self._kept_base + 1) if busy and match == 0 else match + 1
                 self._backed_to.pop(p, None)
             self._match_at_heartbeat[p] = match
 
@@ -948,6 +966,14 @@ class RaftNode:
             },
         )
 
+    def _entries_from(self, frm: int, most: int) -> list[LogEntry]:
+        """Up to `most` entries from _log[frm] on; below 0, `frm` counts back into those kept from before the snapshot."""
+        if frm >= 0:
+            return self._log[frm : frm + most]
+        at = len(self._kept) + frm
+        kept = self._kept[at : at + most]
+        return kept + self._log[: most - len(kept)]
+
     def _send_snapshot_piece(self, peer: NodeId) -> None:
         """Figure 13, leader: the piece of the snapshot this server should get next. One piece is in
         flight at a time; the reply says where the next starts."""
@@ -1029,6 +1055,7 @@ class RaftNode:
         self._mark_dirty(min(self._commit_index, index) + 1)
         self._log = self._log[index - self._snap_index :] if keep else []
         self._term_run = None
+        self._kept = []  # the snapshot need not follow on from them
         self._snapshot = snap
         self._commit_index = index
         self._last_applied = index
@@ -1077,7 +1104,7 @@ class RaftNode:
             del self._snapshot_sent[frm]  # installed, or the server has none of it: the newest next
         self._advance_commit_index()
         nxt = self._next_index.get(frm, 1)
-        if nxt <= self._last_log_index() and (nxt > self._snap_index or moved or match > before):
+        if nxt <= self._last_log_index() and (nxt > self._kept_base or moved or match > before):
             self._send_append_entries(frm)
         self._serve_reads()
         self._maybe_send_timeout_now()
@@ -1450,7 +1477,11 @@ class RaftNode:
         index = self._last_applied
         term = self._current_term if self._bugs.get("snapshotWrongTerm") else self._term_at(index)
         config = list(self._initial_voters) if self._bugs.get("snapshotDropsConfig") else self._config_at(index)
-        self._log = self._log[index - self._snap_index :]
+        cut = index - self._snap_index
+        keep = min(cut, self._config.trailing_entries)
+        self._kept_term = self._term_at(index - keep)
+        self._kept = self._log[cut - keep : cut]
+        self._log = self._log[cut:]
         self._snapshot = {"lastIncludedIndex": index, "lastIncludedTerm": term, "config": config, "data": data}
         self._persist()
 
@@ -1655,11 +1686,19 @@ class RaftNode:
     def _snap_term(self) -> int:
         return self._snapshot["lastIncludedTerm"] if self._snapshot else 0
 
+    @property
+    def _kept_base(self) -> int:
+        """The entries above this can be sent as entries; a server that lacks this one needs the snapshot."""
+        return self._snap_index - len(self._kept)
+
     def _term_at(self, index: int) -> int:
         base = self._snap_index
         if index == base:
             return self._snap_term
         if index < base:
+            kept = self._kept_base
+            if index >= kept:
+                return self._kept[index - kept - 1]["term"] if index > kept else self._kept_term
             raise RuntimeError(f"node {self.id}: term of index {index} asked for, compacted into snapshot {base}")
         e = self._entry(index)
         return e["term"] if e is not None else 0

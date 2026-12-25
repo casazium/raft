@@ -42,11 +42,24 @@ def _escape(m: "re.Match[str]") -> str:
 _NOT_PRINTABLE_ASCII = re.compile("[\x7f-\U0010ffff]")
 
 
+class Encoded:
+    """A snapshot's data as the JSON that a checkpoint holds, encoded once (raft_kv.storage.encode_snapshot): the node keeps it, storage
+    writes it and a leader sends it without going through the data again, each of which held the event loop."""
+
+    __slots__ = ("json", "format")
+
+    def __init__(self, json: bytes, format: int) -> None:
+        self.json = json
+        #: The first format of a data directory whose servers read all that is in it.
+        self.format = format
+
+
 def snapshot_text(data: Any) -> str:
     """src/types.ts snapshotText: a snapshot's data as the ASCII text InstallSnapshot carries in
     pieces. JSON.stringify's text (jsjson), with every character outside printable ASCII (and DEL)
-    written as a \\u escape of its UTF-16 code unit."""
-    return _NOT_PRINTABLE_ASCII.sub(_escape, jsjson.dumps(data))
+    written as a \\u escape of its UTF-16 code unit. Of data already Encoded, its own text, whose
+    numbers may be written otherwise than JavaScript writes them."""
+    return _NOT_PRINTABLE_ASCII.sub(_escape, data.json.decode("utf-8") if type(data) is Encoded else jsjson.dumps(data))
 
 
 def is_config_command(c: Any) -> TypeGuard[dict[str, Any]]:

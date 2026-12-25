@@ -1008,7 +1008,7 @@ class StorageTest(unittest.TestCase):
         self.assertEqual(state, {"currentTerm": 1, "votedFor": None, "log": [], "snapshot": None})
 
 
-    def test_what_snapshot_copy_gives_can_be_written_and_read_back(self) -> None:
+    def test_what_encode_snapshot_gives_can_be_written_and_read_back(self) -> None:
         def nested(n: int) -> Any:
             v: Any = 1
             for _ in range(n):
@@ -1020,19 +1020,19 @@ class StorageTest(unittest.TestCase):
         deepest = storage.MAX_STORED_DEPTH - 3
         for bad in (float("inf"), 10**4300, "\ud800", object(), nested(deepest + 1), nested(5000)):
             with self.assertRaises((ValueError, TypeError)):
-                storage.snapshot_copy(bad)
+                storage.encode_snapshot(bad)
         with mock.patch.object(storage, "SNAPSHOT_MAX", 10):
-            self.assertEqual(storage.snapshot_copy("8" * 8), "8" * 8)
+            self.assertEqual(storage.encode_snapshot("8" * 8).json, b'"88888888"')
             with self.assertRaisesRegex(ValueError, "^a snapshot of 11 bytes, over the most that is written \\(10\\)$"):
-                storage.snapshot_copy("9" * 9)
+                storage.encode_snapshot("9" * 9)
         data = {"t": (1, 2), "deep": nested(deepest - 1)}
-        got = storage.snapshot_copy(data)
-        self.assertEqual(got, {**data, "t": [1, 2]})
+        got = storage.encode_snapshot(data)
+        self.assertEqual(json.loads(got.json), {**data, "t": [1, 2]})
         s.persist({"snapshot": {"lastIncludedIndex": 1, "lastIncludedTerm": 1, "config": [1], "data": got}})
         s.close()
         _, state = self.open()
         assert state is not None and state["snapshot"] is not None
-        self.assertEqual(state["snapshot"]["data"], got)
+        self.assertEqual(state["snapshot"]["data"], {**data, "t": [1, 2]})
 
     def test_a_snapshot_record_that_is_not_json_changes_nothing(self) -> None:
         # Checked by encoding the checkpoint it makes, from a copy of the state: the stored log,

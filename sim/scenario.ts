@@ -93,6 +93,17 @@ export const profiles = {
     applyPauses: true,
     nemesis: { reconfigure: true, snapshot: true },
   },
+  /**
+   * The asked mix, with servers that keep some of the entries that their snapshots cut
+   * (RaftConfig.trailingEntries) and send those to a server that is only a little behind.
+   */
+  kept: {
+    spares: 2,
+    followerReads: true,
+    applyPauses: true,
+    trailingEntries: true,
+    nemesis: { reconfigure: true, snapshot: true },
+  },
 } as const satisfies Record<string, SoakOptions>;
 
 export type ProfileName = keyof typeof profiles;
@@ -115,6 +126,8 @@ export interface SoakResult {
   snapshotsTaken: number;
   /** Of those, how many an operator asked for (the asked profile). */
   snapshotsAsked: number;
+  /** AppendEntries that began with entries the sender's snapshot had cut (the kept profile). */
+  keptSent: number;
   snapshotsInstalled: number;
   /** Client operations in the history, those never answered, and reads answered. */
   clientOps: number;
@@ -195,6 +208,7 @@ export function soak(seed: number, opts: SoakOptions = {}, onSim?: (sim: Simulat
     blackouts: sim.blackouts,
     snapshotsTaken: sim.snapshotsTaken,
     snapshotsAsked: sim.snapshotsAsked,
+    keptSent: sim.keptSent,
     snapshotsInstalled: sim.snapshotsInstalled,
     clientOps: lin.ops,
     openOps: lin.open,

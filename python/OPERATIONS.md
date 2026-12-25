@@ -439,7 +439,7 @@ Begin with `/opt/counter/admin status`, and the last `ERROR` in the log of the s
 | `ServerNotHeard`, though its own page answers | The network between the servers, port 7000, or a certificate: see `tls_refused` in both logs |
 | `DiskHangs`, or `disk_slow` in the log | The disk. The cluster goes on without that server; look at the machine, and replace it if it does not get better |
 | `SnapshotFails`, or `snapshot_failed` in the log | Your state machine holds something that cannot be written, and the log says what. All goes on, but the log grows, and no backup can be made. Have a command put the state right, or install a program whose `snapshot()` can write it; then `admin snapshot` of each server |
-| Leaders change often | `raft_loop_late_seconds` and `raft_sync_seconds` on the leader: an overloaded machine or a slow disk |
+| Leaders change often | With `handing_over` in the log before each: a leader whose snapshot would take long has another lead first, which is as it should be. Else `raft_loop_late_seconds` and `raft_sync_seconds` on the leader: an overloaded machine or a slow disk |
 | Clients get `SessionLimit` or `OverRate` | One of them asks too much: `raft_client_limits_total`, and `README.md`, "Quotas and rights" |
 
 **Never,** whatever the hurry: start a server on an empty or restored directory under a number that has run; run two servers with one directory's copy; or restart all servers at once because one is slow.
