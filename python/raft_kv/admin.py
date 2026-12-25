@@ -21,7 +21,7 @@ import asyncio
 from typing import Any, Callable, Iterable, Optional, Sequence, Union
 
 from .client import Address, _Conn
-from .errors import BY_KIND, BadRequest, ChangeRefused, Forbidden, NotLeader, OutcomeUnknown, OverRate, ProposalLost, RaftError, ReadAborted, ServerStopped
+from .errors import BY_KIND, BadRequest, ChangeRefused, Forbidden, NotLeader, OutcomeUnknown, OverRate, ProposalLost, RaftError, ReadAborted, ServerStopped, SnapshotFailed
 from .tls import TLS, Keys
 from .transport import MAX_FRAME
 from .types import NodeId
@@ -167,6 +167,8 @@ class Admin:
                 elif upto is not None:
                     try:
                         return int(await self._ask(at, {"do": "snapshot", "server": id, "upto": upto}, left))
+                    except SnapshotFailed:  # nor would it the next time
+                        raise
                     except ChangeRefused as e:  # it has not applied that far yet
                         last = str(e)
                 else:

@@ -107,9 +107,13 @@ _DAMAGED = object()  # _read_one: a file that is not one valid frame of JSON
 _ABSENT = object()  # _read_one: no such file (a file holding null is damaged, not absent)
 #: The largest frame read back: a sanity bound on a length field, not a limit the node knows about.
 MAX_FRAME = 1 << 31
+#: The largest snapshot data written, in bytes: a checkpoint holds the entries after it too, and one over MAX_FRAME would never be read back.
+SNAPSHOT_MAX = MAX_FRAME // 2
 #: The newest format this code opens, and writes in a cluster made from a backup or with addresses in its log; _OWNED once a session has an owner, and until then _PLAIN (module docstring). Raise it with any change
 #: to what a directory holds that an older server would misread, and say there what changed.
 FORMAT = 4
+#: Its files are for its owner alone: they hold all that the state machine does, and whoever may open LOCK can hold it.
+_MODE = 0o600
 _FORMAT_FIRST = re.compile(rb'\{"format":[0-9]+,')
 _OWNED = 3
 _PLAIN = 2
@@ -181,22 +185,31 @@ def _within(v: Any, limit: int) -> bool:
     return not level
 
 
-def _check_depth(v: Any, brackets: int) -> None:
+def _check_depth(v: Any, brackets: int, limit: int = MAX_STORED_DEPTH) -> None:
     # Nesting takes an opening bracket a level, so text with no more of them than the bound is
     # within it, and is not walked: a log record of a few dozen small commands.
-    if brackets > MAX_STORED_DEPTH and not _within(v, MAX_STORED_DEPTH):
-        raise ValueError(f"a payload nested deeper than {MAX_STORED_DEPTH} levels")
+    if brackets > limit and not _within(v, limit):
+        raise ValueError(f"a payload nested deeper than {limit} levels")
 
 
-def _dumps(v: Any) -> bytes:
+def _dumps(v: Any, limit: int = MAX_STORED_DEPTH) -> bytes:
     """Raises ValueError for what cannot be written: NaN or Infinity, a string that is not UTF-8, or
-    nesting deeper than MAX_STORED_DEPTH (or too deep for json to encode, a RecursionError before)."""
+    nesting deeper than limit (or too deep for json to encode, a RecursionError before)."""
     try:
         out = json.dumps(v, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
     except RecursionError:
         raise ValueError("a payload nested too deeply to write") from None
-    _check_depth(v, out.count(b"[") + out.count(b"{"))
+    _check_depth(v, out.count(b"[") + out.count(b"{"), limit)
     return out
+
+
+def snapshot_copy(data: Any) -> Any:
+    """A snapshot's data as it will be read back. Raises ValueError or TypeError for what could not be written, which persist() would
+    find too late: the node has cut its log by then. A checkpoint holds it 3 levels down (checkpoint, state, snapshot)."""
+    out = _dumps(data, MAX_STORED_DEPTH - 3)
+    if len(out) > SNAPSHOT_MAX:
+        raise ValueError(f"a snapshot of {len(out)} bytes, over the most that is written ({SNAPSHOT_MAX})")
+    return json.loads(out)
 
 
 #: How sync() reaches the disk. "full": F_FULLFSYNC where the OS has it (macOS), else fsync. "fsync":
@@ -612,7 +625,7 @@ class Storage:
         return _DAMAGED
 
     def _lock(self) -> None:
-        self._lock_fd = os.open(os.path.join(self.path, "LOCK"), os.O_RDWR | os.O_CREAT, 0o644)
+        self._lock_fd = os.open(os.path.join(self.path, "LOCK"), os.O_RDWR | os.O_CREAT, _MODE)
         try:
             fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
@@ -690,7 +703,7 @@ class Storage:
         while not os.path.exists(d):
             made.append(d)
             d = os.path.dirname(d)
-        os.makedirs(self.path, exist_ok=True)
+        os.makedirs(self.path, 0o700, exist_ok=True)
         for m in reversed(made):  # each new directory's entry, in the directory above it
             _sync_dir(os.path.dirname(m), self.sync_mode)
         self._lock()
@@ -1012,7 +1025,7 @@ class Storage:
     def _replace(self, final: str, frame: bytes) -> None:
         """Write a file holding one frame by atomic replace, and make it durable: two syncs."""
         tmp = final + ".tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, _MODE)
         try:
             _write_all(fd, frame)
             _full_sync(fd, self.sync_mode)
@@ -1024,7 +1037,7 @@ class Storage:
     def _open_log(self, gen: int, create: bool) -> int:
         """Open log-gen for appending; with create, a new file, made durable by the caller's directory sync."""
         flags = os.O_WRONLY | os.O_APPEND | (os.O_CREAT | os.O_EXCL if create else 0)
-        return os.open(self._file("log", gen), flags, 0o644)
+        return os.open(self._file("log", gen), flags, _MODE)
 
     def _remove_older(self, gen: int) -> None:
         """Delete every file of an older generation. Not synced: one that comes back after a crash is

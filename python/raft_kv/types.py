@@ -185,6 +185,10 @@ def apply_record(state: Optional[PersistentState], r: PersistRecord) -> Persiste
     return {"currentTerm": current_term, "votedFor": voted_for, "log": log, "snapshot": snapshot}
 
 
+#: What Host.snapshot() returns if the state machine cannot be captured now (undefined in src/types.ts).
+NO_SNAPSHOT: Any = object()
+
+
 class Host(Protocol):
     """Everything a node may do to the outside world. The node never touches a clock, socket or disk."""
 
@@ -219,7 +223,8 @@ class Host(Protocol):
         ...
 
     def snapshot(self) -> Any:
-        """Capture the state machine as it stands: every entry applied so far, and nothing else."""
+        """Capture the state machine as it stands: every entry applied so far, and nothing else.
+        NO_SNAPSHOT if it cannot be captured now: the node keeps its log and its last snapshot, and goes on."""
         ...
 
     def restore(self, snapshot: Snapshot) -> None:

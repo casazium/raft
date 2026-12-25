@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Sequence, cast
 
 from .types import (
+    NO_SNAPSHOT,
     Host,
     LogEntry,
     Message,
@@ -1443,11 +1444,14 @@ class RaftNode:
         return self._snap_index
 
     def _compact(self) -> None:
+        data = self._host.snapshot()
+        if data is NO_SNAPSHOT:
+            return  # before the log is cut, or searched for its configuration: the next check asks again
         index = self._last_applied
         term = self._current_term if self._bugs.get("snapshotWrongTerm") else self._term_at(index)
         config = list(self._initial_voters) if self._bugs.get("snapshotDropsConfig") else self._config_at(index)
         self._log = self._log[index - self._snap_index :]
-        self._snapshot = {"lastIncludedIndex": index, "lastIncludedTerm": term, "config": config, "data": self._host.snapshot()}
+        self._snapshot = {"lastIncludedIndex": index, "lastIncludedTerm": term, "config": config, "data": data}
         self._persist()
 
     # --- Helpers ---------------------------------------------------------------

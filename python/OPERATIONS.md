@@ -22,7 +22,7 @@ Keep the machines' clocks in step (NTP): sessions age by them.
 
 ## The files
 
-The program, the same on every machine. Put your own state machine in place of `Counter`, and see `README.md`, "Server", for what it must be. **`/opt/counter/serve.py`**
+The program, the same on every machine. Put your own state machine in place of `Counter`, and see `README.md`, "Server", for what it must be. Every client may do everything in it: to change that, and to limit how fast one may ask, see `README.md`, "Quotas and rights". **`/opt/counter/serve.py`**
 
 ```python
 """One server of the cluster: serve.py SETTINGS. SIGTERM stops it, SIGHUP has it read its certificates again.
@@ -46,8 +46,11 @@ class Counter:
     def __init__(self):
         self.n = 0
 
-    def apply(self, command):
-        self.n += command["add"]
+    def apply(self, command):  # what a client sent: all of it is checked before anything changes, and refused by raising
+        add = command["add"]
+        if type(add) is not int or abs(add) > 1_000_000:
+            raise ValueError("add takes a whole number, of a million at most")
+        self.n += add
         return self.n
 
     def snapshot(self):
@@ -187,7 +190,7 @@ for i in 1 2 3; do /opt/counter/certificate server $i; done
 
 On this machine put `ca.pem`, `client-ops.pem` as `ops.pem` and `client-ops.key` as `ops.key` in `/etc/counter`, for the administrators alone to read. Each program that is a client gets a certificate with a name of its own.
 
-**2. Each server's machine.** Put the files above in their places, and make the virtual environment: `sudo python3 -m venv /opt/counter/venv` (3.11 or newer), and `raft_kv`'s wheel into it with its `pip install`. Then the user and the directories:
+**2. Each server's machine.** Put the files above in their places, and make the virtual environment: `sudo python3 -m venv /opt/counter/venv` (3.11 or newer), and `raft_kv`'s wheel, which you built, into it with its `pip install`: by its file, as nobody has published `raft-kv` on PyPI, and one that is there would be another's. Then the user and the directories:
 
 ```bash
 sudo useradd --system --shell /usr/sbin/nologin counter
@@ -240,6 +243,7 @@ groups:
   - {alert: ServerDown, expr: 'up{job="counter"} == 0', for: 1m, labels: {severity: page}}
   - {alert: ServerNotHeard, expr: 'raft_peer_lag_entries unless on (instance, peer) raft_peer_silent_seconds <= 10', for: 1m, labels: {severity: page}}
   - {alert: DiskHangs, expr: 'raft_sync_running_seconds > 5', labels: {severity: page}}
+  - {alert: SnapshotFails, expr: 'raft_snapshot_failing == 1', for: 5m, labels: {severity: page}}
   - {alert: FollowerBehind, expr: 'raft_peer_lag_entries > 10000', for: 5m, labels: {severity: look}}
   - {alert: LeaderChanges, expr: 'increase(raft_leader_changes_total[1h]) > 3', labels: {severity: look}}
   - {alert: SessionsRefused, expr: 'increase(raft_sessions_refused_total[10m]) > 0', labels: {severity: look}}
@@ -396,7 +400,7 @@ Mind the number that you remove. The others need no restart: they are told where
 Type the second only once the first has said that it is done. If one says that something is not committed yet, a leader was elected just now: run it again. If `add` says that server 4 is no longer being caught up, look at its log and the leader's, then run it again. If it says that server 4 is a voter
 already, it is done.
 
-**3.** Take the old one out of your monitoring, stop it if it still runs (`sudo systemctl disable --now counter`), and delete its data, so nobody starts it again. If it was stolen, or you do not know who has it, revoke it: below.
+**3.** Take the old one out of your monitoring, stop it if it still runs (`sudo systemctl disable --now counter`), delete its data, so nobody starts it again, and revoke its certificate ("Certificates", below; here the line is `raft://server/1`), **always:** taken out or not, whoever has its key can write to the cluster as a leader would, until then. Its number is never used again, so the line stays.
 
 **4.** Put server 4 in place of server 1 in `admin`, in `backup` if it is named there (and see that a server that is left makes the backups), in your clients' lists and in your monitoring, and in the `peers` and `clients` of the others' `server.json`, for their next restart.
 
@@ -434,6 +438,7 @@ Begin with `/opt/counter/admin status`, and the last `ERROR` in the log of the s
 | `not started: ...` in the log, every few seconds | It says why, and comes up by itself once that is put right: a file that `counter` cannot read, a mistake in the settings, a port in use, a certificate that expired, another server's directory. If the data is gone, replace the server; do not `init` its number again |
 | `ServerNotHeard`, though its own page answers | The network between the servers, port 7000, or a certificate: see `tls_refused` in both logs |
 | `DiskHangs`, or `disk_slow` in the log | The disk. The cluster goes on without that server; look at the machine, and replace it if it does not get better |
+| `SnapshotFails`, or `snapshot_failed` in the log | Your state machine holds something that cannot be written, and the log says what. All goes on, but the log grows, and no backup can be made. Have a command put the state right, or install a program whose `snapshot()` can write it; then `admin snapshot` of each server |
 | Leaders change often | `raft_loop_late_seconds` and `raft_sync_seconds` on the leader: an overloaded machine or a slow disk |
 | Clients get `SessionLimit` or `OverRate` | One of them asks too much: `raft_client_limits_total`, and `README.md`, "Quotas and rights" |
 

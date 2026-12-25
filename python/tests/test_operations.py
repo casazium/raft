@@ -17,6 +17,7 @@ import urllib.request
 from typing import Any, Callable, Optional
 
 from raft_kv.client import Client
+from raft_kv.errors import CommandFailed
 from raft_kv.tls import TLS
 
 from .cluster import PYTHON_DIR
@@ -67,6 +68,7 @@ ALERTS: dict[str, tuple[str, str, Optional[Callable[[Pages], bool]]]] = {
     "ServerDown": ('up{job="counter"} == 0', "1m", None),
     "ServerNotHeard": ("raft_peer_lag_entries unless on (instance, peer) raft_peer_silent_seconds <= 10", "1m", lambda ps: any(map(unheard, ps))),
     "DiskHangs": ("raft_sync_running_seconds > 5", "", lambda ps: any(p["raft_sync_running_seconds"] > 5 for p in ps)),
+    "SnapshotFails": ("raft_snapshot_failing == 1", "5m", lambda ps: any(p["raft_snapshot_failing"] == 1 for p in ps)),
     "FollowerBehind": ("raft_peer_lag_entries > 10000", "5m", lambda ps: any(k.startswith("raft_peer_lag_entries") and v > 10000 for p in ps for k, v in p.items())),
     "LeaderChanges": ("increase(raft_leader_changes_total[1h]) > 3", "", None),
     "SessionsRefused": ("increase(raft_sessions_refused_total[10m]) > 0", "", lambda ps: any(p["raft_sessions_refused_total"] > 0 for p in ps)),
@@ -275,6 +277,9 @@ class GuideTest(unittest.IsolatedAsyncioTestCase):
         async with self.client("web", 1, 2, 3) as c:
             async with self.client("billing", 1, 2, 3) as billing:
                 self.assertEqual(await billing.call({"add": 5}, timeout=20), 5)
+                for bad in (1e308, float(1), True, 10**6 + 1, -10**4000, "1", None):  # the program refuses them, and nothing changed
+                    with self.assertRaises(CommandFailed):
+                        await billing.call({"add": bad}, timeout=20)
 
             # Certificates: new ones are read, and bad ones refused with the server going on.
             await self.do(1, "Watching it", "checkend")

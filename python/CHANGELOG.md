@@ -19,5 +19,9 @@ The first version. What it has:
   rights by name.
 - **To run it:** `python -m raft_kv` (`init`, `name`, `status`, `add`, `remove`, `transfer`, `snapshot`, `backup`, `restore`), metrics,
   health and readiness over HTTP, and logs as JSON; and `OPERATIONS.md`, which says what to do with them, in order.
+- **What it defends against, and what it does not:** `THREAT_MODEL.md`.
 
 **Upgrading** from a commit before the first release: `README.md`, "Server", "TLS" and "Upgrading", name the few that need every server stopped.
+Before 2026-12-25 a state that `snapshot()` could not give as JSON stopped every server for good, and a client could bring that about if `apply()` did not check
+its commands, or refused one with an exception that held a number of over 4,300 digits: upgrade, and have it check them. A state of over 1 GiB is not snapshotted any more. Data files are their owner's alone from then on, so `backup` has to run as that user; `chmod -R go= DIR` does it for
+those that are there already.

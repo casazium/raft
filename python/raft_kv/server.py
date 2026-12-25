@@ -60,27 +60,27 @@ from typing import Any, Callable, Collection, Optional, Protocol, Sequence, Unio
 
 from .clients import ClientLimits, ClientQuota, Clients
 from .errors import (
-    BY_KIND, BadRequest, BadResult, ChangeRefused, CommandFailed, Forbidden, NotLeader, OutcomeUnknown, ProposalLost, QueryFailed, RaftError,
+    BY_KIND, BadRequest, BadResult, ChangeRefused, CommandFailed, SnapshotFailed, Forbidden, NotLeader, OutcomeUnknown, ProposalLost, QueryFailed, RaftError,
     ReadAborted, ServerStopped, SessionExpired, SessionLimit, StaleCommand, WrongSession,
 )
 from .events import TICK, Events, fields
 from .heard import Heard, heard_in, lost, most
 from .metrics import Health, Histogram, Metric, collect, health, render
 from .node import NodeView, RaftConfig, RaftNode, check_config
-from .session import MAX_MS, Outcome, Sessions, StateMachine, message, valid_client_id
+from .session import MAX_MS, Outcome, Sessions, StateMachine, error_text, message, valid_client_id
 from .wire import MAX_DEPTH, within_depth
 from .status import Status
-from .storage import OLD_REMEDY, DiskFull, Storage, StorageError
+from .storage import OLD_REMEDY, DiskFull, Storage, StorageError, snapshot_copy
 from .tls import TLS, Keys, name_of
 from .transport import MAX_FRAME, TLS_VERSION, Address, Transport, encode
-from .types import LogEntry, Message, NodeId, PersistRecord, Snapshot, TimerKind, _short, is_address_entry, is_config_command
+from .types import NO_SNAPSHOT, LogEntry, Message, NodeId, PersistRecord, Snapshot, TimerKind, _short, is_address_entry, is_config_command
 from .version import __version__
 
 #: Room for an InstallSnapshot's fields besides its piece of text (term, indices, the configuration).
 SNAPSHOT_PIECE_SLACK = 64 << 10
 
 __all__ = [
-    "ClientLimits", "ClientQuota", "Health", "Metric", "TLS", "ChangeRefused", "Forbidden", "WrongSession", "Server", "StateMachine", "RaftError", "NotLeader", "ProposalLost", "OutcomeUnknown", "SessionExpired",
+    "ClientLimits", "ClientQuota", "Health", "Metric", "TLS", "ChangeRefused", "SnapshotFailed", "Forbidden", "WrongSession", "Server", "StateMachine", "RaftError", "NotLeader", "ProposalLost", "OutcomeUnknown", "SessionExpired",
     "SessionLimit", "StaleCommand", "CommandFailed", "BadResult", "ReadAborted", "ServerStopped", "BadRequest", "QueryFailed",
 ]
 
@@ -94,6 +94,8 @@ INBOX_MAX = 1024
 READ_SLICE = 0.005
 #: Seconds of committed entries applied in one go, before everything else has a turn.
 APPLY_SLICE = 0.005
+#: Seconds until a snapshot that could not be taken is tried again.
+SNAPSHOT_AGAIN = 60.0
 #: With more than this many committed entries still to apply, a leader places no more commands, and
 #: APPLY_LONG is the slice: well under an election timeout, as the loop is held for all of it.
 APPLY_BEHIND = 64
@@ -274,6 +276,10 @@ class Server:
         self.min_snapshot_threshold = cfg.snapshot_threshold
         self._applied_term = 0  # of the last entry applied
         self._since_snapshot = 0  # entries applied since the last snapshot taken or restored
+        #: Why the last snapshot tried could not be taken; None if it could. The log then grows until one can.
+        self.snapshot_failure: Optional[str] = None
+        self._snapshot_again = 0.0  # after a failure, not tried before then unless asked for
+        self._snapshot_asked = False
         max_frame = (transport_options or {}).get("max_frame", MAX_FRAME)
         # A snapshot piece is ASCII JSON text, which JSON-encodes to at most 2 bytes a character
         # (a quote or backslash gains a backslash), plus the message's other fields.
@@ -724,6 +730,8 @@ class Server:
         self.loop_late.add(max(0.0, now - due))
         self._late_timer = self._loop.call_later(LATE_EVERY, self._look_late, now + LATE_EVERY)
         self._events.tick(now, now - due)
+        if self.snapshot_failure is not None and self.min_snapshot_threshold > 0 and self.now() >= self._snapshot_again:
+            self._enqueue(self._snapshot_once_more)  # though nothing be applied: the state may be right by now
 
     def _note_leader(self, leader: Optional[NodeId]) -> None:
         if leader is None:
@@ -1155,7 +1163,7 @@ class Server:
         """Snapshot now, once this server has applied the entry at `upto`, and return the last index in it when it is on the disk:
         raft_kv.backup can copy it from there. With nothing applied since the last one, that one stays. Any server will do, and one that
         does not lead is better: the event loop is held while the state machine's snapshot() runs. Raises ChangeRefused if it
-        took none, or OutcomeUnknown (on timeout) or ServerStopped."""
+        took none (SnapshotFailed: for what the state machine holds, or what its snapshot() raised), or OutcomeUnknown (on timeout) or ServerStopped."""
         end = self.now() + timeout
         while self._running and self._node().view().last_applied < max(1, upto):
             if self.now() >= end:
@@ -1164,11 +1172,25 @@ class Server:
         fut = self._future()
 
         def go() -> None:
-            if not fut.done():
-                self._after_sync(fut, self._node().take_snapshot())
+            if fut.done():
+                return
+            self._snapshot_asked = True
+            applied = self._node().view().last_applied
+            try:
+                index = self._node().take_snapshot()
+            finally:
+                self._snapshot_asked = False
+            if index < applied:
+                fut.set_exception(SnapshotFailed(f"server {self.id} took no snapshot: {self.snapshot_failure}"))
+            else:
+                self._after_sync(fut, index)
 
         self._enqueue(go)
         return cast(int, await self._wait(fut, max(0.001, end - self.now()), OutcomeUnknown, lambda: None))
+
+    def _snapshot_once_more(self) -> None:
+        if self.snapshot_failure is not None and self.now() >= self._snapshot_again:
+            self._node().take_snapshot()
 
     def status(self) -> dict[str, Any]:
         """What an administrator wants to know of this server, ready for JSON (raft_kv.admin shows it)."""
@@ -1463,24 +1485,38 @@ class Server:
             self._after_sync(p.fut, exc=ProposalLost(f"index {index} went to {'no entry' if entry is None else 'an entry of term ' + str(entry['term'])}"))
         elif out.error is None:
             self._after_sync(p.fut, _json_copy(out.result) if p.copy else out.result)
-        elif p.local and out.exc is not None:
+        elif p.local and out.exc is not None and not isinstance(out.exc, StopIteration):  # which a future does not take
             self._after_sync(p.fut, exc=out.exc)
         else:
             self._after_sync(p.fut, exc=BY_KIND.get(out.error[0], CommandFailed)(out.error[1]))
 
     def _snapshot(self) -> Any:
+        """The state for a snapshot, or NO_SNAPSHOT if the state machine cannot give it, or gives what cannot be written. That stops
+        nobody: every server would find the same, and again after a restart, so one bad command would end the cluster. What is lost is
+        that the log is not cut. Tried again only after a while, as it holds the event loop."""
+        if self.snapshot_failure is not None and not self._snapshot_asked and self.now() < self._snapshot_again:
+            return NO_SNAPSHOT
+        try:
+            snap = self.sessions.snapshot()
+            if self._placed_at:
+                snap["addresses"] = [a for _, a in sorted(self._placed_at.items())]
+            if self._origin is not None:
+                snap["origin"] = self._origin
+            data = snapshot_copy(snap)
+        except Exception as e:
+            self.snapshot_failure = error_text(e)[:300]
+            self._snapshot_again = self.now() + SNAPSHOT_AGAIN
+            self._events.snapshot_failed(self.snapshot_failure)
+            return NO_SNAPSHOT
         self._since_snapshot = 0
-        snap = self.sessions.snapshot()
-        if self._placed_at:
-            snap["addresses"] = [a for _, a in sorted(self._placed_at.items())]
-        if self._origin is not None:
-            snap["origin"] = self._origin
-        return _json_copy(snap)
+        self.snapshot_failure = None
+        return data
 
     def _restore(self, snap: Snapshot) -> None:
         self.sessions.restore(_json_copy(snap["data"]))
         self._addresses_restored(snap)
         self._since_snapshot = 0
+        self.snapshot_failure = None
         self._applied_term = snap["lastIncludedTerm"]
         self._events.restored = snap["lastIncludedIndex"]
         for index in [i for i in self._proposals if i <= snap["lastIncludedIndex"]]:
@@ -2229,7 +2265,7 @@ def _query(sm: Any, q: Any) -> bytes:
         except UnicodeEncodeError:  # a lone surrogate: see _encode_response
             return json.dumps(v, separators=(",", ":"), allow_nan=False).encode("ascii")
     except Exception as e:
-        raise QueryFailed(message(f"{type(e).__name__}: {e}")) from None
+        raise QueryFailed(error_text(e)) from None
 
 
 def _encode_response(resp: dict[str, Any]) -> bytes:

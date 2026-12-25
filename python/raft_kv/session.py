@@ -106,10 +106,12 @@ class StateMachine(Protocol):
     snapshot() returns JSON-ready data for everything applied so far; restore() replaces the state
     with such data. JSON-ready includes UTF-8: no string with a lone surrogate (chr(0xD800), say),
     which commands cannot carry in but an application can make. A result with one is BadResult;
-    snapshot data with one stops the server, at every replica's next snapshot. JSON-ready includes
+    with snapshot data that has one no snapshot is taken. JSON-ready includes
     depth: a result nests at most RESULT_DEPTH (505) levels, or is BadResult, and snapshot() at most
-    SNAPSHOT_DEPTH (508), or the server stops the same way (storage.MAX_STORED_DEPTH, less what
-    holds them). query(q), optional, answers a read sent by a remote client (q is JSON data).
+    SNAPSHOT_DEPTH (508), or no snapshot is taken (storage.MAX_STORED_DEPTH, less what
+    holds them). Without one a server goes on, says so (event snapshot_failed), and keeps its whole
+    log, which grows. So check a command from a client before the state takes anything from it: a
+    number too large for JSON, once it is in the state, may stay there. query(q), optional, answers a read sent by a remote client (q is JSON data).
     """
 
     def apply(self, command: Any) -> Any: ...
@@ -147,6 +149,15 @@ def utf8_ready(s: str) -> bool:
 def message(s: str) -> str:
     """An error message as text the log and the wire can carry: a lone surrogate becomes an escape."""
     return s if utf8_ready(s) else s.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def error_text(e: BaseException) -> str:
+    """What an exception of the program's says, as message(). Never raises, though str(e) can: for one that holds an integer of over 4,300
+    digits, say, which a client can have an apply() that refuses it put there."""
+    try:
+        return message(f"{type(e).__name__}: {e}")
+    except Exception:
+        return f"{type(e).__name__}, whose text cannot be made"
 
 
 def _ms(v: Any) -> bool:
@@ -260,7 +271,7 @@ class Sessions:
         try:
             result = self.app.apply(command)
         except Exception as e:
-            return Outcome(error=("CommandFailed", message(f"{type(e).__name__}: {e}")), exc=e)
+            return Outcome(error=("CommandFailed", error_text(e)), exc=e)
         try:
             # The table keeps it 7 levels down in the stored checkpoint (checkpoint, state, snapshot,
             # data, sessions, row, record): deeper, and storage refuses the snapshot, at every

@@ -258,7 +258,10 @@ export interface Host {
    * now. The host must then call RaftNode.applyMore() later, and let it apply something.
    */
   applyPause(): boolean;
-  /** Capture the state machine as it stands: every entry applied so far, and nothing else. */
+  /**
+   * Capture the state machine as it stands: every entry applied so far, and nothing else.
+   * undefined if it cannot be captured now: the node keeps its log and its last snapshot, and goes on.
+   */
   snapshot(): unknown;
   /** Replace the state machine with a snapshot's contents (a restart, or InstallSnapshot). */
   restore(snapshot: Snapshot): void;

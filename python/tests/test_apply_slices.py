@@ -289,6 +289,8 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
             await each_turn(lambda: len(s._late) < 20)
             assert s.node is not None
             s.node._role = "follower"
+            for t in s._timers.values():  # or, alone as it is, it leads again within an election timeout
+                t.cancel()
             out = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 5)
             self.assertIsInstance(out[70], asyncio.CancelledError)
             self.assertIsInstance(out[99], NotLeader)

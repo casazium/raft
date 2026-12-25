@@ -55,10 +55,10 @@ class SmallDisk:
             self.fds.add(fd)
         return fd
 
-    def makedirs(self, path: str, exist_ok: bool = False) -> None:
+    def makedirs(self, path: str, mode: int = 0o777, exist_ok: bool = False) -> None:
         if self._mine(path) and self.names and self.room <= 0 and not os.path.exists(path):
             raise self._fail(path)
-        os.makedirs(path, exist_ok=exist_ok)
+        os.makedirs(path, mode, exist_ok=exist_ok)
 
     def close(self, fd: int) -> None:
         self.fds.discard(fd)

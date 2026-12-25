@@ -114,6 +114,12 @@ class ChangeRefused(RaftError):
     kind = "ChangeRefused"
 
 
+class SnapshotFailed(ChangeRefused):
+    """No snapshot was taken, as the state machine's snapshot() raised, or gave what cannot be written; the message says what. Asking again changes nothing until that is put right."""
+
+    kind = "SnapshotFailed"
+
+
 class OverRate(RaftError):
     """This client asks more than its rate allows (ClientQuota.rate). Nothing was done; it may ask again, as Client does by itself."""
 
@@ -125,6 +131,6 @@ BY_KIND: dict[str, type[RaftError]] = {
     c.kind: c
     for c in (
         NotLeader, ProposalLost, OutcomeUnknown, SessionExpired, SessionLimit, StaleCommand, CommandFailed, BadResult,
-        ReadAborted, ServerStopped, BadRequest, QueryFailed, Forbidden, WrongSession, ChangeRefused, OverRate,
+        ReadAborted, ServerStopped, BadRequest, QueryFailed, Forbidden, WrongSession, ChangeRefused, SnapshotFailed, OverRate,
     )
 }

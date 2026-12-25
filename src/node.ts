@@ -1705,11 +1705,13 @@ export class RaftNode {
   }
 
   private compact(): void {
+    const data = this.host.snapshot();
+    if (data === undefined) return; // before the log is cut, or searched for its configuration: the next check asks again
     const index = this.lastApplied;
     const term = this.bugs.snapshotWrongTerm ? this.currentTerm : this.termAt(index);
     const config = this.bugs.snapshotDropsConfig ? this.initialVoters.slice() : this.configAt(index);
     this.log = this.log.slice(index - this.snapIndex);
-    this.snapshot = { lastIncludedIndex: index, lastIncludedTerm: term, config, data: this.host.snapshot() };
+    this.snapshot = { lastIncludedIndex: index, lastIncludedTerm: term, config, data };
     this.persist();
   }
 

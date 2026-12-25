@@ -152,12 +152,12 @@ class EachTest(unittest.TestCase):
               transport=N(peer=peers.__getitem__, silences=36, received=37, too_large=38, rejected=39),
               storage=N(cluster="c", log_bytes=41, checkpoint_bytes=42, checkpoints=43, checkpoint_seconds=a, sync_seconds=b),
               sync_running=lambda now: now + 2, held=44, copies_withheld=45, sends_withheld=100, loop_late=late, inbox=46, unplaced=47, calls=48,
-              sessions=Table(), max_sessions=49, clients=Clients_())
+              sessions=Table(), max_sessions=49, clients=Clients_(), snapshot_failure="for a reason")
         got, _ = parse(render(collect(cast(Any, s))))
         self.assertEqual({k[5:]: v for k, v in got.items() if "_bucket{" not in k and not k.endswith("_count")}, {
             'info{server="1",cluster="c"}': 1, "running": 1, "failed": 0, 'role{role="follower"}': 0, 'role{role="candidate"}': 1, 'role{role="leader"}': 0,
             "term": 1, "leader_known": 1, 'leader{peer="1"}': 0, 'leader{peer="2"}': 0, 'leader{peer="3"}': 1, "leaderless_seconds": 1001, "voter": 0, "voters": 4,
-            "pre_voting": 1, "last_log_index": 50, "commit_index": 6, "applied_index": 7, "snapshot_index": 8, "leader_commit_index": 32,
+            "pre_voting": 1, "last_log_index": 50, "commit_index": 6, "applied_index": 7, "snapshot_index": 8, "snapshot_failing": 1, "leader_commit_index": 32,
             "election_timeouts_total": 33, "leader_changes_total": 34, "elections_won_total": 35, "read_index_total": 9, "lease_reads_total": 10,
             "leader_transfers_sent_total": 11, 'catch_ups_total{end="promoted"}': 12, 'catch_ups_total{end="given_up"}': 13, 'catch_ups_total{end="left_office"}': 14,
             'peer_connected{peer="2"}': 1, 'peer_connected{peer="3"}': 0, 'peer_silent_seconds{peer="2"}': 100, 'peer_match_index{peer="2"}': 40,

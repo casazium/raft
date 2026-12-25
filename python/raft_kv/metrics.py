@@ -116,6 +116,7 @@ def collect(s: "Server") -> list[Metric]:
     one("raft_commit_index", "gauge", "The last entry it knows to be committed.", v.commit_index)
     one("raft_applied_index", "gauge", "The last entry applied to the state machine.", v.last_applied)
     one("raft_snapshot_index", "gauge", "The last entry in its snapshot.", v.snapshot_index)
+    one("raft_snapshot_failing", "gauge", "Whether the last snapshot tried could not be taken, for what the state machine holds; its log then grows.", s.snapshot_failure is not None)
     one("raft_leader_commit_index", "gauge", "How far the leader of this term last said that entries are committed; none on a leader, or until one is heard.", s.leader_commit())
     one("raft_election_timeouts_total", "counter", "Times it heard no leader for its election timeout.", s.election_timeouts)
     one("raft_leader_changes_total", "counter", "Times it came to know another leader than the last.", s.leader_changes)

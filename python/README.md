@@ -18,7 +18,7 @@ Files named below (`DECISIONS.md`, `src/`, `tests/`, `npm` scripts) are in the s
 not in the wheel; the sdist carries `tests/`.
 
 ```bash
-pip install raft-kv                              # once published; until then, the wheel from `python -m build`
+pip install dist/raft_kv-*.whl                   # from `python -m build`. Not by its name: it is not on PyPI, and one there would be another's
 ```
 
 From a checkout, in `python/`:
@@ -67,7 +67,10 @@ class Counter:                                   # deterministic; JSON-ready sna
     def __init__(self): self.n = 0
     def apply(self, command):
         if command["add"] < 0: raise ValueError("no negatives")   # raising must change nothing
-        self.n += command["add"]; return self.n
+        add = command["add"]
+        if type(add) is not int or abs(add) > 1_000_000:  # from a client: checked before anything changes
+            raise ValueError("add takes a whole number, of a million at most")
+        self.n += add; return self.n
     def snapshot(self): return {"n": self.n}
     def restore(self, data): self.n = data["n"]
     def query(self, q): return self.n            # optional: answers remote clients' reads
@@ -225,6 +228,7 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   the connections it left from before are closed (DECISIONS.md, "A peer that lost power"). A
   peer that answers nothing for twice the longest election timeout (at least 1 s), as across a
   path that drops packets, is dialed again (DECISIONS.md, "A path that drops packets").
+- What it defends against and what it does not, with TLS and without, is in `THREAT_MODEL.md`.
 - Without `tls` ("TLS", below) there is no authentication or encryption, between servers or from clients: run them on
   a network only they and trusted clients can reach. A client cannot evict a session that is in use, but without `tls` it can
   fill the session table and keep it full, and then nobody else can open one (`SessionLimit`), and it can use another's
@@ -278,6 +282,8 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   JSON-ready. A follower holds the pieces in memory until the last, and starts over after a
   restart. The same piece goes whole to a follower at most once a second per connection; the
   heartbeats in between repeat it without its text, so the follower still hears from the leader.
+- A state that `snapshot()` cannot give as JSON (infinity, a number of over 4,300 digits, a lone surrogate, over 1 GiB) or that makes it raise: no snapshot is taken, the server goes on and says so (`snapshot_failed`, at ERROR, and
+  `raft_snapshot_failing`), and tries again after a minute. Until it can, its log grows. So let `apply()` check what clients send before the state takes any of it.
 - When to snapshot: by default (`snapshot_expansion=4.0`) a server snapshots once its log file
   since the last snapshot is 4 times the size of that snapshot's checkpoint file (dissertation
   section 5.1.2). `RaftConfig.snapshot_threshold` (32 by default) is the fewest entries between
@@ -557,7 +563,7 @@ Without `JsonLines` the message says the same, and a record's `raft` attribute h
 | `started`, `stopped`, `failed` | with what it began, and why it ended |
 | `elected`, `stepped_down`, `leader_known`, `leader_lost`, `no_leader` | who leads, why one no longer does, and for how long nobody has (after 2 s, then ever more seldom) |
 | `voters_changed`, `voters_committed`, `catch_up_started`, `catch_up_ended`, `transfer_started`, `transfer_failed`, `change_refused` | changes of members and of leader |
-| `snapshot_taken`, `snapshot_sending`, `snapshot_sent`, `snapshot_received` | snapshots |
+| `snapshot_taken`, `snapshot_failed`, `snapshot_sending`, `snapshot_sent`, `snapshot_received` | snapshots; and one that could not be taken, for what the state machine holds |
 | `peer_gone`, `peer_silent`, `peer_back` | no connection to a peer; one on which nothing comes; and the end of either |
 | `disk_slow`, `disk_hung`, `disk_answers`, `loop_held` | a sync as long as an election timeout; one past `copy_limit`; and this process itself doing nothing for that long |
 | `admin` | who asked from outside for a change of members or leader, or for a snapshot |

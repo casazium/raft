@@ -1763,4 +1763,22 @@ const ASKED: readonly Mutant[] = [
   },
 ];
 
-export const MUTANTS: readonly Mutant[] = [...COVERAGE, ...UNCOVERED, ...APPLY_PAUSES, ...REPORTS, ...ASKED];
+/** DECISIONS.md, "A threat model". */
+const UNCAPTURED: readonly Mutant[] = [
+  {
+    name: "uncaptured-state-cuts-the-log",
+    path: "src/node.ts",
+    edits: [["    if (data === undefined) return;", "    if (data === undefined) this.log = [];"]],
+    file: "test/snapshots.test.ts",
+    tests: ["a state that cannot be captured cuts nothing, and is asked for again"],
+  },
+  {
+    name: "null-state-is-uncaptured",
+    path: "src/node.ts",
+    edits: [["if (data === undefined) return;", "if (data == null) return;"]],
+    file: "test/snapshots.test.ts",
+    tests: ["a state that cannot be captured cuts nothing, and is asked for again"],
+  },
+];
+
+export const MUTANTS: readonly Mutant[] = [...COVERAGE, ...UNCOVERED, ...APPLY_PAUSES, ...REPORTS, ...ASKED, ...UNCAPTURED];

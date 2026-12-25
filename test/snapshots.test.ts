@@ -528,6 +528,25 @@ test('takeSnapshot: all that is applied and no more, whatever the threshold, and
   assert.equal((sim.kv[leader] as KvStore).fingerprint(), kv, 'it is what a restart reads');
 });
 
+test('a state that cannot be captured cuts nothing, and is asked for again', () => {
+  const r = recorder();
+  const states: unknown[] = [undefined];
+  r.host.snapshot = () => states.at(-1);
+  const log = [1, 1, 2, 3, 3].map((t, i) => entry(t, `e${i + 1}`));
+  const n = new RaftNode(1, [0, 1, 2], r.host, { ...defaultTimings, random: () => 0.5, preVote: false, snapshotThreshold: 2 },
+    { currentTerm: 3, votedFor: null, log, snapshot: null });
+  const commit = (leaderCommit: number): void =>
+    n.onMessage(0, { type: 'AppendEntries', term: 3, leaderId: 0, prevLogIndex: 5, prevLogTerm: 3, entries: [], leaderCommit, round: 0 });
+  commit(4);
+  assert.deepEqual([n.view().lastApplied, n.view().snapshotIndex, n.snapshotInfo()], [4, 0, null]);
+  assert.deepEqual(n.logEntries(), log);
+  assert.equal(n.takeSnapshot(), 0);
+  states.push(null); // a state that is null is a state
+  commit(5);
+  assert.deepEqual(n.snapshotInfo(), { lastIncludedIndex: 5, lastIncludedTerm: 3, config: [0, 1, 2], data: null });
+  assert.equal(n.logEntries().length, 0);
+});
+
 test('takeSnapshot: one entry more than the last one held is enough for another', () => {
   const sim = new Simulator({ seed: 6, ...quiet, timings: { snapshotThreshold: 0 } });
   const leader = electLeader(sim);

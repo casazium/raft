@@ -8,6 +8,7 @@ import unittest
 from typing import Any, Optional
 
 from raft_kv import RaftNode, node
+from raft_kv.types import NO_SNAPSHOT
 from tests.test_node import Host, config, leader
 
 
@@ -490,6 +491,23 @@ class RefusalTest(unittest.TestCase):
         m, _ = committed_leader([0, 1, 2])
         m.set_cluster([0, 1, 2, 9])
         self.assertIsNotNone(m.change_config([0, 1, 2, 9]))
+
+    def test_a_state_that_cannot_be_captured_cuts_nothing(self) -> None:
+        n, h = committed_leader([0, 1, 2], snapshot_threshold=2)
+        given: list[Any] = [NO_SNAPSHOT]
+        h.snapshot = lambda: given[-1]  # type: ignore[method-assign]
+        for i in (2, 3):
+            n.propose(f"c{i}")
+            n.end_batch()
+            n.on_message(1, ack(2, i))
+            n.end_batch()
+        self.assertEqual((n.view().last_applied, n.view().snapshot_index, n.snapshot_info()), (3, 0, None))
+        self.assertEqual([e["command"] for e in n.log_entries()], [None, "c2", "c3"])
+        self.assertEqual(n.take_snapshot(), 0)
+        self.assertFalse([c for c in h.calls if c[0] == "persist" and "snapshot" in c[1]])
+        given.append(None)  # a state that is null is a state
+        self.assertEqual(n.take_snapshot(), 3)
+        self.assertEqual(n.log_entries(), [])
 
     def test_a_snapshot_when_asked(self) -> None:
         n, h = committed_leader([0, 1, 2], snapshot_threshold=0)  # none by itself

@@ -1,6 +1,6 @@
 # Toward production: plan for the Python server
 
-Status: phases 1 to 4 done, 6 begun, 5 and 7 not (2026-12-24). Written 2026-12-14 against commit d7285c7, which "Where it stands" describes. Target decided the same
+Status: phases 1 to 4 done, 6 begun, 5 and 7 not (2026-12-25). Written 2026-12-14 against commit d7285c7, which "Where it stands" describes. Target decided the same
 day: **a service exposed to untrusted clients** (decision 1). The other decisions are open.
 
 ## Where it stands
@@ -193,7 +193,7 @@ failure found on the way has a test and a fix.
 - Semantic versioning, a changelog, a support statement for the data format and protocol. (Done: `DECISIONS.md`, "Versions and support".)
 - An operations guide (deploy, monitor, back up, upgrade, replace a machine). (Done: `python/OPERATIONS.md`; `DECISIONS.md`, "An operations guide".)
 - A threat model: what the server defends against (hostile clients, an attacker on the network)
-  and what it does not (a compromised server or its disk).
+  and what it does not (a compromised server or its disk). (Done: `python/THREAT_MODEL.md`; `DECISIONS.md`, "A threat model".)
 - PyPI upload and a security policy with a contact for reports, on the operator's yes
   (decision 3).
 

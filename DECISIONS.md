@@ -5957,7 +5957,7 @@ reproduced on `ffc3a2b`.
     the table every replica holds differed (the second review).
   - `SNAPSHOT_DEPTH`, 508, is the `StateMachine` contract, stated in its docstring and not
     enforced: a deeper snapshot stops the server at every replica, as one holding a lone surrogate
-    does.
+    does. (Fixed since: no snapshot is taken, and the server goes on; see "A threat model".)
 - **Cost** (best of 7, this Mac, before and after). Writing and reading each take about 30 ms more
   per 3 MB when the data is mostly small objects and lists; strings cost the count alone:
 
@@ -8192,3 +8192,60 @@ removed after the `add`. Both ways are tested.
 **Tests:** `test_operations.py` (3, about 60 s together), and one in `test_mutate.py`. 16 of 16 runs passed with four at a time on both Pythons.
 
 **Mutants:** 21 in Python, 20 of them errors in the page, all caught.
+
+## A threat model
+
+Dated 2026-12-25; the third piece of phase 6 of `PRODUCTION_PLAN.md`.
+
+**Measured on `b84f1eb`.** What a hostile client, a stranger on the network or another user of the machine can do was spread over a dozen sections here, and nothing said it to whoever runs a cluster. Three things were found by trying what the page was to claim, the last by the review of the fix for the first:
+
+- **Any client could stop a cluster for good,** if the application did not check what it was sent. `{"add": 1e308}` twice, to the counter that the operations guide has people copy, makes its sum infinite: JSON has no word for it. `9 * 10**4299` twice makes a number that
+  Python does not write as text. Three servers with TLS and an ordinary certificate: at the first snapshot, 31 commands on, two of three stopped with a `ValueError`, and again within 4 s of each restart, as the log has the commands in it. 4 of 4 runs, on 3.11 and 3.15. The docstring of
+  `StateMachine` had said that such data "stops the server, at every replica's next snapshot", as a rule for whoever writes one, and nobody had asked who could bring it about.
+- **So could a client of an application that did check.** An `apply()` that refuses as it is told to, by raising before it changes anything, may put the number in the exception: `raise ValueError("too much", n)`, or a `KeyError` of a dict. If `n` has more than 4,300 digits, `str()` of the exception raises
+  too, and that ended the server. One command, two of three servers stopped, and again after a restart (3.11). It is as old as sessions.
+- **Every user of the machine could read the data,** and hold the lock that a server needs to start: directories were made 0755 and files 0644.
+
+**The design:**
+
+- **`python/THREAT_MODEL.md`** has who is trusted with what, what is defended against, what is only slowed, and what is not defended against. Each defence names the test that tries it, and a test checks that they exist. It is in the sdist.
+- **A server that cannot take a snapshot goes on without it.** What would have stopped it stops the same on every server and after every restart, so stopping protects nothing: the state in memory is as good as it was, and so is the log. The price is a log that is not cut.
+  - `Host.snapshot()` may give nothing (`undefined`; `NO_SNAPSHOT` in Python, as `None` is a state). The node asks before it cuts anything, and then changes nothing. This is in both languages. The recordings replay as before.
+  - The server looks at what it is given as the storage will: `storage.snapshot_copy` writes it and reads it back, to the depth that a checkpoint leaves it. After the node has cut its log would be too late. It also refuses more than 1 GiB, as a checkpoint past 2 GiB would be written and never read back (known from the code, not tried).
+  - It says so: `snapshot_failed` at ERROR, `raft_snapshot_failing`, and an alert and a row in the guide. It tries again after 60 s, whether or not anything is applied, as trying holds the event loop; one that is asked for is tried at once, and refused with the reason.
+  - An `apply()` that raises after it changed something, or whose result cannot be written, is as before: the change stays, on every server.
+- **An exception's text is made in one place,** `session.error_text`, which cannot raise: for a refused command, a failed query and a failed snapshot.
+- **The example programs check a command** before they change anything, in the guide and in the README.
+- **Files are 0600 and directories 0700.** A directory that is there keeps the rights that it has, as an operator may have chosen them.
+
+**Cost:** a snapshot of 300,000 keys takes 0.56 s to copy, from 0.48, on 3.11, and 0.29 from 0.21 on 3.15.
+
+**The review of the page,** independent, with some hundred attacks, found the first of the two above, by trying "to crash a server with what it sends". It found no way to pass as a server, to use another's session or to get the servers' own entries into the log. And it found the page wrong in these, all corrected:
+
+- The metrics' port, without a certificate, took a cluster from 1,816 writes a second to 256 (64 connections).
+- A share of the turns for each name is not the default.
+- A clock ends no session by itself; a full table does.
+- `authorize` is not asked about sessions, so a client that may do nothing can still open its share and learn who leads. An administrator can stop the service.
+- Rights on files do not reach directories made before.
+- Not on the page at all: a backup that somebody changed, metrics in the clear, open connections that outlive their certificate, swap and core dumps, keys that others can read.
+- Of the errors that it planted, six lived in the test that the page named, and were caught by others. An expired certificate from a client's side has its own test now, and the removed server's entry is seen to be applied.
+
+**The review of the fix,** also independent, found that the class was not closed. Every finding was reproduced or read at its source, and is fixed:
+
+- The second hole above, and the same fault in the new code: a `snapshot()` that raises with such a number in the exception stopped the server inside the handler that was to keep it going.
+- `admin snapshot` of a server that cannot asked again every 0.2 s until its timeout, 45 times in 15 s, each one holding the event loop. The refusal has a class of its own now, `SnapshotFailed`, and is passed on at once.
+- "Tries again after 60 s" was true only if another entry was applied. On a quiet cluster the alert went on after the state was right.
+- On 3.11 an `apply()` that raised `StopIteration` for a `propose()` in the same process stopped that server, as a future does not take one. It is `CommandFailed` now.
+- Not on the page: a client can fill the state and the disk, and what a `snapshot()` raises goes to the log. The limit of 1 GiB was not in the README.
+
+**What it does not cover:**
+
+- A log that grows for as long as nobody puts the state right: it ends as a full disk does.
+- A state between 1 and 2 GiB, which was snapshotted before, is not any more.
+- On 3.11 a `read()` in the same process that raises `StopIteration` stops the server, as before.
+- How often the metrics are asked for. It is on the page, not limited.
+- Nobody outside the project has looked at it (phase 7), and there is no address for reports (decision 3).
+
+**Tests:** `test_threats.py` (18), and one each in `test_node_paths.py`, `test_storage.py` and `test/snapshots.test.ts`; `test_operations.py` sends the example what it must refuse. **Mutants:** 38 in Python and 2 in TypeScript, all caught.
+
+**An older test, seen to fail once in the full run:** `test_apply_slices.py` makes a server that is alone a follower by hand, and its election timer made it the leader again before the last check. With a second's wait there the parent fails 3 of 3 times, and 0 of 3 with the timers stopped, as the test does now.
