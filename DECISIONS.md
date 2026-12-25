@@ -8066,7 +8066,7 @@ Dated 2026-12-24; phase 4 of `PRODUCTION_PLAN.md` ("a rolling-upgrade procedure,
 - **A server that lost its power, and is then put back:** its old connection may still look open, so what waited for it can reach it before its hello does.
 - **The procedure's own commands** need servers from `86855f0` on, and the measurements from older ones went by each server's `view()`.
 - **Versions from before 2026-12-15** do not look at the format.
-- **All commits so far say `0.1.0`.** Versions that mean something are phase 6.
+- **All commits so far say `0.1.0`.** Versions that mean something are phase 6. (Fixed since: "Versions and support".)
 - **Upgrades with TLS or leases on** are not in the test. What is known of them is in the README's notes.
 
 **Tests:** `python/tests/test_upgrade.py` rolls a cluster of processes from `86855f0` and from `fed3025` to this version and back, as the procedure says, through the command itself, with a load whose history is checked for
@@ -8102,3 +8102,44 @@ asked it of a peer that is now refused: two have another test, and the third has
 
 On `b87b8c0` (Mutants run 51676580585) `old_peer_still_sent_to` lived, once: its only test was a race of real processes, which a slow machine can miss, though here it was caught in 15 of 15 runs. It has a test now that asks what the
 connection asks (`transport.holds`), with no race in it, and `held_and_sent` has the transport's own. Both: 10 of 10.
+
+## Versions and support
+
+Dated 2026-12-24; the first piece of phase 6 of `PRODUCTION_PLAN.md`. Nothing is released by it: no tag, no upload.
+
+**Measured on `671fa38`.** `86855f0`, `fed3025` and `671fa38` all call themselves `0.1.0`, and so would the release: nothing told a commit from it. `python -m raft_kv --version` was an error (exit 2), so whoever was to
+put an older version back could learn which formats it opens only from its source, or by trying. What the README said of formats and protocols was checked by nothing. Directories written by older versions were opened in the tests in format 1, and by the rolls of "A rolling upgrade" in format 2 alone; no backup of theirs was.
+
+**The design:**
+
+- **A commit is not a release.** `raft_kv/version.py` ends in `.dev0` in every commit but a release's own.
+- **`--version`** says the formats and kind of backup that it opens, and the protocol, from the constants themselves. It needs no server, so it can be asked of a version before that is put back. `status` says the other half, the format each server's directory is in.
+- **`python/CHANGELOG.md`** is in the sdist. Each version begins with those same words, and a test compares them, so raising `FORMAT`, `HELLO_VERSION`, `TLS_VERSION` or the backup's `VERSION` fails until the changelog says so.
+- **The support statement** is in `python/README.md`, "Versions and support". It promises little: directories and backups of every earlier release open; an upgrade in place from the minor release before, not across two; fixes in the next release only.
+- **Earlier files:** each package in `tests/fixtures` writes directories, with a vote, a promise, sessions with and without owners, and addresses in the log and in the snapshot, and backups of them, and says what it reads back. This version must read the
+  same, and leave the format as it was.
+- **A release keeps itself tested.** The tests take whatever packages are in `tests/fixtures` (`tests/earlier.py`), so there is no list to forget. They fail if a release has none, or if one is not the release it is named after. After a release the next
+  version begins as a patch, and a patch may open and speak only what the version before it does: whoever raises a format has to make it a minor.
+
+**What it does not cover:**
+
+- Whether a change breaks a caller is for whoever makes it to see: no tool compares the calls of two versions.
+- Rolls between versions with TLS or leases on, and `PEERS`, `HEARD` and `OLD` files written by older versions, are not tested.
+- `fcd25bc`, `b87b8c0` and `671fa38` say `0.1.0` in `status`, as the release will. The README says so.
+- Every package kept adds a roll of about 3 s to the tests, and 150 kB.
+- The TypeScript package is private and has no releases. It stays `0.1.0`.
+
+**Tests:** `test_version.py` (6), and one in `test_admin.py`. A release was rehearsed in a scratch clone by the README's steps: 0.1.0, then 0.1.1 with its package, which rolls from 0.1.0 and back. With the package forgotten or empty, or with a patch that raises the
+format, the tests fail.
+
+**Review.** One, independent. It walked through the release steps as first written, and they did not work, which changed the design:
+
+- The roll expected every older version to say no version in `status`, so it would have failed at the first release. It now expects what the package says.
+- An empty package passed, and the documented command, run from `python/`, writes one. Two lists in the tests had to be extended by hand, and nothing told whoever forgot. There are no lists now, and the packages are read.
+- There was no way to make a patch, a patch that raised the format passed, and the release would have been tagged before its own CI had run.
+- The README would have said in the release that there are no releases.
+- `--version` answered half of whether a version can be put back: `status` says the format since.
+- The notes on upgrades did not send anyone with TLS on to the one that needs every server stopped.
+- Of 14 bugs that it planted, 5 lived. A backup with owned sessions refused, the changelog left out of the sdist, a version of its own in `pyproject.toml`, and a changelog without "Upgrading" each fail a test now. The last, the kind of backup written as a number, is no fault while it is 1.
+
+**Mutants:** 24 in Python, all caught.

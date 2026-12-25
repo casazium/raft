@@ -15,12 +15,12 @@ from raft_kv.client import Client
 from raft_kv.errors import RaftError
 
 from .cluster import PYTHON_DIR, History, ProcCluster, run_with, workload
+from .earlier import packages, version_in
 from .test_admin import PlainServers, run
 from .test_processes import Processes
 from .test_transport import free_ports, until
 
-FIX = os.path.join(PYTHON_DIR, "tests", "fixtures")
-OLD = {c: os.path.join(FIX, f"raft_kv-{c}.zip") for c in ("86855f0", "fed3025")}
+OLD = {name: path for name, (path, _) in packages().items()}
 
 
 @unittest.skipUnless(sys.platform in ("darwin", "linux"), "needs macOS or Linux (tests/fileid.py)")
@@ -51,7 +51,7 @@ class RollTest(Processes):
             c.package[i] = package
             await c.start_server(i)
         said = await self.well(c)
-        self.assertEqual({s.get("version") for s in said}, {__version__ if package is None else None})
+        self.assertEqual({s.get("version") for s in said}, {__version__ if package is None else version_in(package)})
 
     async def test_from_older_versions_to_this_one_and_back(self) -> None:
         for commit, old in OLD.items():

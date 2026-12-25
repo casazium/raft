@@ -18,6 +18,8 @@ python -m raft_kv snapshot ID --servers ... [--stale] [--leading]: have server I
 python -m raft_kv backup DIR FILE: copy the newest snapshot in a server's directory, running or not, to FILE. On its machine.
 python -m raft_kv restore FILE DIR ID --cluster NAME: make DIR the directory of server ID, the one voter of a new cluster that
 begins with what FILE holds (raft_kv.backup).
+
+python -m raft_kv --version: this version, the data directories and backups it opens, and the protocol it speaks.
 """
 
 from __future__ import annotations
@@ -30,10 +32,12 @@ import time
 from typing import Any, Optional, Sequence, Union
 
 from .admin import Admin, leading
-from .backup import backup, restore
+from .backup import VERSION, backup, restore
 from .errors import OutcomeUnknown, RaftError
-from .storage import SYNC_MODES, StorageError, init_directory, name_directory
+from .storage import FORMAT, SYNC_MODES, StorageError, init_directory, name_directory
 from .tls import TLS
+from .transport import HELLO_VERSION, TLS_VERSION
+from .version import __version__
 
 
 def _servers(text: str) -> list[tuple[str, int]]:
@@ -88,6 +92,12 @@ def _show(said: Sequence[tuple[tuple[str, int], Union[dict[str, Any], Exception]
             runs.setdefault(s.get("version"), []).append(s["id"])
     if len(runs) > 1:  # as in the middle of an upgrade, which is no fault
         out.append("versions differ: " + "; ".join(f"{v or 'one too old to say'} on {_ids(ids)}" for v, ids in runs.items()))
+    formats: dict[int, list[int]] = {}
+    for _, s in said:
+        if isinstance(s, dict) and s.get("format") is not None:
+            formats.setdefault(s["format"], []).append(s["id"])
+    if formats:  # what a version must open to be put back
+        out.append("data directories: " + "; ".join(f"format {n} on {_ids(formats[n])}" for n in sorted(formats)))
     if led is None:
         return [*out, "no server says that it leads"], False
     leads = [s["id"] for _, s in said if isinstance(s, dict) and s["role"] == "leader"]
@@ -143,7 +153,10 @@ def _seconds(text: str) -> float:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m raft_kv")
+    parser = argparse.ArgumentParser(prog="python -m raft_kv", formatter_class=argparse.RawDescriptionHelpFormatter)  # or --version is wrapped to the terminal
+    # Before a server is put back to a version, it says whether that one opens its directory. CHANGELOG.md has the same words.
+    parser.add_argument("--version", action="version", version=f"raft_kv {__version__}: opens data directories in formats 1 to {FORMAT} and backups of kind {VERSION}; "
+                        f"speaks protocol {HELLO_VERSION}, or {TLS_VERSION} with TLS")
     sub = parser.add_subparsers(dest="command", required=True)
     init = sub.add_parser("init", help="make the data directory of a server that has never run")
     init.add_argument("dir")

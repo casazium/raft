@@ -516,6 +516,11 @@ class Storage:
         finally:
             os.close(fd)
 
+    @property
+    def format(self) -> int:
+        """The format that the directory is in: a version that opens no format as new cannot have it back."""
+        return self._format
+
     def _check_format(self) -> None:
         """Refuse a directory whose newest checkpoint is in a format this server does not open, or
         names none it can read. Run first, before the lock is taken (whose file it may not have) or

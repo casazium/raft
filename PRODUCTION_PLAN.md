@@ -1,6 +1,6 @@
 # Toward production: plan for the Python server
 
-Status: draft, not started. Written 2026-12-14 against commit d7285c7. Target decided the same
+Status: phases 1 to 4 done, 6 begun, 5 and 7 not (2026-12-24). Written 2026-12-14 against commit d7285c7, which "Where it stands" describes. Target decided the same
 day: **a service exposed to untrusted clients** (decision 1). The other decisions are open.
 
 ## Where it stands
@@ -170,7 +170,7 @@ named from the logs and from the metrics pages by code that is not told them ("W
   restarting the others. (Done: `DECISIONS.md`, "Addresses in the log".)
 - **Backup and restore**: a consistent checkpoint copy, and a documented, tested restore into a
   new cluster under new ids. (Done: `DECISIONS.md`, "Backup and restore".)
-- A **rolling-upgrade procedure**, tested from the previous release. (Done: `DECISIONS.md`, "A rolling upgrade". There are no releases yet: from earlier commits.)
+- A **rolling-upgrade procedure**, tested from the previous release. (Done: `DECISIONS.md`, "A rolling upgrade". Before there were releases: from earlier commits.)
 
 Done (2026-12-24).
 
@@ -190,7 +190,7 @@ failure found on the way has a test and a fix.
 
 ### Phase 6: release
 
-- Semantic versioning, a changelog, a support statement for the data format and protocol.
+- Semantic versioning, a changelog, a support statement for the data format and protocol. (Done: `DECISIONS.md`, "Versions and support".)
 - An operations guide (deploy, monitor, back up, upgrade, replace a machine).
 - A threat model: what the server defends against (hostile clients, an attacker on the network)
   and what it does not (a compromised server or its disk).

@@ -32,6 +32,7 @@ dependencies = []
 [project.urls]
 Repository = "https://github.com/casazium/raft"
 Documentation = "https://github.com/casazium/raft/tree/main/python#readme"
+Changelog = "https://github.com/casazium/raft/blob/main/python/CHANGELOG.md"
 
 [tool.setuptools]
 packages = ["raft_kv"]

@@ -41,12 +41,12 @@ the TypeScript side and replay them here before merging the change.
 # Older versions
 
 `raft_kv-<commit>.zip`: the package as it was, which `test_upgrade.py` runs servers of, from the zip. Written with
-`git archive --format=zip -9 -o raft_kv-C.zip C:python raft_kv`:
+`git archive --format=zip -9 -o python/tests/fixtures/raft_kv-C.zip C:python raft_kv`, from the repository's root (elsewhere git leaves an empty file):
 
 - `86855f0` (2026-12-23), before addresses in the log and backups: it opens directories up to format 3.
 - `fed3025` (2026-12-24), the last before the procedure for upgrades (DECISIONS.md, "A rolling upgrade").
 
-There are no releases yet. With each one, add its package here, for the next to be tested from.
+After each release its package is added, as `raft_kv-X.Y.Z.zip`, from its tag. The tests take whatever is here (`tests/earlier.py`): `test_version.py` fails if a release is missing or is not what its name says.
 
 # Data directory fixtures
 

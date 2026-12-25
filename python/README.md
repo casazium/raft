@@ -411,7 +411,7 @@ In a program, `raft_kv.admin.Admin` does the same.
 One server at a time, with clients at work throughout. It takes three servers or more: with one or two, writes wait while a server is down.
 `status` and `transfer` need servers of 2026-12-23 or later (`86855f0`), started with `admins` (above).
 
-1. **Read the notes on versions** above ("Server") for all between the old version and the new: a few changes need every server stopped at once. Take a backup (below); `snapshot` needs `7d58768` or later.
+1. **Read the notes on versions** above ("Server", and "TLS" if you use it) for all between the old version and the new: a few changes need every server stopped at once. Take a backup (below); `snapshot` needs `7d58768` or later.
 2. **Take a server that does not lead** (`status` shows the roles). Ask for the `status` of all of them, and go on only if it exits 0: with another server down or behind, stopping this one can stop the cluster.
 3. **Stop it** (SIGTERM, if your program then calls `Server.stop()`), install the new version, and start it with the same directory and arguments.
 4. **Wait until `status` exits 0 again.** Then the next. In between it says `versions differ`, which is no fault.
@@ -429,7 +429,44 @@ a cluster made from a backup (4). An upgrade by itself does not, with one except
 
 A server put back to a version that would lose addresses, while its directory holds none yet, is refused by the others: `status` shows it as not ready, and exits 1.
 
-`status` says each server's `version`, unless it is older than this section. There are no releases yet, so commits share one, and it only tells those from older ones: note which servers you have done.
+`status` says each server's `version`, unless it is older than this section. Commits between two releases share one, which ends in `.dev0` (`fcd25bc`, `b87b8c0` and `671fa38` say `0.1.0`, as that release does): going from one to another, note which servers you have done.
+
+## Versions and support
+
+`CHANGELOG.md` lists the releases, with what each one changes; a version it calls "not released" is not one.
+
+**The number** is `MAJOR.MINOR.PATCH`, as in semantic versioning. A patch only mends: no format, protocol or call changes. Until `1.0.0`, a minor release may
+change calls, and the changelog says which; after it, only a major one may. What the number covers is what this README and the docstrings describe: the
+Python calls, the commands of `python -m raft_kv` with their exit codes and `--json`, and the names of metrics and log events. Not covered: names
+that begin with `_`, `PLANTED_BUGS`, the wording of messages, and `tests/`. A version that ends in `.dev0` is a commit on the way to that release, and nothing here is promised of it.
+
+**What a version opens and speaks** it says itself, and `status` says which format each server's directory is in. Compare the two *before* you put a version back:
+
+```bash
+python -m raft_kv --version
+```
+
+Commits before `0.1.0` have no `--version`: "Upgrading" says what they open.
+
+| | Promised of a release |
+|---|---|
+| Data directories | It opens those of every earlier release. One in a newer format than it knows it refuses, and changes nothing in it. |
+| Backups | It restores those of every earlier release. |
+| Upgrading in place | From an earlier patch of the same minor release, or the last patch of the one before, one server at a time, unless the changelog says under "Upgrading" that every server must stop. Skipping a minor release is not tested: go through each. |
+| Going back | To the release upgraded from, until something raises the directory's format ("Upgrading"). A patch never does. |
+| Protocol | Servers and clients of the same protocol number work together; another number is refused, and logged. In an upgrade, use nothing new until all have it: a server that would lose what the others hold is refused too. |
+| Python and systems | CPython 3.11 and 3.15, on macOS and Linux: what CI runs. Those between are not tested. |
+| Fixes | In the next release. There are no patches to a release that is not the newest. |
+
+**To make a release**, from a clean checkout:
+
+1. Take `.dev0` off `raft_kv/version.py` and put the date in place of "not released" in `CHANGELOG.md`. Run everything, commit, and push.
+2. Once CI and Mutants are green on that commit, tag it `vX.Y.Z`, and build from the tag.
+3. In the next commit, add the release's package to `tests/fixtures` (its `README.md` has the command). From then on the tests roll from it and back, and open what it writes. Begin the next version in both files, as a
+   patch: `X.Y.Z+1.dev0`, "not released".
+4. The first change that is more than a mend makes that the next minor version, in both files.
+
+`tests/test_version.py` fails if the version, the changelog, the packages and the code disagree, if a patch opens or speaks anything else than the version before it, or if a package is not the release it is named after.
 
 ## Backup and restore
 

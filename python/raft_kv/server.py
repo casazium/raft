@@ -1175,7 +1175,7 @@ class Server:
         v, now, h = self._node().view(), self.now(), self.health()
         where = self.addresses if self.client_addresses is None else self.client_addresses
         return {
-            "id": self.id, "version": __version__, "cluster": self.storage.cluster, "protocol": self.transport.version, "role": v.role, "term": v.term, "leader": v.leader_id,
+            "id": self.id, "version": __version__, "cluster": self.storage.cluster, "protocol": self.transport.version, "format": self.storage.format, "role": v.role, "term": v.term, "leader": v.leader_id,
             "leader_address": list(where[v.leader_id]) if v.leader_id in where else None,
             "addresses": {str(i): list(a) for i, a in sorted(self.addresses.items())},
             "voters": list(v.voters), "voters_committed": v.config_index <= v.commit_index,

@@ -295,8 +295,7 @@ class StatusTest(PlainServers):
         for i, line in zip((1, 2, 3), lines[1:4]):
             self.assertEqual(line.split()[:3], [str(i), "%s:%d" % self.addrs[i], self.servers[i].view().role])
             self.assertTrue(line.endswith("  ready"), line)
-        self.assertEqual(lines[4], f"voters 1, 2, 3, as server {lead.id} has them, which leads")
-        self.assertEqual(len(lines), 5)
+        self.assertEqual(lines[4:], ["data directories: format 2 on 1, 2, 3", f"voters 1, 2, 3, as server {lead.id} has them, which leads"])
         code, out, _ = await self.cli("status", "--json", at=at)
         said = json.loads(out)
         self.assertEqual([s["id"] for s in said], [1, 2, 3])
@@ -327,6 +326,27 @@ class StatusTest(PlainServers):
                     self.assertEqual(_sound(s), s)
                 else:
                     with self.assertRaisesRegex(RaftError, "cannot be read: version$"):
+                        _sound(s)
+
+    async def test_the_formats_of_the_directories_are_shown(self) -> None:
+        def says(*formats: Any) -> list[str]:
+            lines, well = _show([(("h", 1), self.said(id=i, role="leader" if i == 1 else "follower", **({} if f is ... else {"format": f}))) for i, f in enumerate(formats, 1)])
+            self.assertTrue(well)
+            return [x for x in lines if "data" in x]
+        self.assertEqual(says(4, 2, 4), ["data directories: format 2 on 2; format 4 on 1, 3"])
+        self.assertEqual(says(..., 3, None), ["data directories: format 3 on 2"])
+        self.assertEqual(says(..., ...), [])
+        lead = await self.cluster(1)
+        self.assertEqual(lead.status()["format"], 2)
+        lead.storage._format = 4
+        self.assertEqual(lead.status()["format"], 4)
+        for f, ok in ((3, True), (None, True), ("3", False), (True, False)):
+            with self.subTest(f):
+                s = {**lead.status(), "format": f}
+                if ok:
+                    self.assertEqual(_sound(s), s)
+                else:
+                    with self.assertRaisesRegex(RaftError, "cannot be read: format$"):
                         _sound(s)
 
     async def test_a_server_that_is_down_is_named_and_makes_it_exit_1(self) -> None:
