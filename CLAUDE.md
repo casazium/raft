@@ -14,7 +14,7 @@ how work is done here. Machine-specific paths are in `CLAUDE.local.md` (not comm
   byte for byte, so a change to the node's behaviour lands in both languages.
 - `DECISIONS.md`: one section per change, each with what was measured, the design, what it does not
   cover, its tests, its mutants and the review. `PRODUCTION_PLAN.md`: the phased plan toward
-  production. Phase 1, rails against operator error, is in progress.
+  production; its `Status` line says which phases are done.
 
 ## How a change is made
 
