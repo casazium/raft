@@ -16,6 +16,7 @@ from unittest import mock
 from raft_kv.errors import Forbidden, NotLeader, SessionLimit
 from raft_kv.events import BURST, EVERY, HUNG, LASTED, LONG, MISSING, NO_LEADER, NO_LEADER_MAX, TICK, Events, JsonLines, fields
 from raft_kv.node import NodeStats, NodeView
+from raft_kv.storage import Room
 from raft_kv.transport import Transport, encode
 
 from . import soak
@@ -72,7 +73,7 @@ class Stand:
         self.copy_limit: Optional[float] = 5.0
         self.failure: Optional[BaseException] = None
         self.config = types.SimpleNamespace(election_timeout_min_ms=150)
-        self.storage = types.SimpleNamespace(checkpoint_bytes=777, dir_id="d", cluster="c")
+        self.storage = types.SimpleNamespace(checkpoint_bytes=777, dir_id="d", cluster="c", path="p", room=Room(9, 9, 1, 1, 1))
         self.conns = {i: types.SimpleNamespace(connected=True, opened=0.0) for i in (2, 3)}
         self.transport = types.SimpleNamespace(peer=self.conns.__getitem__, tls=None)
         self.wall = 1e9

@@ -33,7 +33,7 @@ from typing import Any, Optional, Sequence, Union
 from .admin import Admin, leading
 from .backup import VERSION, backup, restore
 from .errors import OutcomeUnknown, RaftError
-from .events import about, when
+from .events import about, amount, when
 from .storage import FORMAT, SYNC_MODES, StorageError, init_directory, name_directory
 from .tls import TLS
 from .transport import HELLO_VERSION, TLS_VERSION
@@ -104,6 +104,9 @@ def _show(said: Sequence[tuple[tuple[str, int], Union[dict[str, Any], Exception]
                 what = {"cert": "certificate", "ca": "CA", "client_ca": "CA for clients"}.get(file, file)
                 out.append(f"server {s['id']}: its {what} " + (f"ended {about(-c['left'])} ago" if c["left"] < 0 else f"ends in {about(c['left'])}")
                            + f" ({when(c['ends'])}): renew it")
+        disk = s.get("disk")
+        if disk is not None and disk["free"] < disk["wanted"]:  # no fault yet either
+            out.append(f"server {s['id']}: its disk has {amount(disk['free'])} free of {amount(disk['size'])}, and should have {amount(disk['wanted'])}: make room")
     if led is None:
         return [*out, "no server says that it leads"], False
     leads = [s["id"] for _, s in said if isinstance(s, dict) and s["role"] == "leader"]

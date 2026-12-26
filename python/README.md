@@ -212,6 +212,8 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   a disk still full it may open, and stops at its next write. One case does not stop it:
   with no room to record a peer's directory id it refuses that peer, says so once at ERROR, and
   tries again each time the peer connects (DECISIONS.md, "A full disk").
+- It warns before that: `disk_filling` in the log, a line in `python -m raft_kv status`, which does not change what it exits with, and three metrics ("Metrics and health"). A snapshot is written beside the last one, so the server
+  can stop with the disk not full yet; the warning allows for that. It asks the file system once a second: not every one tells of a user's quota, or that it has no more names to give (inodes).
 - The disk's writes and syncs run in order on a thread of their own (`disk_thread=True`, the
   default), so a slow sync does not stop the event loop; what rests on a sync (replies,
   answers, a leader's snapshot past what its disk has) waits for it. A held reply to the leader
@@ -551,6 +553,7 @@ is in it. `server.metrics()`, `metrics_text()` and `health()` give the same to y
 | a server that is down | its own page does not answer, and `raft_peer_connected` is 0 on the others |
 | one that hangs, or is cut off | `raft_peer_silent_seconds` rising on the leader; if its own page answers, it is the network |
 | a slow disk | `raft_sync_seconds` on that server; `raft_sync_running_seconds` rising if it hangs |
+| a disk that fills | `raft_disk_free_bytes` under `raft_disk_wanted_bytes`: room for two snapshots of all that the last one and the log hold once that is at its longest, and 1 GiB, or a tenth of a disk under 10 GiB, at the least |
 | a certificate to renew | `raft_certificate_left_seconds` under 30 days (2,592,000), or less for certificates that live for less than 90, by `file`: `cert`, `ca` or `client_ca` |
 | a follower that is behind | `raft_peer_lag_entries` on the leader |
 
@@ -583,6 +586,7 @@ Without `JsonLines` the message says the same, and a record's `raft` attribute h
 | `handing_over` | a leader whose own snapshot is due, and slow, asks another to lead first |
 | `peer_gone`, `peer_silent`, `peer_back` | no connection to a peer; one on which nothing comes; and the end of either |
 | `disk_slow`, `disk_hung`, `disk_answers`, `loop_held` | a sync as long as an election timeout; one past `copy_limit`; and this process itself doing nothing for that long |
+| `disk_filling`, `disk_untold` | the disk has less free than `raft_disk_wanted_bytes`: at once, with each half of the rest gone, and once a day; or how much it has cannot be told, once |
 | `admin` | who asked from outside for a change of members or leader, or for a snapshot |
 | `peer_refused`, `client_refused`, `client_limited`, `connection_refused`, `tls_refused`, `authorize_failed` | who was not let in, or not allowed, and why |
 | `certificate_ends`, `certificate_ended`, `certificate_untold` | the server's certificate or a CA is to be renewed, or is over: once a day; or the server cannot tell when |

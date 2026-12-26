@@ -117,6 +117,8 @@ HEARD_EVERY = 60.0
 HEARD_WAIT = 2.0
 #: Seconds between looks at how late the event loop runs a timer.
 LATE_EVERY = TICK
+#: How often, in seconds, it asks how much room its disk has.
+ROOM_EVERY = 1.0
 #: In how many terms what each peer was told is remembered.
 TOLD_TERMS = 1000
 
@@ -395,6 +397,7 @@ class Server:
         self.elections_won = 0
         self.election_timeouts = 0
         self.loop_late = Histogram()
+        self._room_due = 0.0  # when to ask the disk for its room next, in loop time
         self._late_timer: Optional[asyncio.TimerHandle] = None
         self.node: Optional[RaftNode] = None
         self.failure: Optional[BaseException] = None
@@ -738,6 +741,9 @@ class Server:
         now = self._loop.time()
         self.loop_late.add(max(0.0, now - due))
         self._late_timer = self._loop.call_later(LATE_EVERY, self._look_late, now + LATE_EVERY)
+        if now >= self._room_due:
+            self._room_due = now + ROOM_EVERY
+            self.storage.look_at_room()
         self._events.tick(now, now - due)
         if self.snapshot_failure is not None and self.min_snapshot_threshold > 0 and self.now() >= self._snapshot_again:
             self._enqueue(self._snapshot_once_more)  # though nothing be applied: the state may be right by now
@@ -1205,6 +1211,7 @@ class Server:
         """What an administrator wants to know of this server, ready for JSON (raft_kv.admin shows it)."""
         v, now, h = self._node().view(), self.now(), self.health()
         where = self.addresses if self.client_addresses is None else self.client_addresses
+        room = self.storage.room
         endings, wall = self.transport.tls.endings if self.transport.tls is not None else {}, self.wall_clock()
         return {
             "id": self.id, "version": __version__, "cluster": self.storage.cluster, "protocol": self.transport.version, "format": self.storage.format, "role": v.role, "term": v.term, "leader": v.leader_id,
@@ -1217,6 +1224,7 @@ class Server:
             "ready": h.ready, "why": list(h.why), "silent": {str(i): s for i, s in self._events.silent(now).items()},
             "match": {str(i): n for i, n in self._node().progress().items()},
             "certificates": {f: {"ends": e.ends, "left": math.floor(e.left(wall)), "due": e.due(wall)} for f, e in endings.items()},
+            "disk": None if room is None else {"free": room.free, "size": room.size, "wanted": room.wanted},
         }
 
     async def _admin(self, client: Optional[str], do: Any, id: Any, timeout: float, address: Any = None, upto: Any = None) -> Any:

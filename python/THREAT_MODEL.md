@@ -63,7 +63,7 @@ but the server's memory and files** ("Without TLS", below). Each defence names a
 - **Whoever has several names** has as many shares. Whoever gives out certificates decides that.
 - **Whoever reaches the metrics' port** needs no certificate, and nothing limits how often they ask: one program with 64 connections took a server from 1,816 writes a second to 256. They can also keep its 16 places busy, so that your monitoring gets no answer, which looks like a server that is down.
   **Let only your monitoring reach it.**
-- **A client that fills the state,** or the disk, with what it may write: nothing limits that but your `apply()` or `authorize`. A full disk stops a server.
+- **A client that fills the state,** or the disk, with what it may write: nothing limits that but your `apply()` or `authorize`. A full disk stops a server, which warns before.
 - **A state that cannot be written** stops nobody, but the log grows until it is put right, and no backup can be made. `apply()` is where to refuse what leads to it: before anything changes.
 
 ## Not defended against

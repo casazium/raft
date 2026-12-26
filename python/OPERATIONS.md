@@ -243,6 +243,7 @@ groups:
   - {alert: ServerDown, expr: 'up{job="counter"} == 0', for: 1m, labels: {severity: page}}
   - {alert: ServerNotHeard, expr: 'raft_peer_lag_entries unless on (instance, peer) raft_peer_silent_seconds <= 10', for: 1m, labels: {severity: page}}
   - {alert: DiskHangs, expr: 'raft_sync_running_seconds > 5', labels: {severity: page}}
+  - {alert: DiskFilling, expr: 'raft_disk_free_bytes < raft_disk_wanted_bytes', labels: {severity: page}}
   - {alert: SnapshotFails, expr: 'raft_snapshot_failing == 1', for: 5m, labels: {severity: page}}
   - {alert: FollowerBehind, expr: 'raft_peer_lag_entries > 10000', for: 5m, labels: {severity: look}}
   - {alert: CertificateEndsSoon, expr: 'raft_certificate_left_seconds < 3 * 86400', for: 1h, labels: {severity: page}}
@@ -256,9 +257,12 @@ several clusters in one Prometheus, name the job in every rule. An upgrade may s
 
 The two rules for certificates are for those made as above, for a year. For certificates that live for less than 90 days, put lower numbers, or they come too early, and for some never fall silent.
 
-With one of three servers down nothing has stopped yet, but the next fault stops everything: that is why `ServerDown` is worth waking someone for. Three things the servers do not say, so watch them yourself:
+`DiskFilling` comes while there is still room for two snapshots of all that the server holds, and at the latest with 1 GiB left (a tenth of a disk of under 10 GiB). A snapshot is written beside the one before it and the log, which grows to four times that, so a disk that
+has room left can still be too full for the next. For the rule to stay silent, give the data a disk of sixteen times the largest that `raft_checkpoint_bytes` will be, or 20 GB: no snapshot is taken of a state over 1 GiB. A server that cannot tell how much room there is says so once in its log
+(`disk_untold`), and has none of these metrics, so the rule never comes: watch that disk yourself.
 
-- **The disk's free space.** A server whose disk is full stops.
+With one of three servers down nothing has stopped yet, but the next fault stops everything: that is why `ServerDown` is worth waking someone for. Two things the servers do not say, so watch them yourself:
+
 - **The last day of your own certificate and of the clients'.** The servers tell of theirs and of the CA, as above, in the log and in `status`, and of nobody else's. Every day on the administrator's machine, for `ops.pem`, without which you are locked out, and on each client's for its own; it exits 1 when less than 30 days are left:
 
 ```bash
@@ -436,6 +440,7 @@ Begin with `/opt/counter/admin status`, and the last `ERROR` in the log of the s
 | One server is down, the others well | Start it (`sudo systemctl start counter`). It catches up by itself. If its machine or disk is lost, replace it |
 | `no server says that it leads` | A majority is needed: 2 of 3. Bring back the servers that are down, or the network between them. Never edit `initial_voters` or `init` anything to get a leader: that loses data |
 | A majority is lost for good | "Restoring" |
+| `DiskFilling`, or `disk_filling` in the log | Make room on that machine, or give it a larger disk, on every server that says so: they hold the same, and may all fill at once. The data itself is not to be deleted: what can go is whatever else is on that disk |
 | It stopped, and says the disk is full (`DiskFull`) | Make room, then start it. Nothing that it answered is lost |
 | It stopped with `OldDirectory` | Its data is an older copy, such as a restored disk image. Its directory does not open again: start it on the newest there is, or replace it |
 | It stopped with `VotersMismatch` | `initial_voters` is not the same everywhere. The wrong one may be another, which may still run: compare them all. **Stop the wrong one, and never start it on its data again, not even with the setting corrected:** it may have led by itself, and what it took then would replace what the others confirmed. Start those that are right, then replace the wrong one, under a new number |

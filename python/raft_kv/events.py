@@ -41,7 +41,7 @@ HUNG = 5.0
 LASTED = 1.0
 #: And a peer that there was no connection to for so long after the start is gone.
 MISSING = 3.0
-#: Seconds after which it is said again of a certificate that it ends soon, or has ended.
+#: Seconds after which it is said again of a certificate that it ends soon, or has ended, and of a disk that it fills.
 AGAIN = 86400.0
 
 
@@ -57,6 +57,17 @@ def when(at: float) -> str:
 def about(seconds: float) -> str:
     """A time in days, or if it is under two, in hours or minutes."""
     return f"{seconds / 86400:.0f} days" if seconds >= 2 * 86400 else f"{seconds / 3600:.0f} hours" if seconds >= 7200 else f"{seconds / 60:.0f} minutes"
+
+
+def amount(n: float) -> str:
+    """So many bytes, in words."""
+    for unit in ("bytes", "kB", "MB", "GB"):
+        if n < 999.5:
+            break
+        n /= 1000
+    else:
+        unit = "TB"
+    return f"{n:.0f} {unit}" if n >= 99.5 or unit == "bytes" else f"{n:.1f} {unit}"
 
 
 def _plain(text: str) -> str:
@@ -152,6 +163,10 @@ class Events:
         #: The keys looked at last, and of each file of theirs that was told of, whether it had ended, and when it was told.
         self._keys: Optional[Keys] = None
         self._told: dict[str, tuple[bool, float]] = {}
+        #: Once told that the disk fills: the free bytes there were, and when.
+        self._filling: Optional[tuple[int, float]] = None
+        #: Whether it was said that the disk's room cannot be told.
+        self._untold = False
 
     # --- Saying it
 
@@ -385,6 +400,7 @@ class Events:
         for i, p in self._peers.items():
             self._look_at(i, p, now)
         self._look_at_certificates(now)
+        self._look_at_room(now)
         self._flush(now)
 
     @_harmless
@@ -410,6 +426,21 @@ class Events:
         self.say(logging.ERROR if ended else logging.WARNING, "certificate_ended" if ended else "certificate_ends",
                  (f"{what} ended on {at}, {how} ago: {then}. Those open go on" if ended else f"{what} ends on {at}, in {how}: from then on {then}")
                  + (f". Replace {e.path}, and call reload_tls()" if file == "cert" else f'. To change it, see "TLS" in README.md: the new one goes into {e.path} beside it first'), f"certificate {file}", file=file, path=e.path, ends=e.ends, days=round(e.left(wall) / 86400, 1))
+
+    @_harmless
+    def _look_at_room(self, now: float) -> None:
+        room, path = self._s.storage.room, self._s.storage.path
+        if room is None:
+            if not self._untold:
+                self._untold = True
+                self.say(logging.WARNING, "disk_untold", f"cannot tell how much room the disk holding {path} has, and will not warn before it is full: see to it yourself", path=path)
+        elif room.free >= 2 * room.wanted:  # not as soon as there is enough, or what else comes and goes on that disk would have it said again and again
+            self._filling = None
+        elif room.free < room.wanted and (self._filling is None or room.free < self._filling[0] and 2 * room.free <= self._filling[0] or now - self._filling[1] >= AGAIN):
+            self._filling = room.free, now
+            self.say(logging.WARNING, "disk_filling", f"the disk holding {path} has {amount(room.free)} free, less than the {amount(room.wanted)} it should: a new snapshot is written beside the last one, of "
+                     f"{amount(room.checkpoint)}, and the log, which comes to {amount(room.log)}, and can be as large as both. Without room for it, or for the log, this server stops: make room",
+                     path=path, free=room.free, size=room.size, wanted=room.wanted)
 
     @_harmless
     def synced(self, began: float) -> None:

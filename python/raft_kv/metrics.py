@@ -152,6 +152,10 @@ def collect(s: "Server") -> list[Metric]:
     d = s.storage
     one("raft_log_bytes", "gauge", "Size of the log since the last checkpoint.", d.log_bytes)
     one("raft_checkpoint_bytes", "gauge", "Size of the newest checkpoint.", d.checkpoint_bytes)
+    room = d.room
+    one("raft_disk_free_bytes", "gauge", "Free to this server on the disk that holds its directory. This and the next two: none if it cannot be told.", None if room is None else room.free)
+    one("raft_disk_wanted_bytes", "gauge", "The free bytes below which that disk is taken to be filling: room for the log to grow as long as it was, and then for two snapshots of all that it and the last one hold; for those 1 GiB, or a tenth of the disk, at the least.", None if room is None else room.wanted)
+    one("raft_disk_size_bytes", "gauge", "Size of that disk.", None if room is None else room.size)
     one("raft_checkpoints_total", "counter", "Checkpoints handed to the disk; raft_checkpoint_seconds counts those it has written.", d.checkpoints)
     one("raft_checkpoint_seconds", "histogram", "How long the disk took to write a checkpoint.", d.checkpoint_seconds)
     one("raft_sync_seconds", "histogram", "How long the disk took to sync the log.", d.sync_seconds)

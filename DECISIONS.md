@@ -6640,7 +6640,7 @@ writing cleanly and says why, rather than corrupting a frame"). Measured first, 
     until it works. Stopping instead was considered: the log's next write stops the server anyway,
     and "A server that lost its directory" had settled that a failed check refuses one connection.
 - **What it does not cover:** room is not watched, so nothing warns before the disk fills (phase 3's
-  metrics). A checkpoint is written beside the one it replaces, so a server can stop for want of room
+  metrics). (Fixed since: "A disk that fills is told of".) A checkpoint is written beside the one it replaces, so a server can stop for want of room
   for it with the log still able to grow. A failed one leaves its `.tmp`, holding the room it took,
   until the next open. `init` that runs out of room after its first checkpoint refuses to run again
   ("is not empty"), as after a crash there: the directory opens as it is. A directory sync or a
@@ -8419,3 +8419,39 @@ end soon, the second is told of only once the files are read again. A CA renewed
 11 of the 23 errors that it planted lived. Two were trivial, one was no error, and for one the limit on how often each file is told of is simply not tested; the others have tests now.
 
 **Tests:** `test_certificate_ends.py` (20), the guide's alerts in `test_operations.py`, and the two lists of all metrics. **Mutants:** 57, all caught. Two older ones, whose code moved, were re-anchored.
+
+## A disk that fills is told of
+
+Dated 2026-12-26. "A full disk" left it open: a server whose disk fills stops, and nothing warned before. The guide had the operator watch the free space instead.
+
+**Measured** on the parent commit: three servers, one with its directory on a real APFS volume of 60 MB, and writes of 20 kB. It stopped after 18 s and 2,453 writes, with `health()` well to the last, and no metric or line of the log about the disk. 11.7 MB were still
+free shortly before: what did not fit was the next snapshot, which is written beside the last one and the log. With the change, in a run of 14.5 s, it warned after 6.2 s, and again after 12.2 s with half of the rest gone.
+
+**The design:**
+
+- **What is enough** goes by what the server holds, not by a share of the disk: room for two snapshots as large as the last one and the log together, when the log is at its longest, and until then for what it has yet to grow by. For the two snapshots it is at the least 1 GiB, or a tenth of a disk on
+  which that is less. How long the log gets is taken from the time before the last snapshot, or from now if that is more. (`Room` in `raft_kv.storage`)
+- **A thread of its own asks,** once a second, that nothing waits for: `statvfs` on a disk that hangs does not return. It is not asked again until it has answered, nor while a snapshot is being written, whose files stand beside those about to go. The answer and what is wanted are kept together.
+- **The log:** `disk_filling` (WARNING) once there is less, again when half of what was left is gone, and once a day. It is over only when there is twice as much as wanted, or whatever else writes to that disk would have it said again and again. `disk_untold` (WARNING), once, where it cannot be told (an
+  error, or a file system that says 0 of all): then there are no metrics, and the server writes on.
+- **Metrics:** `raft_disk_free_bytes`, `raft_disk_wanted_bytes` and `raft_disk_size_bytes`, so that the guide's alert, `DiskFilling`, is one comparison with no number of its own.
+- **`status`** has `disk`, and the command prints a line when there is too little. Neither its exit code nor health changes, for the reasons in "A certificate that ends is told of": the servers hold the same, so all would leave their clients at once, days before anything is wrong.
+
+**What it does not cover:** how fast it fills: something else that writes 1 GiB within a second is told of too late. A follower sent a snapshot far larger than what it holds, such as a new server on a small disk: it knows of it as it comes. A user's quota, where the file system does not count it as space, and
+a disk with no more names to give (inodes). A state that is overwritten and not added to makes snapshots smaller than allowed for, so that a disk of under some sixteen times the state is told of though it would do. While a disk does not answer, what it said last stands. On macOS Python 3.11 counts the blocks in 32 bits, so a disk over 16 TiB seems smaller than
+it is. The disk of a backup. The server does nothing about it but tell.
+
+**Review.** One independent review, in its own copy, with real volumes. It confirmed the warning before a real full disk, and that old and new servers and administrators go together. It changed the design:
+
+| found | then | now |
+| --- | --- | --- |
+| the disk's thread asked, and `stop()` waits for that thread: with a disk that hangs, an idle server did not stop. Without that thread the event loop was held | not back in 4 s; held 12 s (parent: 0 s, both) | 0 s, both |
+| each snapshot gives the log's room back, so on a disk of 12 or 14 times the state the alert came and went with each | 21 times in 11 snapshots | once, or not at all |
+| the guide's "four times its size": the directory alone comes to five times the state | would fill | sixteen, or 20 GB, for what `raft_checkpoint_bytes` says |
+| the line in the log named the log as it is, not as it was counted | "the log, of 24 bytes" | what it comes to |
+| where the room cannot be told nothing said so | silence | `disk_untold` |
+| a larger snapshot from the leader, quotas and disks over 16 TiB | not said | said above |
+
+5 of the 20 errors that it planted lived. One was trivial and one made no difference; the other three have tests now.
+
+**Tests:** `test_disk_filling.py` (21), the guide's alert in `test_operations.py`, and the two lists of all metrics. **Mutants:** 78, all caught. An older one, whose code moved, was re-anchored.

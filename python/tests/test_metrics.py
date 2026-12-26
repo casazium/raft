@@ -151,7 +151,7 @@ class EachTest(unittest.TestCase):
         s = N(id=1, running=True, failure=None, addresses=[1, 2, 3], node=N(view=lambda: view, stats=stats, progress=lambda: {2: 40}), now=lambda: 1000.0,
               leaderless=lambda now: now + 1, leader_commit=lambda: 32, election_timeouts=33, leader_changes=34, elections_won=35, heard_at={2: 900.0},
               transport=N(peer=peers.__getitem__, silences=36, received=37, too_large=38, rejected=39, tls=N(endings={"cert": Ending("p", 0, 2051), "ca": Ending("q", 0, 1947)})), wall_clock=lambda: 2000.0,
-              storage=N(cluster="c", log_bytes=41, checkpoint_bytes=42, checkpoints=43, checkpoint_seconds=a, sync_seconds=b),
+              storage=N(cluster="c", log_bytes=41, checkpoint_bytes=42, checkpoints=43, checkpoint_seconds=a, sync_seconds=b, room=N(free=52, size=54, wanted=55)),
               sync_running=lambda now: now + 2, held=44, copies_withheld=45, sends_withheld=100, loop_late=late, inbox=46, unplaced=47, calls=48,
               sessions=Table(), max_sessions=49, clients=Clients_(), snapshot_failure="for a reason")
         got, _ = parse(render(collect(cast(Any, s))))
@@ -166,7 +166,7 @@ class EachTest(unittest.TestCase):
             'peer_queue_bytes{peer="3"}': 19, 'peer_dropped_total{peer="2"}': 17, 'peer_dropped_total{peer="3"}': 20, "peer_silences_total": 36,
             "messages_received_total": 37, "messages_too_large_total": 38, "connections_rejected_total": 39,
             'certificate_left_seconds{file="cert"}': 51, 'certificate_left_seconds{file="ca"}': -53, "log_bytes": 41, "checkpoint_bytes": 42,
-            "checkpoints_total": 43, "checkpoint_seconds_sum": 101, "sync_seconds_sum": 102, "sync_running_seconds": 1002, "held_effects": 44,
+            "disk_free_bytes": 52, "disk_wanted_bytes": 55, "disk_size_bytes": 54, "checkpoints_total": 43, "checkpoint_seconds_sum": 101, "sync_seconds_sum": 102, "sync_running_seconds": 1002, "held_effects": 44,
             "disk_hung_withheld_total": 145, "loop_late_seconds_sum": 103, "inbox": 46, "commands_unplaced": 47, "calls_waiting": 48, "sessions": 31,
             "sessions_max": 49, "sessions_evicted_total": 29, "sessions_refused_total": 30, "clients": 28, "clients_max": 21, "client_bytes": 22,
             "client_bytes_max": 23, 'client_limits_total{limit="x"}': 25, 'client_limits_total{limit="y"}': 26, "client_paced_total": 24,

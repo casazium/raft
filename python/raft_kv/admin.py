@@ -40,6 +40,8 @@ ASK_LONG = 60.0
 GRACE = 1.0
 #: The last second of the year 9999, which is as late as a certificate can end.
 LAST = 253402300799
+#: The most bytes a disk may say it has.
+MOST = 1 << 80
 
 
 class Admin:
@@ -286,6 +288,8 @@ def _sound(s: Any) -> Status:
     if not maybe(by_server(lambda v: type(v) is dict and whole(v.get("ends")) and 0 <= v["ends"] <= LAST and whole(v.get("left")) and abs(v["left"]) <= LAST
                            and yes_no(v.get("due"))))(s.get("certificates")):  # nor this, before "A certificate that ends is told of"
         bad.append("certificates")
+    if not maybe(lambda v: type(v) is dict and all(whole(v.get(k)) and 0 <= v[k] <= MOST for k in ("free", "size", "wanted")))(s.get("disk")):  # nor this, before "A disk that fills is told of"
+        bad.append("disk")
     if bad:
         raise RaftError(f"its status cannot be read: {', '.join(bad)}")
     return s

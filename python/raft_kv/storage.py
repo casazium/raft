@@ -88,8 +88,10 @@ import math
 import os
 import re
 import struct
+import threading
 import time
 import zlib
+from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Optional, TypeVar, cast
 
 from .heard import Heard
@@ -117,6 +119,23 @@ _MODE = 0o600
 _FORMAT_FIRST = re.compile(rb'\{"format":[0-9]+,')
 _OWNED = 3
 _PLAIN = 2
+#: The least free space a server wants, whatever it holds, in bytes; or a tenth of a disk on which that is less.
+ROOM_LOW = 1 << 30
+
+
+@dataclass(frozen=True)
+class Room:
+    """What the file system that holds the directory said last, and what this server needs of it, in bytes.
+
+    wanted: with less free than this the disk is taken to be filling. A checkpoint is written beside the one it replaces and the log, and can be as
+    large as both. So when the log is at its longest there is to be room for two such, as what they hold may grow meanwhile, and ROOM_LOW at the
+    least; and until then for what the log has yet to grow by. So the two do not cross and cross back with each checkpoint, though each gives room back."""
+
+    free: int  # to this user
+    size: int
+    wanted: int
+    checkpoint: int  # the last one's size
+    log: int  # what the log comes to before the next one, as far as is known
 
 
 class StorageError(Exception):
@@ -364,6 +383,11 @@ class Storage:
         self._submit: Optional[Callable[[Callable[[], None]], Any]] = None
         self._broken: Optional[BaseException] = None
         self._size = 0  # of the current log, as it will be once every operation handed over is done
+        self._log_before = 0  # what the log before it had come to when the checkpoint replaced it
+        #: The room on the disk, as of the last look_at_room(); None: not known. open() looks too.
+        self.room: Optional[Room] = None
+        self._looking = False
+        self._landed = 0  # how many of `checkpoints` the disk has done
         # Everything written so far, synced or not, folded: the base of the next checkpoint.
         self._state: Optional[PersistentState] = None
         #: Set by open(): bytes cut from the log's tail, and why ("" when none).
@@ -393,6 +417,36 @@ class Storage:
         """The current log's size in bytes, as written: every record and sync mark since the newest checkpoint."""
         return self._size
 
+    def look_at_room(self) -> None:
+        """Ask the file system how much room there is, for `room`. On a thread of its own each time, which nothing waits for: on a disk that hangs
+        the answer never comes, and neither the caller, nor the writes, nor close() may wait for that. Not again before it has come. Nor while a
+        checkpoint is being written: it stands beside the old one and its log then, which are about to go."""
+        if not self._open or self._looking or self._landed != self.checkpoints:
+            return
+        self._looking = True
+        try:
+            threading.Thread(target=self._look, args=self._held(), name=f"raft-room-{self.node_id}", daemon=True).start()
+        except RuntimeError:  # no thread to be had: another time
+            self._looking = False
+
+    def _held(self) -> tuple[int, int, int]:
+        """What the last checkpoint takes, the log, and what that comes to before the next one: as much as before the last, or what it has now."""
+        return self.checkpoint_bytes, self._size, max(self._size, self._log_before)
+
+    def _look(self, checkpoint: int, log: int, full_log: int) -> None:
+        """A failure is not kept for the operations after it: that it cannot be told is no fault of the disk's."""
+        room = None
+        try:
+            f = os.statvfs(self.path)
+            free, size = f.f_bavail * f.f_frsize, f.f_blocks * f.f_frsize
+            if 0 <= free <= size > 0:  # some file systems say 0 of all
+                room = Room(free, size, max(2 * (checkpoint + full_log), min(ROOM_LOW, size // 10)) + full_log - log, checkpoint, full_log)
+        except OSError:
+            pass
+        if self._landed == self.checkpoints:  # as it was asked
+            self.room = room
+        self._looking = False
+
     # --- Opening ---------------------------------------------------------------
 
     @_says_full
@@ -408,6 +462,8 @@ class Storage:
         # Under the lock, so not while an earlier open of this Storage still holds the directory.
         self._submit = None  # a thread that open was given (run_on) may be gone
         self._broken = None  # what it could not write, this one reads back without
+        self._log_before = 0
+        self._landed = self.checkpoints
         try:
             why = self._refusal()
             if why is not None:
@@ -418,6 +474,7 @@ class Storage:
             self.dir_id = self._read_identity()
             self.peers = self._read_peers()
             self.heard = self._read_heard()
+            self._look(*self._held())
             return state
         except BaseException:
             self.close()
@@ -935,7 +992,7 @@ class Storage:
             self._state = state
             gen = self._gen + 1
             self._gen = gen
-            self._size = 0
+            self._log_before, self._size = self._size, 0
             self.checkpoint_bytes = len(frame)
             self.checkpoints += 1
             self._io(lambda: self._checkpoint(gen, frame))
@@ -1010,6 +1067,7 @@ class Storage:
         os.close(self._log_fd)
         self._log_fd = new_fd
         self._remove_older(gen)
+        self._landed += 1
         self.checkpoint_seconds.add(time.monotonic() - began)
 
     def _new_generation(self, gen: int, frame: bytes) -> int:
