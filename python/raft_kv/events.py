@@ -16,7 +16,7 @@ import time
 from typing import TYPE_CHECKING, Any, Callable, Concatenate, Optional, ParamSpec
 
 from .errors import Forbidden, RaftError, SessionLimit
-from .tls import Ending, Keys
+from .tls import Ending, Keys, Shown
 from .types import NodeId, _short
 
 if TYPE_CHECKING:
@@ -43,6 +43,9 @@ LASTED = 1.0
 MISSING = 3.0
 #: Seconds after which it is said again of a certificate that it ends soon, or has ended, and of a disk that it fills.
 AGAIN = 86400.0
+#: Clients' certificates are looked at each CLIENTS_EVERY seconds, and at most CLIENTS_AT_ONCE told of: the rest the next time.
+CLIENTS_EVERY = 10.0
+CLIENTS_AT_ONCE = 10
 
 
 def fields(event: str, server: NodeId, **more: Any) -> dict[str, Any]:
@@ -163,6 +166,9 @@ class Events:
         #: The keys looked at last, and of each file of theirs that was told of, whether it had ended, and when it was told.
         self._keys: Optional[Keys] = None
         self._told: dict[str, tuple[bool, float]] = {}
+        #: The same of clients' certificates, by name, serial and end; and when to look at them next.
+        self._told_of: dict[tuple[str, int, int], tuple[bool, float]] = {}
+        self._clients_due = float("-inf")
         #: Once told that the disk fills: the free bytes there were, and when.
         self._filling: Optional[tuple[int, float]] = None
         #: Whether it was said that the disk's room cannot be told.
@@ -400,6 +406,9 @@ class Events:
         for i, p in self._peers.items():
             self._look_at(i, p, now)
         self._look_at_certificates(now)
+        if now >= self._clients_due:
+            self._clients_due = now + CLIENTS_EVERY
+            self._look_at_clients(now)
         self._look_at_room(now)
         self._flush(now)
 
@@ -426,6 +435,28 @@ class Events:
         self.say(logging.ERROR if ended else logging.WARNING, "certificate_ended" if ended else "certificate_ends",
                  (f"{what} ended on {at}, {how} ago: {then}. Those open go on" if ended else f"{what} ends on {at}, in {how}: from then on {then}")
                  + (f". Replace {e.path}, and call reload_tls()" if file == "cert" else f'. To change it, see "TLS" in README.md: the new one goes into {e.path} beside it first'), f"certificate {file}", file=file, path=e.path, ends=e.ends, days=round(e.left(wall) / 86400, 1))
+
+    @_harmless
+    def _look_at_clients(self, now: float) -> None:
+        wall = self._s.wall_clock()
+        due = {(c.client, c.serial, c.ending.ends): c for c in self._s.clients.certificates.seen(now) if c.ending.due(wall)}
+        self._told_of = {k: v for k, v in self._told_of.items() if k in due}
+        left = CLIENTS_AT_ONCE
+        for k, c in due.items():
+            ended, told = c.ending.left(wall) < 0, self._told_of.get(k)
+            if left and (told is None or told[0] != ended or now - told[1] >= AGAIN):
+                left -= 1
+                self._told_of[k] = ended, now
+                self._client_certificate(c, ended, wall)
+
+    def _client_certificate(self, c: Shown, ended: bool, wall: float) -> None:
+        at, how, open = when(c.ending.ends), about(abs(c.ending.left(wall))), " Its open connections go on." if c.open else ""
+        # Not through say(): it is paced as it is, and of many clients none may be left out.
+        self._log(logging.WARNING, "client_certificate_ended" if ended else "client_certificate_ends",
+                  f"the certificate that client {c.client} connected with " + (f"ended on {at}, {how} ago: no new connection can be made with it.{open}" if ended else
+                                                                               f"ends on {at}, in {how}: from then on no new connection can be made with it.")
+                  + f" Renew it. If that is done, revoke this one (its serial is {c.serial:X}), or it is told of until a day after its last use",
+                  {"client": c.client, "serial": f"{c.serial:X}", "ends": c.ending.ends, "days": round(c.ending.left(wall) / 86400, 1), "open": c.open})
 
     @_harmless
     def _look_at_room(self, now: float) -> None:

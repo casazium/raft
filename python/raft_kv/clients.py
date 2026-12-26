@@ -40,7 +40,7 @@ from typing import Any, Awaitable, Callable, Optional, cast
 
 from .errors import BadRequest, OverRate, QueryFailed
 from .metrics import Histogram
-from .tls import Reader, Secure, Writer
+from .tls import Certificates, Reader, Secure, Shown, Writer
 
 _LEN = struct.Struct(">I")
 _WIDE = re.compile(rb"[\xf0-\xf7]")
@@ -266,6 +266,7 @@ class _Conn:
         self.went: Optional[int] = None  # when a request of its last went from its client's _Line, by that line's count
         self.line = asyncio.Lock()  # one of its requests at a time in the line for a turn
         self.who: Optional[_Who] = None  # with TLS, once its hello has come
+        self.shown: Optional[Shown] = None  # its certificate, once it is taken
 
 
 class _Request:
@@ -302,6 +303,7 @@ class Clients:
         self.quota = quota
         self.each_sessions, self.each_connections, self.each_requests = quota.resolved(max_sessions, self.connections, limits.requests)
         self._who: dict[str, _Who] = {}
+        self.certificates = Certificates()
         #: How many requests waited for their client's rate.
         self.paced = 0
         #: The most of them one connection's requests may take, or its queries' results, or one answer.
@@ -392,6 +394,8 @@ class Clients:
             self._drop(min(free, key=lambda x: self._worth(x, now)), "each_connections", f"closed a connection of {name} for its new one: it has {len(who.conns)}")
         c.who = who
         who.conns.add(c)
+        if isinstance(c.writer, Secure) and c.writer.ending is not None:
+            c.shown = self.certificates.came(name, c.writer.serial, c.writer.ending)
         return True
 
     def _forget(self, c: _Conn) -> None:
@@ -399,6 +403,8 @@ class Clients:
         if c.who is not None:
             c.who.held -= c.held
             c.who.conns.discard(c)
+            if c.shown is not None:
+                c.shown.went(asyncio.get_running_loop().time())
         self.held -= c.held
         c.held = 0
 

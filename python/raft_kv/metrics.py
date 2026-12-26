@@ -147,6 +147,9 @@ def collect(s: "Server") -> list[Metric]:
     one("raft_connections_rejected_total", "counter", "Connections refused for their hello or their certificate.", t.rejected)
     many("raft_certificate_left_seconds", "gauge", "Until the first certificate in the file ends, by this server's clock; less than 0 once it has. None without TLS, or if that cannot be told.", "file",
          {f: e.left(s.wall_clock()) for f, e in (t.tls.endings if t.tls is not None else {}).items()})
+    shown = s.clients.certificates.seen(now)
+    one("raft_client_certificate_left_seconds", "gauge", "Until the first certificate ends of those that clients connect with, or did not long ago, by this server's clock; less than 0 once it has. The log and `status` say whose. None if no client did, as without TLS.",
+        shown[0].ending.left(s.wall_clock()) if shown else None)
 
     # --- The disk
     d = s.storage

@@ -370,7 +370,9 @@ openssl x509 -req -sha256 -in server-1.csr -CA ca.pem -CAkey ca.key -CAcreateser
 - **A server warns before its own files end:** its certificate, its CA and its `client_ca`, the first to end in each file. From 30 days before, or the last third of
   a life of under 90 days, `certificate_ends` is in its log once a day, and at each start and reload, and `python -m raft_kv status` has a line for it, which does not change what it exits with; then `certificate_ended`, an ERROR.
   `raft_certificate_left_seconds` says how long is left. Where the server cannot tell, its log says so once (`certificate_untold`). The server stays ready all the while, as open connections go on. New files and `reload_tls()` end it.
-  Nobody is told of a client's or an administrator's certificate: watch those where they are.
+- **And before a client's or an administrator's ends,** of those that connected to it: `client_certificate_ends` in the log, once a day, by name and serial, then `client_certificate_ended` (both warnings); a line in `python -m raft_kv status`, for the first 20 of each server to end; and
+  `raft_client_certificate_left_seconds`, of the first to end, without a name. A server knows only the certificates it was shown, 1,000 at most, and since it started. It forgets one 25 hours after its last connection, or after as long as that certificate lives if that is less, or once it is revoked.
+  So of a client that has a new one the old is told of for another day, unless you revoke it by its serial; and one that seldom connects may not be told of at all: watch that one where it is.
 - **To revoke a client** (or a server), add its line to the `revoked` file on every server, and call `reload_tls()` on each:
   `raft://client/billing` for the name, whatever its certificate, or `serial 0A1B` for one certificate (`openssl x509 -noout -serial
   -in billing.pem` prints it). Its open connections are closed at once. A line that is neither is an error, not skipped. A command it
@@ -595,7 +597,7 @@ is in it. `server.metrics()`, `metrics_text()` and `health()` give the same to y
 | one that hangs, or is cut off | `raft_peer_silent_seconds` rising on the leader; if its own page answers, it is the network |
 | a slow disk | `raft_sync_seconds` on that server; `raft_sync_running_seconds` rising if it hangs |
 | a disk that fills | `raft_disk_free_bytes` under `raft_disk_wanted_bytes`: room for two snapshots of all that the last one and the log hold once that is at its longest, and 1 GiB, or a tenth of a disk under 10 GiB, at the least |
-| a certificate to renew | `raft_certificate_left_seconds` under 30 days (2,592,000), or less for certificates that live for less than 90, by `file`: `cert`, `ca` or `client_ca` |
+| a certificate to renew | `raft_certificate_left_seconds` under 30 days (2,592,000), or less for certificates that live for less than 90, by `file`: `cert`, `ca` or `client_ca`; and `raft_client_certificate_left_seconds`, of the clients that connect |
 | a follower that is behind | `raft_peer_lag_entries` on the leader |
 
 ## Logs
@@ -631,6 +633,7 @@ Without `JsonLines` the message says the same, and a record's `raft` attribute h
 | `admin` | who asked from outside for a change of members or leader, or for a snapshot |
 | `peer_refused`, `client_refused`, `client_limited`, `connection_refused`, `tls_refused`, `authorize_failed` | who was not let in, or not allowed, and why |
 | `certificate_ends`, `certificate_ended`, `certificate_untold` | the server's certificate or a CA is to be renewed, or is over: once a day; or the server cannot tell when |
+| `client_certificate_ends`, `client_certificate_ended` | a certificate that a client connected with is to be renewed, or is over: once a day |
 | `voters_differ`, `cluster_unnamed` | a peer that is taken, though its settings are not as they should be |
 | `log_cut`, `start_waits`, `heard_unrecorded`, `directory_unmarked` | what a server found or could not write of its own directory |
 

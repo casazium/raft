@@ -105,6 +105,6 @@ What stays is what keeps a server up: the limits on connections and memory, and 
 4. A certificate of its own for each program, and few names in `admins`.
 5. Revoke on every server whoever is gone: a client, and a server that was removed or whose machine was lost.
 6. Encrypted disks and backups, if the data is private.
-7. New certificates before the old expire, and Python and OpenSSL kept up to date.
+7. New certificates before the old expire (the servers warn of their own, and of those that clients connect with), and Python and OpenSSL kept up to date.
 
 There is no private address for reports of security problems yet.

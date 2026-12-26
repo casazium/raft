@@ -138,6 +138,7 @@ class EachTest(unittest.TestCase):
             refused = {"x": 25, "y": 26}
             answers = {("q", "ok"): 27}
             answer_seconds = {"q": one}
+            certificates = N(seen=lambda now: [N(ending=Ending("", 0, 2056)), N(ending=Ending("", 0, 2057))] if now == 1000.0 else [])
 
             def __len__(self) -> int:
                 return 28
@@ -165,7 +166,7 @@ class EachTest(unittest.TestCase):
             'peer_lag_entries{peer="2"}': 10, 'peer_connects_total{peer="2"}': 15, 'peer_connects_total{peer="3"}': 18, 'peer_queue_bytes{peer="2"}': 16,
             'peer_queue_bytes{peer="3"}': 19, 'peer_dropped_total{peer="2"}': 17, 'peer_dropped_total{peer="3"}': 20, "peer_silences_total": 36,
             "messages_received_total": 37, "messages_too_large_total": 38, "connections_rejected_total": 39,
-            'certificate_left_seconds{file="cert"}': 51, 'certificate_left_seconds{file="ca"}': -53, "log_bytes": 41, "checkpoint_bytes": 42,
+            'certificate_left_seconds{file="cert"}': 51, "client_certificate_left_seconds": 56, 'certificate_left_seconds{file="ca"}': -53, "log_bytes": 41, "checkpoint_bytes": 42,
             "disk_free_bytes": 52, "disk_wanted_bytes": 55, "disk_size_bytes": 54, "checkpoints_total": 43, "checkpoint_seconds_sum": 101, "sync_seconds_sum": 102, "sync_running_seconds": 1002, "held_effects": 44,
             "disk_hung_withheld_total": 145, "loop_late_seconds_sum": 103, "inbox": 46, "commands_unplaced": 47, "calls_waiting": 48, "sessions": 31,
             "sessions_max": 49, "sessions_evicted_total": 29, "sessions_refused_total": 30, "clients": 28, "clients_max": 21, "client_bytes": 22,
@@ -571,9 +572,9 @@ class ReportsTest(_Servers):
         lead, (one, _) = await self.three()
         await until(lambda: one.leader_commit() is not None and all(i in lead.heard_at for i in lead.node.progress()))  # type: ignore[union-attr]
         empty = {m.name for m in collect(lead)} - {m.name for m in collect(lead) if m.samples}
-        self.assertEqual(empty, {"raft_leader_commit_index", "raft_client_answers_total", "raft_certificate_left_seconds"})  # it has no TLS
+        self.assertEqual(empty, {"raft_leader_commit_index", "raft_client_answers_total", "raft_certificate_left_seconds", "raft_client_certificate_left_seconds"})  # it has no TLS
         empty = {m.name for m in collect(one) if not m.samples}
-        self.assertEqual(empty, {"raft_peer_match_index", "raft_peer_lag_entries", "raft_client_answers_total", "raft_certificate_left_seconds"})
+        self.assertEqual(empty, {"raft_peer_match_index", "raft_peer_lag_entries", "raft_client_answers_total", "raft_certificate_left_seconds", "raft_client_certificate_left_seconds"})
 
     async def test_a_bound_that_cannot_be_is_refused(self) -> None:
         for bad in (-1, 1.5, True, None):

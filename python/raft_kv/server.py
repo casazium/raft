@@ -94,6 +94,8 @@ INBOX_MAX = 1024
 READ_SLICE = 0.005
 #: Seconds of committed entries applied in one go, before everything else has a turn.
 APPLY_SLICE = 0.005
+#: Of so many clients whose certificates are to be renewed status() tells, the first to end.
+STATUS_CLIENTS = 20
 #: Seconds until a snapshot that could not be taken is tried again.
 SNAPSHOT_AGAIN = 60.0
 #: Bytes a second at which a server that has taken no snapshot since it started expects to take one.
@@ -502,7 +504,9 @@ class Server:
         if self.tls is None:
             raise ValueError("this server was not given tls, and its peers and clients would not use it")
         new = tls if tls is not None else self.tls
-        self.transport.rekey(self._keys(new))
+        keys = self._keys(new)
+        self.transport.rekey(keys)
+        self.clients.certificates.forget(keys)
         self.tls = new
 
     def _tls_refused(self, dialed: Optional[NodeId], why: str, address: Any) -> None:
@@ -1224,6 +1228,8 @@ class Server:
             "ready": h.ready, "why": list(h.why), "silent": {str(i): s for i, s in self._events.silent(now).items()},
             "match": {str(i): n for i, n in self._node().progress().items()},
             "certificates": {f: {"ends": e.ends, "left": math.floor(e.left(wall)), "due": e.due(wall)} for f, e in endings.items()},
+            "client_certificates": [{"client": c.client, "ends": c.ending.ends, "left": math.floor(c.ending.left(wall))}
+                                    for c in self.clients.certificates.seen(now) if c.ending.due(wall)][:STATUS_CLIENTS],
             "disk": None if room is None else {"free": room.free, "size": room.size, "wanted": room.wanted},
         }
 

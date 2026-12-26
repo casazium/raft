@@ -181,7 +181,7 @@ class Client:
 
     def reload_tls(self, tls: Optional[TLS] = None) -> None:
         """Read the certificate files again, or those of `tls` from now on. Connections already open go on, but for those to servers
-        the new files refuse."""
+        the new files refuse. The servers may warn of the old one for a day after its last use, unless it is revoked."""
         if self.tls is None:
             raise ValueError("this client was not given tls")
         new = tls if tls is not None else self.tls

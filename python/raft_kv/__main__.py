@@ -107,6 +107,13 @@ def _show(said: Sequence[tuple[tuple[str, int], Union[dict[str, Any], Exception]
         disk = s.get("disk")
         if disk is not None and disk["free"] < disk["wanted"]:  # no fault yet either
             out.append(f"server {s['id']}: its disk has {amount(disk['free'])} free of {amount(disk['size'])}, and should have {amount(disk['wanted'])}: make room")
+    theirs: dict[tuple[int, str], dict[int, int]] = {}  # when it ends, and whose: how long each server that saw it says is left
+    for s in [s for _, s in said if isinstance(s, dict)]:
+        for c in s.get("client_certificates") or ():
+            theirs.setdefault((c["ends"], c["client"]), {})[s["id"]] = c["left"]
+    for (ends, client), by in sorted(theirs.items()):  # no fault of the servers
+        least = min(by.values())
+        out.append(f"client {client}: its certificate " + (f"ended {about(-least)} ago" if least < 0 else f"ends in {about(least)}") + f" ({when(ends)}), as seen by {_ids(sorted(by))}: renew it")
     if led is None:
         return [*out, "no server says that it leads"], False
     leads = [s["id"] for _, s in said if isinstance(s, dict) and s["role"] == "leader"]

@@ -31,6 +31,9 @@ _SERIAL = re.compile(r"serial ((?:[0-9A-Fa-f]{2}:)*[0-9A-Fa-f]{1,64})")
 _PIECE = 64 << 10  # encrypted at a time
 #: A certificate is to be renewed once so many seconds are left, or a third of its life if that is less: some live for a day.
 RENEW = 30 * 86400.0
+#: How long a client's certificate is remembered after its last connection: until the next, for a program that runs once a day.
+SHOWN_FOR = 90000.0
+SHOWN_MOST = 1000  # those that end first
 _RECORD = (16 << 10) + 256  # the largest TLS 1.3 has
 _CHANGE_CIPHER_SPEC, _ENCRYPTED = 20, 23
 _STEPS = 32  # records in a handshake: a client sends about 5, a server 6
@@ -159,6 +162,11 @@ class Ending:
         return self.left(now) < min(RENEW, (self.ends - self.begins) / 3)
 
 
+def ending_of(cert: Any, path: str = "") -> Ending:
+    """Of getpeercert's. Raises ValueError for a date that Python cannot read."""
+    return Ending(path, int(ssl.cert_time_to_seconds(cert["notBefore"])), max(0, int(ssl.cert_time_to_seconds(cert["notAfter"]))))
+
+
 def _first(path: str, own: Iterable[Any], c: ssl.SSLContext) -> tuple[Optional[Ending], bool]:
     """Which ends first of `own` (getpeercert's) and the CAs that c was given from this file, and whether all of them could be read. Those over already
     do not count while another is not: a CA that was replaced may still be in its file. It never raises: OpenSSL takes certificates that Python cannot
@@ -174,7 +182,7 @@ def _first(path: str, own: Iterable[Any], c: ssl.SSLContext) -> tuple[Optional[E
     all = []
     for cert in certs:
         try:
-            all.append(Ending(path, int(ssl.cert_time_to_seconds(cert["notBefore"])), max(0, int(ssl.cert_time_to_seconds(cert["notAfter"])))))
+            all.append(ending_of(cert, path))
         except ValueError:
             whole = False
     now = time.time()
@@ -254,6 +262,58 @@ class Keys:
         return None
 
 
+@dataclass(eq=False)
+class Shown:
+    """A certificate that a client connected with."""
+
+    client: str
+    serial: int
+    ending: Ending
+    #: Its connections now, and when the last that ended did (the event loop's time).
+    open: int = 0
+    last: float = 0.0
+
+    def went(self, now: float) -> None:
+        """A connection with it has ended."""
+        self.open, self.last = self.open - 1, now
+
+    def over(self, now: float) -> bool:
+        """Whether it was used so long ago that it is not to be told of: none that live for an hour are kept for a day."""
+        return not self.open and now - self.last >= min(SHOWN_FOR, self.ending.ends - self.ending.begins)
+
+
+class Certificates:
+    """The certificates clients connected with, and still do or did not long ago, to tell of those that end. A server sees one only on a connection to itself.
+    That the client has another as well says nothing of this one: several programs may share a name."""
+
+    def __init__(self) -> None:
+        self._all: dict[tuple[str, int, int], Shown] = {}  # by when it ends too: two CAs may give the same serial
+
+    def came(self, client: str, serial: int, ending: Ending) -> Shown:
+        """A connection with it was taken; went() is to be called as it ends."""
+        key = client, serial, ending.ends
+        s = self._all.get(key)
+        if s is None:
+            s = Shown(client, serial, ending)
+            if len(self._all) >= SHOWN_MOST:
+                last = max(self._all, key=lambda k: k[2])
+                if last[2] > ending.ends:
+                    del self._all[last]
+            if len(self._all) < SHOWN_MOST:
+                self._all[key] = s
+        s.open += 1
+        return s
+
+    def forget(self, keys: Keys) -> None:
+        """Those that these keys refuse by name or number: whoever revoked them need not be told."""
+        self._all = {k: s for k, s in self._all.items() if ("client", s.client) not in keys.names and s.serial not in keys.serials}
+
+    def seen(self, now: float) -> list[Shown]:
+        """The first to end first."""
+        self._all = {k: s for k, s in self._all.items() if not s.over(now)}
+        return sorted(self._all.values(), key=lambda s: (s.ending.ends, s.client, s.serial))
+
+
 class Turns:
     """One step of a handshake in each pass of the event loop, for all who share it: a step takes 0.3 ms or so of computing, and
     all of a flood's at once would keep everyone else waiting. Those near the end of theirs go first; then the oldest. In a
@@ -304,6 +364,7 @@ class Secure:
         #: Who is at the other end, and by which certificate, once the handshake is done.
         self.name: Optional[Name] = None
         self.serial = -1
+        self.ending: Optional[Ending] = None  # None too if its dates cannot be read
         self._records = self._empty = 0  # taken in, and those without data
         self._unread = False  # the last one taken in has given no data yet
 
@@ -361,6 +422,10 @@ class Secure:
             raise Refused(f"its certificate cannot be read: {e}") from None
         self.name = _named(cert)
         self.serial = int(cert["serialNumber"], 16)
+        try:
+            self.ending = ending_of(cert)
+        except ValueError:
+            pass  # OpenSSL could, and has taken it
 
     async def read(self, n: int) -> bytes:
         """Up to n bytes, or none at the end. The end may be a bare close, without TLS's own: a frame says how long it is."""

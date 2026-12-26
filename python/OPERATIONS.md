@@ -248,6 +248,7 @@ groups:
   - {alert: FollowerBehind, expr: 'raft_peer_lag_entries > 10000', for: 5m, labels: {severity: look}}
   - {alert: CertificateEndsSoon, expr: 'raft_certificate_left_seconds < 3 * 86400', for: 1h, labels: {severity: page}}
   - {alert: CertificateEnds, expr: 'raft_certificate_left_seconds < 30 * 86400', labels: {severity: look}}
+  - {alert: ClientCertificateEnds, expr: 'raft_client_certificate_left_seconds < 30 * 86400', labels: {severity: look}}
   - {alert: LeaderChanges, expr: 'increase(raft_leader_changes_total[1h]) > 3', labels: {severity: look}}
   - {alert: SessionsRefused, expr: 'increase(raft_sessions_refused_total[10m]) > 0', labels: {severity: look}}
 ```
@@ -255,7 +256,9 @@ groups:
 (`ServerNotHeard` goes by the leader alone, which is who has `raft_peer_lag_entries`, of each other member: servers that follow do not talk to each other, so between them silence is no fault. A full table of sessions is none either: the oldest make room. With
 several clusters in one Prometheus, name the job in every rule. An upgrade may set off `LeaderChanges`, and `ServerDown` if it keeps a server down for over a minute.)
 
-The two rules for certificates are for those made as above, for a year. For certificates that live for less than 90 days, put lower numbers, or they come too early, and for some never fall silent.
+The three rules for certificates are for those made as above, for a year. For certificates that live for less than 90 days, put lower numbers, or they come too early, and for some never fall silent.
+
+`ClientCertificateEnds` is of a client or of `ops`; `/opt/counter/admin status` says whose. It goes by what clients showed the servers as they connected, so once a client has a new one it goes on for a day after the last use of the old. To have it silent at once, and be sure that the old one is out of use, revoke the old one by its serial, which the log says ("Certificates").
 
 `DiskFilling` comes while there is still room for two snapshots of all that the server holds, and at the latest with 1 GiB left (a tenth of a disk of under 10 GiB). A snapshot is written beside the one before it and the log, which grows to four times that, so a disk that
 has room left can still be too full for the next. For the rule to stay silent, give the data a disk of sixteen times the largest that `raft_checkpoint_bytes` will be, or 20 GB: no snapshot is taken of a state over 1 GiB. A server that cannot tell how much room there is says so once in its log
@@ -263,7 +266,7 @@ has room left can still be too full for the next. For the rule to stay silent, g
 
 With one of three servers down nothing has stopped yet, but the next fault stops everything: that is why `ServerDown` is worth waking someone for. Two things the servers do not say, so watch them yourself:
 
-- **The last day of your own certificate and of the clients'.** The servers tell of theirs and of the CA, as above, in the log and in `status`, and of nobody else's. Every day on the administrator's machine, for `ops.pem`, without which you are locked out, and on each client's for its own; it exits 1 when less than 30 days are left:
+- **The last day of a certificate that is not used every day.** The servers tell of their own, of the CA, and of those that clients and administrators connected with in the last 25 hours. If no backup or other program uses `ops` daily, run this every day on the administrator's machine, for `ops.pem`, without which you are locked out, and the same for a client that seldom connects; it exits 1 when less than 30 days are left:
 
 ```bash
 openssl x509 -checkend 2592000 -noout -in /etc/counter/ops.pem
@@ -420,7 +423,7 @@ already, it is done.
 sudo systemctl reload counter
 ```
 
-The log says `the certificates were read again`, or why not (`the certificates were not changed`). Then the old ones stay in use, but the next start fails: put it right now. `ops` and the clients need new ones too.
+The log says `the certificates were read again`, or why not (`the certificates were not changed`). Then the old ones stay in use, but the next start fails: put it right now. `ops` and the clients need new ones too (`ClientCertificateEnds`): replace the program's files and start it again, as it may keep the connection that it made with the old. Then revoke the old one by its serial, or the servers warn of it for another day.
 
 **To shut one out,** a client or a server, add its name to `/etc/counter/revoked` on every server, and reload each. A later certificate of that name is shut out too: `README.md`, "TLS", says how to name one certificate alone.
 
@@ -449,6 +452,7 @@ Begin with `/opt/counter/admin status`, and the last `ERROR` in the log of the s
 | `DiskHangs`, or `disk_slow` in the log | The disk. The cluster goes on without that server; look at the machine, and replace it if it does not get better |
 | `SnapshotFails`, or `snapshot_failed` in the log | Your state machine holds something that cannot be written, and the log says what. All goes on, but the log grows, and no backup can be made. Have a command put the state right, or install a program whose `snapshot()` can write it; then `admin snapshot` of each server |
 | `CertificateEnds`, or `certificate_ends` in the log | `file` says which: for `cert`, a new one ("Certificates"). For `ca`, the CA itself: `README.md`, "TLS", "Another CA", and begin at once, as everyone needs a new certificate |
+| `ClientCertificateEnds`, or `client_certificate_ends` in the log | `admin status` names the client: a new one for it, or for `ops` ("Certificates"). If it has one already, the old one was used in the last day, perhaps by another program of that name: once that has the new one too, revoke the old by the serial in the log. If the client is gone for good, revoke its name |
 | Leaders change often | With `handing_over` in the log before each: a leader whose snapshot would take long has another lead first, which is as it should be. Else `raft_loop_late_seconds` and `raft_sync_seconds` on the leader: an overloaded machine or a slow disk |
 | Clients get `SessionLimit` or `OverRate` | One of them asks too much: `raft_client_limits_total`, and `README.md`, "Quotas and rights" |
 

@@ -8403,7 +8403,7 @@ not, by any server. The first trace was a `refused a connection` at the servers,
 - **Health is as it was.** Open connections go on, so a server whose certificate is over is of use, and as all of them tend to end on the same day, to be not ready would take the whole cluster from its clients.
 - **The guide** has two alerts, 30 days and 3 days before, in place of the daily command on the servers.
 
-**What it does not cover:** the certificates of clients and administrators, which a server sees but does not tell of; the guide keeps the daily command for those. Another server's: each tells of its own. A CA is given 30 days as well, though to change it takes longer. Of two CAs in a file that both
+**What it does not cover:** the certificates of clients and administrators, which a server sees but does not tell of; the guide keeps the daily command for those. (Fixed since: "A client's certificate that ends is told of".) Another server's: each tells of its own. A CA is given 30 days as well, though to change it takes longer. Of two CAs in a file that both
 end soon, the second is told of only once the files are read again. A CA renewed with the same name and key makes the old one in its file no loss, and the warning says so but comes. The alerts' numbers are for certificates of a year.
 
 **Review.** One independent review, in its own copy. The dates, the daily rhythm, old and new servers and administrators together, and hostile answers were as they should be. But:
@@ -8466,3 +8466,40 @@ Dated 2026-12-26. The operator asked whether `pip install dist/raft_kv-*.whl` in
 - **What it does not cover:** the figures in it that were measured were not measured again. Of the examples only the one to try is run by a test.
 
 **Tests:** `test_guide.py` takes that program out of the guide and runs it twice, the second time on the data of the first. It is skipped where the guide is not beside the tests, as when CI tries the installed wheel: its first push failed there. No mutants, as no code changed, and no independent review. The site's own tests hold for the page.
+
+## A client's certificate that ends is told of
+
+Dated 2026-12-26. "A certificate that ends is told of" left out those of clients and administrators. A server has them on every connection, and looked at the name and the number alone.
+
+**Measured** on the parent commit: three servers, a client and an administrator whose certificates ended 14 s after they were made. Until then no line of the log, no metric and nothing in `status` said so. After it the open client was served, a new connection was refused by all three, and what their logs
+had was "certificate has expired" and an address, as TLS does not say whose. With the change the log had both names within 10 s, `status` at once, and the metric the seconds left.
+
+**The design:**
+
+- **A server remembers what it was shown** (`tls.Certificates`), by name and serial: when it ends, how many connections it has, and when the last ended. Only of clients that were taken.
+- **It forgets one** 25 hours after its last connection, so that a program that runs daily stays known, or after as long as the certificate lives, if that is less. And once `reload_tls()` finds it revoked, by name or serial. That the client came with a newer one does not count: several programs may share a name, and a client that
+  renewed may from then on talk to another server alone, so a server can never know that one is out of use. So a renewed one is told of for another day, unless the old one is revoked by its serial, which the log says. That also closes a connection made with it, and the client makes another.
+- **1,000 at most,** those that end first. Only the CA makes new names, but it may make many.
+- **The log:** `client_certificate_ends` once it is due by the same rule as a server's (30 days, or the last third of its life), each day, and `client_certificate_ended`. Both are warnings: nothing is wrong with the servers, and the client may be gone for good. They are looked for every 10 s, ten at most each time and the
+  rest the next, those that end first before others. `say()` would have dropped some, as it does with what repeats, and each here is another client's.
+- **`raft_client_certificate_left_seconds`** is one number, of the first to end. Clients' names stay out of the metrics, which anybody on that network can read.
+- **`status`** names the 20 of each server that end first, if due, and the command shows each once with the servers that saw it. An administrator who asks has just connected, and so sees their own there, unless 20 others end sooner. The exit code is as it was.
+- **The guide** has an alert, and keeps the daily `openssl` for certificates that are seldom used.
+
+**What it does not cover:** one that connects less than daily is told of only around its connections, if they fall in its last 30 days. A server that restarted knows nobody until they connect. Which client it was that came with one that is over: TLS refuses it without a name. The client itself says nothing of its own.
+Where each job has a certificate and a name of its own that lives for an hour, those that end first are nearly always theirs, in the metric, among the 20 and among the 1,000. A certificate whose dates Python cannot read, such as one that began before the year 1, is let in and not told of.
+
+**Review.** One independent review, in its own copy. Connections were counted as they should be on real servers, at the limits, on revoking and at a stop, and with 1,000 remembered a connection costs 40 µs more and a look 0.4 ms. It changed the design:
+
+| found | then | now |
+| --- | --- | --- |
+| a newer certificate had the older one of that name forgotten, unless it was in use at that moment. Two programs of one name, one renewed, in turn | told 60 times in an hour | once a day |
+| the same, the old one daily and the new one busy | never told of, and shut out without a word | told each day |
+| the guide said that the alert ends as the client connects with its new certificate; the other servers that had seen the old one went on for a day | false | the guide says a day, and how to end it at once |
+| the same serial from two CAs was one certificate, with the dates of the first | 5 days hidden behind 400 | two |
+| 1,000 certificates that lived for an hour, over and not in use, kept a client with 5 days left from being remembered | for 25 h | for an hour |
+| the count of connections could drift once there were 1,000 | 0 with 2 open | each connection holds what it counts for |
+
+12 of the 20 errors that it planted lived; those that change what is said have tests now.
+
+**Tests:** `test_client_certificates.py` (18), the guide's alert in `test_operations.py`, and the lists of all metrics. **Mutants:** 67, all caught. Seven older ones, whose code moved or was there twice, were re-anchored.

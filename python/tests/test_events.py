@@ -17,6 +17,7 @@ from raft_kv.errors import Forbidden, NotLeader, SessionLimit
 from raft_kv.events import BURST, EVERY, HUNG, LASTED, LONG, MISSING, NO_LEADER, NO_LEADER_MAX, TICK, Events, JsonLines, fields
 from raft_kv.node import NodeStats, NodeView
 from raft_kv.storage import Room
+from raft_kv.tls import Certificates
 from raft_kv.transport import Transport, encode
 
 from . import soak
@@ -76,6 +77,7 @@ class Stand:
         self.storage = types.SimpleNamespace(checkpoint_bytes=777, dir_id="d", cluster="c", path="p", room=Room(9, 9, 1, 1, 1))
         self.conns = {i: types.SimpleNamespace(connected=True, opened=0.0) for i in (2, 3)}
         self.transport = types.SimpleNamespace(peer=self.conns.__getitem__, tls=None)
+        self.clients = types.SimpleNamespace(certificates=Certificates())
         self.wall = 1e9
         self.e = Events(cast(Any, self))
         self.e.started()

@@ -22,7 +22,7 @@ from typing import Any, Callable, Iterable, Optional, Sequence, Union
 
 from .client import Address, _Conn
 from .errors import BY_KIND, BadRequest, ChangeRefused, Forbidden, NotLeader, OutcomeUnknown, OverRate, ProposalLost, RaftError, ReadAborted, ServerStopped, SnapshotFailed
-from .tls import TLS, Keys
+from .tls import TLS, Keys, name_of
 from .transport import MAX_FRAME
 from .types import NodeId
 
@@ -288,6 +288,9 @@ def _sound(s: Any) -> Status:
     if not maybe(by_server(lambda v: type(v) is dict and whole(v.get("ends")) and 0 <= v["ends"] <= LAST and whole(v.get("left")) and abs(v["left"]) <= LAST
                            and yes_no(v.get("due"))))(s.get("certificates")):  # nor this, before "A certificate that ends is told of"
         bad.append("certificates")
+    if not maybe(each(lambda v: type(v) is dict and text(v.get("client")) and name_of(f"raft://client/{v['client']}") is not None and whole(v.get("ends")) and 0 <= v["ends"] <= LAST
+                      and whole(v.get("left")) and abs(v["left"]) <= LAST))(s.get("client_certificates")):  # nor this, before "A client's certificate that ends is told of"
+        bad.append("client_certificates")
     if not maybe(lambda v: type(v) is dict and all(whole(v.get(k)) and 0 <= v[k] <= MOST for k in ("free", "size", "wanted")))(s.get("disk")):  # nor this, before "A disk that fills is told of"
         bad.append("disk")
     if bad:

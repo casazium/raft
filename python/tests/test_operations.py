@@ -72,6 +72,7 @@ ALERTS: dict[str, tuple[str, str, Optional[Callable[[Pages], bool]]]] = {
     "SnapshotFails": ("raft_snapshot_failing == 1", "5m", lambda ps: any(p["raft_snapshot_failing"] == 1 for p in ps)),
     "FollowerBehind": ("raft_peer_lag_entries > 10000", "5m", lambda ps: any(k.startswith("raft_peer_lag_entries") and v > 10000 for p in ps for k, v in p.items())),
     "CertificateEnds": ("raft_certificate_left_seconds < 30 * 86400", "", lambda ps: any(k.startswith("raft_certificate") and v < 30 * 86400 for p in ps for k, v in p.items())),
+    "ClientCertificateEnds": ("raft_client_certificate_left_seconds < 30 * 86400", "", lambda ps: any(p.get("raft_client_certificate_left_seconds", 1e9) < 30 * 86400 for p in ps)),
     "CertificateEndsSoon": ("raft_certificate_left_seconds < 3 * 86400", "1h", lambda ps: any(k.startswith("raft_certificate") and v < 3 * 86400 for p in ps for k, v in p.items())),
     "LeaderChanges": ("increase(raft_leader_changes_total[1h]) > 3", "", None),
     "SessionsRefused": ("increase(raft_sessions_refused_total[10m]) > 0", "", lambda ps: any(p["raft_sessions_refused_total"] > 0 for p in ps)),
@@ -463,6 +464,22 @@ class GuideTest(unittest.IsolatedAsyncioTestCase):
             async with asyncio.timeout(10):
                 while self.alerts(1, 2, 3) != want:
                     await asyncio.sleep(0.1)
+        for old, new in (("365", "20"), ("20", "365")):
+            self.edit(DESK, "opt/counter/certificate", (f"-days {old} ", f"-days {new} "))
+            await self.new_client("web")
+            for m in (1, 2, 3):
+                async with self.client("web", m) as c:
+                    await c.query(None, timeout=20)
+            self.assertEqual(self.alerts(1, 2, 3), {"ClientCertificateEnds"})  # after the second too: the old one was used today
+            if new == "20":
+                serial = (await self.sh(DESK, "openssl x509 -noout -serial -in client-web.pem", cwd="counter-ca")).strip().partition("=")[2]
+        for m in (1, 2, 3):
+            await self.sh(m, f"echo serial {serial} >> /etc/counter/revoked; sudo systemctl reload counter")
+        async with asyncio.timeout(10):
+            while self.alerts(1, 2, 3):
+                await asyncio.sleep(0.1)
+        async with self.client("web", 1, 2, 3) as c:
+            await c.query(None, timeout=20)
         await self.sh(3, "sudo systemctl stop counter")
         await asyncio.sleep(11)
         self.assertEqual(self.alerts(1, 2), {"ServerNotHeard"})
