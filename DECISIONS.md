@@ -8455,3 +8455,14 @@ it is. The disk of a backup. The server does nothing about it but tell.
 5 of the 20 errors that it planted lived. One was trivial and one made no difference; the other three have tests now.
 
 **Tests:** `test_disk_filling.py` (21), the guide's alert in `test_operations.py`, and the two lists of all metrics. **Mutants:** 78, all caught. An older one, whose code moved, was re-anchored.
+
+## The guide, for who has not read it before
+
+Dated 2026-12-26. The operator asked whether `pip install dist/raft_kv-*.whl` installs anything, and then whether the guide is clear and accurate. The command needs a wheel that nothing before it made. The rest was read whole, and its defaults and limits compared with the code.
+
+- **One thing was not so:** that a `snapshot()` nested deeper than 508 levels stops every replica. Tried with 509: the server goes on, takes none and says so, as since "A threat model", and as the guide said elsewhere.
+- **The example** compared a number before it looked whether it was one. That changed nothing in the state, but it is what others copy.
+- **It begins with what it is,** how to install it, and a program to try on one machine. What `Server` does was one list of 23 points and is under nine headings. What matters only to clusters from commits before the first release has a section of its own, and the node without a server, and the commands to work on it, come last.
+- **What it does not cover:** the figures in it that were measured were not measured again. Of the examples only the one to try is run by a test.
+
+**Tests:** `test_guide.py` takes that program out of the guide and runs it twice, the second time on the data of the first. No mutants, as no code changed, and no independent review. The site's own tests hold for the page.

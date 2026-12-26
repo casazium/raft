@@ -2,62 +2,76 @@
 
 [![CI](https://github.com/casazium/raft/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/casazium/raft/actions/workflows/ci.yml?query=branch%3Amain)
 
-Raft consensus in Python, imported as `raft_kv`. A port of a TypeScript core (`src/types.ts`,
-`rng.ts`, `node.ts` in the repository it comes from): one Raft server as a pure state machine, with
-no I/O, clock or randomness of its own; and a server that runs it over TCP with a log on disk
-(below). Standard library only, no dependencies.
+`raft_kv` is Raft consensus in Python: it keeps one state, held in memory by your own class, the same on several servers. A write is answered once a majority of the servers have it on disk, so with three servers one can fail and
+nothing that was answered is lost. It has a server, which talks TCP and keeps a log on disk, and a client, which finds the leader and applies each call once. Standard library only, no dependencies.
+
+It is an alpha: tested hard, but never yet run in production, and with no release so far.
 
 - **Python 3.11 or newer.** The server relies on `asyncio.timeout()`, new in 3.11. Tested on 3.11
   and 3.15.
 - **macOS and Linux.** CI runs mypy and every test on both, on 3.11 and 3.15, the real-process
-  crash and power-cut tests included (below). On Linux `sync()` uses `fsync` where macOS uses
+  crash and power-cut tests included ("How it is tested", below). On Linux `sync()` uses `fsync` where macOS uses
   `F_FULLFSYNC`. It needs `fcntl`, so not Windows.
 - **Typed** (`py.typed`), and checked with `mypy --strict`.
 
 Files named below (`DECISIONS.md`, `src/`, `tests/`, `npm` scripts) are in the source repository,
 not in the wheel; the sdist carries `tests/`.
 
-```bash
-pip install dist/raft_kv-*.whl                   # from `python -m build`. Not by its name: it is not on PyPI, and one there would be another's
-```
+## Installing it
 
-From a checkout, in `python/`:
+Build the wheel from a checkout, in `python/`, and install that file, in the environment that is to use it:
 
 ```bash
-python3 -m unittest discover -s tests -t .      # or: npm run test:python, from the root
-python3 -m raft_kv.replay ../recordings         # replay recordings made by `npm run record`
-npm run setup:python                            # once: .venv with the pinned tools in requirements-dev.txt
-npm run typecheck:python                        # mypy --strict over the package and tests
-npm run coverage:python                         # the suite under coverage.py; fails below fail_under (pyproject.toml), as CI does
-npm run build:python                            # sdist (tests included) and wheel in dist/, pinned setuptools
-python3 -m tests.flake <test ids> -n 20         # each test 20 times under CPU load, to find flaky ones
-python3 -m tests.fuzz --seconds 600             # hostile clients against live servers; a finding names its seed
-python3 -m tests.mutate                         # the planted bugs in tests/mutants.py are still caught (also .github/workflows/mutants.yml)
-python3 -m tests.local_ci --commit <sha> --post  # CI's python job on this machine, posting a status if it passes
+python3 -m pip install build                     # once: the tool that builds it
+python3 -m build                                 # writes dist/raft_kv-<version>-py3-none-any.whl
+python3 -m pip install dist/raft_kv-*.whl
+python3 -m raft_kv --version                     # it is there
 ```
 
-## Use
+Not by its name (`pip install raft-kv`): it is not on PyPI, and one there would be another's. This installs the package alone, and starts nothing: for a cluster, follow `OPERATIONS.md`.
+
+## Try it
+
+Three servers and a client in one program, on one machine. Save it as `try.py` and run it with `python3 try.py`:
 
 ```python
-from raft_kv import RaftConfig, RaftNode, apply_record
+import asyncio, os
+from raft_kv.client import Client
+from raft_kv.server import Server
+from raft_kv.storage import init_directory
 
-node = RaftNode(my_id, cluster, host, RaftConfig(random=random.random), stored_state)
-node.start()
-# then: node.on_message(frm, msg), node.on_timer(kind), node.propose(cmd), node.read(token),
-# node.change_config(voters), node.add_server(id), node.transfer_leadership(id),
-# and node.end_batch() after each batch of inputs when RaftConfig.batch is on,
-# and node.apply_more() while node.apply_pending() when RaftConfig.apply_pauses is on.
+class Counter:
+    def __init__(self): self.n = 0
+    def apply(self, command):                    # a write, on every server
+        self.n += command["add"]
+        return self.n
+    def query(self, q): return self.n            # a read
+    def snapshot(self): return {"n": self.n}     # the whole state, as JSON
+    def restore(self, data): self.n = data["n"]
+
+async def main():
+    addresses = {i: ("127.0.0.1", 7000 + i) for i in (1, 2, 3)}
+    servers = []
+    for i in addresses:
+        if not os.path.exists(f"data-{i}"):      # once in a server's life
+            init_directory(f"data-{i}", i)
+        servers.append(Server(i, addresses, f"data-{i}", Counter()))
+    await asyncio.gather(*(s.start() for s in servers))
+    async with Client(list(addresses.values())) as c:
+        print("after a write:", await c.call({"add": 2}))
+        await servers[0].stop()
+        print("with one server stopped:", await c.call({"add": 3}))
+        print("read back:", await c.query(None))
+    await asyncio.gather(*(s.stop() for s in servers[1:]))
+
+asyncio.run(main())
 ```
 
-`host` implements `raft_kv.Host`: `send`, `now`, `set_timer`, `persist`, `sync`, `apply`,
-`apply_pause`, `snapshot`, `restore`, `read_ready`, `read_refused`. Messages, log entries, snapshots and storage records are plain dicts in the
-TypeScript wire format (camelCase keys, JSON-ready), so a recording's bytes are the same in both
-languages; `apply_record` folds storage records into the state a restarting node is built from.
+It prints 2, 5 and 5, among lines of the log that say server 1 is gone. Run it again and it goes on from there, from `data-1`, `data-2` and `data-3`. In earnest each server is a process of its own, on a machine of its own.
+
 ## Server
 
-`raft_kv.server.Server` is that host, on asyncio: TCP between servers (`raft_kv.transport`, messages
-checked against their shapes by `raft_kv.wire`), a log and checkpoints on disk (`raft_kv.storage`), timers
-on the event loop's monotonic clock, and your state machine. To run a cluster of them, from the first certificate to a lost machine, follow `OPERATIONS.md`: it has a whole server program, and every step in order.
+`raft_kv.server.Server` is one server of a cluster, on asyncio, with your state machine in it. This is how its parts go together. To run a cluster in earnest, from the first certificate to a lost machine, follow `OPERATIONS.md`: it has a whole server program, and every step in order.
 
 ```python
 from raft_kv.server import Server
@@ -66,10 +80,9 @@ from raft_kv.client import Client
 class Counter:                                   # deterministic; JSON-ready snapshots and results
     def __init__(self): self.n = 0
     def apply(self, command):
-        if command["add"] < 0: raise ValueError("no negatives")   # raising must change nothing
-        add = command["add"]
-        if type(add) is not int or abs(add) > 1_000_000:  # from a client: checked before anything changes
-            raise ValueError("add takes a whole number, of a million at most")
+        add = command["add"]                     # from a client: checked before anything changes
+        if type(add) is not int or not 0 <= add <= 1_000_000:
+            raise ValueError("add takes a whole number from 0 to a million")   # raising must change nothing
         self.n += add; return self.n
     def snapshot(self): return {"n": self.n}
     def restore(self, data): self.n = data["n"]
@@ -91,13 +104,19 @@ await server.propose({"add": 2})
 await server.read(lambda sm: sm.n)
 ```
 
+### Ports for clients
+
 Clients use the servers' own port, unless the servers are given ports for clients:
 `Server(..., client_addresses={1: ("203.0.113.1", 7101), ...})`, the same map on every server, with an
 address for each server apart from its peer address. Then clients connect there alone, and the peer
 port refuses them, so the peer addresses can be on a network only the servers reach; a client is
 given these addresses (`Client(list(client_addresses.values()))`), and a server that does not lead
 names the leader's. Without them, and without TLS (below), anyone who reaches the port can claim to be a peer: one forged
-message deposed a leader (DECISIONS.md, "A port for clients"). A `call` goes out in a session (dissertation 6.3): the client
+message deposed a leader (DECISIONS.md, "A port for clients").
+
+### What a call does, and what it can raise
+
+A `call` goes out in a session (dissertation 6.3): the client
 registers one, the cluster hands out its id from a counter in the log, and the client numbers its
 commands and resends each with the same number until a server answers. The session table is part
 of the replicated state, so a command that reaches the log twice is applied once and the repeat
@@ -132,7 +151,9 @@ gets the first answer. What `call` can raise:
 address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerStopped`;
 `raft_kv.client` retries those itself. `propose` also raises what `apply()` raised and
 `BadResult`, and, before sending anything, `ValueError` for a command a remote call would get
-`BadRequest` for and `TypeError` for one that is not JSON. Things to know:
+`BadRequest` for and `TypeError` for one that is not JSON.
+
+### Its data directory
 
 - **Never restart a server under its id with an empty or older data directory.** Raft assumes
   persisted state survives: such a server can vote twice in a term, and the leader will not catch
@@ -176,44 +197,11 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
     with three servers). Nor is a copy of an initialized directory that never ran (an image built after
     `init`: every copy is the same server), nor a server from before 2026-12-14, or one on record
     that sends no id, which is taken unchecked.
-- Snapshots, commands and results go through JSON: dict keys become strings, tuples become lists.
-  JSON-ready also means UTF-8 (no lone surrogate) and a depth the disk takes: nothing stored nests
-  deeper than 512 levels (`raft_kv.storage.MAX_STORED_DEPTH`), which leaves 505 for a result,
-  past which it is `BadResult`, and 508 for what `snapshot()` returns. A `snapshot()` deeper than
-  that cannot be stored, and every replica stops at its next snapshot
-  (`raft_kv.session.StateMachine`).
-- Data directories written before 2026-12-14 that hold anything nested deeper than 512 levels do
-  not open: a result of 506 to about 960 levels recorded on Python 3.11, a snapshot of 509 or
-  more, or anything Python 3.15 wrote deeper. Don't run old and new servers together if a result
-  can nest past 505, since the old record it and the new record `BadResult`, so their tables
-  differ; or if `snapshot()` can nest past 508, since a new follower stops on such a snapshot
-  from an old leader. None of this can happen while results and snapshots stay shallow (DECISIONS.md, "A depth every
-  version reads").
-- Upgrade every server together across the change that added session clocks (2026-12-06):
-  register and session entries now carry `at` and `idle`, which an older server rejects as a bad
-  entry while a newer one applies them, so a mixed cluster's replicas diverge. Older logs and
-  snapshots open, and replay as they did.
-- The log format changed in phase 6: entries are envelopes (`{"command": c}` and the session
-  forms) and snapshots carry the session table. Data directories from phase 5 do not open as
-  intended; there is no migration.
-- A data directory says which format it is in: a number in each checkpoint
-  (`raft_kv.storage.FORMAT`: 2 since 2026-12-15, since 2026-12-22 3 once a client with a name has written, and since 2026-12-24 4 in a cluster made from a backup, or once a server was added with `--at`). A server refuses a directory in a newer format,
-  naming both, first: before it takes the lock or changes anything there. A directory written by d7285c7
-  (2026-12-14) or later carries no number and is format 1: it opens as it is, and takes format 2
-  at its next snapshot, which every version opens. A directory goes to format 3 just before the first session of a client with a name (`tls`) is written to it, for good: a version from before
-  2026-12-22 then refuses it, as it would lose what such clients wrote. Servers from before 2026-12-15 do not read the number, so they open a
-  directory in any later format
-  (DECISIONS.md, "A format version").
+
+### The disk
+
 - `sync_mode="full"` (default) uses `F_FULLFSYNC` where the OS has it (macOS); `"fsync"` is much
   faster there and does not survive the drive losing power with data in its cache.
-- A server whose disk fills stops: `Server.failure` is a `raft_kv.storage.DiskFull`, and one line at
-  ERROR names the directory. It answers for nothing that is not on the disk, so nothing it answered
-  is lost; the others go on without it if they are a majority. Make room and start it again; on
-  a disk still full it may open, and stops at its next write. One case does not stop it:
-  with no room to record a peer's directory id it refuses that peer, says so once at ERROR, and
-  tries again each time the peer connects (DECISIONS.md, "A full disk").
-- It warns before that: `disk_filling` in the log, a line in `python -m raft_kv status`, which does not change what it exits with, and three metrics ("Metrics and health"). A snapshot is written beside the last one, so the server
-  can stop with the disk not full yet; the warning allows for that. It asks the file system once a second: not every one tells of a user's quota, or that it has no more names to give (inodes).
 - The disk's writes and syncs run in order on a thread of their own (`disk_thread=True`, the
   default), so a slow sync does not stop the event loop; what rests on a sync (replies,
   answers, a leader's snapshot past what its disk has) waits for it. A held reply to the leader
@@ -225,26 +213,47 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   another (DECISIONS.md, "A leader whose disk hung"). `disk_thread=False` does them on the event loop, which is about 10% faster with `fsync`
   on macOS and about half as fast with `F_FULLFSYNC` (DECISIONS.md, "Disk I/O off the event
   loop").
-- A server that restarts after losing power, which closes none of its connections, is redialed
-  by its peers as soon as it dials them: its hello carries a number new with each start, and
-  the connections it left from before are closed (DECISIONS.md, "A peer that lost power"). A
-  peer that answers nothing for twice the longest election timeout (at least 1 s), as across a
-  path that drops packets, is dialed again (DECISIONS.md, "A path that drops packets").
-- What it defends against and what it does not, with TLS and without, is in `THREAT_MODEL.md`.
-- Without `tls` ("TLS", below) there is no authentication or encryption, between servers or from clients: run them on
-  a network only they and trusted clients can reach. A client cannot evict a session that is in use, but without `tls` it can
-  fill the session table and keep it full, and then nobody else can open one (`SessionLimit`), and it can use another's
-  session, whose id is easily guessed. With it, neither.
-- What remote clients can take of a server is limited: `Server(..., client_limits=ClientLimits(...))`
-  (`raft_kv.server`). For all of them together: 1,024 connections (or half the files the process may
-  open, if that is less), 64 MiB held for requests and answers, and 512 requests at once. For each: 128
-  requests at once; a request of about 1.6 MiB (`frame_bytes`); an answer of a third of the 64 MiB (a
-  larger one is `QueryFailed`, or `BadResult` for a command, which took effect); 10 s to send a request it
-  began, or to read some of an answer (`frame_timeout`); and 300 s with nothing asked (`idle_timeout`).
-  At a limit the server makes a connection wait, or closes one; `Client` dials again by itself. Each limit
-  that closes or refuses something is logged (at most once a minute) and counted in
-  `server.clients.refused`. The limits keep a server up; a hostile client still slows the others
-  (DECISIONS.md, "Limits on clients").
+- A server whose disk fills stops: `Server.failure` is a `raft_kv.storage.DiskFull`, and one line at
+  ERROR names the directory. It answers for nothing that is not on the disk, so nothing it answered
+  is lost; the others go on without it if they are a majority. Make room and start it again; on
+  a disk still full it may open, and stops at its next write. One case does not stop it:
+  with no room to record a peer's directory id it refuses that peer, says so once at ERROR, and
+  tries again each time the peer connects (DECISIONS.md, "A full disk").
+- It warns before that: `disk_filling` in the log, a line in `python -m raft_kv status`, which does not change what it exits with, and three metrics ("Metrics and health"). A snapshot is written beside the last one, so the server
+  can stop with the disk not full yet; the warning allows for that. It asks the file system once a second: not every one tells of a user's quota, or that it has no more names to give (inodes).
+
+### Snapshots
+
+- When to snapshot: by default (`snapshot_expansion=4.0`) a server snapshots once its log file
+  since the last snapshot is 4 times the size of that snapshot's checkpoint file (dissertation
+  section 5.1.2). `RaftConfig.snapshot_threshold` (32 by default) is the fewest entries between
+  snapshots, and 0 still turns them off; `snapshot_expansion=None` snapshots every
+  `snapshot_threshold` entries instead. The log on disk, its entries in memory, and the replay
+  after a restart grow to at most about 4 times the snapshot. (A snapshot that is put off, below, lets
+  them grow a little longer.) To do this the server changes
+  `snapshot_threshold` in `server.config`, its own copy of the `RaftConfig` it was given, which
+  reads `sys.maxsize` while the log is short of the limit.
+- A server answers nothing while it takes a snapshot: about 0.4 s for 100 MB in a million keys. When one is
+  due that would take over half of what a leader can be silent for (`election_timeout_min_ms` less a
+  heartbeat), a leader first asks another server to lead (`handing_over` in the log), and takes it as a
+  follower, so writes wait for a change of leader rather than for the snapshot. If none takes over it
+  takes it all the same. Such servers snapshot at 75 to 100% of `snapshot_expansion`, at random, so that
+  they do not all do so at once; with `snapshot_expansion=None` they may. So with a large state the leader
+  changes now and then, and `propose()` on one server ends in `NotLeader`: use the client, or ask who leads.
+- Snapshots go in pieces of `RaftConfig.snapshot_chunk_size` characters (1 MiB by default; figure
+  13), one in flight per follower, so a snapshot of any size reaches a lagging follower; `Server`
+  refuses a piece size whose message could exceed `max_frame`. The state machine's snapshot must be
+  JSON-ready. A follower holds the pieces in memory until the last, and starts over after a
+  restart. The same piece goes whole to a follower at most once a second per connection; the
+  heartbeats in between repeat it without its text, so the follower still hears from the leader.
+- A state that `snapshot()` cannot give as JSON (infinity, a number of over 4,300 digits, a lone surrogate, over 508 levels deep, over 1 GiB) or that makes it raise: no snapshot is taken, the server goes on and says so (`snapshot_failed`, at ERROR, and
+  `raft_snapshot_failing`), and tries again after a minute. Until it can, its log grows. So let `apply()` check what clients send before the state takes any of it.
+- A server keeps in memory the last entries that its snapshot cut from the log, about as many bytes as the
+  snapshot, and sends those to a follower that lacks no more, rather than the whole state. It sets
+  `trailing_entries` in `server.config` for that, whatever it was given.
+
+### Settings
+
 - `Server` batches its disk syncs and messages when given no `RaftConfig`; one you pass has `batch` off
   unless you set `batch=True`.
 - A `RaftConfig` that cannot work, or is not safe, raises `ValueError` when the `Server` is made, or
@@ -268,43 +277,53 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   on it: `start()` takes that much longer, once. It knows the old one from its data directory
   (`PROMISE`), which earlier versions neither write nor update: if the last run
   was one of those with leases on, keep the server down for that run's timeout first.
+
+### What can be stored
+
+- Snapshots, commands and results go through JSON: dict keys become strings, tuples become lists.
+  JSON-ready also means UTF-8 (no lone surrogate) and a depth the disk takes: nothing stored nests
+  deeper than 512 levels (`raft_kv.storage.MAX_STORED_DEPTH`), which leaves 505 for a result,
+  past which it is `BadResult`, and 508 for what `snapshot()` returns. A deeper `snapshot()` is not
+  taken ("Snapshots", above).
+
+### Limits, and who may connect
+
+- What it defends against and what it does not, with TLS and without, is in `THREAT_MODEL.md`.
+- Without `tls` ("TLS", below) there is no authentication or encryption, between servers or from clients: run them on
+  a network only they and trusted clients can reach. A client cannot evict a session that is in use, but without `tls` it can
+  fill the session table and keep it full, and then nobody else can open one (`SessionLimit`), and it can use another's
+  session, whose id is easily guessed. With it, neither.
+- What remote clients can take of a server is limited: `Server(..., client_limits=ClientLimits(...))`
+  (`raft_kv.server`). For all of them together: 1,024 connections (or half the files the process may
+  open, if that is less), 64 MiB held for requests and answers, and 512 requests at once. For each: 128
+  requests at once; a request of about 1.6 MiB (`frame_bytes`); an answer of a third of the 64 MiB (a
+  larger one is `QueryFailed`, or `BadResult` for a command, which took effect); 10 s to send a request it
+  began, or to read some of an answer (`frame_timeout`); and 300 s with nothing asked (`idle_timeout`).
+  At a limit the server makes a connection wait, or closes one; `Client` dials again by itself. Each limit
+  that closes or refuses something is logged (at most once a minute) and counted in
+  `server.clients.refused`. The limits keep a server up; a hostile client still slows the others
+  (DECISIONS.md, "Limits on clients").
+
+### Connections and versions
+
+- A server that restarts after losing power, which closes none of its connections, is redialed
+  by its peers as soon as it dials them: its hello carries a number new with each start, and
+  the connections it left from before are closed (DECISIONS.md, "A peer that lost power"). A
+  peer that answers nothing for twice the longest election timeout (at least 1 s), as across a
+  path that drops packets, is dialed again (DECISIONS.md, "A path that drops packets").
 - Servers and clients say which version of the protocol they speak (`raft_kv.transport.HELLO_VERSION`,
   1, and with `tls` 2, `TLS_VERSION`), and a server takes only its own. It refuses a peer of another before reading anything else
   from it, and logs both versions at ERROR; neither stops. It refuses such a client too, with a
-  warning at most once a minute; the client sees closed connections until its timeout. The changes
-  before 2026-12-21 that old and new servers do not always work together across (the next item, and
-  above, deep nesting, session clocks and a hello over 1 KiB) did not raise the version, so
-  those mixtures are not refused (DECISIONS.md, "The protocol's version").
-- Do not mix versions from before and after 2026-12-12 while `lease_reads` is on: the older closes
-  the connection at the newer's answers, which carry a new field, and the cluster can stop
-  committing. Turn leases off first, or stop every server.
-- Snapshots go in pieces of `RaftConfig.snapshot_chunk_size` characters (1 MiB by default; figure
-  13), one in flight per follower, so a snapshot of any size reaches a lagging follower; `Server`
-  refuses a piece size whose message could exceed `max_frame`. The state machine's snapshot must be
-  JSON-ready. A follower holds the pieces in memory until the last, and starts over after a
-  restart. The same piece goes whole to a follower at most once a second per connection; the
-  heartbeats in between repeat it without its text, so the follower still hears from the leader.
-- A state that `snapshot()` cannot give as JSON (infinity, a number of over 4,300 digits, a lone surrogate, over 1 GiB) or that makes it raise: no snapshot is taken, the server goes on and says so (`snapshot_failed`, at ERROR, and
-  `raft_snapshot_failing`), and tries again after a minute. Until it can, its log grows. So let `apply()` check what clients send before the state takes any of it.
-- When to snapshot: by default (`snapshot_expansion=4.0`) a server snapshots once its log file
-  since the last snapshot is 4 times the size of that snapshot's checkpoint file (dissertation
-  section 5.1.2). `RaftConfig.snapshot_threshold` (32 by default) is the fewest entries between
-  snapshots, and 0 still turns them off; `snapshot_expansion=None` snapshots every
-  `snapshot_threshold` entries instead. The log on disk, its entries in memory, and the replay
-  after a restart grow to at most about 4 times the snapshot. (A snapshot that is put off, below, lets
-  them grow a little longer.) To do this the server changes
-  `snapshot_threshold` in `server.config`, its own copy of the `RaftConfig` it was given, which
-  reads `sys.maxsize` while the log is short of the limit.
-- A server answers nothing while it takes a snapshot: about 0.4 s for 100 MB in a million keys. When one is
-  due that would take over half of what a leader can be silent for (`election_timeout_min_ms` less a
-  heartbeat), a leader first asks another server to lead (`handing_over` in the log), and takes it as a
-  follower, so writes wait for a change of leader rather than for the snapshot. If none takes over it
-  takes it all the same. Such servers snapshot at 75 to 100% of `snapshot_expansion`, at random, so that
-  they do not all do so at once; with `snapshot_expansion=None` they may. So with a large state the leader
-  changes now and then, and `propose()` on one server ends in `NotLeader`: use the client, or ask who leads.
-- A server keeps in memory the last entries that its snapshot cut from the log, about as many bytes as the
-  snapshot, and sends those to a follower that lacks no more, rather than the whole state. It sets
-  `trailing_entries` in `server.config` for that, whatever it was given.
+  warning at most once a minute; the client sees closed connections until its timeout. Changes
+  before 2026-12-21 did not raise the version, so some mixtures that do not work together are not refused ("Versions from before the first release", below) (DECISIONS.md, "The protocol's version").
+- A data directory says which format it is in: a number in each checkpoint
+  (`raft_kv.storage.FORMAT`: 2 since 2026-12-15, since 2026-12-22 3 once a client with a name has written, and since 2026-12-24 4 in a cluster made from a backup, or once a server was added with `--at`). A server refuses a directory in a newer format,
+  naming both, first: before it takes the lock or changes anything there. A directory written by d7285c7
+  (2026-12-14) or later carries no number and is format 1: it opens as it is, and takes format 2
+  at its next snapshot, which every version opens. A directory goes to format 3 just before the first session of a client with a name (`tls`) is written to it, for good: a version from before
+  2026-12-22 then refuses it, as it would lose what such clients wrote. Servers from before 2026-12-15 do not read the number, so they open a
+  directory in any later format
+  (DECISIONS.md, "A format version").
 
 Design, tests and measurements: `DECISIONS.md`, "Python host".
 
@@ -435,7 +454,7 @@ In a program, `raft_kv.admin.Admin` does the same.
 One server at a time, with clients at work throughout. It takes three servers or more: with one or two, writes wait while a server is down.
 `status` and `transfer` need servers of 2026-12-23 or later (`86855f0`), started with `admins` (above).
 
-1. **Read the notes on versions** above ("Server", and "TLS" if you use it) for all between the old version and the new: a few changes need every server stopped at once. Take a backup (below); `snapshot` needs `7d58768` or later.
+1. **Read the notes on versions** ("Versions from before the first release", below, and "TLS" if you use it) for all between the old version and the new: a few changes need every server stopped at once. Take a backup (below); `snapshot` needs `7d58768` or later.
 2. **Take a server that does not lead** (`status` shows the roles). Ask for the `status` of all of them, and go on only if it exits 0: with another server down or behind, stopping this one can stop the cluster.
 3. **Stop it** (SIGTERM, if your program then calls `Server.stop()`), install the new version, and start it with the same directory and arguments.
 4. **Wait until `status` exits 0 again.** Then the next. In between it says `versions differ`, which is no fault.
@@ -491,6 +510,28 @@ Commits before `0.1.0` have no `--version`: "Upgrading" says what they open.
 4. The first change that is more than a mend makes that the next minor version, in both files.
 
 `tests/test_version.py` fails if the version, the changelog, the packages and the code disagree, if a patch opens or speaks anything else than the version before it, or if a package is not the release it is named after.
+
+## Versions from before the first release
+
+Only for a cluster that has run a commit from before `0.1.0`:
+
+- Upgrade every server together across the change that added session clocks (2026-12-06):
+  register and session entries now carry `at` and `idle`, which an older server rejects as a bad
+  entry while a newer one applies them, so a mixed cluster's replicas diverge. Older logs and
+  snapshots open, and replay as they did.
+- The log format changed on 2026-12-04 ("phase 6" in DECISIONS.md): entries are envelopes (`{"command": c}` and the session
+  forms) and snapshots carry the session table. Data directories from before that do not open as
+  intended; there is no migration.
+- Data directories written before 2026-12-14 that hold anything nested deeper than 512 levels do
+  not open: a result of 506 to about 960 levels recorded on Python 3.11, a snapshot of 509 or
+  more, or anything Python 3.15 wrote deeper. Don't run old and new servers together if a result
+  can nest past 505, since the old record it and the new record `BadResult`, so their tables
+  differ; or if `snapshot()` can nest past 508, since a new follower stops on such a snapshot
+  from an old leader. None of this can happen while results and snapshots stay shallow (DECISIONS.md, "A depth every
+  version reads").
+- Do not mix versions from before and after 2026-12-12 while `lease_reads` is on: the older closes
+  the connection at the newer's answers, which carry a new field, and the cluster can stop
+  committing. Turn leases off first, or stop every server.
 
 ## Backup and restore
 
@@ -597,6 +638,45 @@ A server at work logs nothing for its requests. In `raft_kv.events`, of what rep
 always, with how many were left out (`unlogged`) and how long ago it was (`ago`); `no_leader` comes after 2 s, 4 s, 8 s and so on, and then once a minute. In `raft_kv.server`, who is refused is logged at most once a
 minute for each peer and reason. A client's name, address and refused text can be in the log, cut short. The handler runs on the server's event loop: one that can
 block belongs behind a `logging.handlers.QueueHandler` (which puts a traceback into `message`, so that `JsonLines` behind it writes no `error`).
+
+## The node alone
+
+`RaftNode` is one Raft server as a pure state machine, with no I/O, clock or randomness of its own, for whoever wants another transport or storage than `Server`'s. It is a port of a TypeScript core (`src/types.ts`, `rng.ts` and `node.ts` in the repository).
+
+```python
+import random
+from raft_kv import RaftConfig, RaftNode, apply_record
+
+node = RaftNode(my_id, cluster, host, RaftConfig(random=random.random), stored_state)
+node.start()
+# then: node.on_message(frm, msg), node.on_timer(kind), node.propose(cmd), node.read(token),
+# node.change_config(voters), node.add_server(id), node.transfer_leadership(id),
+# and node.end_batch() after each batch of inputs when RaftConfig.batch is on,
+# and node.apply_more() while node.apply_pending() when RaftConfig.apply_pauses is on.
+```
+
+`host` implements `raft_kv.Host`: `send`, `now`, `set_timer`, `persist`, `sync`, `apply`,
+`apply_pause`, `snapshot`, `restore`, `read_ready`, `read_refused`. Messages, log entries, snapshots and storage records are plain dicts in the
+TypeScript wire format (camelCase keys, JSON-ready), so a recording's bytes are the same in both
+languages; `apply_record` folds storage records into the state a restarting node is built from. `Server` is such a host: TCP between servers (`raft_kv.transport`, messages
+checked against their shapes by `raft_kv.wire`), a log and checkpoints on disk (`raft_kv.storage`), and timers on the event loop's monotonic clock.
+
+## Working on it
+
+From a checkout, in `python/`:
+
+```bash
+python3 -m unittest discover -s tests -t .      # or: npm run test:python, from the root
+python3 -m raft_kv.replay ../recordings         # replay recordings made by `npm run record`
+npm run setup:python                            # once: .venv with the pinned tools in requirements-dev.txt
+npm run typecheck:python                        # mypy --strict over the package and tests
+npm run coverage:python                         # the suite under coverage.py; fails below fail_under (pyproject.toml), as CI does
+npm run build:python                            # sdist (tests included) and wheel in dist/, pinned setuptools
+python3 -m tests.flake <test ids> -n 20         # each test 20 times under CPU load, to find flaky ones
+python3 -m tests.fuzz --seconds 600             # hostile clients against live servers; a finding names its seed
+python3 -m tests.mutate                         # the planted bugs in tests/mutants.py are still caught (also .github/workflows/mutants.yml)
+python3 -m tests.local_ci --commit <sha> --post  # CI's python job on this machine, posting a status if it passes
+```
 
 ## How it is tested
 
