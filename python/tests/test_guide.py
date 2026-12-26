@@ -10,11 +10,13 @@ import unittest
 from .test_transport import free_ports
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # python/
+GUIDE = os.path.join(HERE, "README.md")
 
 
+@unittest.skipUnless(os.path.exists(GUIDE), "the guide is not beside the tests: they run against an installed package")
 class GuideTest(unittest.TestCase):
     def test_the_program_to_try_runs_and_goes_on_from_where_it_was(self) -> None:
-        with open(os.path.join(HERE, "README.md"), encoding="utf-8") as f:
+        with open(GUIDE, encoding="utf-8") as f:
             m = re.search(r"^## Try it\n.*?^```python\n(.*?)^```$", f.read(), re.M | re.S)
         assert m is not None
         ports = "(\"127.0.0.1\", 7000 + i)"

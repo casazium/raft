@@ -8465,4 +8465,4 @@ Dated 2026-12-26. The operator asked whether `pip install dist/raft_kv-*.whl` in
 - **It begins with what it is,** how to install it, and a program to try on one machine. What `Server` does was one list of 23 points and is under nine headings. What matters only to clusters from commits before the first release has a section of its own, and the node without a server, and the commands to work on it, come last.
 - **What it does not cover:** the figures in it that were measured were not measured again. Of the examples only the one to try is run by a test.
 
-**Tests:** `test_guide.py` takes that program out of the guide and runs it twice, the second time on the data of the first. No mutants, as no code changed, and no independent review. The site's own tests hold for the page.
+**Tests:** `test_guide.py` takes that program out of the guide and runs it twice, the second time on the data of the first. It is skipped where the guide is not beside the tests, as when CI tries the installed wheel: its first push failed there. No mutants, as no code changed, and no independent review. The site's own tests hold for the page.
