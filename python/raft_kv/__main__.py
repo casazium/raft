@@ -28,12 +28,12 @@ import argparse
 import asyncio
 import json
 import sys
-import time
 from typing import Any, Optional, Sequence, Union
 
 from .admin import Admin, leading
 from .backup import VERSION, backup, restore
 from .errors import OutcomeUnknown, RaftError
+from .events import about, when
 from .storage import FORMAT, SYNC_MODES, StorageError, init_directory, name_directory
 from .tls import TLS
 from .transport import HELLO_VERSION, TLS_VERSION
@@ -98,6 +98,12 @@ def _show(said: Sequence[tuple[tuple[str, int], Union[dict[str, Any], Exception]
             formats.setdefault(s["format"], []).append(s["id"])
     if formats:  # what a version must open to be put back
         out.append("data directories: " + "; ".join(f"format {n} on {_ids(formats[n])}" for n in sorted(formats)))
+    for s in [s for _, s in said if isinstance(s, dict)]:
+        for file, c in (s.get("certificates") or {}).items():
+            if c["due"]:  # which is no fault yet, and does not count against `well`: what waits for that must not wait for days
+                what = {"cert": "certificate", "ca": "CA", "client_ca": "CA for clients"}.get(file, file)
+                out.append(f"server {s['id']}: its {what} " + (f"ended {about(-c['left'])} ago" if c["left"] < 0 else f"ends in {about(c['left'])}")
+                           + f" ({when(c['ends'])}): renew it")
     if led is None:
         return [*out, "no server says that it leads"], False
     leads = [s["id"] for _, s in said if isinstance(s, dict) and s["role"] == "leader"]
@@ -139,10 +145,6 @@ async def _administer(a: argparse.Namespace, tls: Optional[TLS]) -> int:
         print({"add": f"server {a.id} is a voter", "remove": f"server {a.id} is no longer a voter, and still runs: stop it",
                "transfer": f"server {a.id} leads"}[a.command])
         return 0
-
-
-def _when(at: int) -> str:
-    return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(at))
 
 
 def _seconds(text: str) -> float:
@@ -204,12 +206,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         if a.command == "backup":
             b = backup(a.dir, a.file, a.sync_mode)
-            print(f"{a.file} holds all up to entry {b.index}" + (f" of cluster {b.cluster}" if b.cluster is not None else "") + f", from server {b.node}, as of {_when(b.taken)}. "
+            print(f"{a.file} holds all up to entry {b.index}" + (f" of cluster {b.cluster}" if b.cluster is not None else "") + f", from server {b.node}, as of {when(b.taken)}. "
                   "What came after is not in it: snapshot has the server take a new one")
             return 0
         if a.command == "restore":
             b = restore(a.file, a.dir, a.id, a.cluster, a.sync_mode)
-            print(f"{a.dir} is server {a.id}'s, the one voter of cluster {a.cluster}, with all up to entry {b.index} of the old one, as of {_when(b.taken)}. Start it with "
+            print(f"{a.dir} is server {a.id}'s, the one voter of cluster {a.cluster}, with all up to entry {b.index} of the old one, as of {when(b.taken)}. Start it with "
                   f"RaftConfig(initial_voters=[{a.id}]). Do not restore for any other server: init their directories, start them with the same initial_voters, and add them")
             return 0
         if a.command not in ("init", "name"):

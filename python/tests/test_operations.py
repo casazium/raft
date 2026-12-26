@@ -70,6 +70,8 @@ ALERTS: dict[str, tuple[str, str, Optional[Callable[[Pages], bool]]]] = {
     "DiskHangs": ("raft_sync_running_seconds > 5", "", lambda ps: any(p["raft_sync_running_seconds"] > 5 for p in ps)),
     "SnapshotFails": ("raft_snapshot_failing == 1", "5m", lambda ps: any(p["raft_snapshot_failing"] == 1 for p in ps)),
     "FollowerBehind": ("raft_peer_lag_entries > 10000", "5m", lambda ps: any(k.startswith("raft_peer_lag_entries") and v > 10000 for p in ps for k, v in p.items())),
+    "CertificateEnds": ("raft_certificate_left_seconds < 30 * 86400", "", lambda ps: any(k.startswith("raft_certificate") and v < 30 * 86400 for p in ps for k, v in p.items())),
+    "CertificateEndsSoon": ("raft_certificate_left_seconds < 3 * 86400", "1h", lambda ps: any(k.startswith("raft_certificate") and v < 3 * 86400 for p in ps for k, v in p.items())),
     "LeaderChanges": ("increase(raft_leader_changes_total[1h]) > 3", "", None),
     "SessionsRefused": ("increase(raft_sessions_refused_total[10m]) > 0", "", lambda ps: any(p["raft_sessions_refused_total"] > 0 for p in ps)),
 }
@@ -282,7 +284,7 @@ class GuideTest(unittest.IsolatedAsyncioTestCase):
                         await billing.call({"add": bad}, timeout=20)
 
             # Certificates: new ones are read, and bad ones refused with the server going on.
-            await self.do(1, "Watching it", "checkend")
+            await self.do(DESK, "Watching it", "checkend")
             await self.sh(DESK, "/opt/counter/certificate server 1", cwd="counter-ca")
             await self.certificate(1, 1)
             await self.do(1, "Certificates", "sudo systemctl reload counter\n")
@@ -452,6 +454,14 @@ class GuideTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(11)
         self.assertGreater(self.page(2)['raft_peer_silent_seconds{peer="3"}'], 10)
         self.assertEqual(self.alerts(1, 2, 3), set())
+        for old, new, want in (("365", "20", {"CertificateEnds"}), ("20", "2", {"CertificateEnds", "CertificateEndsSoon"}), ("2", "365", set[str]())):
+            self.edit(DESK, "opt/counter/certificate", (f"-days {old} ", f"-days {new} "))
+            await self.sh(DESK, "/opt/counter/certificate server 1", cwd="counter-ca")
+            await self.certificate(1, 1)
+            await self.do(1, "Certificates", "sudo systemctl reload counter\n")
+            async with asyncio.timeout(10):
+                while self.alerts(1, 2, 3) != want:
+                    await asyncio.sleep(0.1)
         await self.sh(3, "sudo systemctl stop counter")
         await asyncio.sleep(11)
         self.assertEqual(self.alerts(1, 2), {"ServerNotHeard"})

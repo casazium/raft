@@ -1205,6 +1205,7 @@ class Server:
         """What an administrator wants to know of this server, ready for JSON (raft_kv.admin shows it)."""
         v, now, h = self._node().view(), self.now(), self.health()
         where = self.addresses if self.client_addresses is None else self.client_addresses
+        endings, wall = self.transport.tls.endings if self.transport.tls is not None else {}, self.wall_clock()
         return {
             "id": self.id, "version": __version__, "cluster": self.storage.cluster, "protocol": self.transport.version, "format": self.storage.format, "role": v.role, "term": v.term, "leader": v.leader_id,
             "leader_address": list(where[v.leader_id]) if v.leader_id in where else None,
@@ -1215,6 +1216,7 @@ class Server:
             "last_log": v.last_log_index, "commit": v.commit_index, "applied": v.last_applied, "snapshot": v.snapshot_index,
             "ready": h.ready, "why": list(h.why), "silent": {str(i): s for i, s in self._events.silent(now).items()},
             "match": {str(i): n for i, n in self._node().progress().items()},
+            "certificates": {f: {"ends": e.ends, "left": math.floor(e.left(wall)), "due": e.due(wall)} for f, e in endings.items()},
         }
 
     async def _admin(self, client: Optional[str], do: Any, id: Any, timeout: float, address: Any = None, upto: Any = None) -> Any:

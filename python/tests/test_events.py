@@ -74,7 +74,8 @@ class Stand:
         self.config = types.SimpleNamespace(election_timeout_min_ms=150)
         self.storage = types.SimpleNamespace(checkpoint_bytes=777, dir_id="d", cluster="c")
         self.conns = {i: types.SimpleNamespace(connected=True, opened=0.0) for i in (2, 3)}
-        self.transport = types.SimpleNamespace(peer=self.conns.__getitem__)
+        self.transport = types.SimpleNamespace(peer=self.conns.__getitem__, tls=None)
+        self.wall = 1e9
         self.e = Events(cast(Any, self))
         self.e.started()
         self.v = dataclasses.replace(self.v, voted_for=3)
@@ -83,6 +84,9 @@ class Stand:
 
     def now(self) -> float:
         return self.t
+
+    def wall_clock(self) -> float:
+        return self.wall
 
     def view(self) -> NodeView:
         return self.v

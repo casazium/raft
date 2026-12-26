@@ -7467,7 +7467,7 @@ It found 3.11 and 3.15 working together both ways, and no way to make the turns 
   learns it: phase 2c. The state machine is not told who asked. (Fixed since:
   "Sessions, quotas and rights by name".)
 - **Moving a running cluster to TLS**: every server must be stopped, as one with it and one without cannot talk.
-- **A certificate that expires** ends no open connection, and nothing warns before it. New ones then fail.
+- **A certificate that expires** ends no open connection, and nothing warns before it. New ones then fail. (Fixed since: "A certificate that ends is told of" warns; the rest is as it was.)
 - **One CA for two clusters:** server 2 of one can be server 2 of the other. Names of clusters ("A cluster's name") catch the mistake, not an attack.
 - **A flood of new connections** needs no certificate, and still slows others: connections already open go on (the reviewer had 2,219 writes/s, not 4,057, with
   5,000 a second on the leader's peer port, in the same term), but a new one may take several tries, above all on the clients' port. The peer ports
@@ -8383,3 +8383,39 @@ The demo keeps the amber of a candidate, which is a state's color.
 The icon came later, with a short review of its own: it worked, but a blank or cut icon, or a link with the wrong type, would have passed. The files are now compared by their hashes, and the links whole.
 
 **Tests:** 1 new in `test/site.test.ts` (15), and the others know the new links and files. **Mutants:** 24 in TypeScript, all caught; three of "A site" were re-anchored.
+
+## A certificate that ends is told of
+
+Dated 2026-12-25. "TLS and who is who" left it open: a certificate that expires ends no connection that is open, no new one can be made, and nothing warned. The guide had the operator run `openssl` every day on each machine instead.
+
+**Measured** on the parent commit: three servers whose certificates ended 14 s after they were made, with a client. After the end `health()` was well, no metric and no line of the log had said a word, before or after, and the open client was served; a new client was
+not, by any server. The first trace was a `refused a connection` at the servers, once somebody had failed. With the change, each server warned as it started, and said so again as an ERROR in the second it ended.
+
+**The design:**
+
+- **`Keys.endings`** has, for each file of a server (`cert`, `ca`, `client_ca`), the certificate in it that ends first, read with the files: at the start and by `reload_tls()`. In `cert` that is its own or one of the chain sent with it. A CA already over
+  as the files were read does not count while another in that file is not: it may be left from a change of CA, and nothing would end the warning but taking it out.
+- **To look can refuse no file.** OpenSSL takes certificates that Python cannot read. Each is read by itself, and `certificate_untold` says once that there is one whose end is not known: one that cannot be read, or one in a CA file that is no CA.
+- **It is due** 30 days before, or in the last third of its life if that is less, so that certificates that live for a day and are renewed by a program do not warn all day.
+- **The log:** `certificate_ends` (WARNING) once it is due, again each day, and as the files are read again; `certificate_ended` (ERROR) from the second it is over. Looked for on the tick of 0.1 s that the events have anyway.
+- **`raft_certificate_left_seconds{file=...}`** is there with TLS, unless it cannot be told, and less than 0 after the end. Seconds left, not a date, as it is this server's clock that OpenSSL goes by.
+- **`status`** has `certificates`, and the command prints a line for each that is due. It does not change the exit code: the procedures wait for a 0, and must not wait for 30 days. A server from before it says none; what makes no sense is refused as for the other fields.
+- **Health is as it was.** Open connections go on, so a server whose certificate is over is of use, and as all of them tend to end on the same day, to be not ready would take the whole cluster from its clients.
+- **The guide** has two alerts, 30 days and 3 days before, in place of the daily command on the servers.
+
+**What it does not cover:** the certificates of clients and administrators, which a server sees but does not tell of; the guide keeps the daily command for those. Another server's: each tells of its own. A CA is given 30 days as well, though to change it takes longer. Of two CAs in a file that both
+end soon, the second is told of only once the files are read again. A CA renewed with the same name and key makes the old one in its file no loss, and the warning says so but comes. The alerts' numbers are for certificates of a year.
+
+**Review.** One independent review, in its own copy. The dates, the daily rhythm, old and new servers and administrators together, and hostile answers were as they should be. But:
+
+| found | then | now |
+| --- | --- | --- |
+| a CA in a file with a byte that is no UTF-8, or a date that Python cannot read, stopped a server from starting and from `reload_tls()`, though nothing else needed it | 20 of the 59 odd files that the parent commit took were refused | each is read by itself; the server starts, and says what it cannot tell |
+| a fault in the new code would have held back other events for good, as it ran before they are flushed | planted, 1 of 1 | it is caught by itself |
+| a client's certificate that is its own CA, and a chain followed by a block that cannot be read, were passed over in silence | no metric and no word | `certificate_untold` |
+| "replace the file", said of a CA | would shut out whoever has a certificate of the old one | the new one goes in beside it first |
+| the guide's alerts were seen not to fire, and never to fire | | a certificate of 20 days sets off one, one of 2 days both, and one of a year neither |
+
+11 of the 23 errors that it planted lived. Two were trivial, one was no error, and for one the limit on how often each file is told of is simply not tested; the others have tests now.
+
+**Tests:** `test_certificate_ends.py` (20), the guide's alerts in `test_operations.py`, and the two lists of all metrics. **Mutants:** 57, all caught. Two older ones, whose code moved, were re-anchored.

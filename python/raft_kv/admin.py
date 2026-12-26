@@ -38,6 +38,8 @@ ASK = 10.0
 ASK_LONG = 60.0
 #: Seconds past that before a request without an answer is taken to be gone.
 GRACE = 1.0
+#: The last second of the year 9999, which is as late as a certificate can end.
+LAST = 253402300799
 
 
 class Admin:
@@ -281,6 +283,9 @@ def _sound(s: Any) -> Status:
         bad.append("version")
     if not maybe(whole)(s.get("format")):  # nor this, before "Versions and support"
         bad.append("format")
+    if not maybe(by_server(lambda v: type(v) is dict and whole(v.get("ends")) and 0 <= v["ends"] <= LAST and whole(v.get("left")) and abs(v["left"]) <= LAST
+                           and yes_no(v.get("due"))))(s.get("certificates")):  # nor this, before "A certificate that ends is told of"
+        bad.append("certificates")
     if bad:
         raise RaftError(f"its status cannot be read: {', '.join(bad)}")
     return s

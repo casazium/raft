@@ -16,6 +16,7 @@ import time
 from typing import TYPE_CHECKING, Any, Callable, Concatenate, Optional, ParamSpec
 
 from .errors import Forbidden, RaftError, SessionLimit
+from .tls import Ending, Keys
 from .types import NodeId, _short
 
 if TYPE_CHECKING:
@@ -40,11 +41,22 @@ HUNG = 5.0
 LASTED = 1.0
 #: And a peer that there was no connection to for so long after the start is gone.
 MISSING = 3.0
+#: Seconds after which it is said again of a certificate that it ends soon, or has ended.
+AGAIN = 86400.0
 
 
 def fields(event: str, server: NodeId, **more: Any) -> dict[str, Any]:
     """logging's `extra` for one event."""
     return {"raft": {"event": event, "server": server, **more}}
+
+
+def when(at: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(at))
+
+
+def about(seconds: float) -> str:
+    """A time in days, or if it is under two, in hours or minutes."""
+    return f"{seconds / 86400:.0f} days" if seconds >= 2 * 86400 else f"{seconds / 3600:.0f} hours" if seconds >= 7200 else f"{seconds / 60:.0f} minutes"
 
 
 def _plain(text: str) -> str:
@@ -137,6 +149,9 @@ class Events:
         #: The snapshots being sent: to whom, the index of the last, since when.
         self.sending: dict[NodeId, tuple[int, float]] = {}
         self._peers: dict[NodeId, _Peer] = {}
+        #: The keys looked at last, and of each file of theirs that was told of, whether it had ended, and when it was told.
+        self._keys: Optional[Keys] = None
+        self._told: dict[str, tuple[bool, float]] = {}
 
     # --- Saying it
 
@@ -369,7 +384,32 @@ class Events:
         self._look_for_leader(now)
         for i, p in self._peers.items():
             self._look_at(i, p, now)
+        self._look_at_certificates(now)
         self._flush(now)
+
+    @_harmless
+    def _look_at_certificates(self, now: float) -> None:
+        keys, wall = self._s.transport.tls, self._s.wall_clock()
+        if keys is not self._keys:  # at the start, and read again
+            self._keys, self._told = keys, {}
+            for file, path in keys.untold.items() if keys is not None else ():
+                self.say(logging.WARNING, "certificate_untold", f"cannot tell when a certificate in {path} ends, and will not warn of it: see to it yourself",
+                         f"certificate {file}", file=file, path=path)
+        for file, e in keys.endings.items() if keys is not None else ():
+            ended = e.left(wall) < 0
+            if not e.due(wall):
+                self._told.pop(file, None)
+            elif file not in self._told or self._told[file][0] != ended or now - self._told[file][1] >= AGAIN:
+                self._told[file] = ended, now
+                self._certificate(file, e, ended, wall)
+
+    def _certificate(self, file: str, e: Ending, ended: bool, wall: float) -> None:
+        what, then = (("its certificate", "no new connection can be made with it") if file == "cert" else
+                      ("the CA of its clients" if file == "client_ca" else "its CA", "whoever has a certificate of it can make no new connection, unless its file has a newer one with the same name and key"))
+        at, how = when(e.ends), about(abs(e.left(wall)))
+        self.say(logging.ERROR if ended else logging.WARNING, "certificate_ended" if ended else "certificate_ends",
+                 (f"{what} ended on {at}, {how} ago: {then}. Those open go on" if ended else f"{what} ends on {at}, in {how}: from then on {then}")
+                 + (f". Replace {e.path}, and call reload_tls()" if file == "cert" else f'. To change it, see "TLS" in README.md: the new one goes into {e.path} beside it first'), f"certificate {file}", file=file, path=e.path, ends=e.ends, days=round(e.left(wall) / 86400, 1))
 
     @_harmless
     def synced(self, began: float) -> None:

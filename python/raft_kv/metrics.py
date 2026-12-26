@@ -145,6 +145,8 @@ def collect(s: "Server") -> list[Metric]:
     one("raft_messages_received_total", "counter", "Messages taken from peers.", t.received)
     one("raft_messages_too_large_total", "counter", "Messages not sent, over max_frame.", t.too_large)
     one("raft_connections_rejected_total", "counter", "Connections refused for their hello or their certificate.", t.rejected)
+    many("raft_certificate_left_seconds", "gauge", "Until the first certificate in the file ends, by this server's clock; less than 0 once it has. None without TLS, or if that cannot be told.", "file",
+         {f: e.left(s.wall_clock()) for f, e in (t.tls.endings if t.tls is not None else {}).items()})
 
     # --- The disk
     d = s.storage

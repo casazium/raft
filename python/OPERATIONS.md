@@ -245,6 +245,8 @@ groups:
   - {alert: DiskHangs, expr: 'raft_sync_running_seconds > 5', labels: {severity: page}}
   - {alert: SnapshotFails, expr: 'raft_snapshot_failing == 1', for: 5m, labels: {severity: page}}
   - {alert: FollowerBehind, expr: 'raft_peer_lag_entries > 10000', for: 5m, labels: {severity: look}}
+  - {alert: CertificateEndsSoon, expr: 'raft_certificate_left_seconds < 3 * 86400', for: 1h, labels: {severity: page}}
+  - {alert: CertificateEnds, expr: 'raft_certificate_left_seconds < 30 * 86400', labels: {severity: look}}
   - {alert: LeaderChanges, expr: 'increase(raft_leader_changes_total[1h]) > 3', labels: {severity: look}}
   - {alert: SessionsRefused, expr: 'increase(raft_sessions_refused_total[10m]) > 0', labels: {severity: look}}
 ```
@@ -252,13 +254,15 @@ groups:
 (`ServerNotHeard` goes by the leader alone, which is who has `raft_peer_lag_entries`, of each other member: servers that follow do not talk to each other, so between them silence is no fault. A full table of sessions is none either: the oldest make room. With
 several clusters in one Prometheus, name the job in every rule. An upgrade may set off `LeaderChanges`, and `ServerDown` if it keeps a server down for over a minute.)
 
+The two rules for certificates are for those made as above, for a year. For certificates that live for less than 90 days, put lower numbers, or they come too early, and for some never fall silent.
+
 With one of three servers down nothing has stopped yet, but the next fault stops everything: that is why `ServerDown` is worth waking someone for. Three things the servers do not say, so watch them yourself:
 
 - **The disk's free space.** A server whose disk is full stops.
-- **The certificates' last day.** An expired one ends no connection that is open, and lets no new one be made, so a cluster can fail months after it was forgotten. Every day, on each machine; it exits 1 when less than 30 days are left. On the administrator's machine the same of `ops.pem`, without which you are locked out:
+- **The last day of your own certificate and of the clients'.** The servers tell of theirs and of the CA, as above, in the log and in `status`, and of nobody else's. Every day on the administrator's machine, for `ops.pem`, without which you are locked out, and on each client's for its own; it exits 1 when less than 30 days are left:
 
 ```bash
-openssl x509 -checkend 2592000 -noout -in /etc/counter/server.pem
+openssl x509 -checkend 2592000 -noout -in /etc/counter/ops.pem
 ```
 
 - **The newest backup's age,** where the backups are kept.
@@ -406,7 +410,7 @@ already, it is done.
 
 ## Certificates
 
-**New ones,** well before the old expire, one machine at a time: make it (`/opt/counter/certificate server 1`), install it as in "Setting it up", then:
+**New ones,** well before the old expire (`CertificateEnds` says 30 days before), one machine at a time: make it (`/opt/counter/certificate server 1`), install it as in "Setting it up", then:
 
 ```bash
 sudo systemctl reload counter
@@ -439,6 +443,7 @@ Begin with `/opt/counter/admin status`, and the last `ERROR` in the log of the s
 | `ServerNotHeard`, though its own page answers | The network between the servers, port 7000, or a certificate: see `tls_refused` in both logs |
 | `DiskHangs`, or `disk_slow` in the log | The disk. The cluster goes on without that server; look at the machine, and replace it if it does not get better |
 | `SnapshotFails`, or `snapshot_failed` in the log | Your state machine holds something that cannot be written, and the log says what. All goes on, but the log grows, and no backup can be made. Have a command put the state right, or install a program whose `snapshot()` can write it; then `admin snapshot` of each server |
+| `CertificateEnds`, or `certificate_ends` in the log | `file` says which: for `cert`, a new one ("Certificates"). For `ca`, the CA itself: `README.md`, "TLS", "Another CA", and begin at once, as everyone needs a new certificate |
 | Leaders change often | With `handing_over` in the log before each: a leader whose snapshot would take long has another lead first, which is as it should be. Else `raft_loop_late_seconds` and `raft_sync_seconds` on the leader: an overloaded machine or a slow disk |
 | Clients get `SessionLimit` or `OverRate` | One of them asks too much: `raft_client_limits_total`, and `README.md`, "Quotas and rights" |
 

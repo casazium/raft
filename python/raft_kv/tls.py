@@ -19,8 +19,9 @@ from __future__ import annotations
 import asyncio
 import re
 import ssl
+import time
 from dataclasses import dataclass
-from typing import Any, Optional, Union
+from typing import Any, Iterable, Optional, Union
 
 #: ("server", id) or ("client", name).
 Name = tuple[str, Union[int, str]]
@@ -28,6 +29,8 @@ Name = tuple[str, Union[int, str]]
 _NAME = re.compile(r"raft://(?:server/(0|[1-9][0-9]{0,18})|client/([A-Za-z0-9._-]{1,64}))")
 _SERIAL = re.compile(r"serial ((?:[0-9A-Fa-f]{2}:)*[0-9A-Fa-f]{1,64})")
 _PIECE = 64 << 10  # encrypted at a time
+#: A certificate is to be renewed once so many seconds are left, or a third of its life if that is less: some live for a day.
+RENEW = 30 * 86400.0
 _RECORD = (16 << 10) + 256  # the largest TLS 1.3 has
 _CHANGE_CIPHER_SPEC, _ENCRYPTED = 20, 23
 _STEPS = 32  # records in a handshake: a client sends about 5, a server 6
@@ -138,6 +141,46 @@ def _read(path: str) -> str:
         return f.read()
 
 
+@dataclass(frozen=True)
+class Ending:
+    """The certificate of one file that ends first."""
+
+    path: str
+    #: When it begins and ends, in seconds since 1970.
+    begins: int
+    ends: int
+
+    def left(self, now: float) -> float:
+        """Seconds until it ends; less than 0: since it ended."""
+        return self.ends - now
+
+    def due(self, now: float) -> bool:
+        """Whether it is to be renewed by now, or ended."""
+        return self.left(now) < min(RENEW, (self.ends - self.begins) / 3)
+
+
+def _first(path: str, own: Iterable[Any], c: ssl.SSLContext) -> tuple[Optional[Ending], bool]:
+    """Which ends first of `own` (getpeercert's) and the CAs that c was given from this file, and whether all of them could be read. Those over already
+    do not count while another is not: a CA that was replaced may still be in its file. It never raises: OpenSSL takes certificates that Python cannot
+    read, or whose dates it cannot, and to tell of them is no reason to refuse them."""
+    certs, whole = list(own), True
+    for der in c.get_ca_certs(binary_form=True):
+        one = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)  # by itself, or one that cannot be read would hide the others
+        try:
+            one.load_verify_locations(cadata=der)
+            certs += one.get_ca_certs()
+        except (ValueError, ssl.SSLError):
+            whole = False
+    all = []
+    for cert in certs:
+        try:
+            all.append(Ending(path, int(ssl.cert_time_to_seconds(cert["notBefore"])), max(0, int(ssl.cert_time_to_seconds(cert["notAfter"])))))
+        except ValueError:
+            whole = False
+    now = time.time()
+    return min((e for e in all if e.left(now) >= 0), key=lambda e: e.ends, default=max(all, key=lambda e: e.ends, default=None)), whole
+
+
 class Keys:
     """A TLS's files, read and checked: what a server or client uses until it reads them again."""
 
@@ -152,11 +195,31 @@ class Keys:
         self.peers = Side("peers", _context(files, True, files.ca), trust)
         client_ca = files.client_ca or files.ca
         self.clients = Side("clients", _context(files, True, client_ca), _read(client_ca))
+        #: Of a server's files, by TLS's name for each, what ends first in it; and those with a certificate of which that cannot be told. A client's are not looked at.
+        self.endings: dict[str, Ending] = {}
+        self.untold: dict[str, str] = {}
         if server is not None:
-            self._check_own(server, files.cert)
+            own = self._check_own(server, files.cert)
+            chain, sound = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT), True
+            try:
+                chain.load_verify_locations(cafile=files.cert)
+            except ssl.SSLError:  # load_cert_chain read no further than the last certificate
+                sound = False
+            self._note("cert", files.cert, chain, sound, own)
+            self._note("ca", files.ca, self.dial.context)
+            if files.client_ca is not None:
+                self._note("client_ca", files.client_ca, self.clients.context)
 
-    def _check_own(self, server: int, path: str) -> None:
-        """Shake hands with itself, or a certificate its peers refuse (another server's, one expired, or one that may not
+    def _note(self, file: str, path: str, c: ssl.SSLContext, sound: bool = True, *own: Any) -> None:
+        first, whole = _first(path, own, c)
+        if first is not None:
+            self.endings[file] = first
+        n = c.cert_store_stats()
+        if not (whole and sound and (own or n["x509"] == n["x509_ca"])):  # one that is no CA, but its own, is not among get_ca_certs()
+            self.untold[file] = path
+
+    def _check_own(self, server: int, path: str) -> Any:
+        """Its certificate (getpeercert's). Shake hands with itself, or a certificate its peers refuse (another server's, one expired, or one that may not
         be used for both ends) would show only as a server that hears nobody."""
         a_in, b_in = ssl.MemoryBIO(), ssl.MemoryBIO()
         ends = [self.dial.context.wrap_bio(a_in, b_in), self.peers.context.wrap_bio(b_in, a_in, server_side=True)]
@@ -175,6 +238,7 @@ class Keys:
                                  f"server {server} needs the one name {shown(('server', server))}")
             if name in self.names or int(end.getpeercert()["serialNumber"], 16) in self.serials:  # type: ignore[index,arg-type]
                 raise ValueError(f"the certificate {path}, of {shown(name)}, is revoked")
+        return ends[0].getpeercert()
 
     def refusal(self, c: "Secure") -> Optional[str]:
         """Why a connection, its handshake done, is not taken, or no longer is once these keys replaced those it was made with."""
