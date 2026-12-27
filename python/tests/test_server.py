@@ -2169,20 +2169,19 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_leader_idle_past_the_limit_after_a_sync_keeps_its_term(self) -> None:
         # Only a sync still running counts: the last one ended long ago, so heartbeats go.
-        self.cluster = c = Cluster([1, 2, 3], self.root, election_timeout_min_ms=150,
-                                   election_timeout_max_ms=300, server={"copy_limit": 0.3})
+        self.cluster = c = Cluster([1, 2, 3], self.root, server={"copy_limit": 0.3})
         for i in c.ids:
             await c.start(i)
         s1 = c.servers[1]
         s1._set_timer("election", 0)
         await until(lambda: s1.view().role == "leader")
         self.assertIsNone(await s1.propose({"k": "a", "v": 0}))
-        term = s1.view().term
-        await asyncio.sleep(1.0)  # over three limits with no sync running
+        term, withheld = s1.view().term, s1.sends_withheld  # a slow disk may have run past the limit by now
+        await asyncio.sleep(2.5)  # over eight limits with no sync running, and longer than an election waits
         self.assertFalse(s1._sync_running)
         self.assertEqual([c.servers[i].view().term for i in c.ids], [term] * 3)
         self.assertEqual(s1.view().role, "leader")
-        self.assertEqual(s1.sends_withheld, 0)
+        self.assertEqual(s1.sends_withheld, withheld)
         self.assertIsNone(await s1.propose({"k": "b", "v": 1}, timeout=2))
 
     async def test_an_answer_held_for_a_sync_is_dropped_if_its_caller_gave_up_meanwhile(self) -> None:

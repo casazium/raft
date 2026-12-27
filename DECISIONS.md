@@ -5569,6 +5569,8 @@ heavier load, four failed 7 of 64 between them: `test_a_leader_stays_while_its_f
 failed on CI, and doubling all of them would cost more time on every run than they have cost so far.
 (Since 2026-12-26 `test_a_server_taking_a_snapshot_on_a_slow_disk_does_not_look_silent` has the 1 to 2 s of the others: on `4b6dace` it failed on CI, Ubuntu, as
 server 1 lost its office while the test still set up. With the event loop held for 0.16 to 0.3 s again and again meanwhile, 6 of 72 runs failed before and 0 of 72 now. Its eight mutants are caught, 3 of 3 each.)
+(Since 2026-12-27 `test_a_leader_idle_past_the_limit_after_a_sync_keeps_its_term` has them too: on `a51b14d` it failed on CI, Ubuntu, on 3.15. With 0.02 to 0.25 s added to each sync, 24 of 36 runs failed
+before and 0 of 36 now. It is idle for 2.5 s in place of 1 s, still longer than an election waits, and counts only what is withheld in that time. Its mutant is caught, 5 of 5.)
 
 **Review** (an independent agent, its own runs): confirmed the mutants and ratio arguments. Found
 that the stuck write could succeed, where a draft said it could not; that the untouched tests are
