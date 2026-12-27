@@ -563,12 +563,15 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
         t = Transport(1, {1: ("127.0.0.1", free_ports(1)[0]), 2: ("127.0.0.1", port)}, lambda f, m: None,
                       backoff_max=0.05)
         await t.start()
+        began = asyncio.get_running_loop().time()
         try:
-            for n in range(50):  # 2.5 s
+            for n in range(50):  # 2.5 s, or longer where the processor is busy
                 t.send(2, ask(n, 1))
                 await asyncio.sleep(0.05)
-            self.assertIn(t.silences, (1, 2))
-            self.assertEqual(t._peers[2].connects, t.silences + 1)
+            silences, passed = t.silences, asyncio.get_running_loop().time() - began
+            self.assertGreaterEqual(silences, 1)
+            self.assertLessEqual(silences, passed)  # one for each `silence` of 1 s that passed
+            await until(lambda: t._peers[2].connects == t.silences + 1)
         finally:
             await t.stop()
             server.close()
