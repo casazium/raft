@@ -26,6 +26,7 @@ from raft_kv.client import Client
 from raft_kv.errors import OutcomeUnknown, QueryFailed, RaftError, ReadAborted, SessionExpired, SessionLimit
 from raft_kv.transport import encode, read_frame
 
+from .certs import Certs
 from .fileid import ident_path
 from .test_transport import free_ports
 
@@ -38,8 +39,10 @@ class Proxy:
     """Stands in front of one server."""
 
     def __init__(self, to: int, upstream: tuple[str, int], port: int, cut: set[tuple[int, int]],
-                 silent: Optional[set[int]] = None) -> None:
+                 silent: Optional[set[int]] = None, sealed: bool = False) -> None:
         self.to = to
+        #: TLS: what comes is forwarded unread, as a client's, whoever it is from. Nothing can be cut.
+        self.sealed = sealed
         self.upstream = upstream
         self.port = port
         self.cut = cut  # shared: (from, to) pairs whose traffic is discarded
@@ -79,6 +82,8 @@ class Proxy:
             t.cancel()
 
     async def _accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if self.sealed:
+            return await self._forward(CLIENT, b"", reader, writer)
         try:
             async with asyncio.timeout(2):
                 hello = await read_frame(reader, 1024)
@@ -92,6 +97,9 @@ class Proxy:
         if type(frm) is not int:
             writer.close()
             return
+        await self._forward(frm, encode(hello), reader, writer)
+
+    async def _forward(self, frm: int, first: bytes, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         tasks: set[asyncio.Task[None]] = set()
         if (frm, self.to) in self.cut:
             c = (frm, True, [writer], tasks)
@@ -118,7 +126,7 @@ class Proxy:
             uw.close()
             writer.close()
             return
-        uw.write(encode(hello))
+        uw.write(first)
         c = (frm, False, [writer, uw], tasks)
         self.conns.append(c)
         a = asyncio.create_task(self._pump(reader, uw))
@@ -235,7 +243,9 @@ class ProcCluster:
     def __init__(self, n: int = 3, *, sync_mode: str = "fsync", planted_bugs: Optional[list[str]] = None,
                  skip_sync: bool = False, torn: bool = True, cut_seed: Optional[int] = None, sync_delay_ms: int = 0,
                  clocks: Optional[dict[int, tuple[float, float]]] = None, max_sessions: Optional[int] = None,
-                 session_idle: Optional[float] = None, snapshot_threshold: Optional[int] = None, admins: Optional[str] = None) -> None:
+                 session_idle: Optional[float] = None, snapshot_threshold: Optional[int] = None, admins: Optional[str | list[str]] = None,
+                 lease_reads: Optional[bool] = None, certs: Optional[Certs] = None,
+                 timeouts: Optional[dict[int, tuple[int, int]]] = None) -> None:
         self.ids = list(range(1, n + 1))
         self.root = tempfile.mkdtemp(prefix="raft-proc-")
         ports = free_ports(3 * n)
@@ -245,7 +255,7 @@ class ProcCluster:
         self.front = {i: ("127.0.0.1", ports[n + k]) for k, i in enumerate(self.ids)}
         self.cut: set[tuple[int, int]] = set()
         self.silent: set[int] = set()  # Proxy.silent
-        self.proxies = {i: Proxy(i, self.real[i], self.front[i][1], self.cut, self.silent) for i in self.ids}
+        self.proxies = {i: Proxy(i, self.real[i], self.front[i][1], self.cut, self.silent, sealed=certs is not None) for i in self.ids}
         self.sync_mode = sync_mode
         self.planted_bugs = planted_bugs or []
         self.skip_sync = skip_sync
@@ -269,6 +279,10 @@ class ProcCluster:
         self.session_idle = session_idle
         self.snapshot_threshold = snapshot_threshold
         self.admins = admins
+        self.lease_reads = lease_reads
+        self.timeouts = timeouts or {}  # a server's election timeouts, the least and the most, in ms
+        #: With them every server has TLS, and its proxy cannot tell who connects: no partitions.
+        self.certs = certs
         #: The raft_kv that a server is started with next: id -> a zip of an older one (tests/fixtures), or None or absent for this one.
         self.package: dict[int, Optional[str]] = {}
 
@@ -303,7 +317,12 @@ class ProcCluster:
                 # with less than it ever said, or that said more than it held, stops (OldDirectory).
                 "heard_every": 0.2, "metrics": self.metrics[i], "log": self.log(i),
                 "max_sessions": self.max_sessions, "session_idle": self.session_idle,
-                "snapshot_threshold": self.snapshot_threshold, "admins": self.admins}
+                "snapshot_threshold": self.snapshot_threshold, "admins": self.admins, "lease_reads": self.lease_reads}
+        if i in self.timeouts:
+            spec["election_timeout_min_ms"], spec["election_timeout_max_ms"] = self.timeouts[i]
+        if self.certs is not None:
+            t = self.certs.tls(f"server/{i}")
+            spec["tls"] = {"cert": t.cert, "key": t.key, "ca": t.ca}
         if i in self.clocks:
             spec["clock"] = {"offset": self.clocks[i][0], "drift": self.clocks[i][1], "epoch": self.epoch}
         err = open(os.path.join(self.root, f"stderr-{i}.log"), "ab")
@@ -421,6 +440,7 @@ class ProcCluster:
 
     def partition(self, *groups: list[int]) -> None:
         """Cut every pair of servers in different groups, both ways."""
+        assert self.certs is None, "with TLS the proxies cannot tell who connects"
         side = {i: g for g, members in enumerate(groups) for i in members}
         self.cut.clear()
         self.cut.update((a, b) for a in self.ids for b in self.ids if a != b and side.get(a) != side.get(b))

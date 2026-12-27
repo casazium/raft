@@ -5,7 +5,7 @@ SPEC is JSON: {"id", "addresses": {id: [host, port]}, "dir", "sync_mode", "plant
 "sync_delay_ms": added to every log sync (a slower disk), "slow_file": path of a file with such a delay, looked at before each sync,
 "max_sessions", "session_idle", "snapshot_expansion" (Server's; null for a fixed threshold), "disk_thread" (Server's), "tls" (the paths of raft_kv.tls.TLS), "admins" (Server's), "metrics" (the port of its metrics_address), "log": path of a log of everything from INFO up, as raft_kv.events.JsonLines writes it, "clock": {"offset": s, "drift": r, "epoch": t} (skewed_clock),
 "trace": path of a timing trace (trace_to), and RaftConfig's "election_timeout_min_ms",
-"election_timeout_max_ms" and "snapshot_threshold" (the defaults if absent)}.
+"election_timeout_max_ms", "snapshot_threshold" and "lease_reads" (the defaults if absent)}.
 Prints "ready" once listening, then "role ROLE TERM" whenever either changes, and runs until
 killed. The state machine is a key-value store
 of strings: commands {"op": "put" | "append", "key", "value"} and {"op": "get", "key"} (a read
@@ -201,7 +201,7 @@ def skewed_clock(offset: float, drift: float, epoch: float, now: Callable[[], fl
 
 async def main(spec: dict[str, Any]) -> None:
     addresses = {int(i): (a[0], a[1]) for i, a in spec["addresses"].items()}
-    tuning = {k: spec[k] for k in ("election_timeout_min_ms", "election_timeout_max_ms", "heartbeat_interval_ms", "snapshot_threshold")
+    tuning = {k: spec[k] for k in ("election_timeout_min_ms", "election_timeout_max_ms", "heartbeat_interval_ms", "snapshot_threshold", "lease_reads")
               if spec.get(k) is not None}
     config = RaftConfig(random=random.random, batch=True, **tuning)
     limits = {k: spec[k] for k in ("max_sessions", "session_idle") if spec.get(k) is not None}

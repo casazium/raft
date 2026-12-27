@@ -8074,7 +8074,7 @@ Dated 2026-12-24; phase 4 of `PRODUCTION_PLAN.md` ("a rolling-upgrade procedure,
 - **The procedure's own commands** need servers from `86855f0` on, and the measurements from older ones went by each server's `view()`.
 - **Versions from before 2026-12-15** do not look at the format.
 - **All commits so far say `0.1.0`.** Versions that mean something are phase 6. (Fixed since: "Versions and support".)
-- **Upgrades with TLS or leases on** are not in the test. What is known of them is in the README's notes.
+- **Upgrades with TLS or leases on** are not in the test. What is known of them is in the README's notes. (Fixed since: "Upgrades with TLS and leases".)
 
 **Tests:** `python/tests/test_upgrade.py` rolls a cluster of processes from `86855f0` and from `fed3025` to this version and back, as the procedure says, through the command itself, with a load whose history is checked for
 linearizability. The older versions are zips in `tests/fixtures`, and each release is to add its own. Also there: `86855f0` refuses a directory with an address and changes nothing in it, and `fed3025` opens it; and one put back while an address comes is refused, and has it once on this version again. Five more in `test_storage.py`, one in `test_admin.py` and one in `test_transport.py`.
@@ -8131,7 +8131,7 @@ put an older version back could learn which formats it opens only from its sourc
 **What it does not cover:**
 
 - Whether a change breaks a caller is for whoever makes it to see: no tool compares the calls of two versions.
-- Rolls between versions with TLS or leases on, and `PEERS`, `HEARD` and `OLD` files written by older versions, are not tested.
+- Rolls between versions with TLS or leases on, and `PEERS`, `HEARD` and `OLD` files written by older versions, are not tested. (Fixed since, for TLS and leases: "Upgrades with TLS and leases".)
 - `fcd25bc`, `b87b8c0` and `671fa38` say `0.1.0` in `status`, as the release will. The README says so.
 - Every package kept adds a roll of about 3 s to the tests, and 150 kB.
 - The TypeScript package is private and has no releases. It stays `0.1.0`.
@@ -8444,7 +8444,7 @@ free shortly before: what did not fit was the next snapshot, which is written be
 - **Metrics:** `raft_disk_free_bytes`, `raft_disk_wanted_bytes` and `raft_disk_size_bytes`, so that the guide's alert, `DiskFilling`, is one comparison with no number of its own.
 - **`status`** has `disk`, and the command prints a line when there is too little. Neither its exit code nor health changes, for the reasons in "A certificate that ends is told of": the servers hold the same, so all would leave their clients at once, days before anything is wrong.
 
-**What it does not cover:** how fast it fills: something else that writes 1 GiB within a second is told of too late. A follower sent a snapshot far larger than what it holds, such as a new server on a small disk: it knows of it as it comes. A user's quota, where the file system does not count it as space, and
+**What it does not cover:** how fast it fills: something else that writes 1 GiB within a second is told of too late. A follower sent a snapshot far larger than what it holds, such as a new server on a small disk: it knows of it as it comes. (Measured since: one empty, with 79 MB free, was sent 91 MB. From the first piece until it stopped, saying that its disk is full, was 0.7 s, too short for a warning to be of use.) A user's quota, where the file system does not count it as space, and
 a disk with no more names to give (inodes). A state that is overwritten and not added to makes snapshots smaller than allowed for, so that a disk of under some sixteen times the state is told of though it would do. While a disk does not answer, what it said last stands. On macOS Python 3.11 counts the blocks in 32 bits, so a disk over 16 TiB seems smaller than
 it is. The disk of a backup. The server does nothing about it but tell.
 
@@ -8642,3 +8642,50 @@ That is longer than an election timeout, in which the others may elect another.
 **Tests:** `test_received_snapshot.py` (14). **Mutants:** 24, all caught. Seven older ones, whose code moved or was there twice, were re-anchored.
 
 **Review** (an independent agent, its own runs), of the first version. It sent 2,500 texts, many of them hostile, to the old code and the new, on both Pythons: 32 directories did not open again, all for a number out of range. After the change its texts gave none, and the same answers, states and files' values as before. It also found the restarted leader, a claim of "to the byte" that was too wide, that a snapshot over 1 GiB from an older leader was refused where it had been taken, and errors the tests did not catch: that the node is unchanged when one is refused, that entries after it stay, that it is on the disk before the state machine has it, and depth counted in objects. All fixed, with tests, but for the two members of one name above. What starts and what is refused were rebuilt after it, and were not reviewed again.
+
+## Upgrades with TLS and leases
+
+Dated 2026-12-27. Two sections had left it open: the tests upgraded a cluster one server at a time only without TLS and without `lease_reads`, which is not how one that faces clients is run. A reviewer had tried both once, by hand, on `fed3025`. A lease is where two
+versions have most to agree on: a leader answers reads alone for as long as the others have promised to elect nobody else, and how long that is they tell it.
+
+**Measured first,** with real processes, from `86855f0` and from `fed3025` to this version and back, under load: with leases, with TLS, and with both, nothing was lost and every history was linearizable. Then clusters left half way, one or two of three servers old, with
+leases, under kills, power cuts, pauses, partitions and hand-overs: 38 runs of 9 s, and no stale read found. (Of two histories the checker could not tell within its limit. One was kept, and is linearizable; the other was not kept.)
+
+**But those runs show nothing about leases.** With three bugs planted, one at a time, that should make reads stale (`noContactOnStart`, `transferKeepsLease`, `readWithoutQuorum`), 18 more runs showed none either. A leader that is cut off gives up by itself after about as long as the
+others need to elect another, so there is hardly a moment in which a stale answer could be given.
+
+**So the test makes one** (`LeaseTest`). Server 1 has election timeouts of 1.5 s and more, the others shorter ones, which servers may differ in. It leads, and is cut off while a client goes on reading from it. The others elect another and take writes, while server 1 still
+thinks that it leads, for a second and more. What keeps it from a stale answer is only what the others promised. Each case is tried with both older versions, as the leader's and as the others':
+
+- **with short promises:** the leader is to count on no more than it was told;
+- **with one long promise,** which its server is to keep, though the third asks it for its vote at once;
+- **the same, and that server is replaced by the other version meanwhile,** with the same timeouts and with shorter ones: the new version reads from the directory what the old one promised, and the other way round;
+- **as it hands over,** hearing nobody: the others then vote at once, and it is to answer no more.
+
+Each counts only if server 1 answered a read that began after the cut, which it can do by a lease alone. If a slow machine let none through, it is tried again.
+
+**`RollTest`** goes each way without and with TLS and leases, and then looks at the servers' logs: no message may have been refused.
+
+**No fault was found,** and no code of the package changed. The rules for leases are the same in the three versions; what the tests hold to is that they stay able to work together.
+
+**What it does not cover:**
+
+- **Partitions with TLS.** The tests' proxies read who connects, which TLS hides. The leases are tested without it, and the upgrade with both.
+- **Leases on in some servers only,** clocks that drift, and a promise that is counted from the answer to it. The reviewer tried the first two by hand, and found nothing.
+- **Certificates read again or revoked, and servers added or removed,** in a cluster of two versions.
+- **Versions from before `86855f0`.** The README says which of them do not mix with leases on.
+- **`PEERS` and `HEARD` files** are written and read across versions in these upgrades, but nothing is asked of them, and `OLD` is not written.
+
+**Tests:** in `test_upgrade.py`, 3 more, and `RollTest` as above. They take a minute and a quarter of the suite's time. They pass too with 100 ms added to each sync, and with every core busy (2 of 2). Before that, their writer gave each attempt 60 ms, and with such a disk no write was ever done. **Mutants:** 9, all caught, 3 of 3 each.
+
+**Review.** One independent review, in its own copy, of a first version that had one case and looked at no log. It found no fault in the package either, but that the tests showed less than this section said:
+
+| found | then | now |
+| --- | --- | --- |
+| with leases that never hold, `LeaseTest` passed: it asked only whether reads were answered before the cut | passed | fails |
+| a promise twice as long as is kept, or of the longest timeout: the first write came 0.35 s after the cut, though another led after 0.14 to 0.26 s | passed, 4 of 4 | caught, 3 of 3 |
+| with messages that the other version refuses, `RollTest` passed, as the next connection hid it | passed | caught, 3 of 3 |
+| nothing asked whether a server of the other version keeps its promise, also over a restart, or whether a hand-over ends the lease | not tested | 3 tests |
+| a test left its directory behind | one each run | none |
+
+Its own versions of the new cases are what the tests here are made from.
