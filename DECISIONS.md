@@ -7332,6 +7332,9 @@ now drives `Clients.serve`. Clients no longer read through
 with their code to `clients.py`. All 880 Python mutants caught, on a Mac. (Fixed since: on CI's Linux `slow_reader_closed` survived; "Two tests that misread
 the server, and one that missed a client".)
 
+(Since 2026-12-27 `test_a_client_that_reads_no_answers_is_closed_and_a_slow_reader_is_not` asks for 20 MB and not 12. On one Mac it had begun to fail, 19 of 32 runs alone, with the package of that day and of the day before: the client that
+stopped had read 4 MB, and the system's own buffers, which grow to 4 MB at each end, had taken the rest, so nothing was left unread at the server. Now 0 of 40. Its five mutants are caught, 3 of 3 each.)
+
 ## Two tests that misread the server, and one that missed a client
 
 Dated 2026-12-22. CI failed twice on `77db225` (macOS, 3.15), each time in one test, and each time the test was wrong and the server right.

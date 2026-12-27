@@ -425,7 +425,8 @@ class ClientLimitsTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_client_that_reads_no_answers_is_closed_and_a_slow_reader_is_not(self) -> None:
         s = await self.server(frame_timeout=0.6)
-        n = 12 << 20
+        # Three are less than buffered_bytes. And of what the one that stops leaves, macOS itself takes up to 8 MB: if that is all, the server waits for nothing.
+        n = 20 << 20
         none, slow, stops = await self.conn(), await self.conn(), await self.conn()
         for c in (none, slow, stops):
             c.w.write(encode({"id": 1, "op": "query", "query": n, "timeout": 5}))
@@ -433,12 +434,12 @@ class ClientLimitsTest(unittest.IsolatedAsyncioTestCase):
         await until(lambda: s.clients.held >= 3 * n)
         writers = list(s.clients._open)
         self.assertEqual(len(writers), 3)
-        await stops.r.readexactly(4 << 20)  # more than the system's buffers held, so the server saw it read
+        await stops.r.readexactly(4 << 20)  # the system takes as much again, so the server saw it read
         stops.r._transport.pause_reading()  # type: ignore[attr-defined]
         got = 0
         t = asyncio.get_running_loop().time()
         while got < n:
-            piece = await asyncio.wait_for(slow.r.read(1 << 19), 5)
+            piece = await asyncio.wait_for(slow.r.read(1 << 20), 5)
             self.assertTrue(piece)
             got += len(piece)
             await asyncio.sleep(0.05)
