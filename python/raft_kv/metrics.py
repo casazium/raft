@@ -169,6 +169,8 @@ def collect(s: "Server") -> list[Metric]:
     # --- The event loop and what waits for it
     one("raft_loop_late_seconds", "histogram", "How late a timer due every 0.1 s ran: how long something held the event loop.", s.loop_late)
     one("raft_inbox", "gauge", "Messages and calls not looked at yet.", s.inbox)
+    one("raft_apply_behind_seconds", "gauge", "About how long it will take to apply what is known to be committed, at what entries took of late.",
+        s.behind_seconds())
     one("raft_commands_unplaced", "gauge", "Commands that wait, as it applies more slowly than it commits.", s.unplaced)
     one("raft_calls_waiting", "gauge", "Commands and reads begun and not finished.", s.calls)
 

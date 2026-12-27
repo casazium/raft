@@ -71,6 +71,7 @@ ALERTS: dict[str, tuple[str, str, Optional[Callable[[Pages], bool]]]] = {
     "DiskFilling": ("raft_disk_free_bytes < raft_disk_wanted_bytes", "", lambda ps: any(p["raft_disk_free_bytes"] < p["raft_disk_wanted_bytes"] for p in ps)),
     "SnapshotFails": ("raft_snapshot_failing == 1", "5m", lambda ps: any(p["raft_snapshot_failing"] == 1 for p in ps)),
     "FollowerBehind": ("raft_peer_lag_entries > 10000", "5m", lambda ps: any(k.startswith("raft_peer_lag_entries") and v > 10000 for p in ps for k, v in p.items())),
+    "AppliesTooSlowly": ("raft_apply_behind_seconds > 10", "5m", lambda ps: any(p["raft_apply_behind_seconds"] > 10 for p in ps)),
     "CertificateEnds": ("raft_certificate_left_seconds < 30 * 86400", "", lambda ps: any(k.startswith("raft_certificate") and v < 30 * 86400 for p in ps for k, v in p.items())),
     "ClientCertificateEnds": ("raft_client_certificate_left_seconds < 30 * 86400", "", lambda ps: any(p.get("raft_client_certificate_left_seconds", 1e9) < 30 * 86400 for p in ps)),
     "CertificateEndsSoon": ("raft_certificate_left_seconds < 3 * 86400", "1h", lambda ps: any(k.startswith("raft_certificate") and v < 3 * 86400 for p in ps for k, v in p.items())),

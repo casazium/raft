@@ -329,7 +329,9 @@ class Events:
         elif v.transfer_target is not None:
             why = f"it is handing over to server {v.transfer_target}"
         elif what == "transfer_leadership":
-            why = f"server {asked} is not another voter"
+            behind = self._s._lags(asked) if asked in v.voters else None
+            why = (f"server {asked} is not another voter" if behind is None else
+                   f"server {asked} is behind: it has commands to apply for about {behind:.1f} s, and as the leader it would answer none before that")
         elif v.catch_up is not None and what == "add_server":
             why = f"it is catching up server {v.catch_up[0]}"
         elif v.config_index > v.commit_index or not self._s._node().committed_in_term():
@@ -352,6 +354,11 @@ class Events:
     @_harmless
     def handing_over(self, to: NodeId) -> None:
         self.say(logging.INFO, "handing_over", f"asks server {to} to lead, as its own snapshot is due and may take too long for a leader", peer=to)
+
+    @_harmless
+    def gives_way(self, to: NodeId, behind: float) -> None:
+        self.say(logging.WARNING, "gives_way", f"asks server {to} to lead, as this server is behind: it has commands to apply for about {behind:.1f} s, "
+                 "and answers none before that. If it is so again, it applies more slowly than the others", peer=to, seconds=round(behind, 1))
 
     @_harmless
     def snapshot_to(self, peer: NodeId, index: int) -> None:

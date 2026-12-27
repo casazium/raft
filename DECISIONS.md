@@ -7698,7 +7698,7 @@ sparse with pauses. A read must now see what any server knew to be committed, th
 
 **Not covered:**
 - **A follower slower than its leader** still falls behind without limit: it acknowledges what it has stored. With commands that cost it twice what they cost the leader, up to 2,983 entries in 30 s, and with the leader then killed the
-  next write took 1.1 to 1.3 s (0.6 to 0.9 s before, when such a load kept deposing leaders instead).
+  next write took 1.1 to 1.3 s (0.6 to 0.9 s before, when such a load kept deposing leaders instead). (Fixed since, in part: it does not stay the leader if it is elected so; "A server that is far behind does not lead for long".)
 - **One command** still holds the loop for as long as it takes.
 - **A snapshot** copies every session's recorded results in one go: 300 of 500 KB hold the loop for 0.39 s, as before. (Since "Snapshots that do not stop writes" the state is encoded once, and a leader has another lead first.)
 - **Fairness:** the client writing one at a time gets about 9 writes a second beside that load, not 1,150. Quotas are for that.
@@ -7709,7 +7709,7 @@ sparse with pauses. A read must now see what any server knew to be committed, th
 | --- | --- | --- |
 | a request that times out gives its place to another while its entry waits, so with short timeouts nothing limited how far a leader fell behind: 20 s of 500 KB results at 50 ms, then the next write | 16.1 s, 16,037 entries behind (parent: 2.6 s) | 0.2 to 0.3 s, 226 to 520 behind, no change of leader |
 | the same with commands of 1 ms | 12.3 s (parent: 0.6 s) | 0.2 s |
-| followers fall behind | without limit | catch up faster; still without limit, above |
+| followers fall behind | without limit | catch up faster; still without limit, above (since "A server that is far behind does not lead for long", such a one does not go on leading) |
 | a test of the loop's gaps passed 2 times in 10 without the change: it counted on all in one go, and a batch is 64 | luck | 0.26 s at the least without, under 0.1 s asked |
 | the slices' own lengths, a result kept until its bytes are read, and a backlog under constant input: mutants that lived | 5 | each has a test |
 
@@ -8548,3 +8548,54 @@ All of it was measured on macOS, which refuses one that finds the queue full. Li
 12 of the 23 errors that it planted lived, most as the tests put in numbers of their own, or one address. Those that matter have tests now.
 
 **Tests:** 11 new ones in `test_metrics.py`, and three there that say more than before. **Mutants:** 29, all caught. Two older ones were re-anchored.
+
+## A server that is far behind does not lead for long
+
+Dated 2026-12-26. "Entries applied a slice at a time" left open that a follower that applies more slowly than its leader falls behind without limit: it confirms what it has stored, not what it has applied.
+
+**Measured,** three servers on this Mac, 64 clients writing 1 KB values to 20,000 keys, a command that costs the leader 0.5 ms and one follower ten times that. The follower falls behind by some 900 entries a second, without end: 22,662 after 26 s. Then the leader is killed, after 10 s, with about 9,700 to apply:
+
+| who is elected | first write answered, before | now |
+| --- | --- | --- |
+| whoever it is, as it comes | 0.79 to 1.46 s in 5 of 6; **in the sixth the slow one led, and none in the 45 s waited** | 0.62 to 1.59 s, 12 of 12, in two of which the slow one was elected |
+| the slow one, as the other is kept from standing first | none in 45 s, 4 of 4 | 0.97 to 1.20 s, 12 of 12 |
+
+An election asks who holds the most, and by that the two are alike. But a leader answers a command only when it has applied all before it, so such a one answers nothing for as long as its backlog takes, 50 s here, and longer the longer the cluster had run. `transfer` to it did the same.
+
+**The design,** in the server alone; the node, the recordings and the TypeScript are as they were:
+
+- **Each server knows how long it has to apply:** what is committed and not applied, times what an entry took of late (an average over about 32). It is on its page as `raft_apply_behind_seconds`. In seconds, as a thousand entries are nothing for one state machine and a minute for another.
+- **A follower says so in each answer to its leader** (`behind`, in ms). An older server ends the connection at a field that it does not know, so it is sent only to one that said in its hello that it takes it, as with addresses, and whose connection is open. The protocol's version stays.
+- **A leader that was elected far behind has another lead:** one that has at least 3 s less to apply (`FAR_BEHIND`; two elections, if they can take longer), and at most half as much. It waits two heartbeats first, to hear from the others in its own term, and says `gives_way` in the log, a warning. If nobody took over it asks again after two election timeouts, then after four, and so on, as
+  it places nothing while it asks. A server that is being caught up is given up for it: it could not be made a voter before all that is applied either.
+- **Only for what it held when it was elected.** Once that is applied it answers, and places no more than it can apply, so the cluster goes at its pace.
+- **None is asked to lead that is far behind,** by `transfer`, which says why, or before a slow snapshot, if it has over 3 s more to apply than the leader, by its last word, and is connected.
+
+**Rejected:**
+
+- *Giving way whenever a leader is behind,* also by what came since it was elected. That was the first design: with three servers alike, 256 clients and commands of 5 ms, there were 3 changes of leader in 15 s where there had been 1.
+- *A limit on what one server has to apply,* rather than on the difference between two. That was the second: see the review.
+- *A follower that confirms no more than it can apply.* It would bound what it keeps. But then an entry is on fewer disks, and if the quick follower stops, so do writes.
+- *Not standing for election while behind.* The one that is behind may hold an entry that the other lacks, and then only it can be elected.
+
+**What it does not cover:**
+
+- **The slow server still falls behind,** and its log grows on its disk and in its memory for as long as the load lasts. The guide has an alert for it, `AppliesTooSlowly`.
+- **If the others stop, or are as far behind,** the slow one leads, and writes wait until it has caught up.
+- **One that has applied nothing since it started** does not know what an entry costs, and says 0 until it has applied one.
+- **One command that takes seconds** among quick ones makes the estimate too high for some 250 entries. All servers apply the same commands, so it is mostly too high on each alike.
+- **A slow server less than 3 s behind** may be elected and lead, and writes wait for that long.
+- **Among servers of older versions** nobody says how far behind it is, and all is as before.
+- `node.transfer_leadership()`, below the server, does as it is told.
+
+**Review.** One independent review, in its own copy. It saw both rows of the table for itself, ran old and new servers together, replaced one by the other under load 21 times, and found clusters of 2 and 5, leases and `batch=False` to give way as they should; throughput was within 1%. It changed the limit, which was one election, 0.3 s, for what a server had to apply. Three servers alike have more than that under load. With 256 clients and commands of 5 ms:
+
+| found | before the change | then | now |
+| --- | --- | --- | --- |
+| an operator's transfers that were refused | 0 of 7 | 15 of 16 | 0 of 7; 0 of 8 with 1,000 clients |
+| the guide's backup script, which asks one server and then the other: both refused, and no backup | 0 of 9 | 9 of 9 | 0 of 8 |
+| elections after the leader was killed, as they handed it to and fro | 1, in each of 4 | 3 to 5 | 1, in each of 3; and in both with 1,000 clients |
+
+And: the refusal said "about 0 s"; a leader asked one that never took over every 0.6 s, for ever; and what a server had said was held against it after it had gone. Of the 28 errors that it planted 12 lived; the five that matter have tests now.
+
+**Tests:** `test_slow_follower.py` (10), and the guide's alert in `test_operations.py`. **Mutants:** 47, all caught. Five older ones, whose code moved, were re-anchored.

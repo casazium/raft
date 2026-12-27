@@ -108,6 +108,11 @@ APPLY_BEHIND = 64
 APPLY_LONG = 0.02
 #: And with more than this many entries, committed or not, that it has not applied. Twice the requests worked on at once by default.
 PLACED_MAX = 1024
+#: What an entry takes to apply is reckoned from about so many of the last.
+APPLY_COSTS = 32
+#: Seconds more than another has to apply, from which a server is too far behind it to lead; or two elections, if that is longer. Servers
+#: that are alike differ by up to half a second under a load of slow commands, and have over one to apply.
+FAR_BEHIND = 3.0
 #: Remote clients: the longest timeout a request may ask for.
 MAX_REQUEST_TIMEOUT = 60.0
 #: Seconds between two log lines about one peer's cluster name, or its protocol version, however
@@ -181,8 +186,12 @@ def _valid_idle(v: Any) -> bool:
 
 def _takes_addresses(hello: dict[str, Any]) -> bool:
     """Whether a peer's hello says that it takes addresses in the log."""
+    return _takes(hello, "addresses")
+
+
+def _takes(hello: dict[str, Any], what: str) -> bool:
     takes = hello.get("takes")
-    return type(takes) is list and "addresses" in takes
+    return type(takes) is list and what in takes
 
 
 class Server:
@@ -293,6 +302,11 @@ class Server:
         self._handing_over: Optional[float] = None  # a leader whose snapshot is due has asked another to lead, and waits until then
         self._asked_to_lead = False  # whether it has asked: not while a transfer that someone else began is under way
         self._leads_since: Optional[float] = None
+        self._apply_cost: Optional[float] = None  # seconds that an entry takes to apply, of late
+        self._peers_behind: dict[NodeId, float] = {}  # what each last said of its behind_seconds(), of those that say it
+        self._elected_at: Optional[tuple[int, float]] = None  # a leader: where its log ended as it was elected, and when
+        self._asks_again = 0.0  # when it may ask another to lead once more, as it still has too much to apply,
+        self._asks_after = 0.0  # and how long that was after it asked last: twice as long each time
         max_frame = (transport_options or {}).get("max_frame", MAX_FRAME)
         # A snapshot piece is ASCII JSON text, which JSON-encodes to at most 2 bytes a character
         # (a quote or backslash gains a backslash), plus the message's other fields.
@@ -382,7 +396,9 @@ class Server:
         self._strangers: dict[NodeId, str] = {}
         #: The peers whose last hello said that they take addresses in the log. An older server would lose them.
         self.takes_addresses: set[NodeId] = set()
-        self.transport.takes = ["addresses", "origin"]
+        #: And those that take "behind" in an answer. An older server ends the connection at a field that it does not know.
+        self._takes_behind: set[NodeId] = set()
+        self.transport.takes = ["addresses", "origin", "behind"]
         self.transport.holds = self._held_from
         # The id of the backup's restore that this server's cluster began with, as its snapshots say, or None: any other cluster.
         self._origin: Optional[str] = None
@@ -1103,7 +1119,7 @@ class Server:
             self.node.set_cluster(sorted(self.addresses))
 
     async def transfer_leadership(self, target: NodeId) -> bool:
-        return await self._change("transfer_leadership", target, lambda n: n.transfer_leadership(target))
+        return await self._change("transfer_leadership", target, lambda n: self._lags(target) is None and n.transfer_leadership(target))
 
     async def remove_server(self, id: NodeId, timeout: float = 5.0) -> None:
         """Take a voter out, and wait until that commits. Unlike change_config, which does as it is told, it is refused (ChangeRefused)
@@ -1268,7 +1284,7 @@ class Server:
                 return self._not_leader()
             if do == "add" and id in v.voters:
                 return ChangeRefused(f"server {id} is a voter already")
-            if n.add_server(id) if do == "add" else n.transfer_leadership(id):
+            if n.add_server(id) if do == "add" else self._lags(id) is None and n.transfer_leadership(id):
                 return None
             why = self._events.why_not(what, id)
             self._events.change_refused(what, id)
@@ -1349,6 +1365,7 @@ class Server:
             self._commits.append((self._sync_asked, v.commit_index))
         self._note_leader(v.leader_id)
         self._events.seen(v)
+        self._give_way()
         if v.role != "leader":
             self._leads_since = None
             if self._handing_over is not None and v.leader_id is not None:
@@ -1421,6 +1438,8 @@ class Server:
         if self._foreign(frm):
             return
         self.heard_at[frm] = self.now()
+        if "behind" in msg:
+            self._peers_behind[frm] = msg["behind"] / 1000
         said = self._leader_said
         if msg["type"] == "AppendEntries" and (said is None or msg["term"] >= said[0]):
             self._leader_said = (msg["term"], msg["leaderCommit"])
@@ -1447,6 +1466,8 @@ class Server:
                 del told[first]
                 if first >= self._opened.term:  # what was heard up to that term can no longer be judged
                     self._opened = Heard(first + 1)
+        if msg["type"] == "AppendEntriesReply" and to in self._takes_behind and self.transport.hears(to):
+            msg = {**msg, "behind": round(self.behind_seconds() * 1000)}
         if to in self.addresses:
             self.transport.send(to, msg)
         elif self._say("address", to, None):  # a voter by change_config on a server that was told where it is; not a reason to stop
@@ -1483,7 +1504,10 @@ class Server:
             self._placed_at[where["server"]] = where
             self._placing_at = [(i, a) for i, a in self._placing_at if i > index]
         elif cmd is not None and not is_config_command(cmd):
+            began = time.perf_counter()
             out = self.sessions.apply(_json_copy(cmd))  # a copy: the log's entry must not change
+            took = time.perf_counter() - began
+            self._apply_cost = took if self._apply_cost is None else self._apply_cost + (took - self._apply_cost) / APPLY_COSTS
         self._since_snapshot += 1
         self._set_snapshot_threshold()
         if self._applied_placing is not None:
@@ -1500,6 +1524,46 @@ class Server:
         if node.apply_pending() <= APPLY_BEHIND and node.unapplied() <= PLACED_MAX:
             return False
         return node.view().role == "leader"
+
+    def behind_seconds(self) -> float:
+        """About how long it will take this server to apply what it knows to be committed, at what entries took it of late."""
+        return self.node.apply_pending() * (self._apply_cost or 0.0) if self.node is not None else 0.0
+
+    def _far(self) -> float:
+        """How many seconds more than another a server may have to apply without being too far behind it to lead."""
+        return max(FAR_BEHIND, 2 * self.config.election_timeout_max_ms / 1000)
+
+    def _lags(self, id: NodeId) -> Optional[float]:
+        """For how long server `id` says it has to apply, if it is too far behind this server to lead. None: not so, or not known, as of
+        one that is not connected."""
+        behind = self._peers_behind.get(id, 0.0)
+        return behind if behind > self.behind_seconds() + self._far() and self.transport.hears(id) else None
+
+    def _give_way(self) -> None:
+        """A leader answers no command until it has applied all that came before, and what a server holds says nothing of what it has
+        applied: so one that is far behind can be elected, and nothing is answered for as long as it takes to catch up. So it asks
+        another to lead, that has at most half as much to apply, and far less (_far). Not once it has applied what it held when it was
+        elected: from then on it answers, and places no more than it can apply (_behind). And not in its first two heartbeats, as the
+        others' last word may be of before. A server that it is catching up is given up for it, as it could not be made a voter before
+        all that either."""
+        v, now = self._node().view(), self.now()
+        if v.role != "leader":
+            self._elected_at = None
+            return
+        if self._elected_at is None:
+            self._elected_at = v.last_log_index, now
+            self._peers_behind.clear()  # said when it last led
+            self._asks_again, self._asks_after = 0.0, 2 * self.config.election_timeout_max_ms / 1000
+        behind, (last, at) = self.behind_seconds(), self._elected_at
+        if (v.last_applied >= last or v.transfer_target is not None
+                or now < max(at + 2 * self.config.heartbeat_interval_ms / 1000, self._asks_again)):
+            return
+        most = min(behind / 2, behind - self._far())
+        to = self._successor({i for i, b in self._peers_behind.items() if b <= most})
+        if to is not None and self._node().transfer_leadership(to):
+            self._asks_again = now + self._asks_after
+            self._asks_after *= 2
+            self._events.gives_way(to, behind)
 
     def _apply_pause(self) -> bool:
         """Whether the node is to stop before the next committed entry: once this turn of the loop
@@ -1580,13 +1644,14 @@ class Server:
             self._enqueue(self._hand_over)  # not from here: the node is applying entries
         return True
 
-    def _successor(self) -> Optional[NodeId]:
+    def _successor(self, among: Optional[set[NodeId]] = None) -> Optional[NodeId]:
         """The voter that is likely to lead soonest, if this leader hands over: the one that holds the most, of those heard from at about
-        the time of the last that was heard. Not of now: while a slow command holds the event loop nobody is heard."""
+        the time of the last that was heard. Not of now: while a slow command holds the event loop nobody is heard. And none that has far
+        more to apply than this server, or that is not `among` those given."""
         node = self._node()
         held, recent = node.progress(), 2 * self.config.heartbeat_interval_ms / 1000
         heard = {i: self.heard_at[i] for i in node.view().voters if i != self.id and i in self.heard_at}
-        near = [i for i, at in heard.items() if max(heard.values()) - at <= recent]
+        near = [i for i, at in heard.items() if max(heard.values()) - at <= recent and (self._lags(i) is None if among is None else i in among)]
         return max(near, key=lambda i: held.get(i, 0), default=None)
 
     def _hand_over(self) -> None:
@@ -1850,6 +1915,11 @@ class Server:
             self._strangers.pop(peer, None)
             if _takes_addresses(hello):
                 self.takes_addresses.add(peer)
+            if _takes(hello, "behind"):
+                self._takes_behind.add(peer)
+            else:
+                self._takes_behind.discard(peer)
+                self._peers_behind.pop(peer, None)
         boot = hello.get("boot")
         if why is None and type(boot) is int and self._boots.get(peer) != boot:
             # A new run of the peer, maybe on a copy: what was heard of the runs before is what it is

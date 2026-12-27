@@ -58,7 +58,7 @@ SHAPES: dict[str, tuple[dict[str, _Check], dict[str, _Check]]] = {
         {},
     ),
     "AppendEntriesReply": ({"term": _nat, "success": _bool, "matchIndex": _nat, "round": _nat},
-                           {"prevLogIndex": _nat, "promise": _ms}),
+                           {"prevLogIndex": _nat, "promise": _ms, "behind": _ms}),
     "InstallSnapshot": (
         {
             "term": _nat, "leaderId": _nat, "lastIncludedIndex": _nat, "lastIncludedTerm": _nat, "config": _voters,

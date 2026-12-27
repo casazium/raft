@@ -246,6 +246,7 @@ groups:
   - {alert: DiskFilling, expr: 'raft_disk_free_bytes < raft_disk_wanted_bytes', labels: {severity: page}}
   - {alert: SnapshotFails, expr: 'raft_snapshot_failing == 1', for: 5m, labels: {severity: page}}
   - {alert: FollowerBehind, expr: 'raft_peer_lag_entries > 10000', for: 5m, labels: {severity: look}}
+  - {alert: AppliesTooSlowly, expr: 'raft_apply_behind_seconds > 10', for: 5m, labels: {severity: look}}
   - {alert: CertificateEndsSoon, expr: 'raft_certificate_left_seconds < 3 * 86400', for: 1h, labels: {severity: page}}
   - {alert: CertificateEnds, expr: 'raft_certificate_left_seconds < 30 * 86400', labels: {severity: look}}
   - {alert: ClientCertificateEnds, expr: 'raft_client_certificate_left_seconds < 30 * 86400', labels: {severity: look}}
@@ -453,7 +454,8 @@ Begin with `/opt/counter/admin status`, and the last `ERROR` in the log of the s
 | `SnapshotFails`, or `snapshot_failed` in the log | Your state machine holds something that cannot be written, and the log says what. All goes on, but the log grows, and no backup can be made. Have a command put the state right, or install a program whose `snapshot()` can write it; then `admin snapshot` of each server |
 | `CertificateEnds`, or `certificate_ends` in the log | `file` says which: for `cert`, a new one ("Certificates"). For `ca`, the CA itself: `README.md`, "TLS", "Another CA", and begin at once, as everyone needs a new certificate |
 | `ClientCertificateEnds`, or `client_certificate_ends` in the log | `admin status` names the client: a new one for it, or for `ops` ("Certificates"). If it has one already, the old one was used in the last day, perhaps by another program of that name: once that has the new one too, revoke the old by the serial in the log. If the client is gone for good, revoke its name |
-| Leaders change often | With `handing_over` in the log before each: a leader whose snapshot would take long has another lead first, which is as it should be. Else `raft_loop_late_seconds` and `raft_sync_seconds` on the leader: an overloaded machine or a slow disk |
+| `AppliesTooSlowly`, or `gives_way` in the log | If the others have little to apply, that server is slower than they are, and falls further behind for as long as commands come at this rate. Its log grows, on disk and in memory, and until it has caught up it is no use as the leader: if the others stop, writes wait for it. Look for what slows that machine; else replace it, or have the clients send less |
+| Leaders change often | With `handing_over` in the log before each: a leader whose snapshot would take long has another lead first, which is as it should be. With `gives_way`: one that was elected far behind, see above. Else `raft_loop_late_seconds` and `raft_sync_seconds` on the leader: an overloaded machine or a slow disk |
 | Clients get `SessionLimit` or `OverRate` | One of them asks too much: `raft_client_limits_total`, and `README.md`, "Quotas and rights" |
 
 **Never,** whatever the hurry: start a server on an empty or restored directory under a number that has run; run two servers with one directory's copy; or restart all servers at once because one is slow.

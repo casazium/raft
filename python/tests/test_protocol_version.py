@@ -24,7 +24,7 @@ VERSION_1 = {
     "RequestVoteReply": "term:nat voteGranted:bool | preVote:bool",
     "AppendEntries": "entries:entries leaderCommit:nat leaderId:nat prevLogIndex:nat prevLogTerm:nat round:nat "
         "term:nat |",
-    "AppendEntriesReply": "matchIndex:nat round:nat success:bool term:nat | prevLogIndex:nat promise:ms",
+    "AppendEntriesReply": "matchIndex:nat round:nat success:bool term:nat | behind:ms prevLogIndex:nat promise:ms",  # behind: to those that say they take it
     "InstallSnapshot": "config:voters data:str done:bool lastIncludedIndex:nat lastIncludedTerm:nat leaderId:nat "
         "offset:nat round:nat term:nat |",
     "InstallSnapshotReply": "lastIncludedIndex:nat matchIndex:nat offset:nat round:nat term:nat | promise:ms",

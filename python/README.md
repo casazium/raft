@@ -461,6 +461,7 @@ One server at a time, with clients at work throughout. It takes three servers or
 3. **Stop it** (SIGTERM, if your program then calls `Server.stop()`), install the new version, and start it with the same directory and arguments.
 4. **Wait until `status` exits 0 again.** Then the next. In between it says `versions differ`, which is no fault.
 5. **The leader last:** `transfer` to another first, so writes do not wait for an election (measured: 0.06 s or less without a write, and 0.2 to 0.5 s if it is just stopped).
+   A server that has seconds more to apply than the leader, as one can after a start, is refused as the target, saying for about how long: wait, or name the other.
 
 Until all have the new version, add and remove no server and use nothing new.
 
@@ -599,6 +600,7 @@ is in it. It takes 100 connections a second, after 16 at once. The next 100 wait
 | a disk that fills | `raft_disk_free_bytes` under `raft_disk_wanted_bytes`: room for two snapshots of all that the last one and the log hold once that is at its longest, and 1 GiB, or a tenth of a disk under 10 GiB, at the least |
 | a certificate to renew | `raft_certificate_left_seconds` under 30 days (2,592,000), or less for certificates that live for less than 90, by `file`: `cert`, `ca` or `client_ca`; and `raft_client_certificate_left_seconds`, of the clients that connect |
 | a follower that is behind | `raft_peer_lag_entries` on the leader |
+| a server that applies more slowly than the others | `raft_apply_behind_seconds` on its own page: about how long it has to apply what is committed |
 
 ## Logs
 
@@ -627,6 +629,7 @@ Without `JsonLines` the message says the same, and a record's `raft` attribute h
 | `voters_changed`, `voters_committed`, `catch_up_started`, `catch_up_ended`, `transfer_started`, `transfer_failed`, `change_refused` | changes of members and of leader |
 | `snapshot_taken`, `snapshot_failed`, `snapshot_sending`, `snapshot_sent`, `snapshot_received` | snapshots; and one that could not be taken, for what the state machine holds |
 | `handing_over` | a leader whose own snapshot is due, and slow, asks another to lead first |
+| `gives_way` | a server that was elected with seconds more to apply than another asks that one to lead: it could answer nothing before that |
 | `peer_gone`, `peer_silent`, `peer_back` | no connection to a peer; one on which nothing comes; and the end of either |
 | `disk_slow`, `disk_hung`, `disk_answers`, `loop_held` | a sync as long as an election timeout; one past `copy_limit`; and this process itself doing nothing for that long |
 | `disk_filling`, `disk_untold` | the disk has less free than `raft_disk_wanted_bytes`: at once, with each half of the rest gone, and once a day; or how much it has cannot be told, once |
