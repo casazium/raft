@@ -222,14 +222,38 @@ def _dumps(v: Any, limit: int = MAX_STORED_DEPTH) -> bytes:
     return out
 
 
-def encode_snapshot(data: Any) -> Encoded:
+def encode_snapshot(data: Any, any_size: bool = False) -> Encoded:
     """A snapshot's data as it will be written, for the node to keep. Raises ValueError or TypeError for what could not be written, which persist() would
     find too late: the node has cut its log by then. A checkpoint holds it 3 levels down (checkpoint, state, snapshot).
-    What the server itself puts in it must be plain dicts and lists, as the format is told from those."""
+    What the server itself puts in it must be plain dicts and lists, as the format is told from those. With any_size, however large: one that is
+    stored already, or that a leader of a version without the limit sent."""
     out = _dumps(data, MAX_STORED_DEPTH - 3)
-    if len(out) > SNAPSHOT_MAX:
+    if len(out) > SNAPSHOT_MAX and not any_size:
         raise ValueError(f"a snapshot of {len(out)} bytes, over the most that is written ({SNAPSHOT_MAX})")
     return Encoded(out, _format_for({"snapshot": {"data": data}}))
+
+
+def received_snapshot(text: str) -> tuple[Any, Encoded]:
+    """What a snapshot's text says, and encode_snapshot() of that, without encoding it again where the text can be written as it is. Not where it
+    has an escape for a character, which may be half of one and takes more room than the character, or a number that is none: NaN, or one out of
+    a float's range. json reads all of these. Raises ValueError or RecursionError for what cannot be read, StorageError for what could not be written."""
+    finite = True
+
+    def number(s: str) -> float:
+        nonlocal finite
+        v = float(s)
+        if not math.isfinite(v):
+            finite = False
+        return v
+
+    data = json.loads(text, parse_float=number, parse_constant=number)
+    try:
+        if not finite or not text.isascii() or "\\u" in text:
+            return data, encode_snapshot(data, any_size=True)
+        _check_depth(data, text.count("[") + text.count("{"), MAX_STORED_DEPTH - 3)
+    except ValueError as e:
+        raise StorageError(f"a snapshot from the leader that cannot be written: {e}") from e
+    return data, Encoded(text.encode("ascii"), _format_for({"snapshot": {"data": data}}))
 
 
 #: How sync() reaches the disk. "full": F_FULLFSYNC where the OS has it (macOS), else fsync. "fsync":

@@ -59,7 +59,9 @@ def snapshot_text(data: Any) -> str:
     pieces. JSON.stringify's text (jsjson), with every character outside printable ASCII (and DEL)
     written as a \\u escape of its UTF-16 code unit. Of data already Encoded, its own text, whose
     numbers may be written otherwise than JavaScript writes them."""
-    return _NOT_PRINTABLE_ASCII.sub(_escape, data.json.decode("utf-8") if type(data) is Encoded else jsjson.dumps(data))
+    text = data.json.decode("utf-8") if type(data) is Encoded else jsjson.dumps(data)
+    # JSON has the control characters escaped already, DEL apart. To look for them one by one took 0.2 s for 100 MB.
+    return text if text.isascii() and "\x7f" not in text else _NOT_PRINTABLE_ASCII.sub(_escape, text)
 
 
 def is_config_command(c: Any) -> TypeGuard[dict[str, Any]]:
@@ -203,7 +205,10 @@ NO_SNAPSHOT: Any = object()
 
 
 class Host(Protocol):
-    """Everything a node may do to the outside world. The node never touches a clock, socket or disk."""
+    """Everything a node may do to the outside world. The node never touches a clock, socket or disk.
+
+    A host may also have received(text), which reads the JSON text of a snapshot that a leader sent: the data, which then goes to
+    restore(), and what the node is to keep and persist in its place. A ValueError or RecursionError says that it cannot be read."""
 
     def send(self, to: NodeId, msg: Message) -> None: ...
 

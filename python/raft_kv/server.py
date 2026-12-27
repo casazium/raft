@@ -70,10 +70,10 @@ from .node import NodeView, RaftConfig, RaftNode, check_config
 from .session import MAX_MS, Outcome, Sessions, StateMachine, error_text, message, valid_client_id
 from .wire import MAX_DEPTH, within_depth
 from .status import Status
-from .storage import OLD_REMEDY, DiskFull, Storage, StorageError, encode_snapshot
+from .storage import OLD_REMEDY, DiskFull, Storage, StorageError, encode_snapshot, received_snapshot
 from .tls import TLS, Keys, name_of
 from .transport import MAX_FRAME, TLS_VERSION, Address, Transport, encode
-from .types import NO_SNAPSHOT, LogEntry, Message, NodeId, PersistRecord, Snapshot, TimerKind, _short, is_address_entry, is_config_command
+from .types import NO_SNAPSHOT, Encoded, LogEntry, Message, NodeId, PersistRecord, Snapshot, TimerKind, _short, is_address_entry, is_config_command
 from .version import __version__
 
 #: Room for an InstallSnapshot's fields besides its piece of text (term, indices, the configuration).
@@ -299,6 +299,7 @@ class Server:
         self._snapshot_asked = False
         self._snapshot_took: Optional[float] = None  # seconds for which the last one held the event loop
         self._snapshot_share = 1.0  # of snapshot_expansion, at which the next one is due (SNAPSHOT_SPREAD)
+        self._started_with: Any = None  # what the stored snapshot says, for the state machine to have
         self._handing_over: Optional[float] = None  # a leader whose snapshot is due has asked another to lead, and waits until then
         self._asked_to_lead = False  # whether it has asked: not while a transfer that someone else began is under way
         self._leads_since: Optional[float] = None
@@ -604,10 +605,13 @@ class Server:
             self._disk = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix=f"raft-disk-{self.id}")
             self.storage.run_on(self._disk.submit)
         try:
+            snap = persisted["snapshot"] if persisted is not None else None
+            if snap is not None:
+                self._started_with, about = snap["data"], {**snap}
+                snap["data"] = encode_snapshot(self._started_with, any_size=True)  # in the storage's state too
             self.node = RaftNode(self.id, sorted(self._given), _Host(self), self.config, persisted)
             if persisted is not None:
-                snap = persisted["snapshot"]
-                self._addresses_restored(snap)
+                self._addresses_restored(None if snap is None else about)
                 self._addresses_logged(snap["lastIncludedIndex"] + 1 if snap is not None else 1, persisted["log"])
             v = self.node.view()
             self._opened = Heard(v.term, v.last_log_index, v.voted_for)
@@ -1667,7 +1671,9 @@ class Server:
             self._node().take_snapshot()
 
     def _restore(self, snap: Snapshot) -> None:
-        self.sessions.restore(_json_copy(snap["data"]))
+        if type(snap["data"]) is Encoded:  # the one it was started with
+            snap, self._started_with = {**snap, "data": self._started_with}, None
+        self.sessions.restore(snap["data"])  # its own from here on: the node and the storage keep the text alone
         self._addresses_restored(snap)
         self._since_snapshot = 0
         self.snapshot_failure = None
@@ -2388,6 +2394,9 @@ class _Host:
 
     def snapshot(self) -> Any:
         return self._s._snapshot()
+
+    def received(self, text: str) -> tuple[Any, Encoded]:
+        return received_snapshot(text)
 
     def restore(self, snapshot: Snapshot) -> None:
         self._s._restore(snapshot)

@@ -1041,11 +1041,14 @@ class RaftNode:
         if not m["done"]:
             return self._reply_snapshot(m, 0, got["length"])
         self._incoming = None
+        text = "".join(got["parts"])
+        received = getattr(self._host, "received", None)
         try:
-            data = json.loads("".join(got["parts"]))
+            data, kept = received(text) if received is not None else (json.loads(text), None)
         except (ValueError, RecursionError):
             return self._reply_snapshot(m, 0, 0)  # not what the leader sent: start again
-        snap: Snapshot = {"lastIncludedIndex": index, "lastIncludedTerm": m["lastIncludedTerm"], "config": m["config"], "data": data}
+        snap: Snapshot = {"lastIncludedIndex": index, "lastIncludedTerm": m["lastIncludedTerm"], "config": m["config"],
+                          "data": data if received is None else kept}
         keep = (
             not self._bugs.get("discardLogOnInstall")
             and index > self._snap_index
@@ -1061,7 +1064,7 @@ class RaftNode:
         self._last_applied = index
         self._refresh_config()
         self._persist()
-        self._host.restore(snap)
+        self._host.restore(snap if received is None else {**snap, "data": data})
         self._reply_snapshot(m, index, got["length"])
         self._serve_reads()
 

@@ -8332,7 +8332,7 @@ At a million keys one snapshot takes longer than the shortest election timeout, 
 - **A state that has grown a lot since the last snapshot,** up to 5 times with `snapshot_expansion=4`. Slow is what the last one was, so the first that is slow is taken by the leader, and by all servers at about the same entry: up to 0.23 s for
   56 MB after one of 11 MB, 2 of 4 runs, and one lost office. Once for each such step. To count the log as growth would have a state that is only overwritten change its leader for snapshots that take 0.03 s.
 - **A server that is heard but cannot take over** costs up to one election timeout without writes, and then the snapshot's.
-- **One server alone, or with no other that answers,** stops for as long as a snapshot takes, as before. So does a leader that is asked for one (0.43 to 0.45 s with a million keys, from 1.17 to 1.22 s before, 3 runs of each), and a server that is sent one, which reads, writes and restores it in one go.
+- **One server alone, or with no other that answers,** stops for as long as a snapshot takes, as before. So does a leader that is asked for one (0.43 to 0.45 s with a million keys, from 1.17 to 1.22 s before, 3 runs of each), and a server that is sent one, which reads, writes and restores it in one go. (Fixed since, in part: the last of these stops for about a third as long, "A snapshot received is read once".)
 - **`snapshot_expansion=None`** keeps its threshold exactly, so servers come to theirs at the same entry.
 - **`propose()` on the leader** ends in `NotLeader` more often with a large state. The client goes on by itself.
 
@@ -8599,3 +8599,41 @@ An election asks who holds the most, and by that the two are alike. But a leader
 And: the refusal said "about 0 s"; a leader asked one that never took over every 0.6 s, for ever; and what a server had said was held against it after it had gone. Of the 28 errors that it planted 12 lived; the five that matter have tests now.
 
 **Tests:** `test_slow_follower.py` (10), and the guide's alert in `test_operations.py`. **Mutants:** 47, all caught. Five older ones, whose code moved, were re-anchored.
+
+## A snapshot received is read once
+
+Dated 2026-12-27. "Snapshots that do not stop writes" left open that a server which is sent a snapshot reads, writes and restores it in one go, and does nothing else meanwhile.
+
+**Measured,** three processes on this Mac. Two hold the state, and the third starts empty and is sent it. How long it stops, three runs of each (two of the small objects before):
+
+| state | Python | before | now | most memory before | now |
+| --- | --- | --- | --- | --- | --- |
+| a million keys of 80 characters, 96 MB | 3.11 | 1.24 to 1.26 s | 0.44 to 0.45 s | 1,165 MB | 880 MB |
+| the same | 3.15 | 0.81 to 0.82 s | 0.40 to 0.41 s | 1,027 MB | 866 MB |
+| a million objects of two fields, 40 MB | 3.11 | 3.43 to 3.47 s | 1.18 to 1.19 s | 1,184 MB | 767 MB |
+
+It read the text and encoded what it had read for its disk; then encoded it again and read that, so that the state machine had a copy of its own, as the node kept what it had read.
+
+The review found the same in a server that has started on a large snapshot of its own, and then leads: to send it, it encoded it as JavaScript would, in Python. On 3.11, two or three runs of each:
+
+| state | from start() to a state machine that has it, before | now | leader stops as it begins to send, before | now | most memory before | now |
+| --- | --- | --- | --- | --- | --- | --- |
+| 96 MB of strings | 1.43 to 1.44 s | 1.24 s | 1.25 to 1.32 s | under 0.01 s | 1,266 MB | 776 MB |
+| 40 MB of objects | 3.96 to 3.98 s | 3.27 s | 2.94 to 3.09 s | under 0.01 s | 1,604 MB | 758 MB |
+
+That is longer than an election timeout, in which the others may elect another.
+
+**Now the node keeps text, and the state machine alone what was read of it.** The node keeps the text that came, as it keeps the text of its own snapshots (`Encoded`), and storage writes that. The host reads it, if the host has a `received(text)`: without one, as in the recordings, the node does what it did, so the TypeScript, whose hosts have none, stays as it is. A server that starts encodes what it read from its disk, once and before it takes part, in place of a copy later.
+
+- **What cannot be written is not kept.** json reads half a character (`\ud800`), `NaN`, and a number out of a float's range (`1e999`), and storage refuses to open a file with any of them. So text with an escape in it, or in which a number came out as none, is encoded again, which says so, and the server stops with nothing changed, as before. (The first version looked for the words `NaN` and `Infinity`, and wrote `1e999`: the review's directory did not open again.) So a state with text that is not ASCII gains only the second half.
+- **On the disk are the same values,** to the byte where the leader is of this version. A leader of an older version that had restarted writes 0.0000001 as `1e-7`, and that is kept.
+- **A leader looks for characters to escape only where there are any.** That held it for 0.22 s with 96 MB; now for 5 ms.
+
+**What it does not cover:**
+
+- **It still stops for as long as reading takes,** in one call to `json.loads`, and `restore()`. A thread would hold the interpreter's lock for it, and a snapshot in parts that can be read one by one is another format, on the wire and on disk.
+- **Text with two members of one name,** of which json keeps the last. If the first is nested between about 990 levels and what json can read, it is written, and on 3.11 does not open. No leader writes such text.
+
+**Tests:** `test_received_snapshot.py` (14). **Mutants:** 24, all caught. Seven older ones, whose code moved or was there twice, were re-anchored.
+
+**Review** (an independent agent, its own runs), of the first version. It sent 2,500 texts, many of them hostile, to the old code and the new, on both Pythons: 32 directories did not open again, all for a number out of range. After the change its texts gave none, and the same answers, states and files' values as before. It also found the restarted leader, a claim of "to the byte" that was too wide, that a snapshot over 1 GiB from an older leader was refused where it had been taken, and errors the tests did not catch: that the node is unchanged when one is refused, that entries after it stay, that it is on the disk before the state machine has it, and depth counted in objects. All fixed, with tests, but for the two members of one name above. What starts and what is refused were rebuilt after it, and were not reviewed again.

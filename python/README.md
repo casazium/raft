@@ -240,6 +240,8 @@ address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerS
   takes it all the same. Such servers snapshot at 75 to 100% of `snapshot_expansion`, at random, so that
   they do not all do so at once; with `snapshot_expansion=None` they may. So with a large state the leader
   changes now and then, and `propose()` on one server ends in `NotLeader`: use the client, or ask who leads.
+- A server that is sent a snapshot, as one that was down for long or is new, answers nothing while it takes it in: about 0.5 s for 100 MB in
+  a million keys, and 1.2 to 1.3 s for a million small objects. The others go on. The state machine's `restore(data)` may keep `data` as its own.
 - Snapshots go in pieces of `RaftConfig.snapshot_chunk_size` characters (1 MiB by default; figure
   13), one in flight per follower, so a snapshot of any size reaches a lagging follower; `Server`
   refuses a piece size whose message could exceed `max_frame`. The state machine's snapshot must be
