@@ -349,7 +349,7 @@ async def led(servers: dict[int, Server], command: Any) -> Server:
 
 
 class WithServers(WithCerts):
-    elections = (150, 300)  # ms
+    elections = (500, 1000)  # ms: the servers share one loop, and a busy machine holds it for 0.2 s
 
     async def asyncSetUp(self) -> None:
         self.root = tempfile.mkdtemp()
@@ -638,6 +638,7 @@ class ServersTest(WithServers):
         self.assertIsNone(c.last_error)
 
     async def test_new_certificates_are_used_and_open_connections_go_on(self) -> None:
+        self.elections = (1000, 4000)  # signing holds the one loop of all three servers, and 0.19 s of that can cost the leader its office
         lead = await self.cluster()
         c = self.client()
         self.assertEqual(await c.query("a"), 7)

@@ -60,6 +60,7 @@ class ProtocolVersionTest(unittest.IsolatedAsyncioTestCase):
         r, w = await asyncio.open_connection(*self.c.addrs[i])
         try:
             w.write(b"".join(encode(f) for f in frames))
+            w.write_eof()
             async with asyncio.timeout(5):
                 return await r.read()
         finally:
@@ -96,12 +97,15 @@ class ProtocolVersionTest(unittest.IsolatedAsyncioTestCase):
             await until(lambda: all(s.transport.rejected >= 3 for s in self.c.servers.values()))
             await self.c.propose({"k": "a", "v": 1})  # by the two that speak one version
         end = "Neither takes part with the other until both run releases that speak the same one"
-        self.assertEqual(sorted(r.getMessage() for r in logs.records), [  # each once, however often it dialed
+        by_level = {n: sorted(r.getMessage() for r in logs.records if r.levelno == n) for n in {r.levelno for r in logs.records}}
+        self.assertEqual(by_level.pop(logging.ERROR), [  # each once, however often it dialed
             f"server 1: refused server 3: it speaks protocol version 2, and this server version 1. {end}",
             f"server 2: refused server 3: it speaks protocol version 2, and this server version 1. {end}",
             f"server 3: refused server 1: it speaks protocol version 1, and this server version 2. {end}",
             f"server 3: refused server 2: it speaks protocol version 1, and this server version 2. {end}"])
-        self.assertEqual({r.levelno for r in logs.records}, {logging.ERROR})
+        told = {a: [f"server {a}: server {b} takes no connection from it, and says: refused server {a}: it speaks protocol version {v}, and this server version {3 - v}"
+                    for b in bs] for a, bs, v in ((1, (3,), 1), (2, (3,), 1), (3, (1, 2), 2))}
+        self.assertEqual(by_level, {logging.WARNING: told[1] + told[2] + told[3]})
         self.assertEqual([self.c.servers[i].other_versions for i in (1, 2, 3)], [{3: 2}, {3: 2}, {1: 1, 2: 1}])
         self.assertEqual((newer.transport.received, newer.running, newer.failure), (0, True, None))
         self.assertEqual(newer.storage.peers, {})  # nor is anything else in such a hello looked at
@@ -123,7 +127,8 @@ class ProtocolVersionTest(unittest.IsolatedAsyncioTestCase):
 
             # Its other fields are another version's to define: form, cluster and voters are not judged.
             odd = {"dir": 7, "cluster": ["x"], "voters": [7, 8, 9]}
-            self.assertEqual(await self.hello(1, {"raft": 2, "from": 2, **odd}, {"type": "TimeoutNow", "term": 9, "leaderId": 2}), b"")
+            self.assertEqual(await self.hello(1, {"raft": 2, "from": 2, **odd}, {"type": "TimeoutNow", "term": 9, "leaderId": 2}),
+                             encode({"refused": "refused server 2: it speaks protocol version 2, and this server version 1"}))
             self.assertEqual(said(), ["server 1: refused server 2: it speaks protocol version 2"])
             self.assertEqual((s.running, s.other_versions, s.mismatched_voters, s.transport.received), (True, {2: 2}, {}, 0))
             # A version that keeps changing: one line a minute, and what a stray sends is cut short.
@@ -205,8 +210,9 @@ class ProtocolVersionTest(unittest.IsolatedAsyncioTestCase):
         try:
             r, w = await asyncio.open_connection(*addrs[1])
             w.write(encode({"raft": 2, "from": 2}) + encode({"type": "TimeoutNow", "term": 1, "leaderId": 2}))
+            w.write_eof()
             async with asyncio.timeout(5):
-                self.assertEqual(await r.read(), b"")
+                self.assertIn(b"it speaks protocol version 2", await r.read())
             w.close()
             self.assertEqual((t.rejected, got), (1, []))
         finally:

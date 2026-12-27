@@ -637,6 +637,7 @@ Without `JsonLines` the message says the same, and a record's `raft` attribute h
 | `disk_filling`, `disk_untold` | the disk has less free than `raft_disk_wanted_bytes`: at once, with each half of the rest gone, and once a day; or how much it has cannot be told, once |
 | `admin` | who asked from outside for a change of members or leader, or for a snapshot |
 | `peer_refused`, `client_refused`, `client_limited`, `connection_refused`, `tls_refused`, `authorize_failed` | who was not let in, or not allowed, and why |
+| `refused_by` | another server takes no connection from this one, and what it gave as the reason, such as another cluster, another version, a data directory that is not the one it had, or a server that it does not know |
 | `certificate_ends`, `certificate_ended`, `certificate_untold` | the server's certificate or a CA is to be renewed, or is over: once a day; or the server cannot tell when |
 | `client_certificate_ends`, `client_certificate_ended` | a certificate that a client connected with is to be renewed, or is over: once a day |
 | `voters_differ`, `cluster_unnamed` | a peer that is taken, though its settings are not as they should be |

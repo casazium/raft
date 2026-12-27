@@ -196,7 +196,8 @@ class HeardHelloTest(unittest.IsolatedAsyncioTestCase):
                 w.write(encode({"raft": a.version, "from": 3, key: v}))
                 await w.drain()
                 if refused:
-                    self.assertEqual(await asyncio.wait_for(r.read(), 5), b"")
+                    w.write_eof()
+                    self.assertIn(b"this server cannot read its hello", await asyncio.wait_for(r.read(), 5))
                     self.assertRegex(errors[0], "^rejected a connection with hello ")
                     self.assertEqual(len(hellos), n)
                 else:

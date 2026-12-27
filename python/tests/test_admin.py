@@ -443,11 +443,16 @@ class RightsTest(WithServers):
 
     async def test_an_admin_finds_the_leader_on_the_clients_port(self) -> None:
         self.certs.sign("ops", "raft://client/ops")
-        lead = await self.cluster(admins=["ops"])
-        await until(lambda: all(s.view().leader_id == lead.id for s in self.servers.values()), 10)
-        other = next(i for i in self.servers if i != lead.id)
+        self.elections = PATIENT
+        await self.cluster(admins=["ops"])
+
+        def leads() -> set[Any]:
+            return {s.view().leader_id for s in self.servers.values()}
+        await until(lambda: len(leads()) == 1 and None not in leads(), 20)  # whoever it is: the first may have lost its office since
+        lead, = leads()
+        other = next(i for i in self.servers if i != lead)
         async with Admin([self.front[other]], tls=self.certs.tls("ops")) as a:
-            self.assertEqual([at for at, _ in await a.status()], [self.front[other], self.front[lead.id]])
+            self.assertEqual([at for at, _ in await a.status()], [self.front[other], self.front[lead]])
 
     def test_admins_that_make_no_sense_are_refused(self) -> None:
         def make(admins: Any, tls: Any = None) -> Server:

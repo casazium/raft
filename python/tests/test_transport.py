@@ -710,9 +710,10 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
         ):
             r, w = await asyncio.open_connection(*self.addrs[2])
             w.write(encode(hello) + (encode(then) if then is not None else b""))
-            await w.drain()
+            w.write_eof()
             async with asyncio.timeout(5):
-                self.assertEqual(await r.read(), b"")  # the listener hung up
+                got = await r.read()  # the listener hung up; a server it says why first (test_refused)
+            self.assertEqual(b'"refused"' in got, then is None and type(hello.get("from")) is int, hello)
             w.close()
         self.assertEqual(self.got[2], [])
         self.assertEqual(len(self.errors), 21)

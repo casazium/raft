@@ -9,7 +9,7 @@ TCP's checksum covers the bytes.
 Delivery is best effort, which is all Raft asks: a message sent while a peer is unreachable waits in
 a queue bounded in messages and in bytes (the oldest dropped past either bound), is lost with a
 connection that breaks, and the dialer reconnects with a growing backoff. The dialer also watches
-its connection's read side, which the listener never writes to: a peer that closed it (stopped, or
+its connection's read side, which the listener writes to only to refuse it: a peer that closed it (stopped, or
 restarted) is dialed again after the shortest backoff rather than found gone only when a write
 fails, so messages sent after a quiet spell are not written into a dead connection. The backoff
 returns to its shortest only after a connection that lasted backoff_max, so a listener that closes
@@ -85,6 +85,10 @@ Incoming messages are checked against the message shapes (raft_kv.wire) before t
 connection that sends anything else is closed. When `flow` is given, the reader awaits it after
 each message, so a receiver that is behind leaves later messages in the socket.
 
+A server that refuses a peer's hello says why on that connection, in one frame, {"refused": why}, and closes it (_tell), so that the log of the
+server that is refused has the reason too, and not only that its connections are closed (on_told). Servers from before that take whatever comes
+back for a close, which it is. A refusal by TLS, or on the clients' port, is not told, nor is a client's.
+
 With `tls` (raft_kv.tls) every connection is TLS, both ends show a certificate, and a hello is taken only from who its
 certificate names. Without it there is no authentication or encryption: run it on a network only the cluster can reach.
 """
@@ -120,6 +124,9 @@ TLS_VERSION = 2
 # The largest hello taken. Servers before 2026-12-15 take 1024 bytes, which a hello with many
 # voters, or voters with long ids, can pass: see the module docstring.
 HELLO_MAX = 65536
+#: The most characters of a reason told to a peer that is refused, and the largest frame taken for one.
+REASON = 1000
+REASON_MAX = 16 << 10
 #: Default bound on one frame. An InstallSnapshot carries one piece of a snapshot (Server checks
 #: that a piece fits), so a snapshot's size is not bounded by this.
 MAX_FRAME = 64 << 20
@@ -161,6 +168,34 @@ CLIENT_READ_AHEAD = 16 << 10
 
 class EndedInside(ValueError):
     """The connection ended inside a frame: its other end stopped, which is no fault in what it sent."""
+
+
+class Refusal(str):
+    """Why a peer is refused, for this server's own log, and `told`, for the peer: without what only this server is to know, as whoever can
+    reach the port may be asking. The id of a directory, above all: who knows it can say that its server is on an older copy, and that one stops for good."""
+
+    told: str
+
+    def __new__(cls, why: str, told: str) -> "Refusal":
+        r = super().__new__(cls, why)
+        r.told = told
+        return r
+
+
+async def read_refusal(reader: Reader, timeout: float) -> Optional[str]:
+    """What the listener said as it closed a connection, or None: it said nothing, or nothing that is a reason. Returns once the connection
+    is over: at its end, or within `timeout` of the first byte."""
+    first = await reader.read(1)
+    if not first:
+        return None
+    try:
+        async with asyncio.timeout(timeout):
+            (n,) = _LEN.unpack(first + await reader.readexactly(_LEN.size - 1))
+            said = json.loads(await reader.readexactly(n)) if n <= REASON_MAX else None
+    except (OSError, EOFError, ValueError, RecursionError):  # TimeoutError is the first, IncompleteReadError the second
+        return None
+    why = said.get("refused") if type(said) is dict else None
+    return why if type(why) is str else None
 
 
 class _Peer:
@@ -223,9 +258,10 @@ class _Peer:
         backoff = self.t.backoff_min
         while True:
             writer: Optional[Writer] = None
-            closed: Optional[asyncio.Task[bytes]] = None
+            closed: Optional[asyncio.Task[Optional[str]]] = None
             opened = 0.0
             why: Optional[str] = None  # what ended this connection, or kept it from being made
+            said: Optional[str] = None  # why the peer refuses this server
             again = False  # to dial at once: the hello sent is out of date
             try:
                 # asyncio.timeout, not wait_for: 3.11's wait_for drops a cancellation that arrives as
@@ -263,11 +299,11 @@ class _Peer:
                 self.connects += 1
                 self.connected = True
                 self.opened = opened = loop.time()
-                # The listener never writes, so a read returns only when it has closed. Without this
+                # The listener writes only to refuse, so this returns only when it is over. Without this
                 # watch a peer that restarted while this one was idle was found gone only when a write
                 # failed, and the writes before that were lost: a learner's first answers to a
                 # restarted leader went nowhere, and the leader gave up catching it up.
-                closed = asyncio.ensure_future(reader.read(1))
+                closed = asyncio.ensure_future(read_refusal(reader, self.t.connect_timeout))
                 closed.add_done_callback(lambda _: self.wake.set())
                 # What is still queued waits for the next connection.
                 while not closed.done() and not self.stale:
@@ -294,14 +330,16 @@ class _Peer:
                     await self.wake.wait()
                 if closed.done():
                     why = "it closed the connection"
-                    await closed  # raises what it ended with: with TLS 1.3 a refusal of this server's certificate comes only now
+                    said = await closed  # raises what it ended with: with TLS 1.3 a refusal of this server's certificate comes only now
+                    if said is not None:
+                        why = "it refused this server"
                 else:
                     why = self.why
             except asyncio.CancelledError:
                 raise
             except (ssl.SSLError, Refused) as e:
                 why = str(e)
-                self.t.refuse(self.id, f"no connection to server {self.id}: {e}", self.address)
+                self.t.hand(self.t.refuse, self.id, f"no connection to server {self.id}: {e}", self.address)
             except asyncio.TimeoutError as e:
                 why = str(e) or f"it did not answer within {self.t.connect_timeout:g} s"  # the system can time out too, and says so
             except (OSError, UnicodeError) as e:  # the second: a host that is no name
@@ -316,14 +354,17 @@ class _Peer:
                     closed.cancel()  # which also marks a reset as seen, so it is not logged
                 if writer is not None:
                     writer.close()
+            lasted = opened > 0 and loop.time() - opened >= self.t.backoff_max
+            if self.t.on_told is not None and (said is not None or lasted):
+                self.t.hand(self.t.on_told, self.id, said)
             if again:
                 continue
             if why is not None and self.t.on_gone is not None:
-                self.t.on_gone(self.id, why)
+                self.t.hand(self.t.on_gone, self.id, why)
             # Back to the shortest wait only after a connection that lasted: a listener that accepts
             # and closes at once (one that refuses this server's hello) is not dialed 45 times a
             # second, as it was when every connect reset the wait.
-            if opened and loop.time() - opened >= self.t.backoff_max:
+            if lasted:
                 backoff = self.t.backoff_min
             await self.pause(backoff)
             backoff = self.t.backoff_min if self.up else min(backoff * 2, self.t.backoff_max)
@@ -446,6 +487,9 @@ class Transport:
         #: been silent for so many seconds; and when what came on a connection is refused: from which peer, if known, why, and its address.
         self.on_gone: Optional[Callable[[NodeId, str], None]] = None
         self.on_silent: Optional[Callable[[NodeId, float], None]] = None
+        #: Called with a peer that refused this server, and the reason it gave: on each dial. And with None as a connection that had lasted
+        #: ends without one, however it ends: whatever was wrong before was so no more.
+        self.on_told: Optional[Callable[[NodeId, Optional[str]], None]] = None
         self.on_rejected: Optional[Callable[[Optional[NodeId], str, Any], None]] = None
         #: Connections on the port peers use whose hello has not come, oldest first, and the most there may be.
         self._unsaid: dict[asyncio.Task[Any], Writer] = {}
@@ -458,7 +502,7 @@ class Transport:
         self.on_version: Optional[Callable[[Optional[NodeId], int, Any], None]] = None
         #: Awaited with a peer's id and its hello (checked for form: "dir" and "cluster" strings,
         #: "voters" a list of natural numbers, "heard" and "since" as _heard_ok says, when present) before any message from that connection is taken; a
-        #: string it returns refuses the connection, as the reason.
+        #: string it returns refuses the connection, as the reason, and the peer is told if it is a Refusal.
         self.check_peer: Optional[Callable[[NodeId, dict[str, Any]], Awaitable[Optional[str]]]] = None
 
     async def start(self) -> None:
@@ -481,6 +525,14 @@ class Transport:
             p.task = asyncio.create_task(p.run(), name=f"raft-dial-{self.id}-{p.id}")
         if self.silence is not None:
             self._watcher = asyncio.create_task(self._watch(), name=f"raft-watch-{self.id}")
+
+    @staticmethod
+    def hand(call: Callable[..., None], *a: Any) -> None:
+        """For the dialing of a peer, which is to go on whatever comes of a call: they log, and a filter of the program's own can raise."""
+        try:
+            call(*a)
+        except Exception:
+            pass
 
     def refuse(self, dialed: Optional[NodeId], why: str, address: Any) -> None:
         self.on_error(why)
@@ -603,6 +655,34 @@ class Transport:
     def dropped(self) -> int:
         return sum(p.dropped for p in self._peers.values())
 
+    def _keep_unsaid(self, task: asyncio.Task[Any], writer: Writer) -> None:
+        """Count a connection on the peers' port that is not a peer's, or not yet."""
+        self._unsaid[task] = writer
+        if len(self._unsaid) > self.max_unsaid:
+            # Each has a file: without a bound, connections that say nothing took all the process may open, and
+            # the server stopped as its disk failed. A peer says hello at once, so it is not the oldest for long.
+            oldest = next(iter(self._unsaid))
+            self._unsaid.pop(oldest).transport.abort()
+            if self.tls is not None:
+                oldest.cancel()  # it may be waiting for its turn, and would still take it
+
+    async def _tell(self, task: asyncio.Task[Any], reader: Reader, writer: Writer, hello: dict[str, Any], why: str) -> None:
+        """Say to the server that sent this hello why it is refused, and wait, within connect_timeout, until it has hung up. Closed at once, with
+        messages of its own still unread here, the connection would be reset, and the reason lost on its way."""
+        if type(hello.get("from")) is not int:
+            return
+        self._keep_unsaid(task, writer)
+        try:
+            async with asyncio.timeout(self.connect_timeout):
+                writer.write(encode({"refused": f"refused server {hello['from']}: {why}"[:REASON]}, ascii=True))
+                await writer.drain()
+                while await reader.read(1 << 16):
+                    pass
+        except OSError:  # TimeoutError too
+            pass
+        finally:
+            self._unsaid.pop(task, None)
+
     async def _accept_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         await self._accept(reader, writer, client_port=True)
 
@@ -624,14 +704,7 @@ class Transport:
                 writer.transport.abort()
                 return
             if not client_port:
-                self._unsaid[task] = writer
-                if len(self._unsaid) > self.max_unsaid:
-                    # Each has a file: without a bound, connections that say nothing took all the process may open, and
-                    # the server stopped as its disk failed. A peer says hello at once, so it is not the oldest for long.
-                    oldest = next(iter(self._unsaid))
-                    self._unsaid.pop(oldest).transport.abort()
-                    if secure is not None:
-                        oldest.cancel()  # it may be waiting for its turn, and would still take it
+                self._keep_unsaid(task, writer)
             try:
                 async with asyncio.timeout(self.connect_timeout):
                     if secure is not None:
@@ -653,6 +726,8 @@ class Transport:
                     self.on_version(hello["from"] if known else None, version, writer.get_extra_info("peername"))
                 self.rejected += 1
                 self.on_error(f"rejected a connection of protocol version {_short(version)}: {_short(hello)}")
+                if not client_port:
+                    await self._tell(task, reader, writer, hello, f"it speaks protocol version {_short(version)}, and this server version {self.version}")
                 return
             client = type(version) is int and hello == {"raft": version, "client": True} and hello["client"] is True
             if client and self.on_client is not None and (client_port or self.client_address is None):
@@ -675,6 +750,11 @@ class Transport:
                 or any(k in hello and not _heard_ok(hello[k]) for k in ("heard", "since"))
             ):
                 self._reject(None, f"rejected a connection with hello {_short(hello)}", writer)
+                if isinstance(hello, dict) and type(hello.get("from")) is int:
+                    await self._tell(task, reader, writer, hello,
+                                     "this server cannot read its hello" if hello["from"] in self._peers else
+                                     f"this is server {self.id} itself. An address is wrong, or two servers have one number" if hello["from"] == self.id else
+                                     "this server was given no address for it, so does not know it. If it is new, it is let in once it is added with its address")
                 return
             sender: NodeId = hello["from"]
             frm = sender
@@ -683,6 +763,8 @@ class Transport:
                 if why is not None:
                     self.rejected += 1
                     self.on_error(why)
+                    if isinstance(why, Refusal):
+                        await self._tell(task, reader, writer, hello, why.told)
                     return
             boot = hello.get("boot")
             if type(boot) is int:

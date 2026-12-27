@@ -7827,7 +7827,7 @@ one SSD, had syncs of 0.27 to 0.28 s within 5 ms of each other.
 - **Paused or cut off** look alike from the other servers (`peer_silent`). It is the server's own log, or its page, that says which.
 - **The program's handler runs on the event loop.** One that blocks holds the server (README). One that raises on an event does nothing to it. On a warning of `raft_kv.server` what it
   raises still goes to whatever was logging, as it did before; but a server that fails now stops all the same.
-- **A server that a peer refuses** says only that the connection was closed (`peer_gone`). The peer's log says why.
+- **A server that a peer refuses** says only that the connection was closed (`peer_gone`). The peer's log says why. (Fixed since: "A refused server is told why".)
 - **With `disk_thread=False`** a slow disk is `loop_held`, as the loop does wait for it.
 - **Only one fault at a time** is named by the soak, on one machine, for minutes.
 
@@ -7911,7 +7911,12 @@ failed 20 of 20; it ends its side alone now, 0 of 20.
 
 (Since 2026-12-27 three tests in `test_admin.py` that hand over give the cluster election timeouts of 1 to 4 s, and one of them waits for the new leader's first commit before it asks for a change. A server has the longest election timeout to take over,
 which was 0.3 or 0.6 s, and if it does not the command says so and exits with 1 or 3. `test_only_the_admins_named_and_whatever_authorize_says` failed so once on CI, and in 3 of 24 runs with 0.2 to 0.3 s added to each sync, now 0 of 12;
-`test_a_server_is_added_leads_and_the_old_one_removed` in 8 of 8 with 0.3 s, now 0 of 8.)
+`test_a_server_is_added_leads_and_the_old_one_removed` in 8 of 8 with 0.3 s, now 0 of 8. `test_an_admin_finds_the_leader_on_the_clients_port` waited for all to
+follow the first leader, which can lose its office meanwhile: 1 of 20 with 0.3 s, and once in a full run. It takes whom they agree on. `test_new_certificates_are_used_and_open_connections_go_on` failed once in a full run for another reason:
+it signs a certificate in the loop that its three servers share, which held it for 0.19 s, and their shortest election is 0.15 s. Such a pause moved the
+leadership in 24 of 1,016; with elections of 1 to 4 s in 0 of 252, and it has those now. `test_a_quick_one_is_taken_by_the_leader` failed so too, once: with such pauses
+all through its writes in 19 of 25. So the class that nine files' tests take their servers from, `WithServers`, has elections of 500 to 1,000 ms and not 150 to 300,
+0 of 29.)
 
 ## Addresses in the log
 
@@ -8696,3 +8701,46 @@ Each counts only if server 1 answered a read that began after the cut, which it 
 | a test left its directory behind | one each run | none |
 
 Its own versions of the new cases are what the tests here are made from.
+
+## A refused server is told why
+
+**Measured first.** Two servers were up, and a third came that they refuse, for one of four reasons: its data directory had been made again, it was of a cluster of another name, it spoke another version of the protocol, or it was one that they do not know. In none of the four did
+its own log say in 6 s that it was refused. It said `has no connection to server 1: it closed the connection`, and that it knew no leader. (Of another name or version, it refuses them too, and says that.) The first even said `follows server 2 in term 1`: it takes what the leader
+sends, as only its own connections are refused. The reason was in the logs of the others, on other machines.
+
+**The design.** Connections between servers carry messages one way, and whoever dialed waited for one byte from the other end, only to see it close. So a server that refuses a hello writes one frame there, `{"refused": why}`, and the dialer logs it, as `refused_by`.
+
+- **What is told is written for it** (`Refusal.told`), apart from what the refuser logs, and has no id of a directory and no path. A refusal without such a text is only a close, as before: a fault of the refuser's own, such as a full disk or an older copy of its directory.
+- **A server from before takes it for a close,** which it is: any byte was that. So no version is raised, and an older one that refuses is as silent as it was.
+- **It waits for the other to hang up,** for no longer than `connect_timeout`. The dialer sends its messages right behind its hello. Closed with those unread, a connection is reset, and what was on its way back is lost.
+- **Those it waits for are counted** with the connections that have said no hello, of which there may be 256. The oldest goes first.
+- **It is told to a server, not to a client,** nor on the clients' port, and with TLS only to one whose certificate is that server's.
+- **What comes is text from elsewhere:** at most 1,000 characters are sent and logged, on one line, and no frame over 16 KiB is read. A frame that is not whole within `connect_timeout`, or is anything else, is a close.
+- **It is logged when it is another than the last** from that peer, at most once a minute, though it is told on each dial; and again if a connection had lasted in between, however that ended.
+
+A new server that starts before it is added is refused until then, and says so, at WARNING. The guide has it.
+
+**Also fixed:** a filter of the program's own on `raft_kv.server` that raises, on the line that TLS refused a peer, ended the dialing of that peer for good. It was so before this change.
+
+**What it does not cover:**
+
+- **What TLS refuses** (`tls_refused`): there the alert says what it can. And a server that dials the port of the clients.
+- **`status` and the metrics** of the refused server do not have it.
+- **A client of another version** is only closed, as before.
+- **Without TLS** whoever reaches the port is told the cluster's name and its initial voters. Neither lets it do what it could not: a hello without them is taken.
+- **A flood of hellos that are refused** costs more than it did, though no more than a bound: at the reviewer's 450 connections that sent without end, 181 MB and not 84, and the loop up to 24 ms late and not 5. No leader was lost.
+
+**Tests:** `test_refused.py`, 18, and six older ones that took any refusal for silence. **Mutants:** 30, all caught, 3 of 3 each.
+
+**Review.** One independent review, in its own copy, of a first version that sent the refuser's own line from its log. It changed the design:
+
+| found | then | now |
+| --- | --- | --- |
+| **without TLS, the line named the id that a server's directory had.** With it a stranger could tell that server that it had been heard to hold more, and it stopped, as an older copy, and did not start again: all three servers, with two frames each | 3 of 3 stopped for good | told no id, and none stops |
+| a hello `"from"` a list raised in the server, with a traceback in the log each time | 500 of 500 | none |
+| told of the refuser's full disk, or that "this server stops", the refused one's log blamed the wrong machine | told | not told, or in words of its own |
+| a filter that raises on `refused_by` ended the dialing of that peer | dialed once | dialed on |
+| the same reason was not logged again if the good connection between was reset or dialed anew | 2 of 3 ways | logged |
+| five older tests failed, which the author had not run | failed | mended |
+
+It also found the package sound with both older ones, in both directions, and that a server is refused by nobody as one is added, restarted or upgraded. The new text for each refusal was not reviewed again.

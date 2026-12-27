@@ -63,7 +63,7 @@ from .errors import (
     BY_KIND, BadRequest, BadResult, ChangeRefused, CommandFailed, SnapshotFailed, Forbidden, NotLeader, OutcomeUnknown, ProposalLost, QueryFailed, RaftError,
     ReadAborted, ServerStopped, SessionExpired, SessionLimit, StaleCommand, WrongSession,
 )
-from .events import TICK, Events, fields
+from .events import TICK, Events, _plain, fields
 from .heard import Heard, heard_in, lost, most
 from .metrics import Health, Histogram, Metric, collect, health, render
 from .node import NodeView, RaftConfig, RaftNode, check_config
@@ -72,7 +72,7 @@ from .wire import MAX_DEPTH, within_depth
 from .status import Status
 from .storage import OLD_REMEDY, DiskFull, Storage, StorageError, encode_snapshot, received_snapshot
 from .tls import TLS, Keys, name_of
-from .transport import MAX_FRAME, TLS_VERSION, Address, Transport, encode
+from .transport import MAX_FRAME, REASON, TLS_VERSION, Address, Refusal, Transport, encode
 from .types import NO_SNAPSHOT, Encoded, LogEntry, Message, NodeId, PersistRecord, Snapshot, TimerKind, _short, is_address_entry, is_config_command
 from .version import __version__
 
@@ -372,6 +372,7 @@ class Server:
         self.ready_lag = ready_lag
         self._events = Events(self)
         self.transport.on_gone = self._events.peer_gone
+        self.transport.on_told = self._refused_by
         self.transport.on_silent = self._events.peer_silent
         self.transport.on_rejected = self._events.connection_refused
         self._status: Optional[Status] = None
@@ -1885,7 +1886,7 @@ class Server:
                 self.mismatched_voters[peer] = theirs
                 if self._say("voters", peer, theirs):
                     log.error("server %s: %s", self.id, why, extra=fields("peer_refused", self.id, peer=peer, why="voters", theirs=theirs))
-                return why
+                return Refusal(why, f"its initial voters are {theirs}, not {mine}, so it could elect a leader of its own. Start it again with those, on a directory made afresh")
             if disjoint_majorities(theirs, mine):
                 why = (f"refused server {peer}: its initial voters are {theirs}, and this server's are {mine}, so a "
                        "majority of each can be found with no server in common, and each could elect a leader in "
@@ -1894,7 +1895,7 @@ class Server:
                 self.mismatched_voters[peer] = theirs
                 if self.failure is None and self._running:
                     self._fail(VotersMismatch(why))
-                return why
+                return Refusal(why, f"its initial voters are {theirs}, and this server's are {mine}. initial_voters must be the same on every server")
             self.mismatched_voters[peer] = theirs
             if self._say("voters", peer, theirs):  # every majority of the two overlaps: taken
                 log.warning("server %s: server %s's initial voters are %s, and this server's are %s. Every majority "
@@ -1912,7 +1913,7 @@ class Server:
                    f"start that server with RaftConfig(initial_voters={self.storage.first_voters}), on a directory made afresh")
             if self._say("voters", peer, sorted(voters)):
                 log.error("server %s: %s", self.id, why, extra=fields("peer_refused", self.id, peer=peer, why="voters", theirs=sorted(voters)))
-            return why
+            return Refusal(why, f"it could elect a leader of its own. This cluster was made from a backup: start it with initial_voters={self.storage.first_voters}, on a directory made afresh")
         why = self._check_heard(peer, hello.get("heard")) or self._check_heard(peer, hello.get("since"))
         if why is not None:
             return why
@@ -1972,11 +1973,11 @@ class Server:
                    if theirs else "this cluster was made from a backup, and it holds entries of another")
         if theirs is not None:
             why += ". Whichever of the two is to join the other starts on a directory made afresh (python -m raft_kv init), and is then added"
-        why = f"refused server {peer}: {why}"
+        told, why = why, f"refused server {peer}: {why}"
         self._strangers[peer] = why
         if self._say("origin", peer, why):
             log.error("server %s: %s", self.id, why, extra=fields("peer_refused", self.id, peer=peer, why="origin"))
-        return why
+        return Refusal(why, told)
 
     def _check_addressed(self, peer: NodeId, hello: dict[str, Any]) -> Optional[str]:
         """Refuse a peer that does not take addresses while the log holds some: one put back to an older version, after they came or
@@ -1991,7 +1992,7 @@ class Server:
         self._strangers[peer] = why
         if self._say("addressed", peer, why):
             log.error("server %s: %s", self.id, why, extra=fields("peer_refused", self.id, peer=peer, why="addresses"))
-        return why
+        return Refusal(why, "it runs an older version, which would lose the addresses that the log holds. Start it with this server's version, or a later one")
 
     def _held_from(self, peer: NodeId) -> bool:
         """The transport's holds: whether what there is to send to a peer waits. Once the log holds addresses, until the peer's run of now has
@@ -2090,6 +2091,14 @@ class Server:
                       "takes part with the other until both run releases that speak the same one", self.id, peer,
                       _short(version), self.transport.version, extra=fields("peer_refused", self.id, peer=peer, why="version", version=_short(version)))
 
+    def _refused_by(self, peer: NodeId, why: Optional[str]) -> None:
+        """The transport's on_told: a peer refuses this server, and said why. The operator may be looking at the log of this one."""
+        if why is None:
+            self._unsay("refused by", peer)
+        elif self._say("refused by", peer, why):
+            why = _plain(why, REASON)
+            log.warning("server %s: server %s takes no connection from it, and says: %s", self.id, peer, why, extra=fields("refused_by", self.id, peer=peer, why=why))
+
     def _check_cluster(self, peer: NodeId, theirs: Optional[str]) -> Optional[str]:
         """Refuse a peer whose cluster has another name than this server's. One of the two without a
         name is taken, so a running cluster can be named a server at a time; this logs a warning of
@@ -2114,7 +2123,7 @@ class Server:
                "the wrong data directory or was given the wrong name, or an address is wrong")
         if say:
             log.error("server %s: %s", self.id, why, extra=fields("peer_refused", self.id, peer=peer, why="cluster", theirs=theirs))
-        return why
+        return Refusal(why, f"it is in cluster {_short(theirs)}, and this server is in {mine}. One of them has the wrong data directory or was given the wrong name, or an address is wrong")
 
     async def _check_peer(self, peer: NodeId, dir_id: Optional[str]) -> Optional[str]:
         """The transport's check_peer: take a peer's connection only if its data directory is the
@@ -2155,7 +2164,8 @@ class Server:
         self.refused_peers[peer] = dir_id
         if self._say("directory", peer, dir_id):  # logged once; each redial after is debug
             log.error("server %s: %s", self.id, why, extra=fields("peer_refused", self.id, peer=peer, why="directory", dir=dir_id))
-        return why
+        return Refusal(why, f"its data directory is not the one it had. It has lost what it persisted, its votes included, and could vote twice in a term. Remove {peer} "
+                            "from the configuration and add the machine under a new id")
 
     # --- Remote clients -----------------------------------------------------------
 

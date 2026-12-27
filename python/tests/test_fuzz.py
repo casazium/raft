@@ -78,7 +78,9 @@ class FoundTest(unittest.IsolatedAsyncioTestCase):
             with mock.patch.object(self.s.transport, "on_error", said.append), \
                     mock.patch("raft_kv.transport.read_frame", mock.AsyncMock(return_value=hello)):
                 r, w = await asyncio.open_connection(*self.address)
-                self.assertEqual(await asyncio.wait_for(r.read(), 5), b"")
+                w.write_eof()
+                got = await asyncio.wait_for(r.read(), 5)
+                self.assertEqual(b"was given no address" in got, type(hello) is dict and "from" in hello)
                 w.close()
         self.assertEqual(len(said), 3)
         for s in said:

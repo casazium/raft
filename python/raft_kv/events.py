@@ -73,9 +73,9 @@ def amount(n: float) -> str:
     return f"{n:.0f} {unit}" if n >= 99.5 or unit == "bytes" else f"{n:.1f} {unit}"
 
 
-def _plain(text: str) -> str:
-    """At most LONG characters, and all on one line: what cannot be printed is escaped, as repr() does."""
-    text = text if len(text) <= LONG else text[:LONG - 3] + "..."
+def _plain(text: str, long: int = LONG) -> str:
+    """At most `long` characters, and all on one line: what cannot be printed is escaped, as repr() does."""
+    text = text if len(text) <= long else text[:long - 3] + "..."
     return text if text.isprintable() else "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
 
 
