@@ -2435,7 +2435,6 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
         # (1 s; without its text in between since "A snapshot repeated without its text"), so the
         # copy must go with the answer to the last piece, not wait for the repeat.
         self.cluster = c = Cluster([1, 2, 3], self.root, transport={"queue_limit": 2},
-                                   election_timeout_min_ms=150, election_timeout_max_ms=300,
                                    snapshot_threshold=4, snapshot_chunk_size=8000,
                                    server={"snapshot_expansion": None})
         for i in c.ids:
