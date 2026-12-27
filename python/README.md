@@ -581,13 +581,13 @@ In a program: `Server.take_snapshot`, `Admin.snapshot`, `raft_kv.backup.backup` 
 - **`/metrics`**: the server's numbers in Prometheus's text format: role, term and who leads; log, commit and applied index; how far each
   peer is behind (on the leader) and how long ago it was heard; the size of the log and checkpoint; how long syncs, checkpoints and
   answers take, and how late the event loop runs; sessions; clients, and each limit that closed one; answers by outcome.
-- **`/healthz`**: 200 while the server runs. One that stopped or failed closes the port, so take no answer for a no.
+- **`/healthz`**: 200 while the server runs. One that stopped or failed closes the port, so take no answer for a no, once it was asked three times.
 - **`/readyz`**: 200 while it is of use to clients: it knows a leader, has applied all but `ready_lag` (1,000) of the entries it has heard to
   be committed, and its disk answers (which is not looked at with `copy_limit=None`). Otherwise 503, and why. Do not restart a server for this: one that is alone, or whose disk
   hangs, is no better after it.
 
-There is no TLS, password or limit of rate on that port, and whoever reaches it can read all of it: keep it on a network of your own. Nothing a client sent
-is in it. `server.metrics()`, `metrics_text()` and `health()` give the same to your own code, on the server's event loop, without a port.
+There is no TLS or password on that port, and whoever reaches it can read all of it: keep it on a network of your own. Nothing a client sent
+is in it. It takes 100 connections a second, after 16 at once. The next 100 wait, for a second at most, and the system turns away the others or has them try again. So whoever floods that port slows the server little, but can keep your monitoring from an answer. `server.metrics()`, `metrics_text()` and `health()` give the same to your own code, on the server's event loop, without a port.
 
 | to see | look at |
 | --- | --- |

@@ -61,7 +61,7 @@ but the server's memory and files** ("Without TLS", below). Each defence names a
 - **A client that asks as fast as it can** slows the others a great deal, unless `client_quota` has a `rate`; and one whose requests wait can hold every turn, unless it has `requests`. Neither is limited by default.
 - **A slow `query()` or `apply()`** of your own holds the server for as long as it takes. If a client can choose a slow one, it can hold the leader: `authorize` can refuse it.
 - **Whoever has several names** has as many shares. Whoever gives out certificates decides that.
-- **Whoever reaches the metrics' port** needs no certificate, and nothing limits how often they ask: one program with 64 connections took a server from 1,816 writes a second to 256. They can also keep its 16 places busy, so that your monitoring gets no answer, which looks like a server that is down.
+- **Whoever reaches the metrics' port** needs no certificate. The server takes 100 connections a second there, so a flood costs it few writes, but it can keep your monitoring from an answer, which looks like a server that is down.
   **Let only your monitoring reach it.**
 - **A client that fills the state,** or the disk, with what it may write: nothing limits that but your `apply()` or `authorize`. A full disk stops a server, which warns before.
 - **A state that cannot be written** stops nobody, but the log grows until it is put right, and no backup can be made. `apply()` is where to refuse what leads to it: before anything changes.

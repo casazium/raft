@@ -7740,7 +7740,7 @@ leader), a slow disk (`raft_sync_seconds` 601 ms on that server, 1,604 entries b
 **The design:**
 - **`Server.metrics()`, `metrics_text()` and `health()`** read what the server holds at that moment; nothing is kept for them but counters. The names and meanings are in `raft_kv/metrics.py`, each with its HELP text.
 - **`metrics_address`** (off unless given) serves them over HTTP: `/metrics`, `/healthz`, `/readyz`. It is a port of its own, so that the port clients reach shows nothing. It has no TLS and no password, and nothing a client sent is on
-  it: no name, session or key, and an unknown operation counts as "other", so no client can add a series. 16 connections at once, 5 s and 8 KB each.
+  it: no name, session or key, and an unknown operation counts as "other", so no client can add a series. 16 connections at once, 5 s and 8 KB each. (Since "The metrics page is asked no more often than it can bear" the oldest makes room for a new one.)
 - **Ready** is: it knows a leader, has applied all but `ready_lag` (1,000) of what it has heard to be committed, and its disk answers. What it has heard is the leader's commit index in this term, or the snapshot it is being sent. Until an
   entry of the term is committed nobody knows how much of the log is, so all of it is taken to be.
 - **Live** is only that it runs. A server that is alone or whose disk hangs is live: a restart helps neither.
@@ -7752,7 +7752,7 @@ leader), a slow disk (`raft_sync_seconds` 601 ms on that server, 1,604 entries b
 
 **Not covered:**
 - **A server that stopped or failed** closes the port, so `raft_failed` is seen only by the program it is in. No answer means not live.
-- **Nothing limits how often** a page is asked for. 16 that ask without pause took a commit from 4 to 33 ms, with all servers and askers in one process.
+- **Nothing limits how often** a page is asked for. 16 that ask without pause took a commit from 4 to 33 ms, with all servers and askers in one process. (Fixed since: "The metrics page is asked no more often than it can bear".)
 - **Ready with `copy_limit=None`** does not look at the disk, and with `check_quorum=False` a leader that lost its majority goes on being ready.
 - **A server far behind** can be ready for a moment (2 of 247 looks, some 5 ms) while its leader offers it an older snapshot than its newest, or before the leader itself has committed in its term if the server's own log is short.
 - `propose()` and `read()` in the server's own process are not among the answers counted.
@@ -8222,7 +8222,7 @@ Dated 2026-12-25; the third piece of phase 6 of `PRODUCTION_PLAN.md`.
 
 **The review of the page,** independent, with some hundred attacks, found the first of the two above, by trying "to crash a server with what it sends". It found no way to pass as a server, to use another's session or to get the servers' own entries into the log. And it found the page wrong in these, all corrected:
 
-- The metrics' port, without a certificate, took a cluster from 1,816 writes a second to 256 (64 connections).
+- The metrics' port, without a certificate, took a cluster from 1,816 writes a second to 256 (64 connections). (Fixed since: "The metrics page is asked no more often than it can bear".)
 - A share of the turns for each name is not the default.
 - A clock ends no session by itself; a full table does.
 - `authorize` is not asked about sessions, so a client that may do nothing can still open its share and learn who leads. An administrator can stop the service.
@@ -8243,7 +8243,7 @@ Dated 2026-12-25; the third piece of phase 6 of `PRODUCTION_PLAN.md`.
 - A log that grows for as long as nobody puts the state right: it ends as a full disk does.
 - A state between 1 and 2 GiB, which was snapshotted before, is not any more.
 - On 3.11 a `read()` in the same process that raises `StopIteration` stops the server, as before.
-- How often the metrics are asked for. It is on the page, not limited.
+- How often the metrics are asked for. It is on the page, not limited. (Fixed since: "The metrics page is asked no more often than it can bear".)
 - Nobody outside the project has looked at it (phase 7), and there is no address for reports (decision 3).
 
 **Tests:** `test_threats.py` (18), and one each in `test_node_paths.py`, `test_storage.py` and `test/snapshots.test.ts`; `test_operations.py` sends the example what it must refuse. **Mutants:** 38 in Python and 2 in TypeScript, all caught.
@@ -8503,3 +8503,46 @@ Where each job has a certificate and a name of its own that lives for an hour, t
 12 of the 20 errors that it planted lived; those that change what is said have tests now.
 
 **Tests:** `test_client_certificates.py` (18), the guide's alert in `test_operations.py`, and the lists of all metrics. **Mutants:** 67, all caught. Seven older ones, whose code moved or was there twice, were re-anchored.
+
+## The metrics page is asked no more often than it can bear
+
+Dated 2026-12-26. The metrics' port has no certificate, and "What a server reports" and the threat model left open that nothing limited how often it was asked.
+
+**Measured,** three servers on this Mac, 16 clients writing, and one program with 64 connections at the leader's port. Writes a second without it and with it, over 4 s:
+
+| it | before (three runs) | now (two runs) |
+| --- | --- | --- |
+| asks for `/metrics` | 8,834–9,159 to 1,472–1,512 | 8,605 and 8,825 to 8,491 and 8,680 |
+| asks for `/healthz` | 8,864–9,040 to 5,068–5,228 | 8,416 and 8,811 to 8,252 and 8,627 |
+| connects and goes away | 8,999–9,081 to 4,202–4,922 | 8,672 and 8,811 to 8,402 and 8,500 |
+
+One that asked for a page meanwhile, as a monitoring does, had it 11 times of 24 before in the first two, and else was cut off at once; now 16 of 16, in 0.65 s at most. In the third it had none, before or now.
+
+Before, such a flood used up this Mac's 16,384 ports in seconds, which spoils whatever is measured in the next half minute: each run waited for them.
+
+**The design:**
+
+- **100 connections are taken in a second, after 16 at once,** and the rest are left where they are, in the system's queue. To take one and refuse it would cost nearly as much as an answer: the third row is what that costs. asyncio's own listener takes all that wait, 100 at a time, and cannot be told to stop for a while, so `Status` has it bind the addresses and
+  accepts from them itself.
+- **The queue is of 100,** so that one that finds it full waits a second and not longer: that is what an orchestrator's probe has by default.
+- **Not by address.** The limit is for all together, as one who floods can have many addresses, and the address is known only once a connection is taken.
+- **The oldest of the 16 open ones makes room for a new one.** Before, 16 that said nothing kept every other out for 5 s, again and again. What is ended is one that says nothing, does not read, or has not finished its request: a slow one can be cut in a flood, and one that asks at once is answered at once.
+- **The addresses take turns,** where the name has several, so that a flood at one does not shut out the other.
+- **One that cannot be taken counts too,** as when the process has no more files, or it would be tried without a pause. That shortage is a warning in the log, once a minute.
+
+**What it does not cover:** the monitoring behind one that connects without a pause mostly gets no answer, as before: the queue is full and the system turns the others away. Only a network that lets nobody but the monitoring in helps there, which the threat model says. The limit is for the whole port, and is not an option.
+All of it was measured on macOS, which refuses one that finds the queue full. Linux is said to let it wait and try again instead; that was not run.
+
+**Review.** One independent review, in its own copy. It found no leak, busy loop or listener that stays silent, in 300 starts and stops and some 17,000 connections a run that broke off at any moment. It changed the numbers, which were 20 a second:
+
+| found | then | now |
+| --- | --- | --- |
+| 30 connections a second, which is no flood, filled the queue; six probes with 1 s each | 1 of 6 answered (6 of 6 before the change) | 6 of 6, in 0.08 s |
+| 64 connections that each connect 20 times a second at most | 0 of 6 (6 of 6 before) | 6 of 6, in 0.99 s |
+| 64 that connect and say nothing | 0 of 6, and 0 of 6 before | 6 of 6, in 0.5 s |
+| a process without more files said nothing, where asyncio had said it | not in the log | a warning |
+| the test of the rate failed where the processor was busy | 10 of 20 passed on 3.11, 5 of 20 on 3.15 | 20 of 20 on both; the rate is tested by a clock of its own |
+
+12 of the 23 errors that it planted lived, most as the tests put in numbers of their own, or one address. Those that matter have tests now.
+
+**Tests:** 11 new ones in `test_metrics.py`, and three there that say more than before. **Mutants:** 29, all caught. Two older ones were re-anchored.

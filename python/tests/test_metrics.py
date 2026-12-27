@@ -3,8 +3,10 @@
 import asyncio
 import contextlib
 import dataclasses
+import errno
 import json
 import logging
+import socket
 import random
 import re
 import shutil
@@ -645,11 +647,13 @@ class StatusTest(unittest.IsolatedAsyncioTestCase):
             idle = [await asyncio.open_connection(*self.at) for _ in range(3)]
             idle[0][1].write(b"GET /met")
             await until(lambda: len(self.status._tasks) == 3)
-            r, w = await asyncio.open_connection(*self.at)
+            self.assertEqual((await self.get("/metrics"))[0], 200)  # in the place of the oldest, and of no other
             with contextlib.suppress(ConnectionError):
-                self.assertEqual(await asyncio.wait_for(r.read(), 10), b"")
-            self.assertEqual(len(self.status._tasks), 3)
-            w.close()
+                self.assertEqual(await asyncio.wait_for(idle[0][0].read(), 10), b"")
+            await until(lambda: len(self.status._tasks) == 2)
+            self.assertFalse(idle[1][0].at_eof() or idle[2][0].at_eof())
+            idle[1][1].write(b"GET /metrics HTTP/1.1\r\n\r\n")
+            self.assertIn(b" 200 ", await asyncio.wait_for(idle[1][0].read(), 10))
             for _, w in idle:
                 w.close()
             await until(lambda: not self.status._tasks)
@@ -663,17 +667,217 @@ class StatusTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_one_that_does_not_read_its_answer_is_let_go(self) -> None:
         self.status.metrics = lambda: "a" * (32 << 20)
-        with mock.patch.object(status_module, "WAIT", 0.3):
-            r, w = await asyncio.open_connection(*self.at, limit=1000)
+        opened, made = asyncio.open_connection, []
+
+        async def noted(*args: Any, **kw: Any) -> Any:
+            made.append(await opened(*args, **kw))
+            return made[-1]
+
+        with mock.patch.object(status_module, "WAIT", 0.3), mock.patch.object(asyncio, "open_connection", noted):
+            r, w = await opened(*self.at, limit=1000)
             w.write(b"GET /metrics HTTP/1.1\r\n\r\n")
             await until(lambda: len(self.status._tasks) == 1)
             await until(lambda: not self.status._tasks)
+            self.assertTrue(made[0][1].transport.is_closing())  # not only its socket is closed
             w.close()
+
+    async def test_so_many_are_taken_in_a_second_and_the_others_wait_and_are_answered(self) -> None:
+        took: list[float] = []
+        begin = self.status._begin
+
+        def noted(s: socket.socket) -> None:
+            took.append(asyncio.get_running_loop().time())
+            begin(s)
+
+        with mock.patch.object(status_module, "EACH_SECOND", 10.0), mock.patch.object(status_module, "BURST", 4), \
+                mock.patch.object(self.status, "_begin", side_effect=noted):
+            got = await asyncio.gather(*(self.get("/metrics") for _ in range(12)))
+        self.assertEqual([g[0] for g in got], [200] * 12)
+        self.assertGreater(took[-1] - took[0], 0.79)  # four at once, and 0.1 s for each of the last eight
+
+    async def test_sixteen_are_taken_at_once_and_then_one_each_hundredth_of_a_second(self) -> None:
+        """By a clock of the test's own, with the numbers as they are."""
+        loop, real, took = asyncio.get_running_loop(), self.status._sockets[0], []
+        start = clock = 1000.0
+        full = mock.Mock()
+        full.fileno.return_value = real.fileno()
+        full.accept.return_value = (None, None)
+        self.status._sockets = [full]
+        due: list[float] = []
+
+        def call_at(when: float, f: Any) -> mock.Mock:
+            self.assertEqual(f, self.status._listen)
+            due.append(when)
+            return mock.Mock()
+
+        try:
+            with mock.patch.object(loop, "time", lambda: clock), mock.patch.object(loop, "call_at", call_at), \
+                    mock.patch.object(self.status, "_begin", lambda s: took.append(round(clock - start, 6))):
+                for start, n in ((1000.0, 40), (1010.0, 20)):  # and as many at once again after a pause
+                    clock = start
+                    for _ in range(n):
+                        if self.status._again is not None:
+                            clock = max(clock, due[-1])
+                            self.status._listen()
+                        self.status._take()
+        finally:
+            self.status._sockets, self.status._again, self.status._free = [real], None, float("-inf")
+        self.assertEqual(took, [round(max(0, i - 15) / 100, 6) for n in (40, 20) for i in range(n)])
+
+    async def test_the_seventeenth_that_is_open_ends_the_first(self) -> None:
+        pairs = [socket.socketpair() for _ in range(17)]
+        for a, _ in pairs:
+            self.status._begin(a)
+        self.assertEqual([t.cancelling() for t in self.status._tasks], [1] + [0] * 16)
+        await self.status.stop()
+        for _, b in pairs:
+            b.close()
+
+    async def test_a_name_with_two_addresses_is_served_at_both_and_waits_at_both(self) -> None:
+        try:
+            with socket.create_server(("::1", 0), family=socket.AF_INET6):
+                pass
+        except OSError:
+            self.skipTest("no IPv6 here")
+        port = free_ports(1)[0]
+        both = Status(cast(Any, (["127.0.0.1", "::1"], port)), lambda: "a 1\n", lambda: self.well)
+        made: list[asyncio.Server] = []
+        start_server = asyncio.start_server
+
+        async def noted(*args: Any, **kw: Any) -> asyncio.Server:
+            made.append(await start_server(*args, **kw))
+            return made[-1]
+
+        with mock.patch.object(status_module, "EACH_SECOND", 2.0), mock.patch.object(status_module, "BURST", 1), \
+                mock.patch.object(both, "_take", wraps=both._take) as take:
+            with mock.patch.object(asyncio, "start_server", noted):
+                await both.start()
+            try:
+                self.assertEqual((len(both._sockets), made[0].is_serving(), list(made[0].sockets)), (2, False, []))
+                for host in ("::1", "127.0.0.1"):  # with nobody at the other, who would have both looked at
+                    code, _, body = await self.ask(b"GET /metrics HTTP/1.1\r\n\r\n", (host, port))
+                    self.assertEqual((code, body), (200, "a 1\n"))
+                for _ in range(2):
+                    await self.ask(b"GET /metrics HTTP/1.1\r\n\r\n", ("127.0.0.1", port))
+                    self.assertIsNotNone(both._again)
+                    before = take.call_count
+                    waiting = [await asyncio.open_connection(h, port) for h in ("127.0.0.1", "::1")]
+                    await asyncio.sleep(0.2)
+                    self.assertLessEqual(take.call_count - before, 1)
+                    for _, w in waiting:
+                        w.close()
+            finally:
+                await both.stop()
+
+    async def test_those_that_wait_cost_nothing_and_are_not_taken_before_their_turn(self) -> None:
+        with mock.patch.object(status_module, "EACH_SECOND", 0.5), mock.patch.object(status_module, "BURST", 1), \
+                mock.patch.object(self.status, "_take", wraps=self.status._take) as take:
+            self.status._pause()
+            self.status._listen()
+            self.assertEqual((await self.get("/metrics"))[0], 200)
+            waiting = [await asyncio.open_connection(*self.at) for _ in range(5)]
+            before = take.call_count
+            await asyncio.sleep(0.5)
+            self.assertEqual((take.call_count, len(self.status._tasks)), (before, 0))
+            await asyncio.wait_for(self.status.stop(), 2)  # which leaves no timer that would listen again
+            self.assertEqual((self.status._again, self.status._sockets), (None, []))
+            for r, w in waiting:
+                with contextlib.suppress(ConnectionError):
+                    self.assertEqual(await asyncio.wait_for(r.read(), 2), b"")
+                w.close()
+
+    async def test_an_address_that_is_asked_without_pause_does_not_shut_out_another(self) -> None:
+        a, b = socket.create_server(("127.0.0.1", 0)), socket.create_server(("127.0.0.1", 0))
+        for s in (a, b):
+            s.setblocking(False)
+            self.status._sockets.append(s)
+        opened = [socket.create_connection(a.getsockname()) for _ in range(4)] + [socket.create_connection(b.getsockname())]
+        took: list[int] = []
+
+        def begin(s: socket.socket) -> None:
+            took.append(s.getsockname()[1])
+            s.close()
+
+        with mock.patch.object(self.status, "_begin", side_effect=begin):
+            for _ in range(3):
+                self.status._again = None
+                self.status._free = float("-inf")
+                self.status._take()
+        self.assertEqual(sorted(took[:2]), sorted(s.getsockname()[1] for s in (a, b)))
+        self.assertEqual(took[2], a.getsockname()[1])
+        for s in opened:
+            s.close()
+
+    async def test_a_connection_that_cannot_be_taken_counts_as_one_and_ends_nothing(self) -> None:
+        real, bad = self.status._sockets[0], mock.Mock()
+        bad.fileno.return_value = real.fileno()
+        bad.accept.side_effect = OSError(errno.ECONNABORTED, "planted")
+        self.status._sockets = [bad]
+        with mock.patch.object(status_module, "BURST", 1):
+            with self.assertLogs("raft_kv.status", logging.DEBUG) as logs:
+                with mock.patch.object(self.status, "_pause", wraps=self.status._pause) as pause:
+                    self.status._take()
+                self.status._take()
+            pause.assert_called_once()
+        self.assertEqual((bad.accept.call_count, len(logs.output)), (1, 1))
+        self.assertIsNotNone(self.status._again)
+        self.status._sockets = [real]
+        bad.accept.side_effect = BlockingIOError
+        self.assertEqual((await self.get("/metrics"))[0], 200)
+        self.status._sockets.insert(0, bad)
+        await until(lambda: self.status._again is None)
+        free = self.status._free
+        self.status._take()
+        self.assertEqual((self.status._free, self.status._tasks), (free, {}))  # none waited: it does not count
+        self.status._sockets.remove(bad)
+
+    async def test_a_process_that_has_no_more_files_says_so_once_a_minute(self) -> None:
+        real, bad, loop, clock = self.status._sockets[0], mock.Mock(), asyncio.get_running_loop(), 0.0
+        bad.fileno.return_value = real.fileno()
+        self.status._sockets = [bad]
+        with self.assertLogs("raft_kv.status", logging.DEBUG) as logs, mock.patch.object(loop, "time", lambda: clock), mock.patch.object(loop, "call_at"):
+            for clock, no in ((1000.0, errno.EMFILE), (1059.0, errno.ENFILE), (1060.0, errno.ENOBUFS), (1200.0, errno.ECONNABORTED), (1201.0, errno.ENOMEM)):
+                bad.accept.side_effect = OSError(no, "planted")
+                self.status._again = None
+                self.status._take()
+        self.status._sockets, self.status._again, self.status._free = [real], None, float("-inf")
+        self.assertEqual([r.levelname for r in logs.records], ["WARNING", "DEBUG", "WARNING", "DEBUG", "WARNING"])
+
+    async def test_one_that_ends_before_it_began_is_closed(self) -> None:
+        a, b = socket.socketpair()
+        with a, b:
+            b.settimeout(2)
+            self.status._begin(a)
+            await self.status.stop()
+            self.assertEqual((a.fileno(), b.recv(1), self.status._tasks), (-1, b"", {}))
+
+    async def test_when_every_place_is_about_to_end_a_new_one_is_taken_all_the_same(self) -> None:
+        pairs = [socket.socketpair() for _ in range(3)]
+        with mock.patch.object(status_module, "CONNECTIONS", 1):
+            for a, _ in pairs:
+                self.status._begin(a)
+            self.assertEqual([t.cancelling() for t in self.status._tasks], [1, 1, 0])
+            pairs[2][1].setblocking(False)
+            loop = asyncio.get_running_loop()
+            await loop.sock_sendall(pairs[2][1], b"GET /metrics HTTP/1.1\r\n\r\n")
+            self.assertIn(b" 200 ", await asyncio.wait_for(loop.sock_recv(pairs[2][1], 1000), 5))
+        for _, b in pairs:
+            b.close()
+
+    async def test_a_start_that_fails_half_way_leaves_no_listener(self) -> None:
+        other = Status(("127.0.0.1", free_ports(1)[0]), str, lambda: self.well)
+        with mock.patch.object(status_module, "BACKLOG", "x"), self.assertRaises(TypeError):
+            await other.start()
+        self.assertEqual(other._sockets, [])
+        await other.start()  # the port is free again
+        await other.stop()
 
     async def test_stop_ends_those_that_are_open_and_may_come_first_or_twice(self) -> None:
         r, w = await asyncio.open_connection(*self.at)
         await until(lambda: len(self.status._tasks) == 1)
+        listeners = list(self.status._sockets)
         await asyncio.wait_for(self.status.stop(), 2)
+        self.assertEqual([s.fileno() for s in listeners], [-1])
         with contextlib.suppress(ConnectionError):
             self.assertEqual(await asyncio.wait_for(r.read(), 2), b"")
         w.close()
