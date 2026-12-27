@@ -349,6 +349,8 @@ class OldDirectoryTest(unittest.IsolatedAsyncioTestCase):
                 await self.lead(1)
                 two = await self.lead(2)
                 t = two.view().term
+                # Stopped before 2 had heard it in this term, 1 would be told of the term before (CI, and 6 of 32 runs with slow syncs).
+                await until(lambda: two._heard[1][1].term == t)
                 for i in (1, 5 - knows):
                     await self.c.stop(i)
                 self.restore(1)

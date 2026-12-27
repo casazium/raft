@@ -51,8 +51,14 @@ def run(*argv: str) -> tuple[int, str, str]:
     return code, out.getvalue(), err.getvalue()
 
 
+#: Election timeouts (ms) for a test that has a server hand over: it has the longest of them for that, and a slow disk takes 0.3 s and more.
+PATIENT = (1000, 4000)
+
+
 class PlainServers(unittest.IsolatedAsyncioTestCase):
     """Servers without TLS, `n` of which are voters at first."""
+
+    elections = (300, 600)  # ms
 
     async def asyncSetUp(self) -> None:
         self.root = tempfile.mkdtemp()
@@ -61,7 +67,8 @@ class PlainServers(unittest.IsolatedAsyncioTestCase):
         self.log = keep(self)
 
     def server(self, i: int, **kw: Any) -> Server:
-        cfg = RaftConfig(random=random.random, batch=True, initial_voters=self.voters, election_timeout_min_ms=300, election_timeout_max_ms=600)
+        cfg = RaftConfig(random=random.random, batch=True, initial_voters=self.voters, election_timeout_min_ms=self.elections[0],
+                         election_timeout_max_ms=self.elections[1])
         s = Server(i, self.addrs, ready(os.path.join(self.root, str(i)), i), Store(), cfg, sync_mode="fsync", **{"admins": "anyone", **kw})
         self.servers[i] = s
         self.addAsyncCleanup(s.stop)
@@ -93,6 +100,7 @@ class PlainServers(unittest.IsolatedAsyncioTestCase):
 
 class ChangesTest(PlainServers):
     async def test_a_server_is_added_leads_and_the_old_one_removed(self) -> None:
+        self.elections = PATIENT
         lead = await self.cluster(3, 1)
         four = self.server(4)
         await four.start()
@@ -101,6 +109,7 @@ class ChangesTest(PlainServers):
         self.assertLessEqual(lead.view().config_index, lead.view().commit_index)
         self.assertEqual(await self.cli("transfer", "4"), (0, "server 4 leads\n", ""))
         self.assertEqual(four.view().role, "leader")
+        await until(lambda: four._node().committed_in_term(), 10)  # before that it refuses a change
         code, out, err = await self.cli("remove", str(lead.id))
         self.assertEqual((code, out, err), (0, f"server {lead.id} is no longer a voter, and still runs: stop it\n", ""))
         self.assertNotIn(lead.id, four.view().voters)
@@ -229,6 +238,7 @@ class ChangesTest(PlainServers):
         self.assertEqual(lead.view().voters, (1, 2, 3))
 
     async def test_asked_of_one_that_does_not_lead(self) -> None:
+        self.elections = PATIENT
         lead = await self.cluster()
         other = next(s for s in self.servers.values() if s is not lead)
         for do in ("add", "remove", "transfer"):
@@ -403,6 +413,7 @@ class RightsTest(WithServers):
     async def test_only_the_admins_named_and_whatever_authorize_says(self) -> None:
         for n in ("ops", "app"):
             self.certs.sign(n, f"raft://client/{n}")
+        self.elections = PATIENT
         lead = await self.cluster(admins=["ops"], authorize=lambda *_: True)
         self.log = keep(self)
         at = ",".join("%s:%d" % a for a in self.front.values())

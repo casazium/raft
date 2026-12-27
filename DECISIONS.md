@@ -7117,6 +7117,9 @@ told, hence the claim kept per run. With it, 16 of 16 copies that led were caugh
 held by a hung disk, now under Not covered. A test now shows what a new run is told. It found no healthy server stopped: by reading every send, and in 10 process runs with about
 860 power cuts, over batching, leases, transfers and membership changes.
 
+(Since 2026-12-27 `test_a_backup_from_an_earlier_term_is_found_by_either_peer` waits until the leader has heard the server in the newest term. It failed once on CI, and in 6 of 32 runs with 0.1 to 0.15 s added to each sync: stopped before
+that, the server's copy was still refused, but for the term before, which was all that the leader had heard. Now 0 of 32.)
+
 ## A port for clients
 
 Dated 2026-12-21; phase 2a of `PRODUCTION_PLAN.md`, its first item. Peers and clients shared one port, told
@@ -7905,6 +7908,10 @@ Of the 24 bugs it planted 19 lived. Each has a test now, but for those in code t
 failed 20 of 20; it ends its side alone now, 0 of 20.
 
 **Mutants:** 87, all caught. Three older ones whose code moved were re-anchored, with the same intent and tests.
+
+(Since 2026-12-27 three tests in `test_admin.py` that hand over give the cluster election timeouts of 1 to 4 s, and one of them waits for the new leader's first commit before it asks for a change. A server has the longest election timeout to take over,
+which was 0.3 or 0.6 s, and if it does not the command says so and exits with 1 or 3. `test_only_the_admins_named_and_whatever_authorize_says` failed so once on CI, and in 3 of 24 runs with 0.2 to 0.3 s added to each sync, now 0 of 12;
+`test_a_server_is_added_leads_and_the_old_one_removed` in 8 of 8 with 0.3 s, now 0 of 8.)
 
 ## Addresses in the log
 

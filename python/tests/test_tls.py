@@ -349,13 +349,16 @@ async def led(servers: dict[int, Server], command: Any) -> Server:
 
 
 class WithServers(WithCerts):
+    elections = (150, 300)  # ms
+
     async def asyncSetUp(self) -> None:
         self.root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.root, True)
         self.servers: dict[int, Server] = {}
 
     def make(self, i: int, tls: Optional[TLS] = None, client_port: bool = True, **kw: Any) -> Server:
-        s = Server(i, self.peers, ready(os.path.join(self.root, str(i)), i), Store(), RaftConfig(random=random.random, batch=True),
+        s = Server(i, self.peers, ready(os.path.join(self.root, str(i)), i), Store(),
+                   RaftConfig(random=random.random, batch=True, election_timeout_min_ms=self.elections[0], election_timeout_max_ms=self.elections[1]),
                    sync_mode="fsync", client_addresses=self.front if client_port else None, tls=tls or self.certs.tls(f"server/{i}"), **kw)
         self.servers[i] = s
         self.addAsyncCleanup(s.stop)
