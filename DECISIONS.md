@@ -8807,7 +8807,7 @@ Each time that it was not, a write to the peer was waiting for the socket, and n
 **What it does not cover:**
 
 - **A way so slow that over five times `silence` pass between two lumps** is dialed again before a large message is through: with the default timeouts, one of less than some 0.19 MB/s to or from Linux. This is worse than before where an earlier answer had ended the count: over 0.15 MB/s 6 MB arrived after 40 s, and now not in 60. Where nothing had been answered since that message was begun, one `silence` was and is enough.
-- **A starved follower's own watch** can find its leader silent on such a way, and close the connection that the data comes by. The reviewer saw it at 2 MB/s, before this change and after it.
+- **A starved follower's own watch** can find its leader silent on such a way, and close the connection that the data comes by. The reviewer saw it at 2 MB/s, before this change and after it. (Fixed since: "A server on a slow way hears a large message as it comes".)
 
 **Review.** One independent review, in its own copy, of a first version that began the ordinary count as soon as a write was found waiting. It changed the design:
 
@@ -8821,3 +8821,35 @@ Each time that it was not, a write to the peer was waiting for the socket, and n
 It then looked at the second version. Adding a server over 1.2 MB/s went as before the change (44.1 s, no silence, one connection), and a frozen one was noticed 12 of 12 times. It found that a new test failed on Linux each time, where a connection that nothing reads takes 4.6 MB, not 1: it now sends enough for both. It found that the count could begin with messages that nothing answers while one that will be answered waited behind them, which cut off a slow way: it no longer does. And it measured the case on Linux above, which is left as it is: a longer wait would notice a mute peer later for everyone.
 
 **Tests:** 8 in `test_waiting.py` (`MuteTest`). One of the section above failed on Linux in 1 of 40 runs, with the transport of then as well: what the first connection still had can come among what the second brings, and it took that for a gap. It now looks at the later messages alone. **Mutants:** 12, and seven older ones re-anchored.
+
+## A server on a slow way hears a large message as it comes
+
+Dated 2026-12-28. A server that asks a peer something, and hears nothing for `silence`, closes that peer's connections to it and dials it again. It heard from a peer only once a message was whole. A follower that is far behind is sent up to 64 entries in one message. While that is on its way it hears no leader, asks for votes, and the answers wait behind the message. So after one `silence` it closed the connection that brought it what it lacked, and the leader began the message again.
+
+**Measured:** three servers on this Mac with the default timeouts (`silence` is 1 s). One was down while 400 values of 50 KB were written, and came back over a way of so many MB/s:
+
+| way | before | now |
+| --- | --- | --- |
+| 1 MB/s | not in 55 s, and none of the entries: 43 silences at the follower | after 44.7 s, no silence |
+| 2 MB/s, 3 runs each | not in 45 s, 64 entries of 417: 32 silences each time | after 19.5, 23.5 and 25.6 s, no silence |
+| 4 MB/s, 5 runs each | after 9.5 to 18.0 s | after 10.5 to 17.0 s |
+| 8 MB/s, 5 runs each | after 7.5 to 11.0 s | after 7.5 to 10.0 s |
+
+Between two transports alone, a message of 3 MB over 1 MB/s never arrived in 15 s (11 silences), and now does after 3.3 s.
+
+**The design:** a peer is heard from with each part of a message. `read_frame` reads what a peer sends in the parts that come, and says so at each; a message that is whole counts as before, being its own last part. One that stops inside a message is silent as before, from the next thing that it is asked.
+
+- **It costs nothing that was measured:** 100 B, 100 KB and 8 MB a message took 9, 260 and 20,000 µs before and after. For 8 MB the peak memory of both ends was some 400 MB, not 770: asyncio had gathered the whole message in its own buffer first.
+- **Clients' connections are read as before.** Nothing is timed there by what comes.
+
+**What it does not cover:**
+
+- **The leader's own count.** It ends only as the follower says something, and a new server that is being added asks for no votes. So the leader still cuts it off where a message takes longer than `silence`. Over 1 MB/s, with values of 50 KB and the default timeouts, that was 7 times (11 before), and it was added after 30.0 s (25.0 before; one run each). Over 0.5 MB/s, with 150 ms for each answer and election timeouts of 500 ms, it was not added in 60 s, before or now (2 runs each, 3 to 19 silences at the leader).
+- **A cut in one direction is noticed later.** If what a server writes to a peer is lost, while a large message from that peer goes on coming, the server finds out only once that is through: after 9.8 s and not 1.0, for 10 MB at 1 MB/s. Its answers and votes are lost until then. What comes says that the peer is there, and not that it hears.
+- **Memory for a message in very small parts,** without TLS: a message of 4 MB that comes 2 bytes at a time takes 83 MB until it is whole, and 5 MB at 100 bytes. With TLS it was so before. A `bytearray` takes no more than it holds, but at 8 MB a message had the peak of before again (some 750 MB).
+- **The follower still hears no leader meanwhile,** and asks for votes. With `preVote`, the default, it gets none and raises no term.
+- **Catching up took about twice as long as the bytes need** (21 MB over 2 MB/s). Why was not looked into.
+
+**Review.** One independent review, in its own copy, found no fault in how messages are read, and measured the same with real servers. It found the last two of the limits above, that the first was understated, and that no test noticed if a part ended only one of the two counts: one does now. A leader frozen while it sent a large message was found silent after 1.9 s, and after 1.2 to 1.5 before, as what the system still held came first. The next leader was there after 0.4 s, and 0.3 before.
+
+**Tests:** 6 in `test_starved.py`. On the commit before each fails, the two of `read_frame` alone for want of the argument. **Mutants:** 9, and two older ones re-anchored.

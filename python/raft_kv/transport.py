@@ -141,8 +141,22 @@ def encode(v: Any, ascii: bool = False) -> bytes:
     return _LEN.pack(len(payload)) + payload
 
 
-async def read_frame(reader: Reader, max_frame: int) -> Optional[Any]:
-    """The next frame's value, or None at a clean end of stream. Raises ValueError on a bad frame."""
+async def _payload(reader: Reader, n: int, some: Callable[[], None]) -> bytes:
+    """As reader.readexactly(n), calling `some` as each part comes."""
+    parts: list[bytes] = []  # a bytearray that grows took twice the memory at its peak, for 8 MB
+    left = n
+    while left:
+        part = await reader.read(left)
+        if not part:
+            raise asyncio.IncompleteReadError(b"".join(parts), n)
+        some()
+        parts.append(part)
+        left -= len(part)
+    return b"".join(parts)
+
+
+async def read_frame(reader: Reader, max_frame: int, some: Optional[Callable[[], None]] = None) -> Optional[Any]:
+    """The next frame's value, or None at a clean end of stream. Raises ValueError on a bad frame. `some` is called as each part of its payload comes."""
     try:
         head = await reader.readexactly(_LEN.size)
     except asyncio.IncompleteReadError as e:
@@ -153,7 +167,7 @@ async def read_frame(reader: Reader, max_frame: int) -> Optional[Any]:
     if n == 0 or n > max_frame:
         raise ValueError(f"frame of {n} bytes (limit {max_frame})")
     try:
-        payload = await reader.readexactly(n)
+        payload = await reader.readexactly(n) if some is None else await _payload(reader, n, some)
     except asyncio.IncompleteReadError:
         raise EndedInside("connection ended inside a frame") from None
     try:
@@ -820,13 +834,19 @@ class Transport:
                         self.on_error(f"closed a connection from {frm} left from before it restarted")
                         other.cancel()  # its finally closes it and forgets it
             mine[task] = boot if type(boot) is int else None
+            peer = self._peers[frm]
+
+            def heard() -> None:
+                peer.unanswered = peer.stuck = None
+
             while True:
-                msg = await read_frame(reader, self.max_frame)
+                # Heard from with each part of a message, and not once it is whole: on a slow way a large one takes longer than `silence`, with what
+                # the peer answers behind it. Closed for that, the connection would never bring it.
+                msg = await read_frame(reader, self.max_frame, heard)
                 if msg is None:
                     return
                 check_message(frm, msg)
                 self.received += 1
-                self._peers[frm].unanswered = self._peers[frm].stuck = None  # heard from
                 self.on_message(frm, msg)
                 if self.flow is not None:
                     await self.flow()
