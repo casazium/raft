@@ -76,6 +76,16 @@ class TellTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(self.gone), {"it refused this server"})
         self.assertEqual(two.received, 0)
 
+    async def test_it_waits_for_the_other_to_hang_up(self) -> None:
+        """Whether a reason is lost if it does not is the system's to say: macOS throws away what was not read when the connection is reset, and Linux may not."""
+        await self.transport(2, saying("no"), connect_timeout=5.0)
+        r, w = await self.dial({"raft": 1, "from": 1}, b"x" * 100_000)
+        self.assertEqual(await asyncio.wait_for(read_frame(r, REASON_MAX), 2), {"refused": "refused server 1: no"})
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(r.read(1), 0.3)
+        w.write_eof()
+        self.assertEqual(await asyncio.wait_for(r.read(1), 2), b"")
+
     async def test_who_is_told_what(self) -> None:
         two = await self.transport(2, saying("no"), connect_timeout=5.0)
         unhandled: list[Any] = []

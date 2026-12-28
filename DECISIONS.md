@@ -8730,7 +8730,8 @@ A new server that starts before it is added is refused until then, and says so, 
 - **Without TLS** whoever reaches the port is told the cluster's name and its initial voters. Neither lets it do what it could not: a hello without them is taken.
 - **A flood of hellos that are refused** costs more than it did, though no more than a bound: at the reviewer's 450 connections that sent without end, 181 MB and not 84, and the loop up to 24 ms late and not 5. No leader was lost.
 
-**Tests:** `test_refused.py`, 18, and six older ones that took any refusal for silence. **Mutants:** 30, all caught, 3 of 3 each.
+**Tests:** `test_refused.py`, 19, and six older ones that took any refusal for silence. **Mutants:** 30, all caught, 3 of 3 each. (One, that hangs up at once, was caught on macOS only, and was
+missed in CI on Ubuntu: its test looked for a reason that was lost. Another now looks for the wait itself.)
 
 **Review.** One independent review, in its own copy, of a first version that sent the refuser's own line from its log. It changed the design:
 
