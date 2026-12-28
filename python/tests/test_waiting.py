@@ -10,17 +10,18 @@ from raft_kv.tls import Keys, Reader, Secure
 from raft_kv.transport import BUFFERED, Transport, encode, read_frame
 
 from .test_tls import WithCerts
-from .test_transport import free_ports, msg, until
+from .test_transport import ask, free_ports, msg, until
 
 MB = 1 << 20
 
 
-class WaitingTest(WithCerts):
+class WithSlowPeer(WithCerts):
     async def asyncSetUp(self) -> None:
         self.addrs = {i + 1: ("127.0.0.1", p) for i, p in enumerate(free_ports(2))}
         self.got: list[int] = []
         self.reads = asyncio.Event()  # until it is set the other end takes nothing after the hello
         self.connections: list[asyncio.StreamWriter] = []
+        self.rate = 0  # bytes a second that it takes all the same, and does not look at
 
     async def start(self, tls: bool = False, **kw: Any) -> Transport:
         """Server 1, connected to one in server 2's place that reads when it is told to."""
@@ -34,6 +35,10 @@ class WaitingTest(WithCerts):
                     r = s = Secure(plain, w, two.peers)
                     await s.handshake()
                 await read_frame(r, MB)
+                while self.rate:
+                    if not await r.read(self.rate // 50):
+                        return
+                    await asyncio.sleep(0.02)
                 await self.reads.wait()
                 while (m := await read_frame(r, 8 * MB)) is not None:
                     self.got.append(m["term"])
@@ -44,7 +49,7 @@ class WaitingTest(WithCerts):
 
         listener = await asyncio.start_server(accept, *self.addrs[2])
         self.addCleanup(listener.close)
-        one = Transport(1, self.addrs, lambda *_: None, on_error=lambda _: None, silence=None, backoff_max=0.05, **kw)
+        one = Transport(1, self.addrs, lambda *_: None, on_error=lambda _: None, **{"silence": None, "backoff_max": 0.05, **kw})
         one.tls = Keys(self.certs.tls("server/1"), None) if tls else None
         await one.start()
         self.addAsyncCleanup(one.stop)
@@ -62,6 +67,8 @@ class WaitingTest(WithCerts):
         w = t.peer(2).draining
         return 0 if w is None else w.transport.get_write_buffer_size()
 
+
+class WaitingTest(WithSlowPeer):
     async def test_all_that_waits_is_within_the_limit(self) -> None:
         for tls in (False, True):
             with self.subTest(tls=tls):
@@ -106,8 +113,8 @@ class WaitingTest(WithCerts):
         await until(lambda: len(self.connections) == 2)
         self.reads.set()
         await until(lambda: 19 in self.got, 20)
-        first = next(n for n in range(20) if self.got[-(20 - n):] == list(range(n, 20)))
-        self.assertLessEqual(first, 8)  # those before it were with the system, or read and not looked at
+        # The first were with the system, or read and not looked at: those that did come may do so among the later ones.
+        self.assertEqual([n for n in self.got if n > 8], list(range(9, 20)))
         self.assertEqual((one.peer(2).dropped, one.peer(2).queued_bytes), (0, 0))
 
     async def test_the_connection_waits_at_the_same_mark(self) -> None:
@@ -131,6 +138,119 @@ class WaitingTest(WithCerts):
             self.send(one, n, 10)
         await until(lambda: one.peer(2).queued_bytes == 0, 2)
         self.assertEqual((self.buffered(one), len(one.peer(2).queue)), (0, 0))
+
+
+class MuteTest(WithSlowPeer):
+    """One that stops taking what it is sent, just after an answer: that ended the count of its silence, and the next message that starts one waits."""
+
+    async def stuck(self, first: int = MB, **kw: Any) -> tuple[Transport, asyncio.StreamWriter]:
+        """Server 1, a write of it waiting for server 2, and server 2's own connection to it."""
+        one = await self.start(**kw)
+        _, w = await asyncio.open_connection(*self.addrs[1])
+        self.addCleanup(w.close)
+        w.write(encode({"raft": 1, "from": 2}))
+        for n in range(12):
+            self.send(one, n, MB if n else first)  # which nothing answers
+        await until(lambda: one.peer(2).draining is not None and one.hears(2))
+        return one, w
+
+    def answer(self, w: asyncio.StreamWriter) -> None:
+        w.write(encode({"type": "RequestVoteReply", "term": 1, "voteGranted": True}))
+
+    def answered(self, t: Transport) -> bool:
+        """Ends the count that a write began, as an answer to what came before it does."""
+        t.peer(2).unanswered = None
+        return True
+
+    async def test_it_is_noticed_and_dialed_again_and_what_waited_comes(self) -> None:
+        for tls in (False, True):
+            with self.subTest(tls=tls):
+                one = await self.start(tls, silence=0.2)
+                for n in range(30):  # each connection takes some with it: 1 MB on macOS, 4.6 on Linux
+                    self.send(one, n, MB)
+                await until(lambda: one.peer(2).draining is not None)
+                silent: list[Any] = []
+                one.on_silent = lambda *a: silent.append(a)
+                one.send(2, ask(100, 1))
+                self.assertIsNone(one.peer(2).unanswered)  # it was not written
+                for n in (1, 2):  # the next connection is as mute
+                    await until(lambda: self.answered(one) and len(silent) == n, 5)
+                    await until(lambda: len(self.connections) == n + 1 and one.peer(2).draining is not None)
+                self.assertEqual(silent, [(2, 1.0)] * 2)
+                self.reads.set()
+                await until(lambda: 100 in self.got, 10)
+                self.assertEqual(self.got[-3:], [28, 29, 100])
+                await one.stop()
+                await self.asyncSetUp()
+
+    async def test_it_is_noticed_if_nothing_more_is_sent(self) -> None:
+        one = await self.start(silence=0.2)
+        for n in range(12):
+            one.send(2, {**ask(n, 1), "x": "y" * MB})
+        await until(lambda: one.peer(2).draining is not None)
+        await until(lambda: self.answered(one) and one.silences == 1, 5)
+
+    async def test_one_that_takes_a_large_message_slowly_is_not_silent(self) -> None:
+        """It cannot answer what it has not got yet, and dialed again it would have to be sent all of it from the start."""
+        self.rate = 2 * MB  # a second
+        one, w = await self.stuck(first=30 * MB, silence=0.4)
+        one.send(2, ask(100, 1))
+        for _ in range(20):
+            self.answer(w)
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(3.5)  # over MUTE times that
+        self.assertIsNotNone(one.peer(2).draining)
+        self.assertEqual((one.silences, len(self.connections)), (0, 1))
+
+    async def test_no_count_begins_with_what_nothing_answers(self) -> None:
+        """Though a message that will be answered waits behind it."""
+        self.rate = 16 * MB  # a second
+        one = await self.start(silence=5)
+        for n in range(16):
+            self.send(one, n, MB)
+        one.send(2, ask(100, 1))
+        looks = 0
+        while one.peer(2).asks:
+            self.assertIsNone(one.peer(2).unanswered)
+            looks += one.peer(2).draining is not None
+            await asyncio.sleep(0.01)
+        self.assertGreater(looks, 5)
+        self.assertIsNotNone(one.peer(2).unanswered)
+
+    async def test_what_is_held_back_is_no_write_that_waits(self) -> None:
+        one = await self.start(silence=0.2)
+        self.reads.set()
+        self.send(one, 1, 3 * MB)
+        await until(lambda: self.got == [1], 5)
+        one.holds = lambda _: True
+        one.send(2, ask(2, 1))
+        await asyncio.sleep(1.8)
+        self.assertEqual((one.silences, len(self.connections), self.got), (0, 1, [1]))
+
+    async def test_one_that_owes_no_answer_is_not_silent(self) -> None:
+        one, _ = await self.stuck(silence=0.2)
+        await asyncio.sleep(1.8)
+        self.assertEqual((one.silences, len(self.connections)), (0, 1))
+
+    async def test_one_that_is_slow_and_answers_is_not_silent(self) -> None:
+        one, w = await self.stuck(silence=0.3)
+        for n in range(20):  # for longer than MUTE times that, with a write waiting all the time
+            one.send(2, ask(100 + n, 1))
+            self.answer(w)
+            await asyncio.sleep(0.1)
+            self.assertIsNotNone(one.peer(2).draining)
+        self.assertEqual((one.silences, len(self.connections)), (0, 1))
+
+    async def test_it_is_dialed_once_a_silence(self) -> None:
+        one, w = await self.stuck(silence=0.2)
+        began = asyncio.get_running_loop().time()
+        self.answer(w)
+        for n in range(80):  # MUTE times that for each, while what nothing answers goes first
+            one.send(2, ask(100 + n, 1))
+            await asyncio.sleep(0.05)
+        silences, passed = one.silences, asyncio.get_running_loop().time() - began
+        self.assertGreaterEqual(silences, 2)
+        self.assertLessEqual(silences, passed / 0.2)
 
 
 if __name__ == "__main__":

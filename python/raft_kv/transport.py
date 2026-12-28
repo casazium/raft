@@ -201,6 +201,10 @@ async def read_refusal(reader: Reader, timeout: float) -> Optional[str]:
 #: Bytes that may wait in a connection's own buffer: past it no more is written there, and drain() waits (run() sets the same mark there).
 BUFFERED = 64 << 10
 
+#: How many times `silence` a write may wait for the socket without a byte taken, before the peer is held for silent. More than once: the system
+#: takes bytes in lumps, of up to 0.8 MB on macOS and 0.95 on Linux, and on a slow way there are seconds between two.
+MUTE = 5
+
 
 class _Peer:
     """Outgoing messages to one peer: a queue and the task that dials and writes."""
@@ -229,7 +233,12 @@ class _Peer:
         # When this server first wrote to the peer since it last heard from it (loop time), or None:
         # Transport._watch redials a peer that has not answered for `silence` seconds.
         self.unanswered: Optional[float] = None
-        self.asks = False  # a message that will be answered is queued and not yet written
+        # Numbers of messages: the last queued, the last taken from the queue (written or dropped), and those in it that will be answered.
+        self.pushed = self.taken = 0
+        self.asking: deque[int] = deque()
+        # What waited for the socket at _watch's last look, with an answer to come once it is through, and since when it has not moved.
+        self.left: Optional[tuple[int, int]] = None
+        self.stuck: Optional[float] = None
         # The connection's writer while a write waits for the socket's buffer to drain, which a
         # dead host's never does: redial() cuts it off rather than wait for TCP to give up.
         self.draining: Optional[Writer] = None
@@ -237,11 +246,19 @@ class _Peer:
         # The last InstallSnapshot sent: (term, index, term of index, offset), when, on which connection.
         self.snap_sent: Optional[tuple[tuple[int, int, int, int], float, int]] = None
 
-    def push(self, frame: bytes) -> None:
+    @property
+    def asks(self) -> bool:
+        """Whether a message that will be answered is queued and not yet written."""
+        return bool(self.asking)
+
+    def push(self, frame: bytes, asks: bool = False) -> None:
         self.queue.append(frame)
+        self.pushed += 1
+        if asks:
+            self.asking.append(self.pushed)
         self.queued_bytes += len(frame)
         while len(self.queue) > self.t.queue_limit or (self.queued_bytes > self.t.queue_bytes and len(self.queue) > 1):
-            self.queued_bytes -= len(self.queue.popleft())
+            self.pop()
             self.dropped += 1
         self.wake.set()
 
@@ -254,6 +271,9 @@ class _Peer:
 
     def pop(self) -> bytes:
         frame = self.queue.popleft()
+        self.taken += 1
+        if self.asking and self.asking[0] == self.taken:
+            self.asking.popleft()
         self.queued_bytes -= len(frame)
         return frame
 
@@ -314,10 +334,6 @@ class _Peer:
                 # What is still queued waits for the next connection.
                 while not closed.done() and not self.stale:
                     held = self.t.holds is not None and self.t.holds(self.id)
-                    if not held:
-                        if self.asks and self.unanswered is None:
-                            self.unanswered = loop.time()
-                        self.asks = False
                     if origin is None and self.t.origin_of is not None and self.t.origin_of() is not None:
                         # It held nothing when it said so, and now does: nothing it sends from here on is to go out under that hello.
                         again = True
@@ -326,6 +342,8 @@ class _Peer:
                     # And no more at once than the socket takes: what waits stays in the queue, whose limits hold there, and is not lost with this
                     # connection. drain() waits once more than BUFFERED is there.
                     while self.queue and not held and not writer.transport.is_closing() and writer.transport.get_write_buffer_size() <= BUFFERED:
+                        if self.unanswered is None and self.asking and self.asking[0] == self.taken + 1:
+                            self.unanswered = loop.time()
                         writer.write(self.pop())
                     self.draining = writer
                     try:
@@ -491,7 +509,7 @@ class Transport:
         self._turns = (Turns(), Turns())  # for the handshakes on the peers' port, and on the clients'
         #: Called when TLS refuses a connection, or is refused: the server dialed, or None for one that came in; why; its address.
         self.on_refused: Optional[Callable[[Optional[NodeId], str, Any], None]] = None
-        #: Called when the connection to a peer ended or could not be made, with why; when a peer that owes an answer has
+        #: Called when the connection to a peer ended or could not be made, with why; when a peer that was sent, or was to be sent, what it answers has
         #: been silent for so many seconds; and when what came on a connection is refused: from which peer, if known, why, and its address.
         self.on_gone: Optional[Callable[[NodeId, str], None]] = None
         self.on_silent: Optional[Callable[[NodeId, float], None]] = None
@@ -581,6 +599,7 @@ class Transport:
         but only in a term on its disk, so a server that has just learned a term is silent for its
         sync). One cut off is redialed once a silence
         when connecting still works; when it does not, the connect timeout and backoff set the pace.
+        One that stops taking what it is sent, just after an answer, is timed from the second look that finds as much waiting for it, and has MUTE times as long.
         Server sets `silence` from its election timeout."""
         assert self.silence is not None
         loop = asyncio.get_running_loop()
@@ -588,15 +607,25 @@ class Transport:
             await asyncio.sleep(self.silence / 4)
             now = loop.time()
             for p in self._peers.values():
-                if p.unanswered is not None and now - p.unanswered >= self.silence:
-                    p.unanswered = None
+                # Its last answer may have ended the count, and the next message that starts one waits behind a write. While that write moves the
+                # peer is there, however slow the way to it: a large message would never be through if it were dialed again.
+                left = (p.connects, p.draining.transport.get_write_buffer_size()) if p.draining is not None and p.asks else None
+                if left is None or left != p.left:
+                    p.stuck = None
+                elif p.stuck is None:
+                    p.stuck = now
+                p.left = left
+                mute = p.stuck is not None and now - p.stuck >= MUTE * self.silence
+                if mute or p.unanswered is not None and now - p.unanswered >= self.silence:
+                    seconds = MUTE * self.silence if mute else self.silence
+                    p.unanswered = p.stuck = None
                     self.silences += 1
-                    self.on_error(f"nothing from {p.id} for {self.silence} s: dialing it again")
+                    self.on_error(f"nothing from {p.id} for {seconds} s: dialing it again")
                     for task in list(self._inbound_from.get(p.id, {})):
                         task.cancel()
                     p.redial()
                     if self.on_silent is not None:
-                        self.on_silent(p.id, self.silence)
+                        self.on_silent(p.id, seconds)
 
     def peer(self, id: NodeId) -> _Peer:
         """The connection to a peer, to read its counts."""
@@ -636,9 +665,7 @@ class Transport:
             self.too_large += 1
             self.on_error(f"dropped a {msg.get('type')} of {len(frame)} bytes to {to}: over max_frame")
             return
-        peer.push(frame)
-        if msg.get("type") in _ANSWERED:
-            peer.asks = True
+        peer.push(frame, msg.get("type") in _ANSWERED)
 
     async def stop(self) -> None:
         # A connection accepted just before this has a handler task that has not run yet, so is not
@@ -799,7 +826,7 @@ class Transport:
                     return
                 check_message(frm, msg)
                 self.received += 1
-                self._peers[frm].unanswered = None  # heard from
+                self._peers[frm].unanswered = self._peers[frm].stuck = None  # heard from
                 self.on_message(frm, msg)
                 if self.flow is not None:
                     await self.flow()

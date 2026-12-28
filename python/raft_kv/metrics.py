@@ -141,7 +141,7 @@ def collect(s: "Server") -> list[Metric]:
     many("raft_peer_queue_bytes", "gauge", "Bytes of messages waiting for the connection to the peer.", "peer", {i: p.queued_bytes for i, p in peers.items()})
     many("raft_peer_dropped_total", "counter", "Messages to the peer dropped as too many waited.", "peer", {i: p.dropped for i, p in peers.items()})
     t = s.transport
-    one("raft_peer_silences_total", "counter", "Times a peer that owed an answer sent nothing for so long that it was dialed again.", t.silences)
+    one("raft_peer_silences_total", "counter", "Times a peer that was sent, or was to be sent, what it answers sent nothing for so long that it was dialed again.", t.silences)
     one("raft_messages_received_total", "counter", "Messages taken from peers.", t.received)
     one("raft_messages_too_large_total", "counter", "Messages not sent, over max_frame.", t.too_large)
     one("raft_connections_rejected_total", "counter", "Connections refused for their hello or their certificate.", t.rejected)

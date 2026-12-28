@@ -541,7 +541,7 @@ class Events:
 
     @_harmless
     def peer_silent(self, i: NodeId, seconds: float) -> None:
-        """A peer that owes an answer has sent nothing for so long, though its connection stands."""
+        """A peer that was sent, or was to be sent, what it answers has sent nothing for so long, though its connection stands."""
         p = self._peers.get(i)
         now = self._s.now()
         if p is None or p.state in ("silent", "gone") or self._since(now - seconds, now) < seconds:

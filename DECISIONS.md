@@ -8770,7 +8770,7 @@ The task that writes to a peer put all of its queue in the connection's own buff
 **What it does not cover:**
 
 - **The log of a server that applies too slowly** still grows. With 1 KB values it fell behind by some 120 entries a second here. A bound would have it confirm less, so that an entry is on fewer disks, which the section named above rejected.
-- **A peer that goes mute while a write to it waits** is not told of as silent, nor dialed again: its last answer ended the count, and a new one starts only with the next write. In 10 s nothing was said, before this change and after it.
+- **A peer that goes mute while a write to it waits** is not told of as silent, nor dialed again: its last answer ended the count, and a new one starts only with the next write. In 10 s nothing was said, before this change and after it. (Fixed since: "One that goes mute while a write to it waits".)
 - **A client that reads slowly** has limits of its own ("Limits on clients").
 
 **Review.** One independent review, in its own copy. The order, `stop()`, slow peers that live and followers that come back were as before or better (one stopped for 8 s had caught up after 1.0 to 1.3 s, and 1.0 to 3.4 before), and it passed on Linux too, 10 of 10 in a container. A healthy cluster was as quick, but for
@@ -8783,3 +8783,41 @@ bursts of 1,000 messages of 20 KB on 3.15, 4 to 5% slower. It changed this:
 | the peer that goes mute, above | | said above |
 
 **Tests:** `test_waiting.py` (5), three with TLS too. Of the four that the parent can run three fail there. **Mutants:** 4, all caught, 3 of 3 each, and an older one re-anchored.
+
+## One that goes mute while a write to it waits
+
+Dated 2026-12-28. A server that sent a peer something that peer answers, and hears nothing for `silence` (two election timeouts, at least 1 s), says so (`peer_silent`) and dials it again, as a path that drops packets closes nothing. The review of the section above found a case where it did not.
+
+**Measured:** three servers on this Mac, 64 clients, a follower whose commands take 5 ms, frozen (`SIGSTOP`) under load, again and again, for 30 s at most:
+
+| values of | noticed, before | now |
+| --- | --- | --- |
+| 20 KB | 3 of 6 | 9 of 9, after 1.2 to 15.5 s |
+| 200 KB | 0 of 5 | 5 of 5, after 1.2 to 1.4 s (the version before the last small change: 6 of 6, after 1.1 to 16.0 s) |
+
+Each time that it was not, a write to the peer was waiting for the socket, and no silence was being timed. An answer ends the count, and it starts again as the next message that will be answered is written. That one was still in the queue, behind the write.
+
+**The design:** the watch, which looks four times in each `silence`, now looks at such writes too. If one waits, with a message behind it that will be answered, and the socket has taken nothing for five times `silence` (`MUTE`), the peer is said to be silent and dialed again. An answer ends this count as well.
+
+- **While bytes are taken the peer is there,** however slow the way to it. It cannot answer a message that it has not got whole.
+- **Five times, as the system takes bytes in lumps.** Over a way of 0.3 MB/s there were up to 2.6 s between two on macOS and 3.2 s on Linux (0.95 MB each), and the system's own count of what is not yet acknowledged was no smoother.
+- **So one is noticed after 1 to 1.5 times `silence` if a count was running, and else after some 5.3 to 5.8 times.** A process that is frozen on a machine that is not takes longer, as above: its system goes on taking a lump now and then, here every 5 s or so.
+- **Whether a message that will be answered is queued** is now known by its place in the queue. The flag before was cleared as the first were written, with others still waiting. The ordinary count begins as such a message itself is written.
+
+**What it does not cover:**
+
+- **A way so slow that over five times `silence` pass between two lumps** is dialed again before a large message is through: with the default timeouts, one of less than some 0.19 MB/s to or from Linux. This is worse than before where an earlier answer had ended the count: over 0.15 MB/s 6 MB arrived after 40 s, and now not in 60. Where nothing had been answered since that message was begun, one `silence` was and is enough.
+- **A starved follower's own watch** can find its leader silent on such a way, and close the connection that the data comes by. The reviewer saw it at 2 MB/s, before this change and after it.
+
+**Review.** One independent review, in its own copy, of a first version that began the ordinary count as soon as a write was found waiting. It changed the design:
+
+| found | then | now |
+| --- | --- | --- |
+| a large message over a slow way was cut off after one `silence`, and begun again. 3 MB at 1 MB/s, and 8 MB at 4 | never arrived in 15 s, 12 connections (before the change: after 3.3 and 2.3 s, one connection) | after 3.3 and 2.3 s, one connection |
+| a new server added over 1.2 MB/s was dialed again | 13 and 14 times (before: none) | none |
+| answered messages that were left in the queue were forgotten, since the section above | not noticed if nothing more was sent | noticed |
+| of 12 errors that it planted 8 lived: among them only the first connection, not under TLS, and `draining` left set | | those three have tests now |
+
+It then looked at the second version. Adding a server over 1.2 MB/s went as before the change (44.1 s, no silence, one connection), and a frozen one was noticed 12 of 12 times. It found that a new test failed on Linux each time, where a connection that nothing reads takes 4.6 MB, not 1: it now sends enough for both. It found that the count could begin with messages that nothing answers while one that will be answered waited behind them, which cut off a slow way: it no longer does. And it measured the case on Linux above, which is left as it is: a longer wait would notice a mute peer later for everyone.
+
+**Tests:** 8 in `test_waiting.py` (`MuteTest`). One of the section above failed on Linux in 1 of 40 runs, with the transport of then as well: what the first connection still had can come among what the second brings, and it took that for a gap. It now looks at the later messages alone. **Mutants:** 12, and seven older ones re-anchored.
