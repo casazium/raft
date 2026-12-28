@@ -69,9 +69,9 @@ class ServerPathsTest(unittest.IsolatedAsyncioTestCase):
         for disk_thread in (True, False):
             with self.subTest(disk_thread=disk_thread):
                 busy = socket.socket()
-                busy.bind(("127.0.0.1", 0))
+                (port,) = free_ports(1)
+                busy.bind(("127.0.0.1", port))
                 busy.listen()
-                port = busy.getsockname()[1]
                 where = ready(os.path.join(self.root, f"d-{disk_thread}"), 1)
                 s = Server(1, {1: ("127.0.0.1", port)}, where, KV(), RaftConfig(random=random.random, batch=True),
                            sync_mode="fsync", disk_thread=disk_thread)

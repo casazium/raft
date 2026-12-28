@@ -1,8 +1,12 @@
 """raft_kv.transport: frames, the hello, delivery between two transports, and reconnecting."""
 
 import asyncio
+import contextlib
 import json
+import os
 import socket
+import subprocess
+import sys
 import unittest
 from typing import Optional, Any
 from unittest import mock
@@ -11,14 +15,35 @@ from raft_kv import transport
 from raft_kv.transport import Transport, encode, read_frame
 
 
+#: Where free_ports looks: below what the system gives to outgoing connections, and to who asks for any port (from 32768 on Linux, 49152 on macOS).
+#: A port from there, let go so that a server can take it, was at times taken by something else first.
+PORTS = range(10000, 30000)
+
+
+def _start(pid: int) -> int:
+    """Where a process begins to look. Those that run side by side mostly have pids less than 200 apart, and then begin 99 ports or more apart;
+    99, which shares no factor with their number, so that any two others seldom begin at one place."""
+    return PORTS[pid * 99 % len(PORTS)]
+
+
+_next = _start(os.getpid())
+
+
 def free_ports(n: int) -> list[int]:
-    socks = [socket.socket() for _ in range(n)]
-    for s in socks:
-        s.bind(("127.0.0.1", 0))
-    ports = [s.getsockname()[1] for s in socks]
-    for s in socks:
-        s.close()
-    return ports
+    """Ports that nothing has now, each another one than those before, until all have had their turn."""
+    global _next
+    ports: list[int] = []
+    for _ in PORTS:
+        port, _next = _next, _next + 1 if _next + 1 in PORTS else PORTS[0]
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        ports.append(port)
+        if len(ports) == n:
+            return ports
+    raise AssertionError(f"not {n} free ports in {PORTS}")
 
 
 async def until(cond: Any, timeout: float = 5.0) -> None:
@@ -172,6 +197,67 @@ class DropProxy:
 
     def close(self) -> None:
         self.server.close()
+
+
+class PortsTest(unittest.TestCase):
+    def from_(self, port: int) -> None:
+        """Has free_ports look from this one on, in this test."""
+        p = mock.patch(f"{__name__}._next", port)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def taken(self) -> int:
+        """A port among those it looks at that something listens on."""
+        port = free_ports(1)[0]
+        s = socket.create_server(("127.0.0.1", port))
+        self.addCleanup(s.close)
+        return port
+
+    def test_the_system_gives_none_of_them_to_anyone(self) -> None:
+        with contextlib.ExitStack() as held:
+            given = [held.enter_context(socket.create_server(("127.0.0.1", 0))).getsockname()[1] for _ in range(100)]
+        self.assertFalse(set(given) & set(PORTS))
+        if sys.platform == "linux":  # which says where it begins, and gives them out at random
+            with open("/proc/sys/net/ipv4/ip_local_port_range", encoding="ascii") as f:
+                self.assertLess(PORTS[-1], int(f.read().split()[0]))
+        self.assertTrue(set(free_ports(5)) <= set(PORTS))
+
+    def test_no_port_comes_twice(self) -> None:
+        ports = [p for _ in range(100) for p in free_ports(3)]
+        self.assertEqual(len(set(ports)), 300)
+
+    def test_one_that_is_taken_is_passed_over(self) -> None:
+        port = self.taken()
+        self.from_(port)
+        self.assertNotEqual(free_ports(1)[0], port)
+
+    def test_after_the_last_comes_the_first(self) -> None:
+        self.from_(PORTS[-1])
+        a, b = free_ports(2)[-2:]
+        self.assertLess(b, PORTS[0] + 1000)
+        self.assertTrue(a == PORTS[-1] or a < b)
+
+    def test_it_ends_if_there_are_not_so_many(self) -> None:
+        with mock.patch(f"{__name__}.PORTS", range(PORTS[0], PORTS[0] + 5)):
+            self.from_(PORTS[0])
+            with self.assertRaisesRegex(AssertionError, "not 6 free ports"):
+                free_ports(6)
+            some = free_ports(1)
+            self.from_(some[0])
+            with mock.patch(f"{__name__}.PORTS", range(some[0], some[0] + 1)):  # the last that it looks at will do
+                self.assertEqual(free_ports(1), some)
+
+    def test_processes_side_by_side_begin_apart(self) -> None:
+        starts = sorted(_start(pid) for pid in range(70000, 70200))
+        self.assertGreaterEqual(min(b - a for a, b in zip(starts, starts[1:])), 99)
+        self.assertTrue(set(starts) <= set(PORTS))
+        self.assertEqual(len({_start(pid) for pid in range(len(PORTS))}), len(PORTS))
+
+    def test_a_process_begins_where_its_pid_says(self) -> None:
+        for _ in range(2):
+            out = subprocess.run([sys.executable, "-c", "import os, tests.test_transport as t; print(t._next == t._start(os.getpid()), t._next)"],
+                                 cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))), capture_output=True, text=True, timeout=60)
+            self.assertRegex(out.stdout, r"^True \d+$", out.stderr)
 
 
 class FrameTest(unittest.IsolatedAsyncioTestCase):

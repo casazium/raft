@@ -8853,3 +8853,38 @@ Between two transports alone, a message of 3 MB over 1 MB/s never arrived in 15 
 **Review.** One independent review, in its own copy, found no fault in how messages are read, and measured the same with real servers. It found the last two of the limits above, that the first was understated, and that no test noticed if a part ended only one of the two counts: one does now. A leader frozen while it sent a large message was found silent after 1.9 s, and after 1.2 to 1.5 before, as what the system still held came first. The next leader was there after 0.4 s, and 0.3 before.
 
 **Tests:** 6 in `test_starved.py`. On the commit before each fails, the two of `read_frame` alone for want of the argument. **Mutants:** 9, and two older ones re-anchored.
+
+## Ports that the system gives to no one
+
+Dated 2026-12-28. On the commit before, one part of the Mutants workflow failed twice, each time as a test failed with no error planted: first `test_the_client_pauses_before_each_retry_but_not_a_first_redirect`, then `test_from_older_versions_to_this_one_and_back`. Each had passed in the other try.
+
+`free_ports`, by which 28 files of tests pick the ports of their servers, asked the system for any port and let it go again. Until a server took it, the system could give it to something else: an outgoing connection, or a listener that asked for any port. A server that was down for a while, as in an upgrade, could lose its own.
+
+**Measured:** 9 ports picked, as for a cluster of three, then 30 listeners and 30 outgoing connections made:
+
+| | rounds in which one of the 9 was given away, before | now |
+| --- | --- | --- |
+| Linux | 33 of 2,000 | 0 of 2,000 |
+| macOS | 0 of 100 | 0 of 100 |
+
+The upgrade test in a Linux container under load, 168 times each way, failed 8 times before and 3 now. In the 8 are a server that could not start (`address in use`) and one that got a hello of its own. All 3, and 4 of the 8, fell in one moment in which every server of both containers stood still for 7 to 10 s: that says nothing of ports. With the package of `480f108` it failed as often as with that of `868fb3e` (3 of 168 each), so the failures were not that commit's.
+
+**The design:** ports from 10000 to 29999, which neither system gives to anyone that does not ask for them by number (Linux begins at 32768, macOS at 49152). Each is tried, and passed over if something has it. One comes again only after all the others. Where a process begins depends on its pid: those less than 200 pids apart begin 99 ports or more apart, and any two others seldom at one place.
+
+**What it does not cover:**
+
+- **That the two failures on GitHub were this.** The log names the tests and not their errors. The first fails in the same way if a server of its own is given the port on which nothing is to listen, but 500 runs in the container never showed it.
+- **Two processes that pick one port at the same moment.** One full suite picks some 2,300 ports, and so passes where others began. macOS gives its ports out in turn, and there the old way was not seen to fail at all: this is what it costs there. Two processes that did nothing but pick 9 ports, wait up to 4 ms, serve them and restart one, beginning anew each round with any two pids:
+
+  | rounds in which a server did not get its port | before | now |
+  | --- | --- | --- |
+  | Linux | 27 of 12,000 | 12 of 24,000 |
+  | macOS | 0 of 12,000 | 7 of 24,000 |
+
+  Two that go on from where they began, as two suites do, had none in 12,000 on either.
+- **A listener on IPv6 alone** is not seen, as before.
+- **Something else on the machine that takes a port below 30000 by its number** just then.
+
+**Review.** One independent review, in its own copy, found that the change had cost macOS something, as above. In the version that it saw processes began at one of 200 places only, and 31 of 12,000 rounds failed on macOS and 20 on Linux. It found that no test noticed if the pid was not used, that a search which ended with the very last port failed, and one test in `test_server_paths.py` that still picked its port the old way. All are fixed.
+
+**Tests:** 7 in `test_transport.py` (`PortsTest`). **Mutants:** 9.
