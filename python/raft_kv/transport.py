@@ -8,7 +8,7 @@ TCP's checksum covers the bytes.
 
 Delivery is best effort, which is all Raft asks: a message sent while a peer is unreachable waits in
 a queue bounded in messages and in bytes (the oldest dropped past either bound), is lost with a
-connection that breaks, and the dialer reconnects with a growing backoff. The dialer also watches
+connection that breaks if it was written to it already, and the dialer reconnects with a growing backoff. The dialer also watches
 its connection's read side, which the listener writes to only to refuse it: a peer that closed it (stopped, or
 restarted) is dialed again after the shortest backoff rather than found gone only when a write
 fails, so messages sent after a quiet spell are not written into a dead connection. The backoff
@@ -198,6 +198,10 @@ async def read_refusal(reader: Reader, timeout: float) -> Optional[str]:
     return why if type(why) is str else None
 
 
+#: Bytes that may wait in a connection's own buffer: past it no more is written there, and drain() waits (run() sets the same mark there).
+BUFFERED = 64 << 10
+
+
 class _Peer:
     """Outgoing messages to one peer: a queue and the task that dials and writes."""
 
@@ -295,6 +299,8 @@ class _Peer:
                 # Asked now, not before the dial: more may have been heard while it connected.
                 heard = self.t.heard_of(self.id) if self.t.heard_of is not None else []
                 hello.update(zip(("heard", "since"), heard))
+                # Else drain() could return at once with more than BUFFERED there, and the loop below would go round without ever waiting.
+                writer.transport.set_write_buffer_limits(high=BUFFERED)
                 writer.write(encode(hello))
                 self.connects += 1
                 self.connected = True
@@ -317,7 +323,9 @@ class _Peer:
                         again = True
                         break
                     # Not to one that has broken, which asyncio tells only once this waits: it logged a line for each message, and lost them.
-                    while self.queue and not held and not writer.transport.is_closing():
+                    # And no more at once than the socket takes: what waits stays in the queue, whose limits hold there, and is not lost with this
+                    # connection. drain() waits once more than BUFFERED is there.
+                    while self.queue and not held and not writer.transport.is_closing() and writer.transport.get_write_buffer_size() <= BUFFERED:
                         writer.write(self.pop())
                     self.draining = writer
                     try:

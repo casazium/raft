@@ -8745,3 +8745,41 @@ missed in CI on Ubuntu: its test looked for a reason that was lost. Another now 
 | five older tests failed, which the author had not run | failed | mended |
 
 It also found the package sound with both older ones, in both directions, and that a server is refused by nobody as one is added, restarted or upgraded. The new text for each refusal was not reviewed again.
+
+## What waits for a slow server is within the limit
+
+Dated 2026-12-27. A server keeps at most 64 MB of messages for each peer that takes them slowly (`queue_bytes`), and drops the oldest beyond that. This was looked at for another reason, the log of a slow server, which grows ("A server that is far behind does not lead for long").
+
+**Measured** on the parent commit: three servers on this Mac, Python 3.11, 64 clients writing 20 KB values to 1,000 keys (20 MB in all), one follower whose commands take 5 ms and the others' 0.2. The most memory that a quick server had in 84 s, as macOS counts what is in use (the "physical footprint"), in three runs of each, side by side:
+
+| | MB |
+| --- | --- |
+| before | 846, 950, 838 |
+| now | 402, 393, 442 |
+
+The task that writes to a peer put all of its queue in the connection's own buffer in one go, up to 64 MB, and only then waited for the socket. Meanwhile the queue filled again. So twice the limit waited, and the large buffers came and went: with the transport alone and a slow reader, the reviewer had
+134 to 197 MB before on 3.11 and 126 on 3.15, and a level 70 now on both. The rest of the difference above is what the allocator makes of such buffers; that was not taken further.
+
+**The design:** no more is written to a connection once over 64 KB wait in it (`BUFFERED`), and `drain()` waits from the same mark. The rest stays in the queue. So:
+
+- **`queue_bytes` holds for all that waits,** but for 64 KB and one message, which can itself be large (`max_frame`).
+- **`raft_peer_queue_bytes` says nearly all that waits:** not those, nor what the system holds. Before, it showed none of what was in the buffer.
+- **What is in the queue is not lost with the connection,** but goes out on the next one. What was in the buffer was lost, and still is.
+- **With TLS** what waits is encrypted a little at a time. Before, up to 64 MB were in one step: 60 MB held the event loop for 23 to 44 ms, and now 3.
+
+**What it does not cover:**
+
+- **The log of a server that applies too slowly** still grows. With 1 KB values it fell behind by some 120 entries a second here. A bound would have it confirm less, so that an entry is on fewer disks, which the section named above rejected.
+- **A peer that goes mute while a write to it waits** is not told of as silent, nor dialed again: its last answer ended the count, and a new one starts only with the next write. In 10 s nothing was said, before this change and after it.
+- **A client that reads slowly** has limits of its own ("Limits on clients").
+
+**Review.** One independent review, in its own copy. The order, `stop()`, slow peers that live and followers that come back were as before or better (one stopped for 8 s had caught up after 1.0 to 1.3 s, and 1.0 to 3.4 before), and it passed on Linux too, 10 of 10 in a container. A healthy cluster was as quick, but for
+bursts of 1,000 messages of 20 KB on 3.15, 4 to 5% slower. It changed this:
+
+| found | then | now |
+| --- | --- | --- |
+| the first version of this section gave 2,050 MB, from one run, and called it growth without an end | the reviewer had 528 to 567, by another count | three runs of each, above |
+| the loop was safe only as `BUFFERED` is what asyncio has by itself: with a lower one it went round for good, and held all of the server | hung at 32 KB and 1 KB | the connection is given the same mark; both run |
+| the peer that goes mute, above | | said above |
+
+**Tests:** `test_waiting.py` (5), three with TLS too. Of the four that the parent can run three fail there. **Mutants:** 4, all caught, 3 of 3 each, and an older one re-anchored.
