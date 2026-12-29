@@ -404,29 +404,29 @@ class NewServerTest(WithCerts):
     async def test_it_is_not_silent_while_a_large_message_is_on_its_way(self) -> None:
         for tls in (False, True):
             with self.subTest(tls=tls):
-                await self.start(tls)
-                self.entries(0, 2 * MB)  # and one before it, as what counts is what was written since
-                await until(lambda: self.got == [0] and self.one.peer(2).unanswered is None, 8)
+                await self.start(tls, silence=2.0)  # the way holds up to half a second's worth, which counts as there
+                self.entries(0, 3 * MB)  # and one before it, as what counts is what was written since
+                await until(lambda: self.got == [0] and self.one.peer(2).unanswered is None, 12)
                 self.got.clear()
                 began = asyncio.get_running_loop().time()
-                self.entries(1, 3 * MB)
+                self.entries(1, 4 * MB)
                 while not self.got:
-                    self.assertLess(asyncio.get_running_loop().time() - began, 15)
+                    self.assertLess(asyncio.get_running_loop().time() - began, 20)
                     self.entries(2, 1)
                     await asyncio.sleep(0.05)
-                self.assertGreater(asyncio.get_running_loop().time() - began, 2)
+                self.assertGreater(asyncio.get_running_loop().time() - began, 3)
                 self.assertEqual((self.one.silences, self.one.peer(2).connects, self.got[0]), (0, 1, 1))
                 await until(lambda: self.one.peer(2).unanswered is None)
 
     async def test_it_is_silent_if_nothing_more_of_it_arrives(self) -> None:
-        await self.start()
-        self.entries(1, 4 * MB)
-        await asyncio.sleep(1.6)
+        await self.start(silence=2.0)
+        self.entries(1, 6 * MB)
+        await asyncio.sleep(3)
         self.assertEqual((self.one.silences, self.got), (0, []))
         self.way.open.clear()
         began = asyncio.get_running_loop().time()
-        await until(lambda: self.one.silences == 1, 5)
-        self.assertGreater(asyncio.get_running_loop().time() - began, 0.6)
+        await until(lambda: self.one.silences == 1, 8)
+        self.assertGreater(asyncio.get_running_loop().time() - began, 1.2)
         await until(lambda: self.one.peer(2).connects == 2)
 
     async def test_one_that_has_it_all_and_does_not_answer_is_silent(self) -> None:

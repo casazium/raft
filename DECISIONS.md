@@ -8932,6 +8932,7 @@ A server that was down while 400 values (21 MB) were written, and came back, 4 r
 **What it does not cover:**
 
 - **A relay, proxy or tunnel on the way** acknowledges for the peer. What it holds counts as there, and the count runs while it passes that on. That is what is left in the fourth row, where the relay of the test held about a second's worth.
+- **A way so slow that little arrives in a `silence`.** The other end acknowledged some 260 KB at a time on this Mac. Between two transports with a `silence` of 1 s, 3 MB over 0.3 MB/s arrived after 10.3 s with 1 silence (17.9 s and 8 before), 1.5 MB over 0.2 MB/s after 12.4 s with 4 (15.4 and 8), and 1 MB over 0.1 MB/s after 11.6 s with 5 (10.3 and 4). A longer election timeout makes `silence` longer.
 - **An addition can still be given up.** A new server that takes nothing for 10 election timeouts is given up on, and one message can take longer than that. What it has got it keeps, and adding it again goes on from there: it took 1 try in the first row, 3 or 4 in the next two, and 17 to 20 in the last.
 - **Other systems.** Where the system does not say what was acknowledged, only what waits in the process counts, and the last part of a message, which the system holds, is timed as before.
 - **A peer that takes a little now and then is not silent** while a message is on its way to it.
@@ -8944,3 +8945,5 @@ A server that was down while 400 values (21 MB) were written, and came back, 4 r
 The same reviewer then checked what that had changed, with some 1,000 runs of the simulator and the real writing loop over a slow way, and found nothing unsafe and nothing that stopped for good. It found the last of the limits above, and one line without a test, which has one now.
 
 **Tests:** 21 in `test_starved.py`. One plays 200 random runs of a leader that goes back and sends again, and the server gets each entry once and in order. Eight of them need Linux or macOS, and are skipped elsewhere. **Mutants:** 36.
+
+**The test on GitHub.** On `563c15a`, `test_it_is_not_silent_while_a_large_message_is_on_its_way` failed on macOS 3.15: one silence, near the limit of 1 s. The relay of the test holds half a second's worth when all is acknowledged, so a hold of the test's process of 0.5 s at the right moment was enough. Why the runner was late is not known; holds of 0.5 to 1.5 s gave the same failure here, 8 of 12. `silence` is 2 s in that test and the next now, with larger messages, and holds of up to 1.1 s at five moments fail none of 15.
