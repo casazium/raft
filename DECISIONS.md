@@ -5517,7 +5517,8 @@ line is unchanged after a write.
 
 **The TypeScript job's limit** is 25 minutes, not 15: about 2.5 times its usual 503-598 s, as the
 Python jobs' 20 minutes is of their 352-472 s. At 15 it allowed a runner 1.5 times slower; the one
-in run 49171300622 was about 2 times slower. (Fixed since: the Python jobs' limit is 50 minutes; see "Backup and restore".)
+in run 49171300622 was about 2 times slower. (Fixed since: the Python jobs' limit is 50 minutes; see "Backup and restore".) (Now 40 minutes, since 2026-12-29:
+the job has grown to 18, and on `e283081` a slow runner reached 25 with every step passed.)
 
 **Not done** (from the review): seven more places in `test_server.py` set 150-300 ms timeouts, for
 tests that by the review's reading assert a leader keeps its term. Under 60 ms stalls, 8 runs each, two failed once
