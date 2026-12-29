@@ -5,14 +5,18 @@ import json
 import random
 import socket
 import sys
+import tempfile
 import unittest
 from typing import Any
 from unittest import mock
 
+from raft_kv.server import Server
 from raft_kv.tls import Keys
-from raft_kv import transport
+from raft_kv import RaftConfig, transport
 from raft_kv.transport import Transport, encode, read_frame, unacknowledged
 
+from .dirs import ready
+from .test_server import KV
 from .test_tls import WithCerts
 from .test_transport import ask, free_ports, until
 
@@ -370,6 +374,279 @@ class QueuedTest(unittest.IsolatedAsyncioTestCase):
 
 
 @unittest.skipUnless(sys.platform in ("darwin", "linux"), "elsewhere the system does not say what has been acknowledged")
+class AddedTest(unittest.IsolatedAsyncioTestCase):
+    """A real server that is added over a slow way. A message to it takes longer than it has to take something: 11 checks, 150 ms apart.
+    The way holds some 0.6 MB, which counts as there: 0.3 s of the time that the server has to answer."""
+
+    async def add(self, threshold: int) -> None:
+        a1, a2, slow = free_ports(3)
+        h = "127.0.0.1"
+        way = SlowWay((h, a2), 50 * MB)
+        await way.start(slow)
+        self.addAsyncCleanup(way.stop)
+        with tempfile.TemporaryDirectory() as root:
+            servers = []
+            for i, addrs in ((1, {1: (h, a1), 2: (h, slow)}), (2, {1: (h, a1), 2: (h, a2)})):
+                # silence is twice the longest election timeout
+                config = RaftConfig(random=random.random, batch=True, initial_voters=[1], election_timeout_min_ms=150, election_timeout_max_ms=1500,
+                                    heartbeat_interval_ms=40, snapshot_threshold=threshold, snapshot_chunk_size=16 * MB)
+                servers.append(Server(i, addrs, ready(f"{root}/{i}", i), KV(), config, sync_mode="fsync", snapshot_expansion=None))
+            one = servers[0]
+            try:
+                for s in servers:
+                    await s.start()
+                await until(lambda: one.view().role == "leader")
+                for i in range(16):
+                    await one.propose({"k": f"k{i}", "v": "v" * 500_000})
+                assert one.node is not None
+                way.rate = 2 * MB
+                began = asyncio.get_running_loop().time()
+                self.assertTrue(await one.add_server(2))
+                stats = one.node.stats
+                await until(lambda: stats.catch_up_promotions + stats.catch_up_aborts > 0, 25)
+                self.assertEqual((stats.catch_up_promotions, stats.catch_up_aborts), (1, 0))
+                self.assertGreater(asyncio.get_running_loop().time() - began, 2)
+                await until(lambda: one.view().voters == (1, 2))
+                self.assertEqual(one.transport.silences, 0)
+                self.assertEqual(one.transport.peer(2).piece is not None, threshold > 0)
+            finally:
+                for s in servers:
+                    await s.stop()
+
+    async def test_while_entries_come(self) -> None:
+        await self.add(0)
+
+    async def test_while_a_snapshot_comes(self) -> None:
+        await self.add(5)  # the entries before the last snapshot but one are gone
+
+
+class ArrivedTest(unittest.IsolatedAsyncioTestCase):
+    """How much has come of the message that a server needs next, on a connection that is played."""
+
+    def setUp(self) -> None:
+        self.t = Transport(1, {1: ("127.0.0.1", 1), 2: ("127.0.0.1", 2)}, lambda *_: None, on_error=lambda _: None)
+        self.p = self.t.peer(2)
+        self.p.writer = mock.Mock()
+        self.left = 0  # not acknowledged
+        patch = mock.patch.object(transport, "unacknowledged", lambda _: self.left)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def entries(self, prev: int, n: int) -> int:
+        self.t.send(2, {"type": "AppendEntries", "term": 1, "leaderId": 1, "prevLogIndex": prev, "prevLogTerm": 1, "leaderCommit": 0, "round": 0,
+                        "entries": [{"term": 1, "command": "x"}] * n})
+        return len(self.p.queue[-1])
+
+    def piece(self, offset: int, index: int = 9) -> tuple[int, str]:
+        self.t.send(2, {"type": "InstallSnapshot", "term": 1, "leaderId": 1, "lastIncludedIndex": index, "lastIncludedTerm": 1, "config": [1, 2],
+                        "offset": offset, "data": "y" * 500, "done": False, "round": 0})
+        return len(self.p.queue[-1]), json.loads(self.p.queue[-1][4:])["data"]
+
+    def write(self) -> None:
+        """All that is queued goes to the connection, and none of it has come."""
+        while self.p.queue:
+            self.left += len(self.p.queue[0])
+            self.p.write()
+
+    def come(self, after: int = 0, piece: tuple[int, int] | None = None) -> int:
+        return self.t.arrived(2, after, piece)
+
+    async def test_of_entries(self) -> None:
+        self.assertEqual(self.come(), 0)  # nothing was sent
+        one, two = self.entries(0, 5), self.entries(5, 3)
+        self.assertEqual(self.come(), 0)  # queued
+        self.write()
+        for left, of_one in ((one + two, 0), (one + two - 10, 10), (two + 1, one - 1), (two + 1, one - 1), (two - 1, one), (0, one)):  # and nothing past it
+            self.left = left
+            self.assertEqual(self.come(), of_one, left)
+        self.left = two
+        self.assertEqual(self.come(5), 0)  # counted from here
+        self.left -= 30
+        self.assertEqual(self.come(5), 30)
+        self.assertEqual(self.come(8), 0)
+        self.assertEqual(self.come(7), 0)
+        self.left = 0
+        self.assertEqual([self.come(7), self.come(7)], [two - 30] * 2)
+        self.assertEqual(self.come(8), 0)  # of what was not sent
+        self.assertEqual(self.t.arrived(7, 0, None), 0)  # one it has no address for
+
+    async def test_the_same_again_with_more_is_nothing_new(self) -> None:
+        size = self.entries(0, 1)
+        self.write()
+        self.assertEqual(self.come(), 0)
+        for n in range(2, 6):  # each time the one before has come since, and is no longer kept in mind, before this is asked
+            self.left = 0
+            self.p.copies.clear()
+            self.p.sent_to = (0, 0)
+            self.entries(0, n)
+            self.write()
+            self.left -= 20
+            self.assertEqual(self.come(), size, n)
+
+    async def test_what_comes_before_it_counts(self) -> None:
+        first, _ = self.piece(0)
+        self.write()
+        self.assertEqual(self.come(), 0)
+        size = self.entries(0, 5)
+        self.left -= 100
+        self.assertEqual(self.come(), 100)  # it waits in the queue behind that
+        self.write()
+        self.assertEqual(self.come(), 100)
+        self.left -= first - 100 + 7
+        self.assertEqual(self.come(), first + 7)
+        self.left = 0
+        self.assertEqual(self.come(), first + size)
+
+    async def test_the_first_of_two_that_have_it(self) -> None:
+        self.assertEqual(self.come(3), 0)
+        one = self.entries(0, 5)
+        self.write()
+        two = self.entries(0, 7)  # begins after those on their way
+        self.write()
+        self.p.copies[self.p.taken].prev = 0
+        self.left = two - 5
+        self.assertEqual(self.come(3), one)
+        self.left = 0
+        self.assertEqual(self.come(3), one)
+
+    async def test_one_that_is_written_and_one_that_is_queued(self) -> None:
+        self.assertEqual(self.come(3), 0)
+        one = self.entries(0, 5)
+        self.write()
+        self.entries(0, 7)
+        self.p.copies[self.p.pushed].prev = 0
+        self.left = 0
+        self.p.written += 50
+        self.assertEqual(self.come(3), one)
+
+    async def test_nothing_without_a_connection(self) -> None:
+        w, self.p.writer = self.p.writer, None
+        self.p.written = 1000
+        self.entries(0, 5)
+        self.assertEqual(self.come(), 0)
+        self.p.writer = w
+        self.assertEqual(self.come(), 0)  # what was written before is not taken for what came since
+
+    async def test_a_piece_that_was_dropped_is_not_waited_for(self) -> None:
+        self.t.queue_limit = 1
+        self.entries(0, 5)
+        self.write()
+        self.piece(0)
+        self.assertEqual(self.come(0, (9, 0)), 0)
+        self.left -= 10
+        self.assertEqual(self.come(0, (9, 0)), 10)
+        self.entries(5, 5)
+        self.assertEqual((self.p.dropped, self.come(0, (9, 0))), (1, 0))
+
+    async def test_what_was_dropped_from_the_queue_is_not_waited_for(self) -> None:
+        self.t.queue_limit = 1
+        self.piece(0)
+        self.write()
+        self.assertEqual(self.come(), 0)
+        self.entries(0, 5)
+        self.left -= 100
+        self.assertEqual(self.come(), 100)
+        self.entries(5, 5)
+        self.assertEqual(self.p.dropped, 1)
+        self.assertEqual(self.come(), 0)
+
+    async def test_of_a_piece_of_a_snapshot(self) -> None:
+        self.assertEqual(self.come(0, (9, 0)), 0)
+        size, _ = self.piece(0)
+        self.assertEqual(self.come(0, (9, 0)), 0)
+        self.write()
+        self.left = size - 100
+        self.assertEqual(self.come(0, (9, 0)), 100)
+        for other in ((9, 500), (8, 0), None):
+            self.assertEqual(self.come(0, other), 0)
+            self.left -= 1
+            self.assertEqual(self.come(0, other), 0)
+        self.piece(500)
+        self.assertEqual(self.come(0, (9, 500)), 0)
+        self.left -= 1
+        self.assertEqual(self.come(0, (9, 500)), 1)  # queued behind the one before
+        self.assertEqual(self.come(0, (9, 0)), 0)
+
+    async def test_of_a_piece_behind_another_message(self) -> None:
+        size = self.entries(0, 5)
+        self.piece(0)
+        self.assertEqual(self.come(0, (9, 0)), 0)
+        self.p.write()  # the entries alone, and they come
+        self.assertEqual(self.come(0, (9, 0)), size)
+        self.write()
+        self.left -= 10
+        self.assertEqual(self.come(0, (9, 0)), size + 10)
+
+    async def test_a_piece_is_there_whatever_is_sent_after_it_without_its_text(self) -> None:
+        self.assertEqual(self.come(0, (9, 0)), 0)
+        size, _ = self.piece(0)
+        self.write()
+        self.assertEqual(self.piece(0)[1], "")
+        self.write()
+        self.left = 0
+        self.assertEqual([self.come(0, (9, 0)), self.come(0, (9, 0))], [size, size])
+
+    async def test_nothing_that_comes_to_one_that_is_silent(self) -> None:
+        self.entries(0, 5)
+        self.write()
+        self.assertEqual(self.come(), 0)
+        self.left -= 20
+        self.assertEqual(self.come(), 20)
+        self.p.silent = True
+        self.assertEqual(self.come(), 0)
+
+    async def test_a_piece_on_its_way_is_not_sent_again(self) -> None:
+        self.t.snapshot_resend = 0.1
+        size, text = self.piece(0)
+        self.assertNotEqual(text, "")
+        self.write()
+        for left in (size, 1):
+            self.left = left
+            await asyncio.sleep(0.15)
+            self.assertEqual(self.piece(0)[1], "", left)
+        self.assertNotEqual(self.piece(500)[1], "")  # the next goes at once
+
+    async def test_a_piece_that_is_queued_is_not_sent_again(self) -> None:
+        self.t.snapshot_resend = 0.1
+        self.entries(0, 5)
+        size, _ = self.piece(0)  # behind another message
+        await asyncio.sleep(0.15)
+        self.assertEqual(self.piece(0)[1], "")
+        self.p.connects += 1  # and it is written on a connection made since
+        self.assertEqual(self.piece(0)[1], "")
+        self.p.write()
+        await asyncio.sleep(0.15)
+        self.assertEqual(self.piece(0)[1], "")
+        self.write()
+        self.left -= 200
+        await asyncio.sleep(0.15)
+        self.assertEqual(self.piece(0)[1], "")
+        self.assertEqual(self.t.snapshots_suppressed, 4)
+
+    async def test_a_piece_that_is_there_has_as_long_as_before_to_be_answered(self) -> None:
+        self.t.snapshot_resend = 0.2
+        self.piece(0)
+        self.write()
+        await asyncio.sleep(0.25)
+        self.left = 1
+        self.assertEqual(self.piece(0)[1], "")
+        self.left = 0
+        self.assertEqual(self.piece(0)[1], "")
+        await asyncio.sleep(0.25)
+        self.assertNotEqual(self.piece(0)[1], "")
+
+    async def test_a_piece_that_was_dropped_from_the_queue_goes_again(self) -> None:
+        self.t.snapshot_resend, self.t.queue_limit = 0.1, 1
+        self.piece(0)
+        self.entries(0, 1)
+        self.assertEqual(self.p.dropped, 1)
+        assert self.p.piece is not None
+        self.assertIsNone(self.p.piece.frame)  # nor is it kept
+        await asyncio.sleep(0.15)
+        self.assertNotEqual(self.piece(0)[1], "")
+
+
+@unittest.skipUnless(sys.platform in ("darwin", "linux"), "elsewhere the system does not say what has been acknowledged")
 class NewServerTest(WithCerts):
     """Server 1 sends to one that asks it nothing, as a new server that is being added does not."""
 
@@ -503,6 +780,30 @@ class NewServerTest(WithCerts):
             await until(lambda: len(self.had) == n)
             await asyncio.sleep(0.05)
         self.assertEqual((self.had, self.one.entries_suppressed), ([1, 1, 1], 0))
+
+    async def test_a_connection_that_ended_leaves_nothing_that_came(self) -> None:
+        await self.start(answers=False)
+        self.one.send(2, {"type": "InstallSnapshot", "term": 1, "leaderId": 1, "lastIncludedIndex": 9, "lastIncludedTerm": 1, "config": [1, 2],
+                          "offset": 0, "data": "y" * 3 * MB, "done": False, "round": 0})
+        await until(lambda: self.one.arrived(2, 0, (9, 0)) > 0)
+        self.one.peer(2).redial("a test")
+        await until(lambda: self.one.peer(2).connects == 2)
+        p = self.one.peer(2)
+        assert p.piece is not None
+        self.assertEqual((p.needs, p.piece.end, p.piece.frame), (None, None, None))
+        self.assertEqual(self.one.arrived(2, 0, (9, 0)), 0)
+
+    async def test_one_that_fell_silent_is_so_until_it_is_heard(self) -> None:
+        await self.start(answers=False)
+        p = self.one.peer(2)
+        self.assertFalse(p.silent)
+        self.entries(1, 1)
+        await until(lambda: self.one.silences == 1)
+        self.assertTrue(p.silent)
+        await until(lambda: p.connects == 2 and self.two.hears(1) and self.one.hears(2))
+        self.assertTrue(p.silent)
+        self.two.send(1, {"type": "AppendEntriesReply", "term": 1, "success": True, "matchIndex": 1, "round": 1})
+        await until(lambda: not p.silent)
 
     async def test_what_is_not_acknowledged(self) -> None:
         there: asyncio.Future[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = asyncio.get_running_loop().create_future()

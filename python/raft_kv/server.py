@@ -2408,6 +2408,9 @@ class _Host:
     def received(self, text: str) -> tuple[Any, Encoded]:
         return received_snapshot(text)
 
+    def arrived(self, to: NodeId, after: int, piece: Optional[tuple[int, int]]) -> int:
+        return self._s.transport.arrived(to, after, piece)
+
     def restore(self, snapshot: Snapshot) -> None:
         self._s._restore(snapshot)
 

@@ -280,6 +280,14 @@ export interface Host {
    * from the configuration, whose term never moves (DECISIONS.md, "Refused reads told").
    */
   readRefused(token: number): void;
+  /**
+   * How many bytes have come to a server, since this was first asked, of all up to the end of the
+   * message it needs next, and nothing past that; 0 if it is not known: the message with
+   * the entry after index `after`, or, if `piece` is not null, the one with the piece at that offset
+   * of the snapshot of that index. A server that is being added is not given up on while
+   * more of it comes. A host that cannot tell leaves it out.
+   */
+  arrived?(to: NodeId, after: number, piece: { index: number; offset: number } | null): number;
 }
 
 /** A read-only view of a node, for invariant checkers and visualizers. */

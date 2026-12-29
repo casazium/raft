@@ -196,6 +196,69 @@ test('given up after 10 long rounds, or CATCH_UP_PATIENCE checks in a row with n
   assert.deepEqual(k.view().voters, [0, 1, 2]);
 });
 
+test('more of the message it needs next is progress, where the host can tell, and only more than ever came', () => {
+  const r = rig();
+  const n = leader(r);
+  for (const x of ['a', 'b', 'c']) n.propose(x);
+  let come = 0;
+  const asked: unknown[] = [];
+  r.host.arrived = (...what) => {
+    asked.push(what);
+    return come;
+  };
+  const checks = (k: number): boolean => {
+    for (let i = 0; i < k; i++) n.onTimer('catchUp');
+    return n.view().catchUp !== null;
+  };
+  assert.equal(n.addServer(3), true);
+  for (come = 1; come < 40; come++) assert.equal(checks(1), true, `${come}`);
+  assert.deepEqual(asked[0], [3, 0, null]);
+  assert.equal(checks(CATCH_UP_PATIENCE), true, 'the count began anew with the first of these');
+  n.onMessage(3, ack(2));
+  come = 5;
+  assert.equal(checks(1), true);
+  assert.deepEqual(asked.at(-1), [3, 2, null]);
+  assert.equal(checks(CATCH_UP_PATIENCE - 1), true);
+  come = 6; // of the next message, though less than came of the first
+  assert.equal(checks(1), true);
+  assert.equal(checks(CATCH_UP_PATIENCE - 2), true);
+  come = 4;
+  assert.equal(checks(1), true);
+  assert.equal(checks(1), false, 'less than before is no progress');
+  assert.equal(n.stats.catchUpAborts, 1);
+});
+
+test('a piece of a snapshot that comes is progress for a server being added', () => {
+  const r = rig();
+  const snapshot = { lastIncludedIndex: 5, lastIncludedTerm: 1, config: [0, 1, 2], data: 'abcdefgh' };
+  const n = new RaftNode(0, [0, 1, 2, 3], r.host, { ...cfg(), snapshotChunkSize: 4 }, { currentTerm: 0, votedFor: null, log: [], snapshot });
+  n.start();
+  n.onTimer('election');
+  n.onMessage(1, { type: 'RequestVoteReply', term: 1, voteGranted: true });
+  n.onMessage(1, ack(6));
+  let come = 0;
+  const asked: unknown[] = [];
+  r.host.arrived = (...what) => {
+    asked.push(what);
+    return come;
+  };
+  const checks = (k: number): boolean => {
+    for (let i = 0; i < k; i++) n.onTimer('catchUp');
+    return n.view().catchUp !== null;
+  };
+  assert.equal(n.addServer(3), true);
+  n.onMessage(3, { type: 'AppendEntriesReply', term: 1, success: false, matchIndex: 0, round: 0, prevLogIndex: 6 });
+  assert.equal(r.sent.at(-1)?.msg.type, 'InstallSnapshot');
+  for (come = 1; come < 30; come++) assert.equal(checks(1), true, `${come}`);
+  assert.deepEqual(asked.at(-1), [3, 0, { index: 5, offset: 0 }]);
+  n.onMessage(3, { type: 'InstallSnapshotReply', term: 1, matchIndex: 0, lastIncludedIndex: 5, offset: 4, round: 0 });
+  come = 3;
+  assert.equal(checks(1), true);
+  assert.deepEqual(asked.at(-1), [3, 0, { index: 5, offset: 4 }]);
+  assert.equal(checks(CATCH_UP_PATIENCE - 1), true);
+  assert.equal(checks(1), false);
+});
+
 test('a catch-up ended by the leader leaving office is counted as dropped, and only then', () => {
   // A newer term: the leader adopts it and its catch-up goes with its office.
   const r = rig();

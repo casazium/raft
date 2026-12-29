@@ -296,28 +296,28 @@ const COVERAGE: Mutant[] = [
   {
     name: "catch-up-stalls-never-reset",
     path: "src/node.ts",
-    edits: [["    if (match > c.checked || c.pieces) c.stalls = 0;\n", "    if (match > c.checked || c.pieces) {}\n"]],
+    edits: [["      c.stalls = 0;\n      c.arrived = arrived;\n", "      c.arrived = arrived;\n"]],
     file: "test/snapshots.test.ts",
     tests: ["a server being caught up by a snapshot in pieces is not given up on while pieces arrive"],
   },
   {
     name: "catch-up-pieces-not-progress",
     path: "src/node.ts",
-    edits: [["    if (match > c.checked || c.pieces) c.stalls = 0;\n", "    if (match > c.checked) c.stalls = 0;\n"]],
+    edits: [["const moved = match > c.checked || c.pieces;", "const moved = match > c.checked;"]],
     file: "test/snapshots.test.ts",
     tests: ["a server being caught up by a snapshot in pieces is not given up on while pieces arrive"],
   },
   {
     name: "catch-up-unmoved-match-is-progress",
     path: "src/node.ts",
-    edits: [["    if (match > c.checked || c.pieces) c.stalls = 0;\n", "    if (match >= c.checked || c.pieces) c.stalls = 0;\n"]],
+    edits: [["const moved = match > c.checked || c.pieces;", "const moved = match >= c.checked || c.pieces;"]],
     file: "test/catchup.test.ts",
     tests: ["given up after 10 long rounds, or CATCH_UP_PATIENCE checks in a row with no progress"],
   },
   {
     name: "catch-up-never-given-up",
     path: "src/node.ts",
-    edits: [["    else if (++c.stalls >= CATCH_UP_PATIENCE) return this.abortCatchUp();", "    else if (++c.stalls >= CATCH_UP_PATIENCE) {}"]],
+    edits: [["} else if (++c.stalls >= CATCH_UP_PATIENCE) return this.abortCatchUp();", "} else if (++c.stalls >= CATCH_UP_PATIENCE) {}"]],
     file: "test/catchup.test.ts",
     tests: ["given up after 10 long rounds, or CATCH_UP_PATIENCE checks in a row with no progress"],
   },
@@ -2325,4 +2325,50 @@ const LOOK: readonly Mutant[] = [
   },
 ];
 
-export const MUTANTS: readonly Mutant[] = [...COVERAGE, ...UNCOVERED, ...APPLY_PAUSES, ...REPORTS, ...ASKED, ...UNCAPTURED, ...SITE, ...LOOK, ...KEPT];
+/** DECISIONS.md, "A new server on a slow way is waited for". */
+const WAITED: readonly Mutant[] = [
+  {
+    name: "catch-up-arriving-not-progress",
+    path: "src/node.ts",
+    edits: [["if (moved || arrived > c.arrived) {", "if (moved) {"]],
+    file: "test/catchup.test.ts",
+    tests: ["more of the message it needs next is progress, where the host can tell, and only more than ever came", "a piece of a snapshot that comes is progress for a server being added"],
+  },
+  {
+    name: "catch-up-as-much-arrived-is-progress",
+    path: "src/node.ts",
+    edits: [["if (moved || arrived > c.arrived) {", "if (moved || arrived >= c.arrived) {"]],
+    file: "test/catchup.test.ts",
+    tests: ["more of the message it needs next is progress, where the host can tell, and only more than ever came", "a piece of a snapshot that comes is progress for a server being added"],
+  },
+  {
+    name: "catch-up-any-arrived-is-progress",
+    path: "src/node.ts",
+    edits: [["if (moved || arrived > c.arrived) {", "if (moved || arrived > 0) {"]],
+    file: "test/catchup.test.ts",
+    tests: ["more of the message it needs next is progress, where the host can tell, and only more than ever came", "a piece of a snapshot that comes is progress for a server being added"],
+  },
+  {
+    name: "catch-up-most-arrived-kept",
+    path: "src/node.ts",
+    edits: [["      c.arrived = arrived;\n", "      c.arrived = Math.max(c.arrived, arrived);\n"]],
+    file: "test/catchup.test.ts",
+    tests: ["more of the message it needs next is progress, where the host can tell, and only more than ever came", "a piece of a snapshot that comes is progress for a server being added"],
+  },
+  {
+    name: "catch-up-arrived-of-the-first-piece",
+    path: "src/node.ts",
+    edits: [["offset: sent.offset } : null;", "offset: 0 } : null;"]],
+    file: "test/catchup.test.ts",
+    tests: ["a piece of a snapshot that comes is progress for a server being added"],
+  },
+  {
+    name: "catch-up-arrived-of-entries-only",
+    path: "src/node.ts",
+    edits: [["const piece = sent ? {", "const piece = sent && false ? {"]],
+    file: "test/catchup.test.ts",
+    tests: ["a piece of a snapshot that comes is progress for a server being added"],
+  },
+];
+
+export const MUTANTS: readonly Mutant[] = [...COVERAGE, ...UNCOVERED, ...APPLY_PAUSES, ...REPORTS, ...ASKED, ...UNCAPTURED, ...SITE, ...LOOK, ...KEPT, ...WAITED];

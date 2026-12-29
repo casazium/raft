@@ -208,7 +208,12 @@ class Host(Protocol):
     """Everything a node may do to the outside world. The node never touches a clock, socket or disk.
 
     A host may also have received(text), which reads the JSON text of a snapshot that a leader sent: the data, which then goes to
-    restore(), and what the node is to keep and persist in its place. A ValueError or RecursionError says that it cannot be read."""
+    restore(), and what the node is to keep and persist in its place. A ValueError or RecursionError says that it cannot be read.
+
+    And it may have arrived(to, after, piece): how many bytes have come to that server, since this was first asked, of all up to the end of
+    the message it needs next, and nothing past that; 0 if it is not known. That is the message with the entry after index
+    `after`, or, if `piece` is not None, the one with the piece of the snapshot of index piece[0] that starts at piece[1]. A server that is
+    being added is not given up on while more of it comes."""
 
     def send(self, to: NodeId, msg: Message) -> None: ...
 

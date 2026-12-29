@@ -52,7 +52,8 @@ PLANTED_BUGS = (
 DEFAULT_SNAPSHOT_CHUNK = 1 << 20
 
 #: Progress checks in a row, an election timeout apart, that a server being caught up may go
-#: without taking anything before it is given up on (src/node.ts CATCH_UP_PATIENCE). The first check
+#: without progress before it is given up on (src/node.ts CATCH_UP_PATIENCE). Progress is an answer that
+#: takes something, or more of what it needs next that comes, where the host can tell. The first check
 #: only records where the server stands, so it is given up on about 1.65 s in at the default 150 ms:
 #: enough for a new server's first two syncs at up to about 0.8 s each.
 CATCH_UP_PATIENCE = 10
@@ -236,17 +237,19 @@ class _FollowerRead:
 
 
 class _CatchUp:
-    __slots__ = ("id", "round", "end", "started_at", "checked", "pieces", "stalls")
+    __slots__ = ("id", "round", "end", "started_at", "checked", "pieces", "arrived", "stalls")
 
     def __init__(self, id: NodeId, round: int, end: int, started_at: float, checked: int) -> None:
         self.id = id
         self.round = round
         self.end = end
         self.started_at = started_at
-        # match_index at the last check, whether the server has taken snapshot pieces since, and
-        # how many checks in a row have found no progress.
+        # match_index at the last check, whether the server has taken snapshot pieces since, how much
+        # of what it needs next had come to it by then at most (Host.arrived), and how many checks in a row
+        # have found no progress.
         self.checked = checked
         self.pieces = False
+        self.arrived = 0
         self.stalls = 0
 
 
@@ -1259,14 +1262,23 @@ class RaftNode:
         a row is given up on. One check was too few: a server's answers wait for its disk, and a
         new one's first progress takes two syncs (its term, then the entries), so syncs over about
         150 ms had it given up on before it answered (DECISIONS.md, "A new server's first answers
-        on a slow disk")."""
+        on a slow disk"). More of what it needs next that comes is progress too, where the host can tell:
+        on a slow way one message takes longer than that. Only more than ever came, as what is cut off
+        goes again (DECISIONS.md, "A new server on a slow way
+        is waited for")."""
         c = self._catch_up
         if self._role != "leader" or c is None:
             return
         match = self._match_index.get(c.id, 0)
         # A snapshot moves match_index only with its last piece, so pieces taken count as progress.
-        if match > c.checked or c.pieces:
+        moved = match > c.checked or c.pieces
+        sent = self._snapshot_sent.get(c.id)
+        piece = None if sent is None else (sent["snapshot"]["lastIncludedIndex"], sent["offset"])
+        tells = getattr(self._host, "arrived", None)
+        arrived = 0 if tells is None else tells(c.id, match, piece)
+        if moved or arrived > c.arrived:
             c.stalls = 0
+            c.arrived = arrived
         else:
             c.stalls += 1
             if c.stalls >= CATCH_UP_PATIENCE:

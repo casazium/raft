@@ -64,7 +64,7 @@ InstallSnapshot carrying the same piece (term, snapshot and offset) as one sent 
 the same connection less than snapshot_resend seconds ago goes without its text (data "", done
 false). A follower answers a repeat from its offset alone, and one missing the piece takes the empty
 text as nothing new and asks for the same offset again; the whole piece goes again after at most
-snapshot_resend. Dropped instead, as it was, a server taking a snapshot heard nothing from the leader
+snapshot_resend, counted from when it was last seen to be queued or on its way still. Dropped instead, as it was, a server taking a snapshot heard nothing from the leader
 for snapshot_resend, longer than an election timeout, and its answers were the leader's only contact
 with it: with its syncs slow and a majority depending on it, the leader stepped down within 0.3 s.
 
@@ -264,6 +264,27 @@ class _Copy:
         self.looked = False
 
 
+class _Piece:
+    """The last piece of a snapshot that was sent to a peer with its text: of which snapshot (its index), from where in it, the message while it is
+    queued, and where it ended in what was written to the connection (None: it is queued still, or was dropped)."""
+    __slots__ = ("of", "frame", "end")
+
+    def __init__(self, index: int, offset: int, frame: bytes) -> None:
+        self.of = index, offset
+        self.frame: Optional[bytes] = frame
+        self.end: Optional[int] = None
+
+
+class _Needs:
+    """The message that a peer needs next, as _Peer.arrived was asked for it on this connection: which, how much of all that was written had come
+    when that was first asked, and where the first message with it ended, once it was written."""
+    __slots__ = ("what", "since", "end")
+
+    def __init__(self, what: tuple[int, Optional[tuple[int, int]]], since: int) -> None:
+        self.what, self.since = what, since
+        self.end: Optional[int] = None
+
+
 class _Peer:
     """Outgoing messages to one peer: a queue and the task that dials and writes."""
 
@@ -291,6 +312,8 @@ class _Peer:
         # When this server first wrote to the peer since it last heard from it (loop time), or None:
         # Transport._watch redials a peer that has not answered for `silence` seconds.
         self.unanswered: Optional[float] = None
+        #: Dialed again for its silence, and not heard since: what comes to it then may be what the system of a process that is frozen takes in.
+        self.silent = False
         # The writer of the connection that stands; and of all bytes written, on this connection and those before: how many, how many must be with the
         # peer's system for the message that began the count to be there, and how many were at _watch's last look, if that found it on its way.
         self.writer: Optional[Writer] = None
@@ -310,7 +333,9 @@ class _Peer:
         # dead host's never does: redial() cuts it off rather than wait for TCP to give up.
         self.draining: Optional[Writer] = None
         self.secure: Optional[Secure] = None  # the connection to it, under TLS, once taken
-        # The last InstallSnapshot sent: (term, index, term of index, offset), when, on which connection.
+        self.piece: Optional[_Piece] = None
+        self.needs: Optional[_Needs] = None
+        # The last InstallSnapshot sent: (term, index, term of index, offset), when (or when it was last found on its way), on which connection.
         self.snap_sent: Optional[tuple[tuple[int, int, int, int], float, int]] = None
 
     @property
@@ -329,6 +354,32 @@ class _Peer:
             self.dropped += 1
         self.wake.set()
 
+    def come(self) -> int:
+        """How much of all that was written has come to the peer's system."""
+        return self.written - unacknowledged(self.writer) if self.writer is not None else 0
+
+    def arrived(self, after: int, piece: Optional[tuple[int, int]]) -> int:
+        """How much has come, since this was first asked, of what ends with the message with the entry after index `after`, or with that piece of a
+        snapshot (Host.arrived). Nothing after that, whatever is sent: one that does not answer is sent the same again and again, and more each time as
+        entries are added."""
+        if self.silent or self.writer is None:
+            return 0
+        there = self.come()
+        if self.needs is None or self.needs.what != (after, piece):
+            self.needs = _Needs((after, piece), there)
+        if self.needs.end is None:
+            if piece is None:
+                sent = [c.end for n, c in self.copies.items() if c.prev <= after < c.last and (c.end is not None or n > self.taken)]
+            else:
+                p = self.piece
+                sent = [p.end] if p is not None and p.of == piece and (p.end is not None or p.frame is not None) else []
+            if not sent:
+                return 0
+            self.needs.end = min((end for end in sent if end is not None), default=None)  # None: it is queued still, behind what comes until then
+        if self.needs.end is not None:
+            there = min(there, self.needs.end)
+        return max(0, there - self.needs.since)
+
     def under_way(self, term: int, prev: int, now: float) -> int:
         """Up to which index the peer will have the entries after `prev` without another message: to send them again would only keep it waiting.
         It is taken to have what these follow on, and to take those on their way to it in turn, each of which must follow on what it has by then.
@@ -340,7 +391,7 @@ class _Peer:
         fast way nothing waits."""
         if (term, prev) >= self.sent_to:
             return prev
-        there = self.written - unacknowledged(self.writer) if self.copies and self.writer is not None else 0
+        there = self.come() if self.copies else 0
         has = prev
         useless = set()
         for n, c in list(self.copies.items()):
@@ -388,7 +439,24 @@ class _Peer:
         if self.asking and self.asking[0] == self.taken:
             self.asking.popleft()
         self.queued_bytes -= len(frame)
+        if self.piece is not None and self.piece.frame is frame:
+            self.piece.frame = None
         return frame
+
+    def write(self) -> None:
+        """Writes the next message to the connection."""
+        assert self.writer is not None
+        if self.unanswered is None and self.asking and self.asking[0] == self.taken + 1:
+            self.unanswered = asyncio.get_running_loop().time()
+            self.due, self.there = self.written + len(self.queue[0]), None
+        piece = self.piece if self.piece is not None and self.piece.frame is self.queue[0] else None
+        frame = self.pop()
+        self.written += len(frame)
+        if piece is not None:
+            piece.end = self.written
+        if self.taken in self.copies:
+            self.copies[self.taken].end = self.written
+        self.writer.write(frame)
 
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
@@ -456,14 +524,7 @@ class _Peer:
                     # And no more at once than the socket takes: what waits stays in the queue, whose limits hold there, and is not lost with this
                     # connection. drain() waits once more than BUFFERED is there.
                     while self.queue and not held and not writer.transport.is_closing() and writer.transport.get_write_buffer_size() <= BUFFERED:
-                        if self.unanswered is None and self.asking and self.asking[0] == self.taken + 1:
-                            self.unanswered = loop.time()
-                            self.due, self.there = self.written + len(self.queue[0]), None
-                        frame = self.pop()
-                        self.written += len(frame)
-                        if self.taken in self.copies:
-                            self.copies[self.taken].end = self.written
-                        writer.write(frame)
+                        self.write()
                     self.draining = writer
                     try:
                         await writer.drain()
@@ -497,6 +558,9 @@ class _Peer:
                 self.unanswered = None
                 self.writer = None
                 self.copies = {n: c for n, c in self.copies.items() if c.end is None}  # the others may be lost
+                if self.piece is not None:
+                    self.piece.end = None
+                self.needs = None
                 if closed is not None:
                     closed.cancel()  # which also marks a reset as seen, so it is not logged
                 if writer is not None:
@@ -747,6 +811,7 @@ class Transport:
                 if mute or p.unanswered is not None and now - p.unanswered >= self.silence:
                     seconds = MUTE * self.silence if mute else self.silence
                     p.unanswered = p.stuck = None
+                    p.silent = True
                     self.silences += 1
                     self.on_error(f"nothing from {p.id} for {seconds} s: dialing it again")
                     for task in list(self._inbound_from.get(p.id, {})):
@@ -754,6 +819,11 @@ class Transport:
                     p.redial()
                     if self.on_silent is not None:
                         self.on_silent(p.id, seconds)
+
+    def arrived(self, to: NodeId, after: int, piece: Optional[tuple[int, int]]) -> int:
+        """How much has come to a peer of what it needs next (Host.arrived)."""
+        peer = self._peers.get(to)
+        return 0 if peer is None else peer.arrived(after, piece)
 
     def peer(self, id: NodeId) -> _Peer:
         """The connection to a peer, to read its counts."""
@@ -782,7 +852,9 @@ class Transport:
         if msg.get("type") == "InstallSnapshot":
             key = (msg["term"], msg["lastIncludedIndex"], msg["lastIncludedTerm"], msg["offset"])
             now = asyncio.get_running_loop().time()
-            last = peer.snap_sent
+            last, piece = peer.snap_sent, peer.piece
+            if last is not None and last[0] == key and piece is not None and (piece.frame is not None or piece.end is not None and peer.come() < piece.end):
+                peer.snap_sent = last = (key, now, peer.connects)  # it is queued, or on its way still: again, it would only keep the peer waiting
             if last is not None and last[0] == key and last[2] == peer.connects and now - last[1] < self.snapshot_resend:
                 self.snapshots_suppressed += 1
                 msg = {**msg, "data": "", "done": False}  # the piece, without its text
@@ -807,6 +879,8 @@ class Transport:
             self.on_error(f"dropped a {msg.get('type')} of {len(frame)} bytes to {to}: over max_frame")
             return
         peer.push(frame, msg.get("type") in _ANSWERED)
+        if msg.get("type") == "InstallSnapshot" and msg["data"]:
+            peer.piece = _Piece(msg["lastIncludedIndex"], msg["offset"], frame)
         if copy is not None:
             peer.copies[peer.pushed] = copy
             peer.sent_to = copy.term, copy.last
@@ -970,6 +1044,7 @@ class Transport:
 
             def heard() -> None:
                 peer.unanswered = peer.stuck = None
+                peer.silent = False
 
             while True:
                 # Heard from with each part of a message, and not once it is whole: on a slow way a large one takes longer than `silence`, with what

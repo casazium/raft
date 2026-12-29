@@ -8933,7 +8933,7 @@ A server that was down while 400 values (21 MB) were written, and came back, 4 r
 
 - **A relay, proxy or tunnel on the way** acknowledges for the peer. What it holds counts as there, and the count runs while it passes that on. That is what is left in the fourth row, where the relay of the test held about a second's worth.
 - **A way so slow that little arrives in a `silence`.** The other end acknowledged some 260 KB at a time on this Mac. Between two transports with a `silence` of 1 s, 3 MB over 0.3 MB/s arrived after 10.3 s with 1 silence (17.9 s and 8 before), 1.5 MB over 0.2 MB/s after 12.4 s with 4 (15.4 and 8), and 1 MB over 0.1 MB/s after 11.6 s with 5 (10.3 and 4). A longer election timeout makes `silence` longer.
-- **An addition can still be given up.** A new server that takes nothing for 10 election timeouts is given up on, and one message can take longer than that. What it has got it keeps, and adding it again goes on from there: it took 1 try in the first row, 3 or 4 in the next two, and 17 to 20 in the last.
+- **An addition can still be given up.** A new server that takes nothing for 10 election timeouts is given up on, and one message can take longer than that. What it has got it keeps, and adding it again goes on from there: it took 1 try in the first row, 3 or 4 in the next two, and 17 to 20 in the last. (Fixed since for all but the last: "A new server on a slow way is waited for".)
 - **Other systems.** Where the system does not say what was acknowledged, only what waits in the process counts, and the last part of a message, which the system holds, is timed as before.
 - **A peer that takes a little now and then is not silent** while a message is on its way to it.
 - **Entries that arrived and were not taken** are taken to be there for as long as they took to come, at most `silence`. Until then what is sent again begins after them, and is refused.
@@ -8947,3 +8947,42 @@ The same reviewer then checked what that had changed, with some 1,000 runs of th
 **Tests:** 21 in `test_starved.py`. One plays 200 random runs of a leader that goes back and sends again, and the server gets each entry once and in order. Eight of them need Linux or macOS, and are skipped elsewhere. **Mutants:** 36.
 
 **The test on GitHub.** On `563c15a`, `test_it_is_not_silent_while_a_large_message_is_on_its_way` failed on macOS 3.15: one silence, near the limit of 1 s. The relay of the test holds half a second's worth when all is acknowledged, so a hold of the test's process of 0.5 s at the right moment was enough. Why the runner was late is not known; holds of 0.5 to 1.5 s gave the same failure here, 8 of 12. `silence` is 2 s in that test and the next now, with larger messages, and holds of up to 1.1 s at five moments fail none of 15.
+
+## A new server on a slow way is waited for
+
+Dated 2026-12-28. A leader gives up on a server that is being added once it has taken nothing in 10 checks in a row, an election timeout apart (`CATCH_UP_PATIENCE`). Taken is what the server has answered for. Over a slow way one message can take longer than that to arrive, and the operator had to add the server again, though each time it went on from what it had.
+
+**Measured:** real servers on this Mac, values of 50 KB, up to 12 clusters at a time, 150 ms for each answer, and a new server that is added again whenever it was given up on. 3 runs each or more, 2 in the last row:
+
+| what it lacks, way, election timeout | before | now |
+| --- | --- | --- |
+| 10.9 MB of entries, 0.5 MB/s, 500 ms | 23.0 s, 3 tries each time | 23.0 s, 1 try each time |
+| 3 MB, most of it a snapshot, 0.25 MB/s, 500 ms | 33.0 and 35.1 s, and not in 60 s; 5, 6 and 10 tries | 18.0 to 23.0 s; 1 try, and once 2 |
+| 10.9 MB of entries, 0.5 MB/s, 150 ms | 27.0 to 48.1 s, 14 to 26 tries | 27.0 to 45.1 s, 2 to 7 tries |
+| 3 MB of entries, 0.25 MB/s, 500 ms | 13.0 s, 2 tries each time | 21.0 to 22.0 s, 1 try each time |
+| a snapshot of 8 MB, 0.25 MB/s, 500 ms, and no connection for 1.5 s after the first | not in 48 s, 8 tries | 58.6 to 60.0 s, 1 to 5 tries |
+
+**The design:**
+
+- **What comes of what it needs next is progress.** The node asks its host how much has come (`Host.arrived`, in both languages) of all up to the end of the message that the server needs next: the one with the entry after what it has answered for, or with the piece of the snapshot that it is being sent. More than at any check since it last answered begins the count anew. A host may leave `arrived` out, as the simulator does; then all is as it was, and the recordings are as they were.
+- **Nothing after the end of that message counts until it is answered.** The end is noted once, for the first message that has what is needed. One that takes in what it is sent and never takes anything, as with a disk that hangs, is sent the same again and again, and more each time as entries are added.
+- **Nothing that comes to a server that fell silent counts, until it is heard.** The system of a process that is frozen takes in what is sent to it. Each new connection took a little more than the last: without this rule a frozen server was given up on after up to 14.0 s, where it had been 5.7.
+- **A piece of a snapshot is not sent again while it is queued or on its way.** It went again whole every second, so that over 0.25 MB/s each piece of 1 MiB was sent several times. Now that second is counted from when the piece was last seen to be queued or on its way.
+
+**A server that is gone** is given up on as soon as before. With election timeouts of 500 ms, 3 times in a row: one that was killed after 5.6 to 5.7 s, before and now; one that was frozen after 5.6 to 5.7 s before, and 5.6 to 6.7 s now, the most on the first try over a slow way, as some of the message still came. With 150 ms, and entries written meanwhile: one whose disk hung, and one that answers and takes nothing, after 1.7 s before, and 1.7 to 1.8 s now.
+
+**What it does not cover:**
+
+- **A relay on the way.** The one in these runs holds some 0.6 MB, which counts as there. The leader dials the server again while the relay passes the rest on ("A new server on a slow way is not cut off while a message arrives", its limits), and sends what it has not answered again. That is why the third row takes more than one try and is no faster, and why the fourth is slower than before: there the 2.3 MB that were sent again are in the way of the last 0.6. Before, giving up and adding the server again happened to send those first.
+- **A slow server keeps its place for as long as more comes,** and no other can be added meanwhile. If the leader leaves office, as after a transfer, that ends, as before.
+- **A message that is cut off and sent again** counts only from where it had come to. If that takes longer than 10 checks, the server is given up on.
+- **A leader that cuts its log while entries are on their way** sends a snapshot next, of which more must come than had come of the entries. One of 8 MB over 1 MB/s was given up on for that, and added on the second try, after 8.5 s; before it took three, and 9.5 s.
+- **A server that ends its connection each time it was sent a message** is sent it again, longer as entries are added, and that counts: such a one was given up on after 2.7 to 4.2 s, where it had been 1.7. That ends at the most entries that a message has.
+- **A snapshot replaced by a newer one before its first piece was answered** begins again, as before ("A snapshot kept from its first piece").
+- **The ten rounds.** A server that has all it lacked in ten rounds, each longer than an election timeout, is given up on as before.
+
+**Review.** One independent review, in its own copy, found nothing that touches safety. It changed the design. At first only the message that the server needs next counted, and as much of it as came. But that message goes again with every entry written since, longer each time: a server that answered and took nothing was given up on after 63.4 s with one write a second, and one whose disk hung after 7.4 s, where both had been 1.7. And what came before that message did not count, so that the fourth row took two tries. It also found that a piece still in the queue went again each second, for which the last row was not added at all, that the leader's own loop, held for 0.8 s, brought about the same in a test (15 of 15 runs; 0 of 4 now), and a test that had lost the mark that it needs Linux or macOS.
+
+The same reviewer then checked that, and found nothing unsafe. As the leader sends the same again with each heartbeat, and forgets what was there, it could miss that the message had come: with acknowledgements that took 30 to 45 ms, a server that took nothing was kept for up to 9.7 s. Since then the end of the message is noted when it is first seen, and the same runs end after 1.7 to 1.8 s. It also found that the times of the third row, from three runs, were too good, two of the limits above, four mutants that no test caught, of which three have a test now and one changes nothing that can be seen, and an older test that emptied the queue by hand, and failed.
+
+**Tests:** 23 in Python and 2 in TypeScript. Two add a real server over a slow way, one by entries and one by a snapshot; without the change in the node both fail. **Mutants:** 39 in Python and 6 in TypeScript; eight older ones were anchored anew.

@@ -790,6 +790,93 @@ class CatchUpTest(unittest.TestCase):
         self.assertEqual(n.view().voters, (0, 1, 2))
         self.assertEqual((n.stats.catch_up_aborts, n.stats.catch_up_promotions), (1, 0))
 
+    def checks(self, n: RaftNode, k: int) -> bool:
+        """k checks; whether it is caught up still."""
+        for _ in range(k):
+            n.on_timer("catchUp")
+        return n.view().catch_up is not None
+
+    def test_more_of_the_message_it_needs_next_is_progress(self) -> None:
+        n, h = self.new()
+        for x in "abc":
+            n.propose(x)
+        asked: list[Any] = []
+        come = 0
+
+        def arrived(*what: Any) -> int:
+            asked.append(what)
+            return come
+
+        h.arrived = arrived  # type: ignore[attr-defined]
+        self.assertTrue(n.add_server(3))
+        for come in range(1, 40):  # a little with each check: far longer than it would have without
+            self.assertTrue(self.checks(n, 1), come)
+        self.assertEqual(set(asked), {(3, 0, None)})
+        self.assertTrue(self.checks(n, node.CATCH_UP_PATIENCE - 1))
+        come = 40
+        self.assertTrue(self.checks(n, 1))  # and the count begins anew
+        self.assertTrue(self.checks(n, node.CATCH_UP_PATIENCE - 1))
+        come = 39  # sent again, and not as much came as before
+        self.assertFalse(self.checks(n, 1))
+        self.assertEqual(n.stats.catch_up_aborts, 1)
+
+    def test_what_came_again_is_no_progress_until_it_answers(self) -> None:
+        n, h = self.new()
+        for x in "abc":
+            n.propose(x)
+        come = 0
+        asked: list[Any] = []
+
+        def arrived(*what: Any) -> int:
+            asked.append(what)
+            return come
+
+        h.arrived = arrived  # type: ignore[attr-defined]
+        self.assertTrue(n.add_server(3))
+        self.assertTrue(self.checks(n, 1))
+        come = 100
+        self.assertTrue(self.checks(n, 1))
+        for come in [0, 50, 100] * 3:  # the same message on new connections
+            self.assertTrue(self.checks(n, 1))
+        n.on_message(3, ack(2, 2))
+        come = 5
+        self.assertTrue(self.checks(n, 1))
+        self.assertEqual(asked[-1], (3, 2, None))
+        self.assertTrue(self.checks(n, node.CATCH_UP_PATIENCE - 1))
+        come = 6  # of the next message, though less than came of the first
+        self.assertTrue(self.checks(n, 1))
+        for k in range(node.CATCH_UP_PATIENCE):  # and again and again, on new connections
+            come = 6 * (k % 2)
+            self.assertEqual(self.checks(n, 1), k < node.CATCH_UP_PATIENCE - 1, k)
+
+    def test_a_piece_of_a_snapshot_that_comes_is_progress(self) -> None:
+        h = ClockHost()
+        snap = {"lastIncludedIndex": 5, "lastIncludedTerm": 1, "config": [0, 1, 2], "data": "abcdefgh"}
+        n = RaftNode(0, [0, 1, 2, 3], h, config(initial_voters=[0, 1, 2], snapshot_chunk_size=4), {"currentTerm": 1, "votedFor": None, "log": [], "snapshot": snap})
+        n.start()
+        n.on_timer("election")
+        n.on_message(1, {"type": "RequestVoteReply", "term": 2, "voteGranted": True})
+        n.on_message(1, ack(2, 6))
+        come = 0
+        asked: list[Any] = []
+
+        def arrived(*what: Any) -> int:
+            asked.append(what)
+            return come
+
+        h.arrived = arrived  # type: ignore[attr-defined]
+        self.assertTrue(n.add_server(3))
+        n.on_message(3, {"type": "AppendEntriesReply", "term": 2, "success": False, "matchIndex": 0, "round": 0, "prevLogIndex": 6})
+        self.assertEqual(h.sent[-1][1]["type"], "InstallSnapshot")
+        for come in range(1, 30):
+            self.assertTrue(self.checks(n, 1), come)
+        self.assertEqual(set(asked), {(3, 0, (5, 0))})
+        n.on_message(3, {"type": "InstallSnapshotReply", "term": 2, "matchIndex": 0, "lastIncludedIndex": 5, "offset": 4, "round": 0})
+        come = 3
+        self.assertTrue(self.checks(n, 1))
+        self.assertEqual(asked[-1], (3, 0, (5, 4)))
+        self.assertTrue(self.checks(n, node.CATCH_UP_PATIENCE - 1))
+        self.assertFalse(self.checks(n, 1))
 
     def test_a_catch_up_ended_by_the_leader_leaving_office_is_counted_as_dropped_and_only_then(self) -> None:
         def counts(n: RaftNode) -> tuple[int, int, int]:

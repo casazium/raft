@@ -177,6 +177,7 @@ class MuteTest(WithSlowPeer):
                     await until(lambda: self.answered(one) and len(silent) == n, 5)
                     await until(lambda: len(self.connections) == n + 1 and one.peer(2).draining is not None)
                 self.assertEqual(silent, [(2, 1.0)] * 2)
+                self.assertTrue(one.peer(2).silent)
                 self.reads.set()
                 await until(lambda: 100 in self.got, 10)
                 self.assertEqual(self.got[-3:], [28, 29, 100])

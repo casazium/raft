@@ -298,10 +298,9 @@ class SnapshotResendTest(unittest.IsolatedAsyncioTestCase):
 
         def sent() -> list[tuple[int, int, int, str, bool]]:
             out = []
-            for frame in q:
-                m = json.loads(frame[4:])
+            while q:
+                m = json.loads(t._peers[2].pop()[4:])
                 out.append((m["term"], m["lastIncludedIndex"], m["offset"], m["data"], m["done"]))
-            q.clear()
             return out
 
         for rnd in range(5):
