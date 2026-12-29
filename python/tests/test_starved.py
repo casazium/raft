@@ -375,8 +375,9 @@ class QueuedTest(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(sys.platform in ("darwin", "linux"), "elsewhere the system does not say what has been acknowledged")
 class AddedTest(unittest.IsolatedAsyncioTestCase):
-    """A real server that is added over a slow way. A message to it takes longer than it has to take something: 11 checks, 150 ms apart.
-    The way holds some 0.6 MB, which counts as there: 0.3 s of the time that the server has to answer."""
+    """A real server that is added over a slow way. A message to it takes longer than it has to take something: 11 checks, 400 ms apart.
+    The way holds some 0.6 MB, which counts as there: 0.6 s of the time that the server has to answer. The rest is for its disk, which has to have it all
+    first."""
 
     async def add(self, threshold: int) -> None:
         a1, a2, slow = free_ports(3)
@@ -388,24 +389,25 @@ class AddedTest(unittest.IsolatedAsyncioTestCase):
             servers = []
             for i, addrs in ((1, {1: (h, a1), 2: (h, slow)}), (2, {1: (h, a1), 2: (h, a2)})):
                 # silence is twice the longest election timeout
-                config = RaftConfig(random=random.random, batch=True, initial_voters=[1], election_timeout_min_ms=150, election_timeout_max_ms=1500,
+                config = RaftConfig(random=random.random, batch=True, initial_voters=[1], election_timeout_min_ms=400, election_timeout_max_ms=3000,
                                     heartbeat_interval_ms=40, snapshot_threshold=threshold, snapshot_chunk_size=16 * MB)
                 servers.append(Server(i, addrs, ready(f"{root}/{i}", i), KV(), config, sync_mode="fsync", snapshot_expansion=None))
             one = servers[0]
             try:
                 for s in servers:
                     await s.start()
+                one._set_timer("election", 0)
                 await until(lambda: one.view().role == "leader")
                 for i in range(16):
                     await one.propose({"k": f"k{i}", "v": "v" * 500_000})
                 assert one.node is not None
-                way.rate = 2 * MB
+                way.rate = MB
                 began = asyncio.get_running_loop().time()
                 self.assertTrue(await one.add_server(2))
                 stats = one.node.stats
-                await until(lambda: stats.catch_up_promotions + stats.catch_up_aborts > 0, 25)
+                await until(lambda: stats.catch_up_promotions + stats.catch_up_aborts > 0, 40)
                 self.assertEqual((stats.catch_up_promotions, stats.catch_up_aborts), (1, 0))
-                self.assertGreater(asyncio.get_running_loop().time() - began, 2)
+                self.assertGreater(asyncio.get_running_loop().time() - began, 5)
                 await until(lambda: one.view().voters == (1, 2))
                 self.assertEqual(one.transport.silences, 0)
                 self.assertEqual(one.transport.peer(2).piece is not None, threshold > 0)
