@@ -8888,3 +8888,13 @@ The upgrade test in a Linux container under load, 168 times each way, failed 8 t
 **Review.** One independent review, in its own copy, found that the change had cost macOS something, as above. In the version that it saw processes began at one of 200 places only, and 31 of 12,000 rounds failed on macOS and 20 on Linux. It found that no test noticed if the pid was not used, that a search which ended with the very last port failed, and one test in `test_server_paths.py` that still picked its port the old way. All are fixed.
 
 **Tests:** 7 in `test_transport.py` (`PortsTest`). **Mutants:** 9.
+
+## A disk that was slow before the hold
+
+Dated 2026-12-28. `test_a_loop_that_was_held_is_said_and_no_peer_is_blamed` holds three servers for 1.5 s and wants none of them to say that a peer was silent or a disk slow. On `ded2793` it failed on GitHub's Ubuntu 3.11, in the step with the installed package, after passing in the step before: two servers had said that a sync took 0.213 and 0.206 s.
+
+**Measured:** no server syncs between the hold and the end of the test (9 runs), so those syncs were from before it, when servers write down their votes. The events were right, and the test counted them. With two of the first syncs made 0.2 s slower it failed 10 of 12 times, and now 0 of 12.
+
+**The change** is to the test alone. It forgets what was said before the hold, and takes a slow disk for blame only if it is said to have been slow for a second or more, as a sync can really be slow on such a machine. It also had nothing to find: with no sync under way as the servers were held, one that blames its disk for the hold passed (5 of 5 runs). A command is now proposed just before, so that one is.
+
+**Tests:** the one. **Mutants:** 1; 0 of 5 runs caught it before, 5 of 5 now.

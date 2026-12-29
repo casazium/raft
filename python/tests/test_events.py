@@ -642,10 +642,17 @@ class ServersTest(_Servers):
     async def test_a_loop_that_was_held_is_said_and_no_peer_is_blamed(self) -> None:
         lead, others = await self.three()
         await asyncio.sleep(0.2)
-        time.sleep(1.5)  # all three
+        self.log.all.clear()
+        told = asyncio.ensure_future(lead.propose({"k": "a", "v": 1}))
+        while not (lead._sync_running or told.done()):
+            await asyncio.sleep(0)  # not until(), which looks every 10 ms: a sync can take less
+        self.assertTrue(lead._sync_running)
+        time.sleep(1.5)  # all three, and one with a sync under way
         await asyncio.sleep(0.3)
         self.assertEqual({r["server"] for r in self.log.of("loop_held")}, {1, 2, 3})
-        self.assertEqual(self.log.of("peer_silent", "disk_slow"), [])
+        # A disk can really be slow here, and is then rightly said to be; but not for as long as they were held.
+        self.assertEqual([r for r in self.log.of("peer_silent", "disk_slow") if r["event"] == "peer_silent" or r["seconds"] >= 1], [])
+        await asyncio.gather(told, return_exceptions=True)
 
     async def test_a_fault_is_said_with_its_name(self) -> None:
         s = await self.alone()

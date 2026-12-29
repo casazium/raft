@@ -2695,4 +2695,6 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant('ports_begin_without_the_pid', 'tests/test_transport.py', (('_next = _start(os.getpid())', '_next = PORTS[0]'),), ('tests.test_transport.PortsTest.test_a_process_begins_where_its_pid_says',), 'Ports that the system gives to no one'),
     Mutant('ports_begin_at_200_places', 'tests/test_transport.py', (('pid * 99 % len(PORTS)', 'pid * 100 % len(PORTS)'),), ('tests.test_transport.PortsTest.test_processes_side_by_side_begin_apart',), 'Ports that the system gives to no one'),
     Mutant('ports_all_but_the_last', 'tests/test_transport.py', (('    for _ in PORTS:\n        port, _next', '    for _ in PORTS[1:]:\n        port, _next'),), ('tests.test_transport.PortsTest.test_it_ends_if_there_are_not_so_many',), 'Ports that the system gives to no one'),
+    # "A disk that was slow before the hold"
+    Mutant('hold_blamed_on_the_peers', 'raft_kv/events.py', (('        return 0.0 if now - self._ticked >= TICK + self.slow() else now - max(then, self._held_at)\n', '        return now - then\n'),), ('tests.test_events.ServersTest.test_a_loop_that_was_held_is_said_and_no_peer_is_blamed',), 'A disk that was slow before the hold'),
 )
