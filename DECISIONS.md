@@ -8844,11 +8844,11 @@ Between two transports alone, a message of 3 MB over 1 MB/s never arrived in 15 
 
 **What it does not cover:**
 
-- **The leader's own count.** It ends only as the follower says something, and a new server that is being added asks for no votes. So the leader still cuts it off where a message takes longer than `silence`. Over 1 MB/s, with values of 50 KB and the default timeouts, that was 7 times (11 before), and it was added after 30.0 s (25.0 before; one run each). Over 0.5 MB/s, with 150 ms for each answer and election timeouts of 500 ms, it was not added in 60 s, before or now (2 runs each, 3 to 19 silences at the leader).
+- **The leader's own count.** It ends only as the follower says something, and a new server that is being added asks for no votes. So the leader still cuts it off where a message takes longer than `silence`. Over 1 MB/s, with values of 50 KB and the default timeouts, that was 7 times (11 before), and it was added after 30.0 s (25.0 before; one run each). Over 0.5 MB/s, with 150 ms for each answer and election timeouts of 500 ms, it was not added in 60 s, before or now (2 runs each, 3 to 19 silences at the leader). (Fixed since: "A new server on a slow way is not cut off while a message arrives".)
 - **A cut in one direction is noticed later.** If what a server writes to a peer is lost, while a large message from that peer goes on coming, the server finds out only once that is through: after 9.8 s and not 1.0, for 10 MB at 1 MB/s. Its answers and votes are lost until then. What comes says that the peer is there, and not that it hears.
 - **Memory for a message in very small parts,** without TLS: a message of 4 MB that comes 2 bytes at a time takes 83 MB until it is whole, and 5 MB at 100 bytes. With TLS it was so before. A `bytearray` takes no more than it holds, but at 8 MB a message had the peak of before again (some 750 MB).
 - **The follower still hears no leader meanwhile,** and asks for votes. With `preVote`, the default, it gets none and raises no term.
-- **Catching up took about twice as long as the bytes need** (21 MB over 2 MB/s). Why was not looked into.
+- **Catching up took about twice as long as the bytes need** (21 MB over 2 MB/s). Why was not looked into. (Fixed since, in the same section: each heartbeat sent the entries again.)
 
 **Review.** One independent review, in its own copy, found no fault in how messages are read, and measured the same with real servers. It found the last two of the limits above, that the first was understated, and that no test noticed if a part ended only one of the two counts: one does now. A leader frozen while it sent a large message was found silent after 1.9 s, and after 1.2 to 1.5 before, as what the system still held came first. The next leader was there after 0.4 s, and 0.3 before.
 
@@ -8898,3 +8898,49 @@ Dated 2026-12-28. `test_a_loop_that_was_held_is_said_and_no_peer_is_blamed` hold
 **The change** is to the test alone. It forgets what was said before the hold, and takes a slow disk for blame only if it is said to have been slow for a second or more, as a sync can really be slow on such a machine. It also had nothing to find: with no sync under way as the servers were held, one that blames its disk for the hold passed (5 of 5 runs). A command is now proposed just before, so that one is.
 
 **Tests:** the one. **Mutants:** 1; 0 of 5 runs caught it before, 5 of 5 now.
+
+## A new server on a slow way is not cut off while a message arrives
+
+Dated 2026-12-28. A leader that sends a peer something, and gets no answer for `silence`, dials it again. A server that is far behind is sent up to 64 entries in one message, and can answer only once it has all of it. A server that comes back asks for votes meanwhile, so the leader hears it; a new one that is being added does not. Where the message took longer than `silence`, the leader cut it off and began again.
+
+**Measured:** real servers on this Mac, values of 50 KB, two clusters at a time. A new server was added to a leader with 217 entries (10.9 MB), 3 runs each:
+
+| way, and `silence` | before | now |
+| --- | --- | --- |
+| 4 MB/s, 1 s | after 6.0 to 8.0 s, no silence | after 3.0 s, none |
+| 1 MB/s, 1 s | after 36.0 and 44.0 s, and not in 60 s; 12 to 43 silences | after 11.0 s, none |
+| 0.5 MB/s and 150 ms for each answer, 2 s | not in 80 s, 24 to 29 | after 21.0 s, none |
+| the same, 1 s | after 35.0 to 55.1 s, 7 to 16 | after 32.0 to 38.1 s, 5 or 6 |
+
+A server that was down while 400 values (21 MB) were written, and came back, 4 runs each:
+
+| way | before | now, each time |
+| --- | --- | --- |
+| 1 MB/s | after 41.6 to 54.8 s | after 20.1 s |
+| 2 MB/s | after 20.5 to 26.6 s | after 10.0 s |
+| 4 MB/s | after 12.0 to 19.0 s | after 5.0 s |
+| 8 MB/s | after 7.0 to 10.0 s | after 2.5 s |
+
+**The design,** all of it in the transport; the node is as it was:
+
+- **A peer is not silent while what it is to answer still arrives.** The system says how many bytes of a connection the other end has not acknowledged (`TIOCOUTQ` on Linux, `SO_NWRITE` on macOS). While the message that began the count is not all there, and more of it arrived since the last look, the count begins anew. Once it is there, or if nothing more arrives, the count runs as before. What is sent after it changes nothing.
+- **Entries that are on their way are not sent again.** The leader sends what is not answered again with each heartbeat, and on a slow way each copy took as long as the first. The cuts had thrown the copies away: with the first rule alone the third row was worse than before, as the server had all entries after some 50 s and was not added in 65 s. Now a message begins after what is on its way already, and if that is all of it, it goes without entries, as a heartbeat. They go again on a new connection, if they were dropped from the queue, and if they are there and stay unanswered for as long as they took, at most `silence`. Entries that were there at the first look go again at once, so on a fast way nothing waits.
+- **On its way is what the peer will be able to take,** in the order in which it comes. Entries that come before those that they follow on do not count: a server that started again refuses them, and one that this leader leads already keeps up to 64 such messages for later. Those of them that are still in the queue are taken out of it, and sent again in their turn.
+
+**What it costs:** a message of 100 B took 10.7 to 11.0 µs, and 9.6 to 10.1 before. For 100 KB and 8 MB there was no difference to see.
+
+**What it does not cover:**
+
+- **A relay, proxy or tunnel on the way** acknowledges for the peer. What it holds counts as there, and the count runs while it passes that on. That is what is left in the fourth row, where the relay of the test held about a second's worth.
+- **An addition can still be given up.** A new server that takes nothing for 10 election timeouts is given up on, and one message can take longer than that. What it has got it keeps, and adding it again goes on from there: it took 1 try in the first row, 3 or 4 in the next two, and 17 to 20 in the last.
+- **Other systems.** Where the system does not say what was acknowledged, only what waits in the process counts, and the last part of a message, which the system holds, is timed as before.
+- **A peer that takes a little now and then is not silent** while a message is on its way to it.
+- **Entries that arrived and were not taken** are taken to be there for as long as they took to come, at most `silence`. Until then what is sent again begins after them, and is refused.
+
+**A server that is frozen** is found as soon as before: one that was sent values of 200 KB over a way with 5 ms of delay after 7.6 s on average (28 times, 1.1 to 16.0 s), and 8.7 s before (27 times, 1.0 to 15.9 s).
+
+**Review.** One independent review, in its own copy, with a simulator of its own around the real node and transport, found no fault of safety and nothing that stopped for good. It changed the design. A message that went one entry past what was on its way went whole again, which each write during a server's absence brought about: the queue for it came to 21, 43 and 53 MB, for a log of 21, and it caught up in 13.5 to 29.1 s over 2 MB/s. The tables then had two runs a row, and did not show it. It also found that what was taken out of the queue still counted there, that some of the tables' "before" was not typical, that the fourth row was missing, and seven mutants that no test caught. Three have a test now; one showed that a line was not needed; the other three change nothing that can be seen.
+
+The same reviewer then checked what that had changed, with some 1,000 runs of the simulator and the real writing loop over a slow way, and found nothing unsafe and nothing that stopped for good. It found the last of the limits above, and one line without a test, which has one now.
+
+**Tests:** 21 in `test_starved.py`. One plays 200 random runs of a leader that goes back and sends again, and the server gets each entry once and in order. Eight of them need Linux or macOS, and are skipped elsewhere. **Mutants:** 36.

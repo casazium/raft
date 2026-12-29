@@ -68,6 +68,11 @@ snapshot_resend. Dropped instead, as it was, a server taking a snapshot heard no
 for snapshot_resend, longer than an election timeout, and its answers were the leader's only contact
 with it: with its syncs slow and a majority depending on it, the leader stepped down within 0.3 s.
 
+Entries too go again with every heartbeat until the follower answers. Those that are on their way to it already go without their text ("entries"
+[]), as a heartbeat does, and if there are more the message begins after them (_Peer.under_way): on a slow way each copy kept it, and its answers, waiting as long as the first. They go again on
+another connection, if they were dropped from the queue, and once they are there and it has had time to answer (DECISIONS.md, "A new server on a
+slow way is not cut off while a message arrives").
+
 "raft" is the version of the protocol the sender speaks (HELLO_VERSION), and it is looked at first,
 since a hello of another version may mean something else by the rest. A peer or client that speaks
 another is refused and given to on_version, so that the server says so (DECISIONS.md, "The
@@ -98,16 +103,23 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import socket
 import ssl
 import struct
+import sys
 from collections import deque
 from typing import Any, Awaitable, Callable, Optional
+
+if sys.platform != "win32":
+    import fcntl
+    import termios
 
 from .tls import Keys, Reader, Refused, Secure, Turns, Writer, shown
 from .types import Message, NodeId, _short
 from .wire import check_message
 
 _LEN = struct.Struct(">I")
+_INT = struct.Struct("i")
 #: The messages a Raft peer answers. Only these start the silence clock (Transport._watch): a reply
 #: or a TimeoutNow is answered by nothing, and a follower's last reply to a leader that has since
 #: stepped down, or a vote for a candidate that lost, would otherwise look like a dead path.
@@ -220,6 +232,38 @@ BUFFERED = 64 << 10
 MUTE = 5
 
 
+#: How many messages with entries are kept in mind for each peer, not to send them again while they are on their way.
+COPIES = 1024
+
+
+def unacknowledged(writer: Writer) -> int:
+    """Bytes written to a connection that its other end's system has not acknowledged: those that wait here, and those that this system holds until
+    then. Where it does not say how many (it does on Linux and macOS), only the first."""
+    held = 0
+    sock = writer.get_extra_info("socket")
+    try:
+        if sys.platform == "darwin":
+            held = sock.getsockopt(socket.SOL_SOCKET, 0x1024)  # SO_NWRITE
+        elif sys.platform == "linux":
+            held = _INT.unpack(fcntl.ioctl(sock.fileno(), termios.TIOCOUTQ, bytes(_INT.size)))[0]
+    except (OSError, ValueError):  # it is closed
+        pass
+    waits: int = writer.transport.get_write_buffer_size()
+    return waits + held
+
+
+class _Copy:
+    """Entries sent to a peer, after index `prev` and up to `last`: when they were queued, where they ended in what was written to the connection
+    (None: they are queued still), and when they were found to be there after they had been found on their way."""
+    __slots__ = ("term", "prev", "last", "at", "end", "there", "looked")
+
+    def __init__(self, term: int, prev: int, last: int, at: float) -> None:
+        self.term, self.prev, self.last, self.at = term, prev, last, at
+        self.end: Optional[int] = None
+        self.there: Optional[float] = None
+        self.looked = False
+
+
 class _Peer:
     """Outgoing messages to one peer: a queue and the task that dials and writes."""
 
@@ -247,9 +291,18 @@ class _Peer:
         # When this server first wrote to the peer since it last heard from it (loop time), or None:
         # Transport._watch redials a peer that has not answered for `silence` seconds.
         self.unanswered: Optional[float] = None
+        # The writer of the connection that stands; and of all bytes written, on this connection and those before: how many, how many must be with the
+        # peer's system for the message that began the count to be there, and how many were at _watch's last look, if that found it on its way.
+        self.writer: Optional[Writer] = None
+        self.written = self.due = 0
+        self.there: Optional[int] = None
         # Numbers of messages: the last queued, the last taken from the queue (written or dropped), and those in it that will be answered.
         self.pushed = self.taken = 0
         self.asking: deque[int] = deque()
+        # The last COPIES messages with entries, by their numbers, while they may be on their way (under_way); and the term and the index up to
+        # which entries were last sent.
+        self.copies: dict[int, _Copy] = {}
+        self.sent_to = (0, 0)
         # What waited for the socket at _watch's last look, with an answer to come once it is through, and since when it has not moved.
         self.left: Optional[tuple[int, int]] = None
         self.stuck: Optional[float] = None
@@ -275,6 +328,52 @@ class _Peer:
             self.pop()
             self.dropped += 1
         self.wake.set()
+
+    def under_way(self, term: int, prev: int, now: float) -> int:
+        """Up to which index the peer will have the entries after `prev` without another message: to send them again would only keep it waiting.
+        It is taken to have what these follow on, and to take those on their way to it in turn, each of which must follow on what it has by then.
+        What follows on the last that were sent was not sent since, and what was sent before would come too early, so it is not on its way: that
+        is most messages, and spares them a look at each copy.
+
+        Entries found on their way, and there at a later look, count for as long again as they took, up to `silence`, after which the peer is
+        dialed again in any case: they are being answered, or a router or tunnel has them still. Those there at the first look do not, so on a
+        fast way nothing waits."""
+        if (term, prev) >= self.sent_to:
+            return prev
+        there = self.written - unacknowledged(self.writer) if self.copies and self.writer is not None else 0
+        has = prev
+        useless = set()
+        for n, c in list(self.copies.items()):
+            if c.end is None:
+                over = n <= self.taken  # dropped from the queue
+            elif c.end > there:
+                over = False
+            else:
+                if c.looked and c.there is None:
+                    c.there = now
+                over = c.there is None or now - c.there >= min(c.there - c.at, self.t.silence or 1.0)
+            if over:
+                del self.copies[n]
+            else:
+                c.looked = True
+                if c.term == term and c.prev <= has:
+                    has = max(has, c.last)
+                elif c.end is None:
+                    useless.add(n)
+        if useless:
+            self.leave_out(useless)
+        return has
+
+    def leave_out(self, numbers: set[int]) -> None:
+        """Takes entries out of the queue that would come before what they follow on: the peer would refuse them, or keep them until that came, and
+        all that waits behind them would come that much later. They are sent again after what they follow on."""
+        kept = [n for n in range(self.taken + 1, self.pushed + 1) if n not in numbers]
+        now = {n: self.taken + k for k, n in enumerate(kept, 1)}  # their numbers from here on
+        self.queue = deque(frame for n, frame in enumerate(self.queue, self.taken + 1) if n not in numbers)
+        self.queued_bytes = sum(map(len, self.queue))
+        self.asking = deque(now[n] for n in self.asking if n in now)
+        self.copies = {now.get(n, n): c for n, c in self.copies.items() if n not in numbers}
+        self.pushed = self.taken + len(kept)
 
     def redial(self, why: Optional[str] = None) -> None:
         self.stale = True
@@ -345,6 +444,7 @@ class _Peer:
                 # restarted leader went nowhere, and the leader gave up catching it up.
                 closed = asyncio.ensure_future(read_refusal(reader, self.t.connect_timeout))
                 closed.add_done_callback(lambda _: self.wake.set())
+                self.writer = writer
                 # What is still queued waits for the next connection.
                 while not closed.done() and not self.stale:
                     held = self.t.holds is not None and self.t.holds(self.id)
@@ -358,7 +458,12 @@ class _Peer:
                     while self.queue and not held and not writer.transport.is_closing() and writer.transport.get_write_buffer_size() <= BUFFERED:
                         if self.unanswered is None and self.asking and self.asking[0] == self.taken + 1:
                             self.unanswered = loop.time()
-                        writer.write(self.pop())
+                            self.due, self.there = self.written + len(self.queue[0]), None
+                        frame = self.pop()
+                        self.written += len(frame)
+                        if self.taken in self.copies:
+                            self.copies[self.taken].end = self.written
+                        writer.write(frame)
                     self.draining = writer
                     try:
                         await writer.drain()
@@ -390,6 +495,8 @@ class _Peer:
                 # A silence is timed on one connection: one that ended is not silent, it is gone,
                 # and a peer that refuses the next is not written to, so not reported.
                 self.unanswered = None
+                self.writer = None
+                self.copies = {n: c for n, c in self.copies.items() if c.end is None}  # the others may be lost
                 if closed is not None:
                     closed.cancel()  # which also marks a reset as seen, so it is not logged
                 if writer is not None:
@@ -495,6 +602,7 @@ class Transport:
         self.rejected = 0
         self.too_large = 0
         self.snapshots_suppressed = 0  # repeats of a piece sent without its text
+        self.entries_suppressed = 0  # and messages from which entries were left out, being on their way already
         #: This server's data-directory id, sent in every hello as "dir" (None: not sent).
         self.identity: Optional[str] = None
         #: This server's initial voters, sorted, sent in every hello as "voters" (None: not sent).
@@ -629,6 +737,12 @@ class Transport:
                 elif p.stuck is None:
                     p.stuck = now
                 p.left = left
+                if p.unanswered is not None and p.writer is not None and (p.there is None or p.there < p.due):
+                    # It cannot answer what it has not got: the count begins anew while more of that arrives.
+                    there = p.written - unacknowledged(p.writer)
+                    if p.there is not None and there > p.there:
+                        p.unanswered = now
+                    p.there = there
                 mute = p.stuck is not None and now - p.stuck >= MUTE * self.silence
                 if mute or p.unanswered is not None and now - p.unanswered >= self.silence:
                     seconds = MUTE * self.silence if mute else self.silence
@@ -674,12 +788,30 @@ class Transport:
                 msg = {**msg, "data": "", "done": False}  # the piece, without its text
             else:
                 peer.snap_sent = (key, now, peer.connects)
+        copy: Optional[_Copy] = None
+        if msg.get("type") == "AppendEntries" and msg.get("entries"):
+            now = asyncio.get_running_loop().time()
+            prev, entries = msg["prevLogIndex"], msg["entries"]
+            has = peer.under_way(msg["term"], prev, now)
+            if has > prev:
+                self.entries_suppressed += 1
+            if has >= prev + len(entries):
+                msg = {**msg, "entries": []}
+            else:
+                copy = _Copy(msg["term"], has, prev + len(entries), now)
+                if has > prev:
+                    msg = {**msg, "prevLogIndex": has, "prevLogTerm": entries[has - prev - 1]["term"], "entries": entries[has - prev:]}
         frame = encode(msg)
         if len(frame) - _LEN.size > self.max_frame:
             self.too_large += 1
             self.on_error(f"dropped a {msg.get('type')} of {len(frame)} bytes to {to}: over max_frame")
             return
         peer.push(frame, msg.get("type") in _ANSWERED)
+        if copy is not None:
+            peer.copies[peer.pushed] = copy
+            peer.sent_to = copy.term, copy.last
+            if len(peer.copies) > COPIES:
+                del peer.copies[next(iter(peer.copies))]
 
     async def stop(self) -> None:
         # A connection accepted just before this has a handler task that has not run yet, so is not
