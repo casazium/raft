@@ -786,13 +786,20 @@ class Transport:
         sync). One cut off is redialed once a silence
         when connecting still works; when it does not, the connect timeout and backoff set the pace.
         One that stops taking what it is sent, just after an answer, is timed from the second look that finds as much waiting for it, and has MUTE times as long.
+        What a look is late by is nobody's silence: this server itself did not run, and that time is left out of the counts.
         Server sets `silence` from its election timeout."""
         assert self.silence is not None
         loop = asyncio.get_running_loop()
         while True:
+            due = loop.time() + self.silence / 4
             await asyncio.sleep(self.silence / 4)
             now = loop.time()
+            late = max(0.0, now - due)
             for p in self._peers.values():
+                if p.unanswered is not None:
+                    p.unanswered = min(now, p.unanswered + late)  # it may have begun since
+                if p.stuck is not None:
+                    p.stuck += late
                 # Its last answer may have ended the count, and the next message that starts one waits behind a write. While that write moves the
                 # peer is there, however slow the way to it: a large message would never be through if it were dialed again.
                 left = (p.connects, p.draining.transport.get_write_buffer_size()) if p.draining is not None and p.asks else None

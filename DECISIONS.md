@@ -8989,3 +8989,31 @@ The same reviewer then checked that, and found nothing unsafe. As the leader sen
 **Tests:** 23 in Python and 2 in TypeScript. Two add a real server over a slow way, one by entries and one by a snapshot; without the change in the node both fail. **Mutants:** 39 in Python and 6 in TypeScript; eight older ones were anchored anew.
 
 **The test on GitHub.** On `e283081`, `test_while_a_snapshot_comes` failed on Ubuntu 3.15: the server was given up on. A server that has a snapshot, or entries, answers once they are on its disk, and the test left it some 1.3 s for that. With each sync 0.06 s slower, and 0.2 s or more for each MB of the file, both tests of an added server failed here in the same way, 6 of 6. That the runner's disk was that slow is likely, and not shown. They have election timeouts of 400 ms now, and a way of 1 MB/s, which leaves some 3.8 s: with the two slowest of those disks, 0 of 4 fail. The time that a server has for its disk is as it was ("A new server's first answers on a slow disk").
+
+## A server that was held blames nobody
+
+2026-12-29. A server dials a peer again that has not answered for a `silence`: twice the longest election timeout, at least 1 s. It counted by the clock. So when its own process was stopped, or something held its event loop, for about that long while an answer was due, it took its own pause for the peer's silence, closed the connections, and what was on its way was lost. What it logs and tells its operators leaves such time out already ("What a server logs"); the count that closes connections did not.
+
+**Measured** on this Mac: three server processes and one that is added over a slow way (the relay of the sections above), the leader alone stopped with SIGSTOP again and again. Three runs each: added after, tries, silences at the leader.
+
+| way, shortest election timeout, pauses | before | now |
+| --- | --- | --- |
+| 0.5 MB/s, 500 ms, 2.5 s every 1.7 s | not in 55 s, 4, 6; 13 s, 1, 0; 19 s, 1, 1 | 13 s, 1, 0, all three |
+| 2 MB/s, 150 ms, 1.2 s every 1.1 s | 13 s, 2, 2; 13 s, 2, 2; 31 s, 6, 9 | 14, 15 and 15 s, 1, 0 |
+
+Without pauses the two take 11 and 6 s, 1 try, before and now (one run each).
+
+**The change** is in `Transport._watch`, which looks at each peer four times in a `silence`. It knows when each look was due, and what a look is late by is left out of both counts: that of a peer that owes an answer, and that of a write that does not move. What was counted before stays, so a peer that is gone is still found, however often this server is held. A question asked since the pause is counted from when it was asked. An answer that came during the pause is read before the look, as asyncio takes what has come before the timers that are due.
+
+The TypeScript node has no transport, and nothing changes there.
+
+**What it does not cover:**
+
+- **Time before the look was due.** Of each hold, up to a quarter of the `silence` still counts, and a hold that is over before the look is due counts whole. Many short ones can still make a silence.
+- **A peer that is gone is found later by the clock** if this server is held meanwhile: with a `silence` of 1 s, held 0.3 s after each 0.24 s, after 2.2 s and not 1.1.
+- **The other end.** A peer that is owed an answer by the server that was stopped counts that as silence, which it is, and dials it again.
+- **Other times that go by the clock,** as before: that of a dial (`connect_timeout`), the second after which a piece of a snapshot goes again, and how long entries that arrived are taken to be being answered.
+
+**Review.** One independent review, in its own copy, found nothing unsafe, and changed the design. At first a look that was late by a quarter of the `silence` dialed nobody, in case an answer was here and not read yet. With holds in step with the looks, each was late, and a peer that was gone was not found in 12 s, 3 of 3 runs. In none of the reviewer's 72 runs without that rule, plain and with TLS, did an answer that was here come too late, so it went. The review also found that two older tests failed with the change, always: they compared the count for equality. It found a test that failed 11 of 56 times under pauses, and that the text said more was left out than is.
+
+**Tests:** 6 in Python; without the change 2 fail, and the others show that a peer that is gone or mute is still found, and that an answer is read first. Two older tests of the count were changed. **Mutants:** 7 in Python. An older one, `never_silent_once_a_part_came`, set the count in the future, which the change takes back to now. It is made in another way.

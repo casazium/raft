@@ -1,6 +1,7 @@
 """What waits for a server that reads slowly or not at all: within the queue's limits, in order, and not lost with the connection."""
 
 import asyncio
+import time
 import unittest
 from typing import Any
 from unittest import mock
@@ -252,6 +253,91 @@ class MuteTest(WithSlowPeer):
         silences, passed = one.silences, asyncio.get_running_loop().time() - began
         self.assertGreaterEqual(silences, 2)
         self.assertLessEqual(silences, passed / 0.2)
+
+
+class HeldTest(WithSlowPeer):
+    """While this server's own process is stopped, or its loop held, nobody is silent."""
+
+    async def asked(self, silence: float) -> tuple[Transport, asyncio.StreamWriter]:
+        """Server 1, that has asked server 2, which reads all, and server 2's own connection to it."""
+        self.reads.set()
+        one = await self.start(silence=silence)
+        _, w = await asyncio.open_connection(*self.addrs[1])
+        self.addCleanup(w.close)
+        w.write(encode({"raft": 1, "from": 2}))
+        await until(lambda: one.hears(2))
+        one.send(2, ask(1, 1))
+        await until(lambda: one.peer(2).unanswered is not None)
+        return one, w
+
+    def answer(self, w: asyncio.StreamWriter) -> None:
+        w.write(encode({"type": "RequestVoteReply", "term": 1, "voteGranted": True}))
+
+    async def again(self, silence: float) -> tuple[Transport, asyncio.StreamWriter]:
+        await self.asyncSetUp()
+        return await self.asked(silence)
+
+    async def test_a_hold_is_not_the_others_silence(self) -> None:
+        one, w = await self.asked(2)
+        time.sleep(2.2)
+        await asyncio.sleep(0.8)  # more than one look
+        self.assertEqual(one.silences, 0)
+        self.answer(w)
+        await until(lambda: one.peer(2).unanswered is None)
+        self.assertEqual((one.silences, len(self.connections)), (0, 1))
+
+    async def test_an_answer_that_came_meanwhile_is_read_first(self) -> None:
+        one, w = await self.asked(2)
+        one.peer(2).unanswered = asyncio.get_running_loop().time() - 1.98
+        self.answer(w)
+        time.sleep(1.1)  # the look was due within 0.5 s
+        await until(lambda: one.peer(2).unanswered is None)
+        self.assertEqual((one.silences, len(self.connections)), (0, 1))
+
+    async def held_often(self, one: Transport, run: float, hold: float) -> None:
+        """Until it finds a silence. That takes some time that it runs, and not many times the silence."""
+        loop = asyncio.get_running_loop()
+        began, held = loop.time(), 0.0
+        while not one.silences:
+            self.assertLess(loop.time() - began - held, 8)
+            time.sleep(hold)
+            held += hold
+            await asyncio.sleep(run)
+
+    async def test_one_silent_through_many_holds_is_noticed(self) -> None:
+        """What was counted before a hold stays."""
+        one, _ = await self.asked(0.8)
+        await self.held_often(one, 0.45, 0.45)
+        one, _ = await self.again(1)
+        await self.held_often(one, 0.24, 0.3)  # each look comes late
+
+    async def test_one_mute_through_many_holds_is_noticed(self) -> None:
+        one = await self.start(silence=0.2)
+        for n in range(12):
+            self.send(one, n, MB)
+        await until(lambda: one.peer(2).draining is not None)
+        one.send(2, ask(100, 1))
+        await self.held_often(one, 0.2, 0.2)
+
+    async def test_what_is_asked_after_a_hold_is_counted_from_then(self) -> None:
+        one, w = await self.asked(0.4)
+        self.answer(w)
+        await until(lambda: one.peer(2).unanswered is None)
+        time.sleep(4)
+        one.send(2, ask(2, 1))
+        await until(lambda: one.silences == 1, 3)
+
+    async def test_a_write_that_waits_is_not_stuck_meanwhile(self) -> None:
+        one = await self.start(silence=0.4)
+        for n in range(12):
+            self.send(one, n, MB)
+        await until(lambda: one.peer(2).draining is not None)
+        one.send(2, ask(100, 1))
+        await until(lambda: one.peer(2).stuck is not None)
+        time.sleep(2.2)  # over MUTE times that
+        await asyncio.sleep(0.5)
+        self.assertEqual(one.silences, 0)
+        await until(lambda: one.silences == 1, 15)  # the count begins anew when the system takes a little more
 
 
 if __name__ == "__main__":

@@ -181,10 +181,10 @@ class StarvedTest(WithCerts):
         self.assertEqual((one.stuck, self.two.received), (None, 0))
 
     async def test_what_one_peer_sends_says_nothing_of_another(self) -> None:
-        await self.start(False, 2 * MB)
+        await self.start(False, 2 * MB, None)
         self.two.learn(3, self.two.addresses[1])  # where it is taken in, and nothing is said to it
         await until(lambda: self.two.peer(3).connected)
-        began = self.two.peer(3).unanswered = asyncio.get_running_loop().time() + 60
+        began = self.two.peer(3).unanswered = asyncio.get_running_loop().time()
         self.large(1, MB)
         await self.asks(lambda: self.got)
         self.assertEqual(self.two.peer(3).unanswered, began)
@@ -731,10 +731,18 @@ class NewServerTest(WithCerts):
         self.entries(1, 1)  # what was there for the first is not taken for what is there for this one
         await until(lambda: self.one.peer(2).unanswered is not None)
         began = self.one.peer(2).unanswered
+        assert began is not None
+        loop = asyncio.get_running_loop()
+        late = 0.0  # what the looks are late by is left out of the count, and no more than that
         for _ in range(28):
             self.entries(2, 1)
+            due = loop.time() + 0.05
             await asyncio.sleep(0.05)
-        self.assertEqual((self.one.peer(2).unanswered, self.one.silences), (began, 0))
+            late += loop.time() - due
+        now = self.one.peer(2).unanswered
+        assert now is not None
+        self.assertLess(now - began, late + 0.05)
+        self.assertEqual(self.one.silences, 0)
 
     async def test_entries_on_their_way_are_not_sent_again(self) -> None:
         for tls in (False, True):
