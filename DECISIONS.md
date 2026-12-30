@@ -9017,3 +9017,36 @@ The TypeScript node has no transport, and nothing changes there.
 **Review.** One independent review, in its own copy, found nothing unsafe, and changed the design. At first a look that was late by a quarter of the `silence` dialed nobody, in case an answer was here and not read yet. With holds in step with the looks, each was late, and a peer that was gone was not found in 12 s, 3 of 3 runs. In none of the reviewer's 72 runs without that rule, plain and with TLS, did an answer that was here come too late, so it went. The review also found that two older tests failed with the change, always: they compared the count for equality. It found a test that failed 11 of 56 times under pauses, and that the text said more was left out than is.
 
 **Tests:** 6 in Python; without the change 2 fail, and the others show that a peer that is gone or mute is still found, and that an answer is read first. Two older tests of the count were changed. **Mutants:** 7 in Python. An older one, `never_silent_once_a_part_came`, set the count in the future, which the change takes back to now. It is made in another way.
+
+## Calls that wait for one dial
+
+2026-12-29. A `Client` has one connection to each server, which its calls share. While one call dialed, the others waited for a lock. If the dial failed, each of them then dialed the same address itself, one after the other. That is quick where a server refuses. Where nothing answers, as when its machine is gone, each took the `connect_timeout` of 1 s, while the call's own 10 s ran.
+
+**Measured** on this Mac, on Python 3.11 and 3.15: a new client whose first address answers no dial, and whose second leads. The dial was held by the script, not by a network.
+
+| calls at once | before | now |
+| --- | --- | --- |
+| 1 | 1.1 s | 1.1 s |
+| 4 | the last after 4.1 s, 4 dials | all after 1.1 s, 1 dial |
+| 16 | 7 raised `OutcomeUnknown` after 10 s; median 9.1 s; 10 dials | all after 1.1 s, 1 dial |
+
+With a timeout per call below 1 s, no call ever got past that first address: 6 of 6 failed, one after the other, with 0.4, 0.5 and 0.9 s. Now the first fails and the rest are answered.
+
+**The change** is in `Client._conn`:
+
+- **One dial is one task,** and its end, good or bad, is that of every call that waits for it. After one that failed they all go on to the next address together.
+- **A call that gives up** disturbs neither the dial nor the others, whether it began the dial or not. With the last one the dial ends, and the client goes on to the next address.
+- **`close()`** ends the dials in progress. Before, one that ended later left its connection open.
+
+The TypeScript side has no client, and nothing changes there.
+
+**What it does not cover:**
+
+- **A server that goes mute with the connection open.** A call leaves it after `attempt_timeout` and 0.5 s, 2.5 s by default. Calls with less time than that never do: with 1 s each, 5 of 5 failed, before this change and after it, though another server would have answered.
+- **A call made when the client is closed,** or going on then, still opens a connection, which stays until `close()` is called again.
+- **Errors that are not the network's,** as for a port that cannot be: all calls that waited raise one and the same exception object, not one each.
+- **A network that loses the packets** was not tried, only a dial that is held, and with TLS a server that takes the connection and says nothing.
+
+**Review.** One independent review, in its own copy, confirmed the first table and changed the design. At first a dial went on after its last call had given up, and later calls waited for it: with the server back meanwhile, a call with 0.6 s failed that had been answered at once before. And `close()` waited for the dials before it took the connections, so one that a call began just then could stay open for good. Both are changed. The first correction had a fault of its own, which the reviewer's scripts found when they were run again: a call in the same step of the loop was given the half-open connection of the dial that was given up, and failed with an `AssertionError`. In the reviewer's 1,500 rounds of calls cancelled, begun and closed at random, some 350 left a connection open before this change, and none does now. The corrected design was run against those scripts, not reviewed again.
+
+**Tests:** 14 in Python, of which 10 fail without the change, some of them because they look at the dial itself. **Mutants:** 18 in Python.

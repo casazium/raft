@@ -17,7 +17,7 @@ Queries need no session: a read changes nothing, so it is simply retried.
 
 Where to send: the server that last answered, or that a NotLeader answer named; otherwise the next
 address in turn, also after a server let an attempt time out (it may be a leader cut off from its
-majority, still answering but unable to commit). The addresses are where the servers take clients: their
+majority, still answering but unable to commit), or all calls that waited to be connected to it gave up. The addresses are where the servers take clients: their
 client_addresses if they were given them, otherwise their own, as in Server(addresses=...).
 """
 
@@ -126,6 +126,14 @@ class _Conn:
             await asyncio.gather(self.task, return_exceptions=True)
 
 
+class _Dial:
+    """A dial in progress, and how many calls wait for it."""
+
+    def __init__(self, task: "asyncio.Task[_Conn]") -> None:
+        self.task = task
+        self.waiting = 0
+
+
 class _Session:
     def __init__(self) -> None:
         self.id: Optional[str] = None  # handed out by the cluster at registration
@@ -156,7 +164,7 @@ class Client:
         self._target: Address = self.addresses[0]  # type: ignore[assignment]
         self._turn = 0
         self._conns: dict[Address, _Conn] = {}
-        self._dialing: dict[Address, asyncio.Lock] = {}
+        self._dialing: dict[Address, _Dial] = {}
         self._free: deque[_Session] = deque()
         self._slots = asyncio.Semaphore(sessions)
         self._over = asyncio.Lock()  # held by the one that asks again after OverRate: the rest wait in line behind it
@@ -175,7 +183,12 @@ class Client:
         await self.close()
 
     async def close(self) -> None:
+        # Both taken at once: what a call begins while the rest is awaited is its own, not half closed here.
         conns, self._conns = list(self._conns.values()), {}
+        dials, self._dialing = [d.task for d in self._dialing.values()], {}
+        for t in dials:
+            t.cancel()
+        await asyncio.gather(*dials, return_exceptions=True)
         for c in conns:
             await c.close()
 
@@ -317,14 +330,44 @@ class Client:
         self._target = nxt  # type: ignore[assignment]
 
     async def _conn(self, address: Address) -> _Conn:
-        # One dial at a time per address, so concurrent calls share a connection.
-        async with self._dialing.setdefault(address, asyncio.Lock()):
-            return await self._dial(address)
+        # One dial at a time per address, whose end is that of all the calls that wait for it. If each dialed for itself after one that
+        # failed, those to a machine that is gone would wait in line, connect_timeout each, past the timeouts of their callers
+        # (DECISIONS.md, "Calls that wait for one dial"). It is a task of its own: the call that began it may give up before the others.
+        d = self._dialing.get(address)
+        if d is None:
+            c = self._conns.get(address)
+            if c is not None and not c.closed:
+                return c
+            d = self._dialing[address] = _Dial(asyncio.create_task(self._dial(address)))
+            d.task.add_done_callback(lambda t: self._dialed(address, t))
+        d.waiting += 1
+        try:
+            await asyncio.wait([d.task])
+        finally:
+            d.waiting -= 1
+            if d.waiting == 0 and not d.task.done():
+                # The last one gave up. The next call dials anew, and elsewhere first: with timeouts shorter than a dial takes
+                # to fail, all would end here.
+                self._forget(address, d.task)
+                self._conns.pop(address, None)  # half open: the task ends a step from now, and a call may come before
+                d.task.cancel()
+                self._next_target(address)
+        if d.task.cancelled():
+            raise ConnectionError(f"connection to {address}: the client was closed")
+        return d.task.result()
+
+    def _forget(self, address: Address, t: "asyncio.Task[_Conn]") -> None:
+        d = self._dialing.get(address)
+        if d is not None and d.task is t:  # not one begun since
+            del self._dialing[address]
+
+    def _dialed(self, address: Address, t: "asyncio.Task[_Conn]") -> None:
+        self._forget(address, t)
+        if not t.cancelled():
+            t.exception()  # taken: if the last call gives up just as it fails, asyncio would log it
 
     async def _dial(self, address: Address) -> _Conn:
         c = self._conns.get(address)
-        if c is not None and not c.closed:
-            return c
         if c is not None:
             await c.close()
         c = _Conn(address, self.max_frame, self._keys)
@@ -332,7 +375,8 @@ class Client:
         try:
             await c.open(self.connect_timeout)
         except BaseException:
-            self._conns.pop(address, None)
+            if self._conns.get(address) is c:  # not that of a dial begun since this one was given up
+                del self._conns[address]
             await c.close()
             raise
         return c
