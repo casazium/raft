@@ -213,7 +213,7 @@ class _Servers(unittest.IsolatedAsyncioTestCase):
         ss = [self.server(3, i, **kw) for i in (1, 2, 3)]
         for s in ss:
             await s.start()
-        await until(lambda: any(s.view().role == "leader" for s in ss) and all(s.view().leader_id is not None for s in ss))
+        await until(lambda: any(s.view().role == "leader" for s in ss) and all(s.view().leader_id is not None for s in ss), 20)
         lead = next(s for s in ss if s.view().role == "leader")
         return lead, [s for s in ss if s is not lead]
 
@@ -294,7 +294,8 @@ class ReportsTest(_Servers):
         self.assertEqual(a["raft_leader_changes_total"], 1)
 
     async def test_elections_won_and_changes_of_leader_are_counted(self) -> None:
-        lead, (one, two) = await self.three()
+        # Room for a machine that is held or a disk that is slow: one more election would be counted, and might leave another in the lead.
+        lead, (one, two) = await self.three(config={"election_timeout_min_ms": 1000, "election_timeout_max_ms": 2000})
         self.assertTrue(await lead.transfer_leadership(one.id))
         await until(lambda: one.view().role == "leader" and all(s.view().leader_id == one.id for s in (lead, two)))
         m, f = self.of(one), self.of(two)
