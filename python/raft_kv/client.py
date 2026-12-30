@@ -17,13 +17,15 @@ Queries need no session: a read changes nothing, so it is simply retried.
 
 Where to send: the server that last answered, or that a NotLeader answer named; otherwise the next
 address in turn, also after a server let an attempt time out (it may be a leader cut off from its
-majority, still answering but unable to commit), or all calls that waited to be connected to it gave up. The addresses are where the servers take clients: their
+majority, still answering but unable to commit), or had said nothing for that long, while calls with less time gave up, when
+the next one began, or all calls that waited to be connected to it gave up. The addresses are where the servers take clients: their
 client_addresses if they were given them, otherwise their own, as in Server(addresses=...).
 """
 
 from __future__ import annotations
 
 import asyncio
+import math
 from collections import deque
 from typing import Any, Optional, Sequence
 
@@ -40,12 +42,21 @@ Address = tuple[str, int]
 #: Answers after which the same request is simply sent again (to the leader, if one was named).
 _RETRY = {"NotLeader", "ProposalLost", "OutcomeUnknown", "ReadAborted", "ServerStopped", "OverRate"}
 
+#: How long what a server said may wait to be read, in seconds, before the server is taken to be mute: where this process itself was held, its
+#: answer is here already.
+UNREAD = 0.01
+
 
 class _Conn:
     """One connection to one server, with requests matched to responses by id."""
 
-    def __init__(self, address: Address, max_frame: int, keys: Optional[Keys] = None) -> None:
+    def __init__(self, address: Address, max_frame: int, keys: Optional[Keys] = None, patience: float = math.inf) -> None:
         self.address = address
+        #: Once the server has said nothing for this long after it was asked, whether or not the one who asked still waits, the next request is
+        #: not sent to it. One that works answers sooner, if only that it could not do what was asked, unless the way to it is slow.
+        self.patience = patience
+        self.owing: Optional[float] = None  # since when it has said nothing, though asked
+        self.said = 0  # how often a frame, or a part of one, has come
         self.keys = keys
         self.max_frame = max_frame
         self.reader: Optional[Reader] = None
@@ -75,18 +86,20 @@ class _Conn:
         err: BaseException = ConnectionError(f"connection to {self.address} closed")
         try:
             while True:
-                resp = await read_frame(self.reader, self.max_frame)
+                resp = await read_frame(self.reader, self.max_frame, self._heard)  # with each part, as a large answer may take long
                 if resp is None:
                     break
                 rid = resp.get("id") if type(resp) is dict else None
                 limit = resp.get("limit") if type(resp) is dict and rid is None else None
                 if type(limit) is int:  # one was over the server's frame limit, which did not read whose it was
-                    for i, f in self.pending.items():
-                        if self.sizes[i] > limit and not f.done():
+                    for i in [i for i in self.pending if self.sizes[i] > limit]:
+                        f = self.pending.pop(i)
+                        if not f.done():
                             f.set_result(resp)
                 fut = self.pending.pop(rid, None) if type(rid) is int else None
                 if fut is not None and not fut.done():
                     fut.set_result(resp)
+                self._heard()
         except (OSError, ValueError) as e:
             err = ConnectionError(f"connection to {self.address}: {e}")
         finally:
@@ -96,21 +109,39 @@ class _Conn:
                     fut.set_exception(err)
             self.pending.clear()
 
+    def _heard(self) -> None:
+        self.said += 1
+        self.owing = asyncio.get_running_loop().time() if self.pending else None
+
     async def request(self, req: dict[str, Any], timeout: float) -> dict[str, Any]:
         assert self.writer is not None
         if self.closed:
             raise ConnectionError(f"connection to {self.address} closed")
+        loop = asyncio.get_running_loop()
+        if self.owing is not None and loop.time() >= self.owing + self.patience:
+            said = self.said
+            await asyncio.sleep(UNREAD)
+            if self.closed:
+                raise ConnectionError(f"connection to {self.address} closed")
+            if self.said == said:
+                self.owing = None  # asked again later, it has as long again
+                raise TimeoutError(f"it has said nothing for {self.patience:g} s, though asked")
         self.next_id += 1
         rid = self.next_id
-        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         self.pending[rid] = fut
         try:
             frame = encode({**req, "id": rid})
             self.sizes[rid] = len(frame) - 4  # without its length
             self.writer.write(frame)
+            if self.owing is None:
+                self.owing = loop.time()
             async with asyncio.timeout(timeout):
                 await self.writer.drain()
                 return await fut
+        except TimeoutError:
+            self.owing = None  # its caller goes elsewhere now, and one that comes back later asks it
+            raise
         finally:
             if fut.done() and not fut.cancelled():
                 fut.exception()  # taken: if the write failed too, the caller hears of that, and asyncio would log this
@@ -370,7 +401,7 @@ class Client:
         c = self._conns.get(address)
         if c is not None:
             await c.close()
-        c = _Conn(address, self.max_frame, self._keys)
+        c = _Conn(address, self.max_frame, self._keys, self.attempt_timeout + 0.5)
         self._conns[address] = c
         try:
             await c.open(self.connect_timeout)

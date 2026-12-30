@@ -9042,7 +9042,7 @@ The TypeScript side has no client, and nothing changes there.
 
 **What it does not cover:**
 
-- **A server that goes mute with the connection open.** A call leaves it after `attempt_timeout` and 0.5 s, 2.5 s by default. Calls with less time than that never do: with 1 s each, 5 of 5 failed, before this change and after it, though another server would have answered.
+- **A server that goes mute with the connection open.** A call leaves it after `attempt_timeout` and 0.5 s, 2.5 s by default. Calls with less time than that never do: with 1 s each, 5 of 5 failed, before this change and after it, though another server would have answered. (Fixed since: "A server that goes mute is left by short calls too".)
 - **A call made when the client is closed,** or going on then, still opens a connection, which stays until `close()` is called again.
 - **Errors that are not the network's,** as for a port that cannot be: all calls that waited raise one and the same exception object, not one each.
 - **A network that loses the packets** was not tried, only a dial that is held, and with TLS a server that takes the connection and says nothing.
@@ -9050,3 +9050,38 @@ The TypeScript side has no client, and nothing changes there.
 **Review.** One independent review, in its own copy, confirmed the first table and changed the design. At first a dial went on after its last call had given up, and later calls waited for it: with the server back meanwhile, a call with 0.6 s failed that had been answered at once before. And `close()` waited for the dials before it took the connections, so one that a call began just then could stay open for good. Both are changed. The first correction had a fault of its own, which the reviewer's scripts found when they were run again: a call in the same step of the loop was given the half-open connection of the dial that was given up, and failed with an `AssertionError`. In the reviewer's 1,500 rounds of calls cancelled, begun and closed at random, some 350 left a connection open before this change, and none does now. The corrected design was run against those scripts, not reviewed again.
 
 **Tests:** 14 in Python, of which 10 fail without the change, some of them because they look at the dial itself. **Mutants:** 18 in Python.
+
+## A server that goes mute is left by short calls too
+
+2026-12-30. A `Client` leaves a server that has not answered an attempt for `attempt_timeout` and half a second, 2.5 s by default. A call with less time than that gave up first, and the next one asked the same server again. So where a leader froze with its connections open, as a stopped process does, a program whose calls had 2 s or less went on asking it for as long as it stayed so, though another server led within a second.
+
+**Measured** on this Mac, with three server processes, the leader stopped with SIGSTOP for the 8 s that the script ran. The first call answered after it, on Python 3.11 (two runs each now, one before):
+
+| time of each call | before | now |
+| --- | --- | --- |
+| 0.3 s, one at a time or four | none was | 2.8 s |
+| 1 s, one at a time or eight | none was | 3.1 s |
+| 2 s | none was | 4.1 s |
+| 3 s | 2.6 s | 2.6 s (one run) |
+
+Throughput is within a few percent, up and down from run to run: some 11,600 calls a second one at a time, and 54,000 with 64.
+
+**The change** is in the client's `_Conn`. It knows since when its server has said nothing though asked, whether or not those who asked still wait. Once that is as long as an attempt has, the next request is not sent to it, and its call goes on to the next address.
+
+- **What counts as said** is any part of a frame, so a large answer on a slow way counts as it comes, and so does an answer that nobody waits for any more. After it the count begins anew, if something is still asked.
+- **A call that waits already** has all the time of its attempt, as before.
+- **Before a server is left so,** the client waits 10 ms and reads. If this process itself was held, the answer is here and not read yet.
+- **The connection stays open.** A server that is come back to is asked, and has as long again.
+- **`Admin`** asks each server once, with a time of its own, and does not count.
+
+The TypeScript side has no client, and nothing changes there.
+
+**What it does not cover:**
+
+- **It takes as long as an attempt, and then the end of the call that waits:** just under twice 2.5 s for calls of just under 2.5 s. A smaller `attempt_timeout` makes it shorter.
+- **A request that takes longer than an attempt to reach the server** looks like silence, as nothing tells how much of it has gone. If its caller gave up, a call that begins after 2.5 s asks another server, is sent back, and loses some 60 ms, or fails if it had less.
+- **A server that says something and answers nothing of use** is not mute.
+
+**Review.** One independent review, in its own copy, confirmed that short calls are answered, and changed the design. At first those who waited were told too, by a timer, as soon as the server had been silent for 2.5 s, which made it 2.6 s in each row. Over 150 kB/s a query of 130 kB that began behind one of 480 kB, whose caller had given up, then failed in 4 of 4 runs on 3.11, where before it was answered after 2.4 s: it was sent twice. So the timer went, and with it a race. The review also found that what could not be encoded, and the answer to a request over the frame limit, left the server owing an answer that it did not owe, and that a client whose own loop had been held left a server whose answer had come. In the reviewer's scripts for these the client now makes the attempts it made before, and no more. The simpler design was run against those scripts, not reviewed again.
+
+**Tests:** 17 in Python, one with a real server that is frozen. Without the change 7 fail, 3 of them because they give the connection a time that it did not take. **Mutants:** 17 in Python. An older one, `client_fails_every_request`, has its code in another line, and was moved with it.
