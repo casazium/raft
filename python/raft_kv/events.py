@@ -154,6 +154,7 @@ class Events:
         self._no_leader = NO_LEADER
         self._voters_at: Optional[int] = None  # the index of a change of voters said and not yet committed
         self._ends = (0, 0, 0)  # catch-ups ended, by how
+        self._catches: Optional[NodeId] = None  # the last server that was to be caught up
         self._hung = False
         # The last tick, and the last time the loop was found to have been held: what seemed slow or silent until then may have been this server.
         self._ticked = float("-inf")
@@ -297,15 +298,7 @@ class Events:
             self.say(logging.INFO, "voters_committed", f"entry {self._voters_at} is committed: the voters are {list(v.voters)}", "voters",
                      voters=list(v.voters), index=self._voters_at)
             self._voters_at = None
-        st = self._s._node().stats
-        ends = (st.catch_up_promotions, st.catch_up_aborts, st.catch_up_drops)
-        if ends != self._ends:
-            how = next(h for h, a, b in zip(("promoted", "given up", "left office"), ends, self._ends) if a != b)
-            peer = old.catch_up[0] if old.catch_up is not None else None
-            self.say(logging.INFO if how == "promoted" else logging.WARNING, "catch_up_ended", f"catching up server {peer} ended: {how}", "catch_up", peer=peer, end=how)
-            self._ends = ends
-        if v.catch_up is not None and (old.catch_up is None or old.catch_up[0] != v.catch_up[0]):
-            self.say(logging.INFO, "catch_up_started", f"catches server {v.catch_up[0]} up, to make it a voter", "catch_up", peer=v.catch_up[0], last=v.last_log_index)
+        self._catch_up_ended()
         for p in [p for p in self.sending if p not in v.voters and (v.catch_up is None or v.catch_up[0] != p)]:
             del self.sending[p]  # it is sent nothing more
         if v.transfer_target != old.transfer_target and v.role == old.role == "leader":
@@ -314,6 +307,23 @@ class Events:
             else:
                 self.say(logging.WARNING, "transfer_failed", f"server {old.transfer_target} did not take over in time: this server leads on", "transfer",
                          peer=old.transfer_target, term=v.term)
+
+    @_harmless
+    def catches(self, peer: NodeId) -> None:
+        """The node begins to catch a server up. Said now, not after the batch: if that one holds all already, an answer of its that
+        waited can end it in the same batch, and then nothing would show that there had been one."""
+        self._catch_up_ended()  # the one before
+        self._catches = peer
+        self.say(logging.INFO, "catch_up_started", f"catches server {peer} up, to make it a voter", "catch_up", peer=peer, last=self._s.view().last_log_index)
+
+    def _catch_up_ended(self) -> None:
+        st = self._s._node().stats
+        ends = (st.catch_up_promotions, st.catch_up_aborts, st.catch_up_drops)
+        if ends != self._ends:
+            how = next(h for h, a, b in zip(("promoted", "given up", "left office"), ends, self._ends) if a != b)
+            self.say(logging.INFO if how == "promoted" else logging.WARNING, "catch_up_ended", f"catching up server {self._catches} ended: {how}", "catch_up",
+                     peer=self._catches, end=how)
+            self._ends = ends
 
     @_harmless
     def change_refused(self, what: str, asked: Any, why: Optional[str] = None) -> None:

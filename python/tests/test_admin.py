@@ -115,6 +115,7 @@ class ChangesTest(PlainServers):
         self.assertNotIn(lead.id, four.view().voters)
         said = [(r["do"], r["peer"], r["client"]) for r in self.log.all if r["event"] == "admin"]
         self.assertEqual(said, [("add", 4, None), ("transfer", 4, None), ("remove", lead.id, None)])
+        self.assertEqual([(r["event"], r["peer"]) for r in self.log.all if r["event"].startswith("catch_up")], [("catch_up_started", 4), ("catch_up_ended", 4)])
         self.assertIn("a client asks to add server 4", next(r["text"] for r in self.log.all if r["event"] == "admin"))
 
     async def test_a_leader_can_remove_itself(self) -> None:

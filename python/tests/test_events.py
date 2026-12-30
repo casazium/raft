@@ -186,11 +186,24 @@ class RulesTest(unittest.TestCase):
         for name, end, level in (("catch_up_promotions", "promoted", "INFO"), ("catch_up_aborts", "given up", "WARNING"), ("catch_up_drops", "left office", "WARNING")):
             with self.subTest(end=end):
                 s = Stand(self)
-                self.one(s.seen(catch_up=(4, 1)), "catch_up_started", "INFO", peer=4, last=50)
+                s.v = dataclasses.replace(s.v, last_log_index=60)  # entries of this batch, not seen yet
+                s.e.catches(4)
+                self.one(s.log.all, "catch_up_started", "INFO", peer=4, last=60)
+                self.assertEqual(s.seen(catch_up=(4, 1)), [])
                 self.assertEqual(s.seen(catch_up=(4, 2)), [])
                 setattr(s.stats, name, 1)
                 self.one(s.seen(catch_up=None), "catch_up_ended", level, peer=4, end=end)
                 self.assertEqual(s.seen(last_log_index=52), [])
+
+    def test_a_catch_up_that_begins_and_ends_in_one_batch(self) -> None:
+        s = Stand(self)
+        s.e.catches(4)
+        s.stats.catch_up_promotions = 1
+        s.e.catches(5)  # before anything is seen of the one before
+        s.stats.catch_up_aborts = 1
+        s.e.seen(dataclasses.replace(s.v, last_log_index=51))
+        self.assertEqual([(r["event"], r["peer"], r.get("end")) for r in s.log.all],
+                         [("catch_up_started", 4, None), ("catch_up_ended", 4, "promoted"), ("catch_up_started", 5, None), ("catch_up_ended", 5, "given up")])
 
     def test_a_handover_that_fails(self) -> None:
         s = Stand(self, leader_id=None)
@@ -503,6 +516,10 @@ class JsonLinesTest(unittest.TestCase):
         self.assertEqual(json.loads(JsonLines().format(record))["time"], "2023-11-14T22:13:20.062Z")
 
 
+#: For a test in which one server leads throughout: with the elections of 150 ms that the others have, a busy machine makes another lead.
+CALM = {"election_timeout_min_ms": 1000, "election_timeout_max_ms": 2000}
+
+
 class ServersTest(_Servers):
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
@@ -547,13 +564,14 @@ class ServersTest(_Servers):
         self.assertGreater(r["timeouts"], 1)
 
     async def test_members_and_leaders_changed_and_refused(self) -> None:
-        lead, (one, two) = await self.three()
+        lead, (one, two) = await self.three(config=CALM)
         await lead.propose({"k": "a", "v": 0})
         with self.assertRaises(NotLeader):
             await one.change_config([1, 2])
         self.assertEqual((await self.said("change_refused", one.id))["what"], "change_config")
         self.assertFalse(await lead.add_server(two.id))
         self.assertEqual((await self.said("change_refused", lead.id))["asked"], two.id)
+        self.assertEqual(self.log.of("catch_up_started"), [])
         await lead.change_config([lead.id, one.id])
         r = await self.said("voters_changed", lead.id)
         self.assertEqual((r["removed"], r["added"]), ([two.id], []))
@@ -568,8 +586,33 @@ class ServersTest(_Servers):
         self.assertEqual((await self.said("stepped_down", lead.id))["why"], "handed over")
         await self.said("transfer_started", lead.id, peer=one.id)
 
+    async def test_one_that_holds_everything_is_caught_up_at_once_and_both_are_said(self) -> None:
+        # On a busy machine an answer of its can wait beside the request, and is taken in the same batch.
+        lead, (one, two) = await self.three(config=CALM)
+        await lead.propose({"k": "a", "v": 0})
+        await lead.change_config([lead.id, one.id])
+        await self.said("voters_committed", lead.id)
+        # The entry that takes it out comes to it too, as it does at times.
+        v, log = lead.view(), lead._node().log_entries()
+        await until(lambda: two.view().last_log_index >= v.last_log_index - 1)
+        two._enqueue(lambda: two._node().on_message(lead.id, {"type": "AppendEntries", "term": v.term, "leaderId": lead.id, "prevLogIndex": v.last_log_index - 1,
+                                                             "prevLogTerm": log[-2]["term"], "entries": log[-1:], "leaderCommit": v.commit_index, "round": 0}))
+        await until(lambda: two.view().last_log_index == v.last_log_index)
+        node = lead._node()
+
+        def add(id: int, real: Any = node.add_server) -> bool:
+            begun: bool = real(id)
+            lead._enqueue(lambda: node.on_message(id, {"type": "AppendEntriesReply", "term": v.term, "success": True, "matchIndex": v.last_log_index, "round": 0}))
+            return begun
+
+        with mock.patch.object(node, "add_server", add):
+            self.assertTrue(await lead.add_server(two.id))
+        await self.said("catch_up_ended", lead.id)
+        self.assertEqual([(r["event"], r["peer"], r.get("end")) for r in self.log.all if r["event"].startswith("catch_up")],
+                         [("catch_up_started", two.id, None), ("catch_up_ended", two.id, "promoted")])
+
     async def test_a_snapshot_goes_to_one_that_was_away(self) -> None:
-        calm = {"snapshot_threshold": 5, "election_timeout_min_ms": 1000, "election_timeout_max_ms": 2000}
+        calm = {"snapshot_threshold": 5, **CALM}
         lead, (one, two) = await self.three(snapshot_expansion=None, config=calm)
         await one.stop()
         for i in range(30):

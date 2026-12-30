@@ -111,6 +111,7 @@ class AddressesTest(PlainServers):
         five = self.make(5)  # told of neither 4 nor the others' news of it
         await five.start()
         await lead.add_server(5, self.ports[5])
+        self.assertEqual([r["peer"] for r in self.log.of("catch_up_started")], [4, 5])
         await self.joined(5)
         self.assertEqual(five.addresses[4], self.ports[4])
         for s in self.servers.values():

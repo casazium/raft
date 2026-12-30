@@ -9200,3 +9200,30 @@ Of the rest: the text of an offer that nobody asks for any more was kept for the
 **Review.** One independent review, in its own copy: no claim was lost in a whole suite in four processes, and the new tests did not fail in 360 runs, up to four at once. (With six at once, two tests of the next version failed once each in 48 runs, as they counted on ports that another copy could have: rewritten, none in 200 with eight at once.) It found that the first version opened its file with the first port, so the fuzzer's first round found a file left behind, 4 of 4 times, and that two older tests, which look at the first ports, failed beside a suite that had been there, 10 of 10. Now the file is opened at the import, and those two tests look only at ports that are their process's own. A test did not notice if a process let go of its ports with the next ones that it picked, and any failure of a lock was called a port that is taken: both are fixed.
 
 **Tests:** 3 in `test_transport.py` (`PortsTest`), 2 with real processes; two older ones were rewritten. **Mutants:** 7.
+
+## A catch-up is told of when it begins
+
+2026-12-30. On `97e42b6` one part of the Mutants workflow failed: `test_members_and_leaders_changed_and_refused`, a test of what a server logs, failed with no error planted. Its log does not say how.
+
+**Measured** on this Mac, 14 of that test at once beside 40 busy loops: 8 of 196 runs failed, all in the same way. The leader logged that `catching up server None ended: promoted`, and never that it began. It failed in the same step on `9cf7940`, 1 of 77, so the commit was not the cause.
+
+What a server logs of its members it finds by comparing the node before and after each batch. A server that was just taken out may hold the very entry that took it out. If it is added again, and an answer of its waits behind the request, it is caught up in the batch in which that began, and of the catch-up nothing is left to see. A busy machine does that at times.
+
+**The change:** `catch_up_started` is logged when the node takes the request, not after the batch, and `catch_up_ended` names the server that was then begun with. Nothing else changes, in the node nor in what is done.
+
+The test also counted on one leader throughout, with elections of 150 to 300 ms: with the change made, 2 of 588 runs still failed, one as the members were changed. It has elections of 1 to 2 s now, as its neighbour had.
+
+| | runs that failed |
+| --- | --- |
+| before | 8 of 196 |
+| the log corrected | 2 of 588 |
+| and longer elections | 0 of 588 |
+| longer elections alone (the reviewer's runs) | 1 of 980, by the log |
+
+So that test hardly shows the fault any more. A new one does each time: in it the answer always waits behind the request.
+
+**What it does not cover:** the other events are still found by comparing, `transfer_started` among them. A handover that succeeds or times out ends in a later batch than it began in. But if a message of a newer term waits behind the request, the leader steps down for that, and the handover is not told of; so it was before.
+
+**Review.** One independent review, in its own copy, found no event lost, doubled or misnamed by the change, also with a newer term in the same batch, a catch-up given up and begun again in one, and a log handler that raises. It found that two of the three ways to add a server, by an administrator and with an address, had no test of what is logged, and that a sentence here about handovers was false. Both are corrected.
+
+**Tests:** 2 in Python, one with real servers, and three older ones look at more. **Mutants:** 7; `not_begun_unsaid` was anchored anew, and `catch_up_said_each_round` rewritten.

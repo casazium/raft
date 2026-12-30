@@ -979,7 +979,7 @@ class Server:
         def go(n: RaftNode) -> Union[bool, ChangeRefused]:
             why = self._loses_addresses(id) if n.view().role == "leader" else None
             if why is None:
-                return n.add_server(id)
+                return self._catch_up(n, id)
             self._events.change_refused("add_server", id, why)
             return ChangeRefused(why)
 
@@ -989,6 +989,12 @@ class Server:
         if not begun:
             self._events.change_refused("add_server", id)
         return cast(bool, begun)
+
+    def _catch_up(self, node: RaftNode, id: NodeId) -> bool:
+        begun = node.add_server(id)
+        if begun:
+            self._events.catches(id)
+        return begun
 
     def _loses_addresses(self, id: NodeId) -> Optional[str]:
         """Why server `id` is not to be a voter, if the log holds addresses and it has not said that it takes them."""
@@ -1081,7 +1087,7 @@ class Server:
             bad = check(node)
             if bad is None and self._addressed().get(id) != where:
                 bad = refuse(f"server {id} was given another address meanwhile")
-            if bad is None and not node.add_server(id):
+            if bad is None and not self._catch_up(node, id):
                 bad = refuse(self._events.why_not("add_server", id))
             return bad
 
@@ -1302,7 +1308,7 @@ class Server:
                 return self._not_leader()
             if do == "add" and id in v.voters:
                 return ChangeRefused(f"server {id} is a voter already")
-            if n.add_server(id) if do == "add" else self._lags(id) is None and n.transfer_leadership(id):
+            if self._catch_up(n, id) if do == "add" else self._lags(id) is None and n.transfer_leadership(id):
                 return None
             why = self._events.why_not(what, id)
             self._events.change_refused(what, id)
