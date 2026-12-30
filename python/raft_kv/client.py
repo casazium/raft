@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import math
 from collections import deque
+from functools import partial
 from typing import Any, Optional, Sequence
 
 from .errors import (
@@ -165,10 +166,20 @@ class _Dial:
         self.waiting = 0
 
 
+class _Opening:
+    """A session's registration, under way."""
+
+    def __init__(self) -> None:
+        self.task: asyncio.Task[Any]
+        self.wanted = True  # whether the call that began it still waits. If not, it ends with the attempt it is at, and another call begins anew.
+        self.asked = False  # whether a server has been asked, and has not answered
+
+
 class _Session:
     def __init__(self) -> None:
         self.id: Optional[str] = None  # handed out by the cluster at registration
         self.seq = 0
+        self.opening: Optional[_Opening] = None
 
 
 class Client:
@@ -196,7 +207,10 @@ class Client:
         self._turn = 0
         self._conns: dict[Address, _Conn] = {}
         self._dialing: dict[Address, _Dial] = {}
-        self._free: deque[_Session] = deque()
+        self._free: deque[_Session] = deque()  # registered, and no call has them
+        self._half: deque[_Session] = deque()  # being registered, and no call waits for them
+        self._openings: set[asyncio.Task[Any]] = set()
+        self._closed = False
         self._slots = asyncio.Semaphore(sessions)
         self._over = asyncio.Lock()  # held by the one that asks again after OverRate: the rest wait in line behind it
         #: The files of its certificate and its servers' CA (raft_kv.tls), if the servers have TLS.
@@ -214,9 +228,11 @@ class Client:
         await self.close()
 
     async def close(self) -> None:
+        self._closed = True
         # Both taken at once: what a call begins while the rest is awaited is its own, not half closed here.
         conns, self._conns = list(self._conns.values()), {}
         dials, self._dialing = [d.task for d in self._dialing.values()], {}
+        dials += self._openings
         for t in dials:
             t.cancel()
         await asyncio.gather(*dials, return_exceptions=True)
@@ -249,34 +265,62 @@ class Client:
         opened; nothing applied), Forbidden (the servers do not let this client; nothing applied), StaleCommand or BadRequest (a client or server bug).
         """
         async with self._slots:
-            s = self._free.popleft() if self._free else _Session()
-            ok = False
+            s = self._free.popleft() if self._free else self._half.popleft() if self._half else _Session()
             try:
                 async with asyncio.timeout(timeout):
-                    if s.id is None:
-                        s.id = await self._send({"op": "register"})
+                    await self._open(s)
                     s.seq += 1
-                    result = await self._send({"op": "command", "client": s.id, "seq": s.seq, "command": command})
-                    ok = True
-                    return result
+                    return await self._send({"op": "command", "client": s.id, "seq": s.seq, "command": command})
             except TimeoutError:
                 raise OutcomeUnknown(self._gave_up(timeout)) from None
-            except (CommandFailed, BadResult):
-                ok = True  # a final answer, recorded by the session: the session itself is fine
+            except (SessionExpired, WrongSession, StaleCommand):
+                s.id = None
                 raise
-            except Forbidden as e:
-                # Refused before the log: the session is fine too, and a new one each time would soon be more than
-                # this client may have. Not if it is another's, as one opened under another name is.
-                ok = s.id is not None and not isinstance(e, WrongSession)
+            except OutcomeUnknown as e:
+                if isinstance(e.__cause__, WrongSession):
+                    s.id = None
                 raise
             finally:
-                # A session is reused only after a final answer. One whose command was left unknown
-                # is dropped: reusing it would be safe (a late copy would only be answered as stale),
-                # but a fresh session keeps each session to commands whose outcome its client knows.
-                # The servers evict dropped sessions when the table is full and they have been idle
-                # long enough (Server max_sessions, session_idle).
-                if ok:
+                # The session goes on to the next call, also when this one gave up: its command, if it still comes, is applied before the
+                # next one, or is refused as older, never after it. A new session for each call that gives up would fill the
+                # servers' table as fast as calls can give up, and then nobody can open one
+                # (DECISIONS.md, "A call that gives up keeps its session"). One that is not registered yet is for calls that find no other.
+                if s.id is not None:
                     self._free.append(s)
+                elif s.opening is not None:
+                    self._half.append(s)
+
+    async def _open(self, s: _Session) -> None:
+        """Have the session registered. If the call gives up while a server is asked, its answer is still taken, for the next call that needs a
+        session: with timeouts shorter than a registration takes, none would ever have one, and each would leave another in the servers' table.
+        But nothing is tried for a call that is gone: that would hold up the others, at a dial or in line for the client's rate."""
+        while s.id is None:
+            o = s.opening
+            if o is None:
+                o = s.opening = _Opening()
+                o.task = asyncio.create_task(self._send({"op": "register"}, o))
+                self._openings.add(o.task)
+                o.task.add_done_callback(partial(self._opened, s, o))
+            try:
+                await asyncio.wait([o.task])
+            finally:
+                o.wanted = False
+                if not o.task.done() and (self._closed or not o.asked):
+                    s.opening = None
+                    o.task.cancel()
+            if not o.task.cancelled():  # else the client was closed, or it ended as this call came
+                o.task.result()  # raises, if it was refused
+
+    def _opened(self, s: _Session, o: _Opening, t: "asyncio.Task[Any]") -> None:
+        self._openings.discard(t)
+        if not t.cancelled() and t.exception() is None:
+            s.id, s.seq = t.result(), 0
+        if s.opening is o:
+            s.opening = None
+        if s in self._half:
+            self._half.remove(s)
+            if s.id is not None:
+                self._free.append(s)
 
     async def query(self, query: Any, timeout: float = 10.0) -> Any:
         """A linearizable read, answered by the state machine's query(query). Raises QueryFailed, Forbidden or
@@ -289,12 +333,12 @@ class Client:
 
     # --- Sending, with retries ----------------------------------------------------
 
-    async def _send(self, req: dict[str, Any]) -> Any:
+    async def _send(self, req: dict[str, Any], opening: Optional[_Opening] = None) -> Any:
         """Send until a final answer; the caller's timeout bounds it. Over this client's rate, one at a time and in order, or those
         who were just answered would ask again before those who were refused, who might never be."""
         mine = [False]  # whether this one holds _over
         try:
-            return await self._sending(req, mine)
+            return await self._sending(req, mine, opening)
         finally:
             if mine[0]:
                 self._over.release()
@@ -304,17 +348,25 @@ class Client:
             await self._over.acquire()
             mine[0] = True
 
-    async def _sending(self, req: dict[str, Any], mine: list[bool]) -> Any:
+    async def _sending(self, req: dict[str, Any], mine: list[bool], opening: Optional[_Opening]) -> Any:
         if self._over.locked():
             await self._in_line(mine)
         redirects = 0
         unsure = False  # whether an earlier attempt may have been taken, or still be
         while True:
+            if opening is not None and not opening.wanted:
+                raise asyncio.CancelledError  # no call waits for it any more
             target = self._target
             self.attempts += 1
             try:
                 conn = await self._conn(target)
-                resp = await conn.request({**req, "timeout": self.attempt_timeout}, self.attempt_timeout + 0.5)
+                if opening is not None:
+                    opening.asked = True
+                try:
+                    resp = await conn.request({**req, "timeout": self.attempt_timeout}, self.attempt_timeout + 0.5)
+                finally:
+                    if opening is not None:
+                        opening.asked = False
             except (OSError, ConnectionError, TimeoutError) as e:
                 self.last_error = f"{target[0]}:{target[1]}: {e or type(e).__name__}"
                 unsure = True
@@ -329,13 +381,14 @@ class Client:
                 raise SessionExpired(resp.get("message", ""))
             if kind in ("Forbidden", "WrongSession") and unsure and req["op"] == "command":
                 # Of this attempt only: the rules may have changed since the one before, whose answer never came.
-                raise OutcomeUnknown(f"refused, but an earlier attempt may have been applied: {resp.get('message', '')}")
+                raise OutcomeUnknown(f"refused, but an earlier attempt may have been applied: {resp.get('message', '')}") from BY_KIND[kind]()
             if kind not in _RETRY:
                 raise BY_KIND.get(kind, RaftError)(resp.get("message", ""))
             unsure = unsure or kind not in ("NotLeader", "ProposalLost", "OverRate")
             if kind == "OverRate":
                 self.last_error = resp.get("message")
-                await self._in_line(mine)
+                if opening is None or opening.wanted:
+                    await self._in_line(mine)
             addr = resp.get("address")
             if kind == "NotLeader" and isinstance(addr, list) and len(addr) == 2 and tuple(addr) != target:
                 self._target = (str(addr[0]), int(addr[1]))

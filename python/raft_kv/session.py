@@ -67,7 +67,7 @@ stamped entry finds them idle; one command from a session sets it.
 
 Each session holds one command at a time: its latest seq and the outcome. A seq at or below it is
 a repeat: the latest gets the recorded outcome, an older one fails with StaleCommand, since the
-client already heard back about it and nobody is waiting. Outcomes include failures: if the
+client already heard back about it, or gave up on it, and nobody is waiting. Outcomes include failures: if the
 application raised, every repeat gets the same error rather than a second attempt. A result that
 is not JSON-ready (including a string with a lone surrogate, which UTF-8 cannot hold) is recorded
 as BadResult: the command did take effect, but its result is lost.

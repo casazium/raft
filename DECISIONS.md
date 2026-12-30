@@ -7564,7 +7564,7 @@ there. The last changes (the line, the format marked by what is written, the def
 - **Without a rate** one client still slows others a great deal (the table).
 - **Clients sharing a certificate** are one client, and can use each other's sessions.
 - **Far over its rate** a client's calls still time out: 320 callers at 50 a second got 30 a second and 133 `OutcomeUnknown`, though nothing had been done for most. Each
-  such call gives up its session, as it cannot be sure.
+  such call gives up its session, as it cannot be sure. (Fixed since: "A call that gives up keeps its session".)
 - **Quotas are not reserved:** two clients at their default half fill the table, and many names with one owner behind them are many clients. Whoever issues certificates decides that.
 - **The rate and the counts are each server's own**: a client has them once on each.
 - **A slow `query()`** still holds the event loop; `authorize` can refuse it, and nothing can stop it.
@@ -9085,3 +9085,45 @@ The TypeScript side has no client, and nothing changes there.
 **Review.** One independent review, in its own copy, confirmed that short calls are answered, and changed the design. At first those who waited were told too, by a timer, as soon as the server had been silent for 2.5 s, which made it 2.6 s in each row. Over 150 kB/s a query of 130 kB that began behind one of 480 kB, whose caller had given up, then failed in 4 of 4 runs on 3.11, where before it was answered after 2.4 s: it was sent twice. So the timer went, and with it a race. The review also found that what could not be encoded, and the answer to a request over the frame limit, left the server owing an answer that it did not owe, and that a client whose own loop had been held left a server whose answer had come. In the reviewer's scripts for these the client now makes the attempts it made before, and no more. The simpler design was run against those scripts, not reviewed again.
 
 **Tests:** 17 in Python, one with a real server that is frozen. Without the change 7 fail, 3 of them because they give the connection a time that it did not take. **Mutants:** 17 in Python. An older one, `client_fails_every_request`, has its code in another line, and was moved with it.
+
+## A call that gives up keeps its session
+
+2026-12-30. A `Client` numbers its commands in sessions, which the servers keep in a table of 10,000. A call that gave up let go of its session, and the next one registered another. That was safe, but a session makes room only once idle for 60 s, so a program whose calls gave up soon filled the table, and then no other client could open one. Calls shorter than a registration never had a session at all.
+
+**Measured** on this Mac, Python 3.11, three server processes, for 10 s; then another client makes one call (one run each):
+
+| calls | before: applied | another client | now: applied | another client |
+| --- | --- | --- | --- | --- |
+| 16 at a time, 4 ms each | 1 of 35,829 | `SessionLimit` | 25,426 of 35,857 | 1.3 s |
+| 16 at a time, 10 ms each | 1 of 14,752 | `SessionLimit` | 13,429 of 14,608 | 0.08 s |
+| 4 clients with 16 each, 20 ms | 1 of 30,656 | `SessionLimit` | 30,402 of 30,528 | 0.04 s |
+
+Each client now takes 16 sessions. Nearly all of these calls still give up, as the answer takes longer than they have. With 1 s each the rate is the same, 6,700 to 8,700 calls in 6 s before and 7,100 to 8,500 now, where nothing stalled. In 3 of 8 runs before and 2 of 8 now everything stood still for a second or more, and what waited gave up; why is not known.
+
+**The change** is in `Client`:
+
+- **A session goes on to the next call** however the last one ended, unless the servers said that it is gone, another's, or ahead. The next command has the next number, so one that was given up on is applied before it, or is refused as older. Before, it could also come after it.
+- **A registration outlives its call** if a server has been asked: the answer is taken, and the session is there for the next call. It is not tried again for a call that is gone, nor does it wait at a dial or in line for the client's rate, and it ends when the client is closed.
+- **A call takes a session that is registered,** and only without one a session that is being registered.
+
+The TypeScript side has no client, and nothing changes there.
+
+**What it does not cover:**
+
+- **`SessionExpired` can reach a call after one that gave up,** if the session was evicted in between, as it could after one that was answered. Before, that call began anew.
+- **After `reload_tls()` to another name** the calls that find a session of the old name fail with `WrongSession`, once for each such session, now also for those whose call gave up.
+- **A registration answered later than an attempt has,** 2.5 s, leaves its session unused in the table, as before.
+- **A client that is closed** leaves its sessions there until they have been idle, so a program that makes a `Client` for each call still fills it.
+
+**Review.** One independent review, in its own copy, confirmed that commands are applied once with leaders frozen and killed, and changed the design. At first a session that had not been registered went back among the ready ones, and a registration went on for up to 10 s by itself:
+
+| | before the change | first design | now |
+| --- | --- | --- | --- |
+| a table of 4, 16 calls at once, then 160 one by one | 160 answered | 40 | 160 |
+| one session ready and 15 registrations that hang, 64 calls of 0.1 s | 64 answered | 4 | 64 |
+| a rate of 2, 16 calls of 0.2 s that give up, then 5 queries of 3 s | 5 answered | 3 | 5 |
+| answers to registrations take 3 s, 2 calls of 1 s: sessions in the table | 2 | 8 | 2 |
+
+The new design was run against its scripts, not reviewed again. In three runs of 40 s with leaders frozen and killed, on 3.11 and 3.15, 9,853 commands were acknowledged, none was lost, applied twice or answered with another's, and the clients had 16 sessions.
+
+**Tests:** 18 in Python, one with real servers. Without the change 15 fail, 7 of them because they look at what it added. **Mutants:** 25 in Python. Three older ones, `session_lost_with_each_refusal`, `another_s_session_kept` and `refused_callers_not_in_line`, were anchored anew.

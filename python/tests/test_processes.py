@@ -197,8 +197,7 @@ class ProcessTest(Processes):
         # CI (macOS) it once found nothing, and why is not known: it printed nothing on failure.
         # This one leaves less to timing:
         # - clients are held between calls, not inside one. A call held past its timeout (0.3 s
-        #   or 3 s) gives up and its session is dropped, and evicting a dropped session is no
-        #   expiry. Holding them inside a call lost the control's expiries in 1 of 2 runs;
+        #   or 3 s) gives up, and is not told if its session was evicted. Holding them inside a call lost the control's expiries in 1 of 2 runs;
         # - server 3 takes over by partitions, at most two, not kills, so it leads within about a
         #   second. The clients are then held until HOLD, so the forbidden expiries come at about
         #   HOLD to AHEAD_IDLE after use: a check whose threshold is short of HOLD would miss them;

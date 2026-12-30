@@ -672,7 +672,7 @@ class QuotaTest(WithServers):
             await until(lambda: s.authorize is not None)
         with self.assertRaisesRegex(OutcomeUnknown, "refused, but an earlier attempt may have been applied: not allowed"):
             await t
-        self.assertEqual((s.state_machine.d["a"], len(c._free)), (2, 0))  # type: ignore[attr-defined]
+        self.assertEqual((s.state_machine.d["a"], [x.id for x in c._free]), (2, ["1"]))  # type: ignore[attr-defined]
         with self.assertRaises(Forbidden):  # the next is refused at once, and that is an answer
             await c.call({"k": "a", "v": 3})
 

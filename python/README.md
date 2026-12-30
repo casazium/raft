@@ -136,8 +136,8 @@ gets the first answer. What `call` can raise:
   from a jump; `raft_kv.session` has the detail).
 - `SessionLimit`: no session could be opened, because the table is full, or with TLS this client has all the sessions it
   may ("Quotas and rights", below), and every session in question was used within `session_idle`. Nothing was applied; calling again later is safe. A session
-  whose registration was answered too late to be used holds a place until it has been idle that
-  long, and can be the reason.
+  whose registration was answered too late to be used, or whose `Client` was closed, holds a place until it has been idle that
+  long, and can be the reason. A `Client` uses at most `sessions` (16), however many of its calls give up.
 - `Forbidden`: the servers' `authorize` does not let this client ("Quotas and rights", below), or their `admins` do not name it ("Administering a cluster"); nothing was applied. Its subclass
   `WrongSession`: the session is another client's, which a `Client` meets only if `reload_tls()` gave it another name.
 - `BadRequest`: refused as malformed: nested deeper than 64, a command over

@@ -494,11 +494,11 @@ class TracedClient(Client):
         self.used: dict[str, float] = {}
         self.expiries: list[tuple[str, float, float]] = []
 
-    async def _send(self, req: dict[str, Any]) -> Any:
+    async def _send(self, req: dict[str, Any], opening: Any = None) -> Any:
         t = time.time()  # the clock the servers' wall clocks are skewed from
         sid = req.get("client") if req.get("op") == "command" else None
         try:
-            r = await super()._send(req)
+            r = await super()._send(req, opening)
         except SessionExpired:
             assert sid is not None
             self.expiries.append((sid, time.time(), self.used[sid]))
@@ -615,8 +615,8 @@ class History:
 
 
 class Gate:
-    """Holds workloads between operations, never inside one. A call held past its timeout gives up
-    and its client drops the session (Client.call), and evicting a dropped session is no expiry."""
+    """Holds workloads between operations, never inside one. A call held past its timeout gives up,
+    and is not told if its session was evicted."""
 
     def __init__(self) -> None:
         self.open = asyncio.Event()

@@ -53,7 +53,7 @@ class SessionLimit(RaftError):
 
 
 class StaleCommand(RaftError):
-    """A command older than its session's latest: its client already heard back about it."""
+    """A command older than its session's latest: its client already heard back about it, or gave up on it."""
 
     kind = "StaleCommand"
 
