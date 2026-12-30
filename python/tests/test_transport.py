@@ -2,11 +2,14 @@
 
 import asyncio
 import contextlib
+import errno
+import fcntl
 import json
 import os
 import socket
 import subprocess
 import sys
+import tempfile
 import unittest
 from typing import Optional, Any
 from unittest import mock
@@ -28,13 +31,31 @@ def _start(pid: int) -> int:
 
 _next = _start(os.getpid())
 
+#: Every port that a process looks at stays its own for as long as that runs, by a lock on the byte of this file that has its number: else
+#: another could pick it before a server has taken it, or while one that had it is down. The system lets go of the locks of a process that
+#: ends, however it does. They would all go if any descriptor of the file were closed here, so it is opened once, and at the import: a test
+#: that counts the open files before and after would find it otherwise.
+CLAIMS = os.path.join(tempfile.gettempdir(), f"raft_kv-test-ports-{os.getuid()}")
+_claims = os.open(CLAIMS, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+
+
+def _claim(port: int) -> bool:
+    """Whether this process has the port, as no other that runs has."""
+    try:
+        fcntl.lockf(_claims, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, port)
+    except (BlockingIOError, PermissionError):  # either says that another has it
+        return False
+    return True
+
 
 def free_ports(n: int) -> list[int]:
-    """Ports that nothing has now, each another one than those before, until all have had their turn."""
+    """Ports that nothing has now, nor any other process that picks them so, each another one than those before, until all have had their turn."""
     global _next
     ports: list[int] = []
     for _ in PORTS:
         port, _next = _next, _next + 1 if _next + 1 in PORTS else PORTS[0]
+        if not _claim(port):
+            continue
         with socket.socket() as s:
             try:
                 s.bind(("127.0.0.1", port))
@@ -231,21 +252,67 @@ class PortsTest(unittest.TestCase):
         self.from_(port)
         self.assertNotEqual(free_ports(1)[0], port)
 
+    def other(self, code: str) -> "subprocess.Popen[str]":
+        """Another process that picks ports, with those that this one looks at next before it; it says which it has, and waits for a line."""
+        p = subprocess.Popen([sys.executable, "-c", f"import os, tests.test_transport as t\nt._next = {_next}\n{code}\nprint(got, flush=True)\ninput()"],
+                             cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.communicate)
+        self.addCleanup(p.kill)
+        return p
+
+    def some(self, n: int) -> range:
+        """So many ports in a row that nothing has, and that no other suite looks at, as they are this process's; free_ports looks at them alone."""
+        while True:
+            first = free_ports(1)[0]
+            ports = range(first, first + n)
+            if ports[-1] in PORTS and free_ports(n - 1) == list(ports[1:]):
+                break
+        p = mock.patch(f"{__name__}.PORTS", ports)
+        p.start()
+        self.addCleanup(p.stop)
+        self.from_(first)
+        return ports
+
+    def test_a_lock_that_fails_otherwise_is_no_port_that_is_taken(self) -> None:
+        with mock.patch("fcntl.lockf", side_effect=OSError(errno.ENOLCK, "no locks")), self.assertRaisesRegex(OSError, "no locks"):
+            free_ports(1)
+
+    def test_one_that_another_process_picked_is_passed_over_until_that_ends(self) -> None:
+        first = free_ports(1)[0]
+        p = self.other("got = t.free_ports(30)\nt.free_ports(3)")  # it listens on none of them, and goes on
+        assert p.stdout is not None
+        got = json.loads(p.stdout.readline())
+        self.assertEqual(len(got), 30)
+        self.assertTrue(first < got[0] or got[-1] < first)
+        self.from_(got[0])
+        mine = free_ports(30)
+        self.assertFalse(set(mine) & set(got))
+        p.kill()  # with no time to let go of anything
+        p.wait()
+        self.assertTrue(any(_claim(port) for port in got))  # another suite may be quicker, but not for all
+
+    def test_what_a_process_picked_stays_its_own_when_its_server_and_those_it_started_end(self) -> None:
+        port = self.taken()
+        self.doCleanups()  # the listener
+        subprocess.run([sys.executable, "-c", "pass"], check=True)
+        pid = os.fork()
+        if not pid:  # it has the file open too, and closes it
+            os._exit(0)
+        os.waitpid(pid, 0)
+        p = self.other(f"t._next = {port}\ngot = t.free_ports(1)")
+        assert p.stdout is not None
+        self.assertNotEqual(json.loads(p.stdout.readline()), [port])
+
     def test_after_the_last_comes_the_first(self) -> None:
-        self.from_(PORTS[-1])
-        a, b = free_ports(2)[-2:]
-        self.assertLess(b, PORTS[0] + 1000)
-        self.assertTrue(a == PORTS[-1] or a < b)
+        ports = self.some(5)
+        self.from_(ports[-1])
+        self.assertEqual(free_ports(3), [ports[-1], ports[0], ports[1]])
 
     def test_it_ends_if_there_are_not_so_many(self) -> None:
-        with mock.patch(f"{__name__}.PORTS", range(PORTS[0], PORTS[0] + 5)):
-            self.from_(PORTS[0])
-            with self.assertRaisesRegex(AssertionError, "not 6 free ports"):
-                free_ports(6)
-            some = free_ports(1)
-            self.from_(some[0])
-            with mock.patch(f"{__name__}.PORTS", range(some[0], some[0] + 1)):  # the last that it looks at will do
-                self.assertEqual(free_ports(1), some)
+        ports = self.some(5)
+        with self.assertRaisesRegex(AssertionError, "not 6 free ports"):
+            free_ports(6)
+        self.assertEqual(free_ports(5), list(ports))  # the last that it looks at will do
 
     def test_processes_side_by_side_begin_apart(self) -> None:
         starts = sorted(_start(pid) for pid in range(70000, 70200))

@@ -8875,7 +8875,7 @@ The upgrade test in a Linux container under load, 168 times each way, failed 8 t
 **What it does not cover:**
 
 - **That the two failures on GitHub were this.** The log names the tests and not their errors. The first fails in the same way if a server of its own is given the port on which nothing is to listen, but 500 runs in the container never showed it.
-- **Two processes that pick one port at the same moment.** One full suite picks some 2,300 ports, and so passes where others began. macOS gives its ports out in turn, and there the old way was not seen to fail at all: this is what it costs there. Two processes that did nothing but pick 9 ports, wait up to 4 ms, serve them and restart one, beginning anew each round with any two pids:
+- **Two processes that pick one port at the same moment** (fixed since: "A port stays with the test that picked it"). One full suite picks some 2,300 ports, and so passes where others began. macOS gives its ports out in turn, and there the old way was not seen to fail at all: this is what it costs there. Two processes that did nothing but pick 9 ports, wait up to 4 ms, serve them and restart one, beginning anew each round with any two pids:
 
   | rounds in which a server did not get its port | before | now |
   | --- | --- | --- |
@@ -9173,3 +9173,30 @@ The new design was run against its scripts, not reviewed again. In three runs of
 Of the rest: the text of an offer that nobody asks for any more was kept for the term; the log named the newest snapshot and not the one sent, every 10 s; and 6 of its 23 planted bugs were missed, all caught now. Without the two faults' fixes their tests fail. The new design was run against its scripts, not reviewed again: 2 runs of 60 s with kills and power cuts, 16,787 operations and 160 snapshots taken so, and 4,000 seeds, without a violation.
 
 **Tests:** 11 in TypeScript, one of 60 seeds of a new fault mix, `skips`, with one server that is slow; 17 in Python, 10 of them with servers, and a recording of that mix. **Mutants:** 28 in TypeScript, 57 in Python. Fourteen older ones in Python and 12 in TypeScript were anchored anew.
+
+## A port stays with the test that picked it
+
+2026-12-30. "Ports that the system gives to no one" left open that two processes pick one port. With three suites side by side on one Mac, three tests failed in one run: two as `address already in use`, and one of the operations guide that waited 60 s for the cluster that it had set up, which a server without its port would explain. With a range of ports for each suite they passed.
+
+`free_ports` tried each port, and let it go again for the server. Until that had it, or while it was down, another process could pick it.
+
+**Measured** on this Mac: 8 processes that begin as suites do, each picking 9 ports 255 times, some 2,300 in all as a suite does. It serves them, stops one and starts it again. Three runs each way:
+
+| | rounds in which a server did not get its port |
+| --- | --- |
+| before | 150 of 6,120 (274 in the reviewer's three runs) |
+| now | 0 of 6,120 |
+
+**The design:** a process holds each port that it has picked for as long as it runs, by a lock on one byte of a file in the temporary directory, the byte with the port's number. Others pass over it. The system lets go of the locks of a process that ends, also if it is killed. In the tests alone.
+
+**What it does not cover:**
+
+- **Only processes of one user with one temporary directory** see each other's locks.
+- **Some 8 suites at once** pick all 20,000 ports between them. One that begins then is told that there are not so many free; those that run go round among their own. A long run of the fuzzer uses them up too, at 2 to 6 a round.
+- **The file deleted while tests run:** those that begin later do not see what the others hold.
+- **Anything else that takes a port by its number,** as before.
+- **That the test of the guide failed for this,** then and once before: its message does not say why the cluster was not up.
+
+**Review.** One independent review, in its own copy: no claim was lost in a whole suite in four processes, and the new tests did not fail in 360 runs, up to four at once. (With six at once, two tests of the next version failed once each in 48 runs, as they counted on ports that another copy could have: rewritten, none in 200 with eight at once.) It found that the first version opened its file with the first port, so the fuzzer's first round found a file left behind, 4 of 4 times, and that two older tests, which look at the first ports, failed beside a suite that had been there, 10 of 10. Now the file is opened at the import, and those two tests look only at ports that are their process's own. A test did not notice if a process let go of its ports with the next ones that it picked, and any failure of a lock was called a port that is taken: both are fixed.
+
+**Tests:** 3 in `test_transport.py` (`PortsTest`), 2 with real processes; two older ones were rewritten. **Mutants:** 7.
