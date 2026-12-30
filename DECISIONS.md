@@ -7707,7 +7707,7 @@ sparse with pauses. A read must now see what any server knew to be committed, th
 
 **Not covered:**
 - **A follower slower than its leader** still falls behind without limit: it acknowledges what it has stored. With commands that cost it twice what they cost the leader, up to 2,983 entries in 30 s, and with the leader then killed the
-  next write took 1.1 to 1.3 s (0.6 to 0.9 s before, when such a load kept deposing leaders instead). (Fixed since, in part: it does not stay the leader if it is elected so; "A server that is far behind does not lead for long".)
+  next write took 1.1 to 1.3 s (0.6 to 0.9 s before, when such a load kept deposing leaders instead). (Fixed since, in part: it does not stay the leader if it is elected so; "A server that is far behind does not lead for long". And since: "A server that is far behind takes a snapshot".)
 - **One command** still holds the loop for as long as it takes.
 - **A snapshot** copies every session's recorded results in one go: 300 of 500 KB hold the loop for 0.39 s, as before. (Since "Snapshots that do not stop writes" the state is encoded once, and a leader has another lead first.)
 - **Fairness:** the client writing one at a time gets about 9 writes a second beside that load, not 1,150. Quotas are for that.
@@ -7718,7 +7718,7 @@ sparse with pauses. A read must now see what any server knew to be committed, th
 | --- | --- | --- |
 | a request that times out gives its place to another while its entry waits, so with short timeouts nothing limited how far a leader fell behind: 20 s of 500 KB results at 50 ms, then the next write | 16.1 s, 16,037 entries behind (parent: 2.6 s) | 0.2 to 0.3 s, 226 to 520 behind, no change of leader |
 | the same with commands of 1 ms | 12.3 s (parent: 0.6 s) | 0.2 s |
-| followers fall behind | without limit | catch up faster; still without limit, above (since "A server that is far behind does not lead for long", such a one does not go on leading) |
+| followers fall behind | without limit | catch up faster; still without limit, above (since "A server that is far behind does not lead for long", such a one does not go on leading; and since "A server that is far behind takes a snapshot" there is a limit) |
 | a test of the loop's gaps passed 2 times in 10 without the change: it counted on all in one go, and a batch is 64 | luck | 0.26 s at the least without, under 0.1 s asked |
 | the slices' own lengths, a result kept until its bytes are read, and a backlog under constant input: mutants that lived | 5 | each has a test |
 
@@ -8598,7 +8598,7 @@ An election asks who holds the most, and by that the two are alike. But a leader
 
 **What it does not cover:**
 
-- **The slow server still falls behind,** and its log grows on its disk and in its memory for as long as the load lasts. The guide has an alert for it, `AppliesTooSlowly`.
+- **The slow server still falls behind,** and its log grows on its disk and in its memory for as long as the load lasts. The guide has an alert for it, `AppliesTooSlowly`. (Fixed since: "A server that is far behind takes a snapshot".)
 - **If the others stop, or are as far behind,** the slow one leads, and writes wait until it has caught up.
 - **One that has applied nothing since it started** does not know what an entry costs, and says 0 until it has applied one.
 - **One command that takes seconds** among quick ones makes the estimate too high for some 250 entries. All servers apply the same commands, so it is mostly too high on each alike.
@@ -9127,3 +9127,49 @@ The TypeScript side has no client, and nothing changes there.
 The new design was run against its scripts, not reviewed again. In three runs of 40 s with leaders frozen and killed, on 3.11 and 3.15, 9,853 commands were acknowledged, none was lost, applied twice or answered with another's, and the clients had 16 sessions.
 
 **Tests:** 18 in Python, one with real servers. Without the change 15 fail, 7 of them because they look at what it added. **Mutants:** 25 in Python. Three older ones, `session_lost_with_each_refusal`, `another_s_session_kept` and `refused_callers_not_in_line`, were anchored anew.
+
+## A server that is far behind takes a snapshot
+
+2026-12-30. "A server that is far behind does not lead for long" left open that a follower that applies more slowly than entries come keeps them all: it has said that it holds them, and its log grows, on its disk and in its memory, for as long as the load lasts.
+
+**Measured** on this Mac, Python 3.11, three server processes, 64 clients writing 1 KB values, one follower that takes 5 ms for a command, ten times what the leader takes. What that one has to apply, every 10 s or so, one run each:
+
+| keys | | to apply, by the entry | most on its disk | its memory at the end | writes/s |
+| --- | --- | --- | --- | --- | --- |
+| 2,000, for 60 s | before | 7,056, 13,880, 19,705, 26,921, 33,335, and rising | 46 MB | 289 MB | 758 |
+| | now | 5,216, 7,017, 8,500, 10,170, 10,490 | 16 MB | 128 MB | 783 |
+| 10,000, for 100 s | before | 7,688 to 60,059, and rising | 81 MB | 239 MB | 748 |
+| | now | 4,393 to 19,808, then 4,415, then up to 26,417 | 45 MB | 227 MB | 747 |
+
+**The design:** it need not apply what the leader's snapshot covers, nor keep it.
+
+- **The node** (`offerSnapshot`, `offer_snapshot`): a leader sends its latest snapshot to a server that may hold every entry, marked `skip`. A follower installs a marked one if it is past what it has *applied*; any other, as before, only if it is past what it knows to be committed. It keeps the log after the snapshot, and its commit index. Nothing that it has said changes: a snapshot holds committed entries alone. Without the mark nothing is different, so all older recordings replay as they were.
+- **An offer ends** only with an answer that names that snapshot, as the server holds the entries all along. Nothing sends a lost piece again until the host asks again.
+- **One that comes to be needed,** as the leader has cut what that server lacks, goes on without the mark. `withdrawOffer` drops one that is not.
+- **The server** says how far it has applied (`applied`, in its answers) once it has over 10 s to apply, and over 4 times what its state machine last took to restore one. As with `behind`, only to one that said in its hello that it takes it, so no older server is sent the field or the mark, and the protocol's version stays.
+- **The leader** offers its snapshot if that covers half of what the server has to apply. A piece again is sent after 10 s. It takes no snapshot for this. So each is sent once, unless another leads meanwhile, and since a leader takes one when its log has grown to 4 times its size (`snapshot_expansion`), this adds a part to what is sent anyway.
+- **Not to one that it needs:** if, of the voters heard from within an election timeout, the others are no majority, it offers nothing and withdraws what it offered.
+- **In the log:** `snapshot_offered`, once for each.
+
+**Rejected,** also in "A server that is far behind does not lead for long": a follower that confirms less, as an entry is then on fewer disks; and a cluster that goes at its slowest server's pace.
+
+**What it does not cover:**
+
+- **With another of three servers down** the log of the slow one grows as before, until that one is back.
+- **The bound is what makes the leader take a snapshot,** so it grows with the state.
+- **A transfer that takes longer than a leader leads** begins again with the next. With 100 MB, and snapshots every 22 s, before each of which the leader has another lead, 6 offers came to nothing. That was with `snapshot_expansion` at 0.15; at 4 it would take several MB/s of writes, which was not run.
+- **The time to take one in** counts what the state machine takes, not the reading of the text, 0.9 s for 143 MB.
+- **It is still slow,** and falls behind again.
+
+**Found with real servers alone:** a follower answers a snapshot's last piece twice, first with what it holds, before its disk is done. That names no snapshot, and the leader took it for the end, so the slow server never got one. The simulator's disks do not do that.
+
+**Review.** One independent review, in its own copy: no violation in 14,000 seeds with slow servers and leases, transfers, new servers, load and no batching, nor in some 60,500 operations over 7 runs of real servers with kills, power cuts, pauses and partitions; a healthy cluster is as fast. It found two serious faults:
+
+| found | then | now |
+| --- | --- | --- |
+| one of three down, 8 MB of state: an offer to the slow one, whose answers to heartbeats wait behind a piece of 1 MB | the leader is deposed, 1.4 to 1.6 s without a write each time, and the next leader does the same | no offer, and no gap over 0.3 s, in 3 runs of 75 s |
+| the slow one is put back on the version before, with an offer under way | refuses the marked piece for as long as that leader leads: still at entry 70 of 243,000 | catches up, 1.6 s behind |
+
+Of the rest: the text of an offer that nobody asks for any more was kept for the term; the log named the newest snapshot and not the one sent, every 10 s; and 6 of its 23 planted bugs were missed, all caught now. Without the two faults' fixes their tests fail. The new design was run against its scripts, not reviewed again: 2 runs of 60 s with kills and power cuts, 16,787 operations and 160 snapshots taken so, and 4,000 seeds, without a violation.
+
+**Tests:** 11 in TypeScript, one of 60 seeds of a new fault mix, `skips`, with one server that is slow; 17 in Python, 10 of them with servers, and a recording of that mix. **Mutants:** 28 in TypeScript, 57 in Python. Fourteen older ones in Python and 12 in TypeScript were anchored anew.

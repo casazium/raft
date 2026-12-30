@@ -6,6 +6,7 @@ what it refuses, and what it leaves unchanged.
 
 import unittest
 from typing import Any, Optional
+from unittest import mock
 
 from raft_kv import RaftNode, node
 from raft_kv.types import NO_SNAPSHOT
@@ -1165,6 +1166,116 @@ class SnapshotResendTest(unittest.TestCase):
         [(_, again)] = [(to, m) for to, m in sent(h, "InstallSnapshot") if to == 1]
         self.assertEqual((again["offset"], again["data"]), (0, first["data"]))  # from the start, not past the end
         self.assertEqual(n._snapshot_sent[1]["offset"], 0)
+
+
+class SkipTest(unittest.TestCase):
+    """offer_snapshot, and what comes of it (test/skips.test.ts has the rest)."""
+
+    def lead(self, **kw: Any) -> tuple[RaftNode, Host]:
+        """Leading {0, 1, 2} in term 2, with 8 commands that server 1 holds, and a snapshot of 9 in pieces."""
+        n, h = committed_leader([0, 1, 2], snapshot_threshold=0, snapshot_chunk_size=2, **kw)
+        for i in range(8):
+            n.propose(f"c{i}")
+        n.on_message(1, ack(2, 9))
+        n.end_batch()
+        self.assertEqual(n.take_snapshot(), 9)
+        h.sent.clear()
+        return n, h
+
+    def pieces(self, n: RaftNode, h: Host) -> list[tuple[int, int, bool]]:
+        n.end_batch()
+        got = [(to, m["offset"], "skip" in m) for to, m in sent(h, "InstallSnapshot")]
+        h.sent.clear()
+        return got
+
+    def test_only_what_is_offered_goes_past_what_is_applied(self) -> None:
+        for skip, want in ((False, 0), (True, 3)):
+            n, h = follower([0, 1, 2], apply_pauses=True)
+            with mock.patch.object(h, "apply_pause", return_value=True):
+                n.on_message(0, append(2, 0, entries=entries(2, "a", "b", "c", "d", "e"), commit=4))
+                self.assertEqual((n.view().commit_index, n.view().last_applied), (4, 0))
+                piece: dict[str, Any] = {"type": "InstallSnapshot", "term": 2, "leaderId": 0, "lastIncludedIndex": 3, "lastIncludedTerm": 2, "config": [0, 1, 2],
+                                         "offset": 0, "data": "null", "done": True, "round": 0}
+                n.on_message(0, {**piece, "skip": True} if skip else piece)
+            with self.subTest(skip=skip):
+                self.assertEqual((n.view().commit_index, n.view().last_applied, n.view().snapshot_index, n.view().last_log_index), (4, want, want, 5))
+
+    def test_who_is_offered_none(self) -> None:
+        n, h = self.lead(trailing_entries=20)  # all that there ever was is kept, so nobody lacks anything
+        self.assertEqual([n.offer_snapshot(i) for i in (0, 7)], [0, 0])
+        n.set_cluster([0, 1, 2, 3])
+        self.assertTrue(n.add_server(3))
+        self.assertEqual(n.offer_snapshot(3), 0)
+        self.assertEqual(self.pieces(n, h), [])
+        self.assertEqual(n.offer_snapshot(2), 9)
+        none, h = committed_leader([0, 1, 2], snapshot_threshold=0)
+        self.assertFalse(none.offer_snapshot(1))
+        f, h = follower([0, 1, 2], snapshot_threshold=0, trailing_entries=20)
+        f.on_message(0, append(2, 0, entries=entries(2, "a"), commit=1))
+        self.assertEqual(f.take_snapshot(), 1)
+        self.assertFalse(f.offer_snapshot(2))
+
+    def test_one_begun_as_entries_were_lacked_is_gone_on_with(self) -> None:
+        n, h = self.lead(trailing_entries=3)  # 7 to 9
+        n.on_message(2, {"type": "AppendEntriesReply", "term": 2, "success": False, "matchIndex": 2, "round": 0, "prevLogIndex": 9})
+        self.assertEqual(self.pieces(n, h), [(2, 0, False)])
+        self.assertFalse(n.offer_snapshot(2))
+        n.on_message(2, ack(2, 7, prev=2))  # entries that were under way
+        reply = {"type": "InstallSnapshotReply", "term": 2, "matchIndex": 0, "lastIncludedIndex": 9, "round": 0}
+        n.on_message(2, {**reply, "offset": 2})
+        self.assertEqual(self.pieces(n, h), [])
+        self.assertTrue(n.offer_snapshot(2))
+        n.on_message(2, {**reply, "offset": 3})
+        self.assertEqual(self.pieces(n, h), [(2, 2, True), (2, 3, True)])
+
+    def test_one_that_comes_to_be_needed_goes_on_unmarked(self) -> None:
+        n, h = self.lead()
+        n.on_message(2, ack(2, 9))
+        reply = {"type": "InstallSnapshotReply", "term": 2, "matchIndex": 0, "lastIncludedIndex": 9, "round": 0}
+        self.assertEqual(n.offer_snapshot(2), 9)
+        n.on_message(2, {**reply, "offset": 2})
+        n.propose("more")  # server 2 is down, and is put back on a version that knows no "skip"
+        n.on_message(1, ack(2, 10))
+        n.end_batch()
+        self.assertEqual(n.take_snapshot(), 10)
+        self.pieces(n, h)
+        n.on_message(2, {"type": "AppendEntriesReply", "term": 2, "success": False, "matchIndex": 9, "round": 0, "prevLogIndex": 10})
+        self.assertEqual(self.pieces(n, h), [(2, 2, False)])
+        self.assertEqual(n.offer_snapshot(2), 0)  # at the very edge of what is kept
+        n.on_message(2, {**reply, "offset": 3})
+        self.assertEqual(self.pieces(n, h), [(2, 0, False)])  # the newest from there on: it holds all of the other
+        n.withdraw_offer(2)  # not one that it needs
+        n.on_message(2, {**reply, "lastIncludedIndex": 10, "offset": 2})
+        self.assertEqual(self.pieces(n, h), [(2, 2, False)])
+
+    def test_one_that_comes_to_lack_entries_meanwhile_is_sent_each_piece_once(self) -> None:
+        n, h = self.lead(pipeline=False)
+        n.on_message(2, ack(2, 9))
+        self.assertEqual(n.offer_snapshot(2), 9)
+        n.propose("more")
+        n.propose("and more")
+        n.on_message(1, ack(2, 11))
+        n.end_batch()
+        self.assertEqual(n.take_snapshot(), 11)
+        self.pieces(n, h)
+        n.on_message(2, {"type": "InstallSnapshotReply", "term": 2, "matchIndex": 0, "lastIncludedIndex": 9, "round": 0, "offset": 2})
+        self.assertEqual(self.pieces(n, h), [(2, 2, False)])
+
+    def test_one_that_is_withdrawn_is_gone_and_the_next_is_the_newest(self) -> None:
+        n, h = self.lead()
+        n.on_message(2, ack(2, 9))
+        n.withdraw_offer(2)  # none
+        self.assertEqual((n.offer_snapshot(1), n.offer_snapshot(2)), (9, 9))
+        n.withdraw_offer(2)
+        self.assertEqual(list(n._snapshot_sent), [1])
+        self.pieces(n, h)
+        n.on_message(2, {"type": "InstallSnapshotReply", "term": 2, "matchIndex": 0, "lastIncludedIndex": 9, "round": 0, "offset": 2})
+        self.assertEqual(self.pieces(n, h), [])
+        n.propose("more")
+        n.on_message(1, ack(2, 10))
+        n.end_batch()
+        self.assertEqual(n.take_snapshot(), 10)
+        self.assertEqual((n.offer_snapshot(1), n.offer_snapshot(2)), (9, 10))
 
 
 class LeaseTest(unittest.TestCase):

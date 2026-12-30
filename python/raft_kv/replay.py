@@ -38,6 +38,8 @@ INPUTS = {
     "cancelRead": "cancel_read",
     "applyMore": "apply_more",
     "takeSnapshot": "take_snapshot",
+    "offerSnapshot": "offer_snapshot",
+    "withdrawOffer": "withdraw_offer",
 }
 
 

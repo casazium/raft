@@ -138,6 +138,11 @@ export interface SimOptions {
    * goes on up to APPLY_DELAY_MAX_MS later, handling whatever comes in between. Default false.
    */
   applyPauses?: boolean;
+  /**
+   * With applyPauses: one server, drawn per seed, waits up to SLOW_DELAY_MAX_MS instead while faults last, and each time a
+   * server is left with entries to apply, a leader may be asked to offer it a snapshot (RaftNode.offerSnapshot). Default false.
+   */
+  slowServer?: boolean;
   /** RaftConfig.trailingEntries: a number of its own for each server, drawn per seed, 0 to 64. Default false: none. */
   trailingEntries?: boolean;
   /**
@@ -205,6 +210,11 @@ const BATCH_MAX = 64;
 /** With applyPauses: the chance of stopping before an entry, and the longest until going on. */
 const APPLY_PAUSE_CHANCE = 0.25;
 const APPLY_DELAY_MAX_MS = 30;
+/** With slowServer: the longest until that one goes on, and the chance of an offer to a server that stopped. */
+const SLOW_DELAY_MAX_MS = 400;
+const OFFER_CHANCE = 0.3;
+/** That a leader asked to offer its snapshot withdraws what it offered instead. */
+const WITHDRAW_CHANCE = 0.25;
 
 /** An item in a node's inbox, with load on. */
 type Work =
@@ -302,6 +312,8 @@ export class Simulator implements FaultTarget {
   /** AppendEntries that began with entries the sender's snapshot had cut (trailingEntries). */
   keptSent = 0;
   snapshotsInstalled = 0;
+  /** Of those, how many covered only entries that the server knew to be committed, and had not applied (offerSnapshot). */
+  snapshotsSkippedTo = 0;
   /** Client attempts after the first, and log entries a replica skipped as repeats. */
   retries = 0;
   duplicatesSkipped = 0;
@@ -370,6 +382,8 @@ export class Simulator implements FaultTarget {
   private readonly applyDue: boolean[];
   /** Times a node stopped with entries still to apply. */
   applyPausesTaken = 0;
+  /** With slowServer: which. */
+  private slow: NodeId | null = null;
   /**
    * CheckQuorum, observed from outside: per node, when it last took office (or its configuration
    * changed under it), and when each peer's reply in its term was last delivered to it.
@@ -476,6 +490,7 @@ export class Simulator implements FaultTarget {
 
     this.applyRng = opts.applyPauses ? root.fork() : null;
     this.applyDue = this.ids.map(() => false);
+    this.slow = this.applyRng && opts.slowServer ? this.applyRng.pick(this.ids) : null;
     if (opts.trailingEntries) {
       const trailingRng = root.fork();
       for (const c of this.configs) c.trailingEntries = trailingRng.int(0, 64);
@@ -571,6 +586,19 @@ export class Simulator implements FaultTarget {
     const index = this.node(id).takeSnapshot();
     if (index > before) this.snapshotsAsked++;
     return `snapshot ${id} asked: ${before} -> ${index}`;
+  }
+
+  /** Have a leader send another server its snapshot, as its host does for one that applies slowly. */
+  offerSnapshot(rng: Rng): string {
+    const leaders = this.leaders();
+    if (leaders.length === 0) return 'offer: no leader';
+    const id = rng.pick(leaders);
+    const to = rng.pick(this.ids.filter((i) => i !== id));
+    if (rng.chance(WITHDRAW_CHANCE)) {
+      this.node(id).withdrawOffer(to);
+      return `offer ${id} -> ${to} withdrawn`;
+    }
+    return `offer ${id} -> ${to}${this.node(id).offerSnapshot(to) ? '' : ' refused'}`;
   }
 
   leaders(): NodeId[] {
@@ -756,6 +784,7 @@ export class Simulator implements FaultTarget {
     const line = `recv ${from}>${to} ${describe(m)}`;
     const target = this.node(to);
     const before = target.snapshotInfo();
+    const committed = target.view().commitIndex;
     if ((m.type === 'AppendEntriesReply' || m.type === 'InstallSnapshotReply') && m.term === target.view().term) {
       this.office[to]?.heard.set(from, this.now);
     }
@@ -764,7 +793,10 @@ export class Simulator implements FaultTarget {
     target.onMessage(from, m);
     if (target.stats.transferWins > wins) this.transferWins++;
     this.tallyCatchUp(target, counts);
-    if (target.snapshotInfo() !== before && m.type === 'InstallSnapshot') this.snapshotsInstalled++;
+    if (target.snapshotInfo() !== before && m.type === 'InstallSnapshot') {
+      this.snapshotsInstalled++;
+      if (m.lastIncludedIndex <= committed) this.snapshotsSkippedTo++;
+    }
     return line;
   }
 
@@ -797,7 +829,11 @@ export class Simulator implements FaultTarget {
       if (this.applyDue[id] || n.applyPending() === 0) continue;
       this.applyDue[id] = true;
       this.applyPausesTaken++;
-      this.queue.push(this.now + this.applyRng.int(1, APPLY_DELAY_MAX_MS), { kind: 'apply', node: id, life: this.life[id] as number });
+      const longest = id === this.slow && this.nemesisActive ? SLOW_DELAY_MAX_MS : APPLY_DELAY_MAX_MS;
+      this.queue.push(this.now + this.applyRng.int(1, longest), { kind: 'apply', node: id, life: this.life[id] as number });
+      if (this.slow !== null && this.applyRng.chance(OFFER_CHANCE)) {
+        for (const leader of this.leaders()) if (leader !== id) this.handled(leader, () => this.node(leader).offerSnapshot(id));
+      }
     }
   }
 

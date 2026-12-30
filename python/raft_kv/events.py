@@ -371,6 +371,11 @@ class Events:
                      peer=peer, index=index)
 
     @_harmless
+    def offers(self, peer: NodeId, index: int, applied: int) -> None:
+        self.say(logging.INFO, "snapshot_offered", f"offers server {peer} its snapshot to {index}: that one has applied up to {applied}, and is slow to apply the rest",
+                 f"offer {peer}", peer=peer, index=index, applied=applied)
+
+    @_harmless
     def entries_to(self, peer: NodeId) -> None:
         """Entries go to a peer that a snapshot was being sent to: it has it."""
         index, since = self.sending.pop(peer)

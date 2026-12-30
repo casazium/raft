@@ -104,6 +104,18 @@ export const profiles = {
     trailingEntries: true,
     nemesis: { reconfigure: true, snapshot: true },
   },
+  /**
+   * The kept mix, with one server that applies slowly, and leaders asked to send it, or any other, their snapshot though it holds the
+   * entries (offerSnapshot).
+   */
+  skips: {
+    spares: 2,
+    followerReads: true,
+    applyPauses: true,
+    trailingEntries: true,
+    slowServer: true,
+    nemesis: { reconfigure: true, snapshot: true, offer: true },
+  },
 } as const satisfies Record<string, SoakOptions>;
 
 export type ProfileName = keyof typeof profiles;
@@ -129,6 +141,8 @@ export interface SoakResult {
   /** AppendEntries that began with entries the sender's snapshot had cut (the kept profile). */
   keptSent: number;
   snapshotsInstalled: number;
+  /** Of those, how many covered only entries that the server knew to be committed (the skips profile). */
+  snapshotsSkippedTo: number;
   /** Client operations in the history, those never answered, and reads answered. */
   clientOps: number;
   openOps: number;
@@ -210,6 +224,7 @@ export function soak(seed: number, opts: SoakOptions = {}, onSim?: (sim: Simulat
     snapshotsAsked: sim.snapshotsAsked,
     keptSent: sim.keptSent,
     snapshotsInstalled: sim.snapshotsInstalled,
+    snapshotsSkippedTo: sim.snapshotsSkippedTo,
     clientOps: lin.ops,
     openOps: lin.open,
     reads: history.filter((o) => o.kind === 'get' && o.ret !== null).length,

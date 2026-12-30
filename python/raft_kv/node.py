@@ -977,7 +977,7 @@ class RaftNode:
         kept = self._kept[at : at + most]
         return kept + self._log[: most - len(kept)]
 
-    def _send_snapshot_piece(self, peer: NodeId) -> None:
+    def _send_snapshot_piece(self, peer: NodeId, skip: bool = False) -> None:
         """Figure 13, leader: the piece of the snapshot this server should get next. One piece is in
         flight at a time; the reply says where the next starts."""
         current = self._snapshot
@@ -991,8 +991,11 @@ class RaftNode:
         if sent is None:
             if self._snapshot_text_cache is None or self._snapshot_text_cache[0] is not current:
                 self._snapshot_text_cache = (current, snapshot_text(current["data"]))
-            sent = {"snapshot": current, "text": self._snapshot_text_cache[1], "offset": 0, "silent": 0}
+            sent = {"snapshot": current, "text": self._snapshot_text_cache[1], "offset": 0, "silent": 0, "skip": skip}
             self._snapshot_sent[peer] = sent
+        # As it is now: one that was offered may have come to be needed, by a server that a version
+        # without "skip" runs since, and the other way about.
+        sent["skip"] = skip
         snap, text, offset = sent["snapshot"], sent["text"], sent["offset"]
         size = self._config.snapshot_chunk_size
         self._send(
@@ -1008,18 +1011,21 @@ class RaftNode:
                 "data": text[offset : offset + size],
                 "done": offset + size >= len(text),
                 "round": self._round,
+                **({"skip": True} if sent["skip"] else {}),
             },
         )
 
     def _handle_install_snapshot(self, m: Message) -> None:
-        """Figure 13, receiver (src/node.ts handleInstallSnapshot)."""
+        """Figure 13, receiver (src/node.ts handleInstallSnapshot). One that is offered ("skip") is for a server that holds the
+        entries and is slow to apply them: it is news if it is past last_applied. Entries known to be committed after it stay so, and
+        are applied next."""
         if m["term"] < self._current_term:
             return self._reply_snapshot({**m, "round": 0}, 0, 0)
         if self._role == "leader":
             return
         self._follow_leader(m["leaderId"])
         index = m["lastIncludedIndex"]
-        if index <= self._commit_index and not self._bugs.get("installStaleSnapshot"):
+        if index <= (self._last_applied if m.get("skip") else self._commit_index) and not self._bugs.get("installStaleSnapshot"):
             self._incoming = None
             return self._reply_snapshot(m, index, 0)
         # 2-5. The same leader term, index and last term mean the same snapshot, so the same text.
@@ -1063,7 +1069,7 @@ class RaftNode:
         self._term_run = None
         self._kept = []  # the snapshot need not follow on from them
         self._snapshot = snap
-        self._commit_index = index
+        self._commit_index = max(self._commit_index, index) if m.get("skip") else index
         self._last_applied = index
         self._refresh_config()
         self._persist()
@@ -1106,10 +1112,14 @@ class RaftNode:
         if match > before:
             self._backed_to.pop(frm, None)
         self._next_index[frm] = max(self._next_index.get(frm, 1), match + 1)
-        if sent is not None and (match >= sent["snapshot"]["lastIncludedIndex"] or (named and m["offset"] == 0)):
+        # One that is offered may be of entries that the server holds: only the answer to it tells.
+        held = match if sent is None or not sent["skip"] else m["matchIndex"] if named else 0
+        if sent is not None and (held >= sent["snapshot"]["lastIncludedIndex"] or (named and m["offset"] == 0)):
             del self._snapshot_sent[frm]  # installed, or the server has none of it: the newest next
         self._advance_commit_index()
         nxt = self._next_index.get(frm, 1)
+        if sent is not None and moved and sent["skip"] and nxt > self._kept_base and frm in self._snapshot_sent:
+            self._send_snapshot_piece(frm, True)
         if nxt <= self._last_log_index() and (nxt > self._kept_base or moved or match > before):
             self._send_append_entries(frm)
         self._serve_reads()
@@ -1130,7 +1140,7 @@ class RaftNode:
             self._next_index[frm] = max(nxt, new_match + 1)
             # Caught up past a transfer under way (by entries already in flight): drop it and its text.
             sent = self._snapshot_sent.get(frm)
-            if sent is not None and new_match >= sent["snapshot"]["lastIncludedIndex"]:
+            if sent is not None and not sent["skip"] and new_match >= sent["snapshot"]["lastIncludedIndex"]:
                 del self._snapshot_sent[frm]
             self._advance_commit_index()
             if self._next_index.get(frm, 1) <= self._last_log_index():
@@ -1484,6 +1494,24 @@ class RaftNode:
         if self._last_applied > self._snap_index:
             self._compact()
         return self._snap_index
+
+    def offer_snapshot(self, peer: NodeId) -> int:
+        """Leader: send `peer` the latest snapshot though it may hold every entry that this covers, or the piece that it lacks if
+        one is under way. The host asks, for a server that applies more slowly than entries come: it need not apply those that the
+        snapshot covers, and can drop them. Nothing resends a piece that is lost until the host asks again. Returns the index of the snapshot sent; 0 if there is
+        nothing to offer, or the server is sent a snapshot anyway, or is being caught up (DECISIONS.md, "A server that is far behind takes a snapshot")."""
+        if self._role != "leader" or self._snapshot is None or peer not in self._replica_targets():
+            return 0
+        if (self._catch_up is not None and self._catch_up.id == peer) or self._next_index.get(peer, 1) <= self._kept_base:
+            return 0
+        self._send_snapshot_piece(peer, True)  # also one begun when the server lacked entries, that came to it since: nothing else would go on with it
+        index: int = self._snapshot_sent[peer]["snapshot"]["lastIncludedIndex"]
+        return index
+
+    def withdraw_offer(self, peer: NodeId) -> None:
+        """Leader: send `peer` no more of a snapshot that it was offered, and keep the text no longer. One that it needs goes on."""
+        if peer in self._snapshot_sent and self._snapshot_sent[peer]["skip"]:
+            del self._snapshot_sent[peer]
 
     def _compact(self) -> None:
         data = self._host.snapshot()

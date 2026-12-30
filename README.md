@@ -42,7 +42,7 @@ one among the faults), `lease` (lease reads, drifting clocks, restarts), `catchu
 `transfer` (leadership transfers on the lease mix), `follower` (clients read from any server),
 `inflight` (the default mix, but messages already in flight when a cut starts still arrive) and
 `pauses` (the follower mix, with servers that apply what is committed later, a few entries at a time); `asked` (the pauses mix, with servers asked at random to snapshot at once);
-`kept` (the asked mix, with servers that keep some of the entries their snapshots cut);
+`kept` (the asked mix, with servers that keep some of the entries their snapshots cut); `skips` (the kept mix, with one server that applies slowly and is offered its leader's snapshots);
 servers outside the configuration are drawn dashed.
 
 ## Layout

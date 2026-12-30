@@ -113,6 +113,12 @@ APPLY_COSTS = 32
 #: Seconds more than another has to apply, from which a server is too far behind it to lead; or two elections, if that is longer. Servers
 #: that are alike differ by up to half a second under a load of slow commands, and have over one to apply.
 FAR_BEHIND = 3.0
+#: Seconds that a server has to apply, from which it takes the leader's snapshot instead, if that covers at least half of it (_offer_snapshots).
+SKIP_FROM = 10.0
+#: And so many times what its last restore took, as it does nothing else meanwhile.
+SKIP_RESTORES = 4
+#: Seconds until a snapshot is offered to the same server again: a piece may be lost with a connection.
+OFFER_EVERY = 10.0
 #: Remote clients: the longest timeout a request may ask for.
 MAX_REQUEST_TIMEOUT = 60.0
 #: Seconds between two log lines about one peer's cluster name, or its protocol version, however
@@ -368,6 +374,11 @@ class Server:
             self.transport.version = TLS_VERSION
         if type(ready_lag) is not int or ready_lag < 0:
             raise ValueError("ready_lag must be a whole number of entries, 0 or more")
+        #: How far each server has applied that asked for a snapshot with its last answer, and when it may be offered one again.
+        self._skippers: dict[NodeId, int] = {}
+        self._offer_again: dict[NodeId, float] = {}
+        self._offered: dict[NodeId, int] = {}  # the last snapshot offered to each, which is logged once
+        self._restore_took = 0.0  # seconds, the last one
         #: How many entries this server may be behind what it has heard to be committed, and be ready (health).
         self.ready_lag = ready_lag
         self._events = Events(self)
@@ -400,7 +411,9 @@ class Server:
         self.takes_addresses: set[NodeId] = set()
         #: And those that take "behind" in an answer. An older server ends the connection at a field that it does not know.
         self._takes_behind: set[NodeId] = set()
-        self.transport.takes = ["addresses", "origin", "behind"]
+        #: And those that take "applied" there, and a snapshot of entries that they hold.
+        self._takes_applied: set[NodeId] = set()
+        self.transport.takes = ["addresses", "origin", "behind", "applied"]
         self.transport.holds = self._held_from
         # The id of the backup's restore that this server's cluster began with, as its snapshots say, or None: any other cluster.
         self._origin: Optional[str] = None
@@ -1371,6 +1384,7 @@ class Server:
         self._note_leader(v.leader_id)
         self._events.seen(v)
         self._give_way()
+        self._offer_snapshots()
         if v.role != "leader":
             self._leads_since = None
             if self._handing_over is not None and v.leader_id is not None:
@@ -1445,6 +1459,10 @@ class Server:
         self.heard_at[frm] = self.now()
         if "behind" in msg:
             self._peers_behind[frm] = msg["behind"] / 1000
+        if "applied" in msg:
+            self._skippers[frm] = msg["applied"]
+        elif msg["type"] == "AppendEntriesReply":
+            self._asks_no_more(frm)
         said = self._leader_said
         if msg["type"] == "AppendEntries" and (said is None or msg["term"] >= said[0]):
             self._leader_said = (msg["term"], msg["leaderCommit"])
@@ -1473,6 +1491,8 @@ class Server:
                     self._opened = Heard(first + 1)
         if msg["type"] == "AppendEntriesReply" and to in self._takes_behind and self.transport.hears(to):
             msg = {**msg, "behind": round(self.behind_seconds() * 1000)}
+            if to in self._takes_applied and self._would_skip():
+                msg["applied"] = self.view().last_applied
         if to in self.addresses:
             self.transport.send(to, msg)
         elif self._say("address", to, None):  # a voter by change_config on a server that was told where it is; not a reason to stop
@@ -1569,6 +1589,42 @@ class Server:
             self._asks_again = now + self._asks_after
             self._asks_after *= 2
             self._events.gives_way(to, behind)
+
+    def _would_skip(self) -> bool:
+        """Whether this server has so much to apply that it is better off with the leader's snapshot. In seconds, and against what the
+        state machine takes to restore one here: with a state that is large and commands that are cheap it is the restore that is slow."""
+        return self.behind_seconds() > max(SKIP_FROM, SKIP_RESTORES * self._restore_took)
+
+    def _offer_snapshots(self) -> None:
+        """Send a server that is far behind the leader's snapshot, though it holds the entries: one that applies more slowly than they
+        come would keep them all, for as long as they come. Only one that covers half of what it has to apply; so each of the leader's
+        snapshots goes to it once, unless another leads meanwhile, and the leader takes one when its log has grown to several times that
+        size (snapshot_expansion): what is sent for this is a part of what is sent anyway. And only while the leader could do without
+        that server: a piece is long, and what it answers to a heartbeat waits behind it, for longer than a leader that hears of no
+        majority goes on. With a server down, that one would have to take the snapshot and keep the leader both."""
+        if not self._skippers:
+            return
+        node, now = self._node(), self.now()
+        v = node.view()
+        if v.role != "leader":
+            self._skippers.clear()
+            return
+        window = self.config.election_timeout_min_ms / 1000
+        heard = {i for i in v.voters if i == self.id or now - self.heard_at.get(i, float("-inf")) < window}
+        for peer, applied in self._skippers.items():
+            if 2 * len(heard - {peer}) <= len(v.voters):
+                node.withdraw_offer(peer)
+            elif (now >= self._offer_again.get(peer, 0.0) and 2 * (v.snapshot_index - applied) >= v.commit_index - applied and self.transport.hears(peer)):
+                index = node.offer_snapshot(peer)
+                if index:
+                    self._offer_again[peer] = now + OFFER_EVERY
+                    if self._offered.get(peer) != index:  # else a piece again
+                        self._offered[peer] = index
+                        self._events.offers(peer, index, applied)
+
+    def _asks_no_more(self, peer: NodeId) -> None:
+        if self._skippers.pop(peer, None) is not None:
+            self._node().withdraw_offer(peer)
 
     def _apply_pause(self) -> bool:
         """Whether the node is to stop before the next committed entry: once this turn of the loop
@@ -1674,7 +1730,9 @@ class Server:
     def _restore(self, snap: Snapshot) -> None:
         if type(snap["data"]) is Encoded:  # the one it was started with
             snap, self._started_with = {**snap, "data": self._started_with}, None
+        began = time.perf_counter()
         self.sessions.restore(snap["data"])  # its own from here on: the node and the storage keep the text alone
+        self._restore_took = time.perf_counter() - began
         self._addresses_restored(snap)
         self._since_snapshot = 0
         self.snapshot_failure = None
@@ -1927,6 +1985,11 @@ class Server:
             else:
                 self._takes_behind.discard(peer)
                 self._peers_behind.pop(peer, None)
+            if _takes(hello, "applied"):
+                self._takes_applied.add(peer)
+            else:
+                self._takes_applied.discard(peer)
+                self._asks_no_more(peer)
         boot = hello.get("boot")
         if why is None and type(boot) is int and self._boots.get(peer) != boot:
             # A new run of the peer, maybe on a copy: what was heard of the runs before is what it is
@@ -2305,7 +2368,7 @@ class _Host:
     def send(self, to: NodeId, msg: Message) -> None:
         s = self._s
         kind = msg.get("type")
-        if kind == "InstallSnapshot":
+        if kind == "InstallSnapshot" and "skip" not in msg:  # else it has the entries, and more are sent meanwhile
             s._events.snapshot_to(to, msg["lastIncludedIndex"])
         elif kind == "AppendEntries" and to in s._events.sending:
             s._events.entries_to(to)

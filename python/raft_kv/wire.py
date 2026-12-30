@@ -58,13 +58,13 @@ SHAPES: dict[str, tuple[dict[str, _Check], dict[str, _Check]]] = {
         {},
     ),
     "AppendEntriesReply": ({"term": _nat, "success": _bool, "matchIndex": _nat, "round": _nat},
-                           {"prevLogIndex": _nat, "promise": _ms, "behind": _ms}),
+                           {"prevLogIndex": _nat, "promise": _ms, "behind": _ms, "applied": _nat}),
     "InstallSnapshot": (
         {
             "term": _nat, "leaderId": _nat, "lastIncludedIndex": _nat, "lastIncludedTerm": _nat, "config": _voters,
             "offset": _nat, "data": _str, "done": _bool, "round": _nat,
         },
-        {},
+        {"skip": _bool},
     ),
     "InstallSnapshotReply": ({"term": _nat, "matchIndex": _nat, "lastIncludedIndex": _nat, "offset": _nat, "round": _nat},
                              {"promise": _ms}),

@@ -341,7 +341,7 @@ export class RaftNode {
    * dropped, so that the next takes the newest, when the server starts over or has not been heard
    * from for a while (checkQuorum, which counts the checks in `silent`).
    */
-  private snapshotSent = new Map<NodeId, { snapshot: Snapshot; text: string; offset: number; silent: number }>();
+  private snapshotSent = new Map<NodeId, { snapshot: Snapshot; text: string; offset: number; silent: number; skip: boolean }>();
   /**
    * Pipelining: AppendEntries that arrived before the entries they follow, keyed by prevLogIndex,
    * held until the log reaches them (dissertation 10.2.2). Only from the leader of `earlyTerm`.
@@ -1018,7 +1018,7 @@ export class RaftNode {
    * Figure 13, leader: the piece of the snapshot this server should get next. One piece is in
    * flight at a time; the reply says where the next starts.
    */
-  private sendSnapshotPiece(peer: NodeId): void {
+  private sendSnapshotPiece(peer: NodeId, skip = false): void {
     const current = this.snapshot as Snapshot;
     let sent = this.snapshotSent.get(peer);
     if (sent && sent.offset >= sent.text.length) sent = undefined;
@@ -1027,9 +1027,10 @@ export class RaftNode {
     // send first pieces for ever (DECISIONS.md, "A snapshot kept from its first piece").
     if (!sent) {
       if (this.snapshotTextCache?.snapshot !== current) this.snapshotTextCache = { snapshot: current, text: snapshotText(current.data) };
-      sent = { snapshot: current, text: this.snapshotTextCache.text, offset: 0, silent: 0 };
+      sent = { snapshot: current, text: this.snapshotTextCache.text, offset: 0, silent: 0, skip };
       this.snapshotSent.set(peer, sent);
     }
+    sent.skip = skip; // as it is now: one that was offered may have come to be needed, by a server that a version without `skip` runs since, and the other way about
     const { snapshot: snap, text, offset } = sent;
     const size = this.config.snapshotChunkSize ?? DEFAULT_SNAPSHOT_CHUNK;
     const msg: InstallSnapshot = {
@@ -1043,6 +1044,7 @@ export class RaftNode {
       data: text.slice(offset, offset + size),
       done: offset + size >= text.length,
       round: this.round,
+      ...(sent.skip ? { skip: true } : {}),
     };
     this.send(peer, msg);
   }
@@ -1213,6 +1215,9 @@ export class RaftNode {
    * and term, keep the entries after it; 7. else discard the whole log; 8. reset the state machine
    * from the snapshot. Figure 13 leaves the state machine alone in case 6, but its commit point has
    * moved past lastApplied and the entries in between are gone, so this resets it in both cases.
+   *
+   * One that is offered (skip) is for a server that holds the entries and is slow to apply them: it is
+   * news if it is past lastApplied. Entries known to be committed after it stay so, and are applied next.
    */
   private handleInstallSnapshot(m: InstallSnapshot): void {
     // 1. Reply immediately if term < currentTerm.
@@ -1221,7 +1226,7 @@ export class RaftNode {
     this.followLeader(m.leaderId);
 
     const index = m.lastIncludedIndex;
-    if (index <= this.commitIndex && !this.bugs.installStaleSnapshot) {
+    if (index <= (m.skip ? this.lastApplied : this.commitIndex) && !this.bugs.installStaleSnapshot) {
       this.incoming = null;
       return this.replySnapshot(m, index, 0);
     }
@@ -1256,7 +1261,7 @@ export class RaftNode {
     this.termRun = null;
     this.kept = []; // the snapshot need not follow on from them
     this.snapshot = snap;
-    this.commitIndex = index;
+    this.commitIndex = m.skip ? Math.max(this.commitIndex, index) : index;
     this.lastApplied = index;
     this.refreshConfig();
     this.persist();
@@ -1296,10 +1301,13 @@ export class RaftNode {
     this.matchIndex.set(from, match);
     if (match > before) this.backedTo.delete(from);
     this.nextIndex.set(from, Math.max(this.nextIndex.get(from) ?? 1, match + 1));
-    // Installed, or the server has none of it: the newest next.
-    if (sent && (match >= sent.snapshot.lastIncludedIndex || (named && m.offset === 0))) this.snapshotSent.delete(from);
+    // Installed, or the server has none of it: the newest next. One that is offered may be of entries that the server holds:
+    // only the answer to it tells.
+    const held = !sent?.skip ? match : named ? m.matchIndex : 0;
+    if (sent && (held >= sent.snapshot.lastIncludedIndex || (named && m.offset === 0))) this.snapshotSent.delete(from);
     this.advanceCommitIndex();
     const next = this.nextIndex.get(from) ?? 1;
+    if (moved && sent.skip && next > this.keptBase && this.snapshotSent.has(from)) this.sendSnapshotPiece(from, true);
     if (next <= this.lastLogIndex() && (next > this.keptBase || moved || match > before)) this.sendAppendEntries(from);
     this.serveReads();
     this.maybeSendTimeoutNow();
@@ -1320,7 +1328,7 @@ export class RaftNode {
       this.nextIndex.set(from, Math.max(next, newMatch + 1));
       // Caught up past a transfer under way (by entries already in flight): drop it and its text.
       const sent = this.snapshotSent.get(from);
-      if (sent && newMatch >= sent.snapshot.lastIncludedIndex) this.snapshotSent.delete(from);
+      if (sent && !sent.skip && newMatch >= sent.snapshot.lastIncludedIndex) this.snapshotSent.delete(from);
       this.advanceCommitIndex();
       if ((this.nextIndex.get(from) ?? 1) <= this.lastLogIndex()) this.sendAppendEntries(from);
       this.serveReads();
@@ -1741,6 +1749,24 @@ export class RaftNode {
   takeSnapshot(): number {
     if (this.lastApplied > this.snapIndex) this.compact();
     return this.snapIndex;
+  }
+
+  /**
+   * Leader: send `peer` the latest snapshot though it may hold every entry that this covers, or the piece that it lacks if one is
+   * under way. The host asks, for a server that applies more slowly than entries come: it need not apply those that the
+   * snapshot covers, and can drop them. Nothing resends a piece that is lost until the host asks again. Returns the index of the snapshot sent; 0 if there is nothing
+   * to offer, or the server is sent a snapshot anyway, or is being caught up (DECISIONS.md, "A server that is far behind takes a snapshot").
+   */
+  offerSnapshot(peer: NodeId): number {
+    if (this.role !== 'leader' || this.snapshot === null || !this.replicaTargets().includes(peer) || this.catchUp?.id === peer) return 0;
+    if ((this.nextIndex.get(peer) ?? 1) <= this.keptBase) return 0;
+    this.sendSnapshotPiece(peer, true); // also one begun when the server lacked entries, that came to it since: nothing else would go on with it
+    return this.snapshotSent.get(peer)?.snapshot.lastIncludedIndex ?? 0;
+  }
+
+  /** Leader: send `peer` no more of a snapshot that it was offered, and keep the text no longer. One that it needs goes on. */
+  withdrawOffer(peer: NodeId): void {
+    if (this.snapshotSent.get(peer)?.skip) this.snapshotSent.delete(peer);
   }
 
   private compact(): void {

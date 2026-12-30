@@ -629,7 +629,7 @@ Without `JsonLines` the message says the same, and a record's `raft` attribute h
 | `started`, `stopped`, `failed` | with what it began, and why it ended |
 | `elected`, `stepped_down`, `leader_known`, `leader_lost`, `no_leader` | who leads, why one no longer does, and for how long nobody has (after 2 s, then ever more seldom) |
 | `voters_changed`, `voters_committed`, `catch_up_started`, `catch_up_ended`, `transfer_started`, `transfer_failed`, `change_refused` | changes of members and of leader |
-| `snapshot_taken`, `snapshot_failed`, `snapshot_sending`, `snapshot_sent`, `snapshot_received` | snapshots; and one that could not be taken, for what the state machine holds |
+| `snapshot_taken`, `snapshot_failed`, `snapshot_sending`, `snapshot_sent`, `snapshot_received`, `snapshot_offered` | snapshots, the last one sent to a server that holds the entries and is slow to apply them; and one that could not be taken, for what the state machine holds |
 | `handing_over` | a leader whose own snapshot is due, and slow, asks another to lead first |
 | `gives_way` | a server that was elected with seconds more to apply than another asks that one to lead: it could answer nothing before that |
 | `peer_gone`, `peer_silent`, `peer_back` | no connection to a peer; one on which nothing comes; and the end of either |

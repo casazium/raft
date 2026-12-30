@@ -110,6 +110,11 @@ export interface InstallSnapshot {
   done: boolean;
   /** As in AppendEntries. */
   round: number;
+  /**
+   * The follower may hold every entry that this covers, and be slow to apply them: it is to install it if that takes it past
+   * what it has applied, not only past what it knows to be committed (RaftNode.offerSnapshot).
+   */
+  skip?: true;
 }
 
 export interface InstallSnapshotReply {
