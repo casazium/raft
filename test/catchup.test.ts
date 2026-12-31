@@ -293,6 +293,59 @@ test('a piece of a snapshot that comes is progress for a server being added', ()
   assert.equal(checks(1), false);
 });
 
+test('the first piece of a snapshot that comes is not replaced by a newer one, though its server is silent', () => {
+  const r = rig();
+  const snapshot = { lastIncludedIndex: 5, lastIncludedTerm: 1, config: [0, 1, 2], data: 'abcdefgh' };
+  const n = new RaftNode(0, [0, 1, 2, 3], r.host, { ...cfg(), snapshotChunkSize: 4, snapshotThreshold: 1 }, { currentTerm: 0, votedFor: null, log: [], snapshot });
+  n.start();
+  n.onTimer('election');
+  n.onMessage(1, { type: 'RequestVoteReply', term: 1, voteGranted: true });
+  let come = 0;
+  const asked: unknown[] = [];
+  r.host.arrived = (...what) => {
+    asked.push(what);
+    return come;
+  };
+  n.onMessage(2, { type: 'AppendEntriesReply', term: 1, success: false, matchIndex: 0, round: 0, prevLogIndex: 5 });
+  assert.equal(r.sent.at(-1)?.msg.type, 'InstallSnapshot');
+  n.onMessage(1, ack(6)); // committed, and a newer snapshot is taken
+  const next = (k: number): unknown => {
+    for (let i = 0; i < k; i++) {
+      n.onMessage(1, ack(6));
+      n.onTimer('quorum');
+    }
+    r.sent.length = 0;
+    n.onTimer('heartbeat');
+    const m = r.sent.find((s) => s.to === 2 && s.msg.type === 'InstallSnapshot')?.msg;
+    return m?.type === 'InstallSnapshot' ? m.lastIncludedIndex : undefined;
+  };
+  for (come = 1; come < 30; come++) assert.equal(next(1), 5, `${come}`);
+  assert.deepEqual(asked.at(-1), [2, 0, { index: 5, offset: 0 }]);
+  come = 25; // less than ever came is no more of it
+  assert.equal(next(CATCH_UP_PATIENCE - 1), 5);
+  come = 29;
+  assert.equal(next(1), 6);
+  come = 40; // more of the newer one, and nobody is heard
+  n.onTimer('quorum');
+  assert.equal(n.view().role, 'follower', 'what comes to a server is no word from it');
+});
+
+test('what has come is not asked of a piece after the first, which is never replaced', () => {
+  const r = rig();
+  const snapshot = { lastIncludedIndex: 5, lastIncludedTerm: 1, config: [0, 1, 2], data: 'abcdefgh' };
+  const n = new RaftNode(0, [0, 1, 2, 3], r.host, { ...cfg(), snapshotChunkSize: 4 }, { currentTerm: 0, votedFor: null, log: [], snapshot });
+  n.start();
+  n.onTimer('election');
+  n.onMessage(1, { type: 'RequestVoteReply', term: 1, voteGranted: true });
+  n.onMessage(2, { type: 'AppendEntriesReply', term: 1, success: false, matchIndex: 0, round: 0, prevLogIndex: 5 });
+  n.onMessage(2, { type: 'InstallSnapshotReply', term: 1, matchIndex: 0, lastIncludedIndex: 5, offset: 4, round: 0 });
+  const asked: unknown[] = [];
+  r.host.arrived = (...what) => asked.push(what);
+  n.onTimer('quorum');
+  assert.equal(n.view().role, 'leader');
+  assert.deepEqual(asked, []);
+});
+
 test('pieces taken again and again do not renew how long it may be at work', () => {
   // One that is started again and again, each time before the snapshot is on its disk.
   const r = rig();

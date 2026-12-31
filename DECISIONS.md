@@ -8979,7 +8979,7 @@ Dated 2026-12-28. A leader gives up on a server that is being added once it has 
 - **A message that is cut off and sent again** counts only from where it had come to. If that takes longer than 10 checks, the server is given up on.
 - **A leader that cuts its log while entries are on their way** sends a snapshot next, of which more must come than had come of the entries. One of 8 MB over 1 MB/s was given up on for that, and added on the second try, after 8.5 s; before it took three, and 9.5 s.
 - **A server that ends its connection each time it was sent a message** is sent it again, longer as entries are added, and that counts: such a one was given up on after 2.7 to 4.2 s, where it had been 1.7. That ends at the most entries that a message has.
-- **A snapshot replaced by a newer one before its first piece was answered** begins again, as before ("A snapshot kept from its first piece").
+- **A snapshot replaced by a newer one before its first piece was answered** begins again, as before ("A snapshot kept from its first piece"). (Fixed since: "A snapshot on its way is not replaced".)
 - **The ten rounds.** A server that has all it lacked in ten rounds, each longer than an election timeout, is given up on as before.
 
 **Review.** One independent review, in its own copy, found nothing that touches safety. It changed the design. At first only the message that the server needs next counted, and as much of it as came. But that message goes again with every entry written since, longer each time: a server that answered and took nothing was given up on after 63.4 s with one write a second, and one whose disk hung after 7.4 s, where both had been 1.7. And what came before that message did not count, so that the fourth row took two tries. It also found that a piece still in the queue went again each second, for which the last row was not added at all, that the leader's own loop, held for 0.8 s, brought about the same in a test (15 of 15 runs; 0 of 4 now), and a test that had lost the mark that it needs Linux or macOS.
@@ -9379,3 +9379,43 @@ The TypeScript side has no server, and nothing changes there. Its node, as the o
 **Review.** One independent review, in its own copy, changed the design. At first these errors went into the session's record: it showed with the sessions of both versions that a repeat then brings servers to different states, even once all are new. It found that a handler of the log that raises a `CancelledError` stopped all three servers at the next change of leader, which had gone on before, and that `stop()` did not return then; that a program's own `TimeoutError` was taken for the end of the call's time; and the two ways around `apply()` that are named above, of which one kept a cluster from starting again. It also asked for the cause, and corrected the table.
 
 **Tests:** 11 new in Python, and an older one changed. **Mutants:** 33 new, and 5 older ones changed.
+
+## A snapshot on its way is not replaced
+
+Dated 2026-12-31. A test that adds a server over a slow way (`test_while_a_snapshot_comes`) failed once in a full run. Under load it was given up on in 8 of 392 runs, on the last two commits alike. Three faults in the leader did that, and none of them needs load.
+
+**Measured:** real servers on this Mac, one that leads and one that is added over 1 MB/s, election timeouts from 400 ms, heartbeats of 40 ms, values of 0.5 MB, the whole snapshot in one piece. Time until it votes, and tries.
+
+| case | runs | before | now |
+| --- | --- | --- | --- |
+| a snapshot of 13 MB, and a newer one taken 2 s after it began to come | 2 | 25.5 s, 2 tries | 13.2 to 13.3 s, 1 try |
+| the same, 8 MB | 1 | 15.4 s, 2 tries | 8.2 s, 1 try |
+| 13 MB, none taken, and the server added within 2 ms of a quorum check | 2 | 13.3 s, 2 tries | 13.2 to 13.3 s, 1 try |
+| 8 MB, each answer 100 ms late, a piece sent again after 5 s, not 1 | 8 | 12.1 to 12.3 s, 1 try; 4 of the 8: 18.2 to 18.3 s, 2 tries | 12.1 to 12.4 s, 1 try |
+| nothing of the kind | 1 | 13.2 s, 1 try | 13.3 s, 1 try |
+
+**The causes:**
+
+- **The leader replaced a snapshot that was still coming.** It drops a transfer still at its first piece once 10 quorum checks have not heard from the server, as that may be down for long ("A snapshot kept from its first piece"). A server that a large piece comes to over a slow way is silent for longer. If a newer snapshot had been taken, that went after the first, whole.
+- **The count of what had come was lost.** Where there was no newer one, the leader sent the same piece anew at its next heartbeat, and the transport knew that it was on its way. But if the leader looked at the server between the two, it asked how much had come of entries, and not of a piece. The count began again from there, and had to pass all that came before.
+- **Entries that were refused were held back.** A new leader that has no answer for a heartbeat goes back to the entries that it kept from before its snapshot, and sends those. A server that lacks what they follow on refuses them. Entries that were sent and have come are taken to be being answered for as long as they took to come. The leader looked at these again only once the snapshot was installed, seconds later, so it took them to have come only then, and held back the entries after the snapshot for up to a `silence`.
+
+**The change:**
+
+- **More of a first piece that comes is as good as an answer** for that count, in both languages, where the host can tell (`Host.arrived`): only more than ever came. A server that is down takes nothing, and the next piece to it is of the newest snapshot, as before. So the count of what has come is not lost either while more comes.
+- **A refusal ends the wait for its answer,** in the Python transport: entries that follow on the entry that the peer says it lacks, and that have come, may go again. Those on their way, or queued, stay: the refusal may be of something sent before them.
+
+A host without `arrived`, as the simulator is, sees no change, and the recordings are as they were.
+
+**What it does not cover:**
+
+- **Snapshots taken faster than one can come.** With a write of a few bytes every 0.3 s, a snapshot every 12 or 20 entries, and 13 MB to send over 1 MB/s, the server was not added in 40 s, before or now: when it has one, the entries after that are gone. As it is given up on less, it now also keeps the one place there is for a server being added. By default the log has to outgrow the snapshot first (`snapshot_expansion`), so the entries that are kept cost as much to send as it does.
+- **Entries that nobody needs.** Those sent to a new server that has yet to answer still go before the snapshot: 3.5 MB in the fourth row.
+- **A piece that has come and is not answered within a second** goes again, as before. With a relay that holds 0.6 MB, answers 100 ms late, and that second as it is by default, the fourth case takes 12 or 19 s, by the phase, in one try now (9 runs; before, 6 of 9 took two).
+- **A snapshot that has come whole, and is not answered for 10 more checks,** can still be replaced by a newer one, and goes again. No more of it can come then, and a server whose process is gone looks the same. With 8 MB over 2 MB/s and answers held for 6 s, that took 11.9 s and two tries, and 11.8 s and one before.
+- **Servers of older versions,** which do not say what they refuse: entries are held back from them as before.
+- **Pieces after the first** were never replaced, and are not asked about here.
+
+**Review.** One independent review, in its own copy, found nothing that touches safety, and the causes and the table as they are here. It planted a bug that no test caught: what comes to a server counted as a word from it, so that a leader that hears from nobody stayed. There is a test for that now, in both languages. It added three of the limits above, corrected the 19 s, and found that false refusals, sent on purpose every 10 ms, cost one repeat and no more.
+
+**Tests:** 7 new in Python and 2 in TypeScript. That entries are let go after a refusal is tested in the transport alone, not with real servers. One adds a real server while a newer snapshot is taken: without the change it fails 3 of 3. Under the load of the first paragraph the older test and that one now fail in 0 of 364 runs. **Mutants:** 16 in Python and 6 in TypeScript; one older one in each was anchored anew.

@@ -290,7 +290,7 @@ export interface Host {
    * message it needs next, and nothing past that; 0 if it is not known: the message with
    * the entry after index `after`, or, if `piece` is not null, the one with the piece at that offset
    * of the snapshot of that index. A server that is being added is not given up on while
-   * more of it comes. A host that cannot tell leaves it out.
+   * more of it comes, nor is a snapshot whose first piece comes replaced by a newer one. A host that cannot tell leaves it out.
    */
   arrived?(to: NodeId, after: number, piece: { index: number; offset: number } | null): number;
   /**

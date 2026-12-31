@@ -330,7 +330,8 @@ class RaftNode:
         # Figure 13: for each server being sent a snapshot, which one, its text, and where its next
         # piece starts. A transfer keeps its snapshot when a newer one is taken, from its first piece
         # on; it is dropped, so that the next takes the newest, when the server starts over or has
-        # not been heard from for a while (_check_quorum, which counts the checks in "silent").
+        # not been heard from for a while (_check_quorum, which counts the checks in "silent"), nor has more of it come
+        # than ever ("arrived").
         self._snapshot_sent: dict[NodeId, dict[str, Any]] = {}
         self._early: dict[int, Message] = {}
         self._early_term = 0
@@ -996,7 +997,7 @@ class RaftNode:
         if sent is None:
             if self._snapshot_text_cache is None or self._snapshot_text_cache[0] is not current:
                 self._snapshot_text_cache = (current, snapshot_text(current["data"]))
-            sent = {"snapshot": current, "text": self._snapshot_text_cache[1], "offset": 0, "silent": 0, "skip": skip}
+            sent = {"snapshot": current, "text": self._snapshot_text_cache[1], "offset": 0, "silent": 0, "arrived": 0, "skip": skip}
             self._snapshot_sent[peer] = sent
         # As it is now: one that was offered may have come to be needed, by a server that a version
         # without "skip" runs since, and the other way about.
@@ -1272,6 +1273,13 @@ class RaftNode:
         c.end = self._last_log_index()
         c.started_at = now
 
+    def _arrived(self, id: NodeId) -> int:
+        """How much has come to a server of what it needs next, where the host can tell (Host.arrived)."""
+        sent = self._snapshot_sent.get(id)
+        piece = None if sent is None else (sent["snapshot"]["lastIncludedIndex"], sent["offset"])
+        tells = getattr(self._host, "arrived", None)
+        return 0 if tells is None else tells(id, self._match_index.get(id, 0), piece)
+
     def _check_catch_up(self) -> None:
         """Every election timeout: a server that has taken nothing for CATCH_UP_PATIENCE checks in
         a row is given up on. One check was too few: a server's answers wait for its disk, and a
@@ -1289,10 +1297,7 @@ class RaftNode:
         match = self._match_index.get(c.id, 0)
         # A snapshot moves match_index only with its last piece, so pieces taken count as progress.
         moved = match > c.checked or c.pieces
-        sent = self._snapshot_sent.get(c.id)
-        piece = None if sent is None else (sent["snapshot"]["lastIncludedIndex"], sent["offset"])
-        tells = getattr(self._host, "arrived", None)
-        arrived = 0 if tells is None else tells(c.id, match, piece)
+        arrived = self._arrived(c.id)
         asks = getattr(self._host, "working", None)
         working = asks is not None and asks(c.id)  # asked each time, as it is of the time since
         if match > c.checked:
@@ -1382,9 +1387,13 @@ class RaftNode:
         # A first piece to a server not heard from for CATCH_UP_PATIENCE checks in a row: it may be
         # down for long, so the next one is of the newest snapshot. One check was too few: the host
         # may hold the piece for this server's own disk, longer than a check, and a leader that then
-        # replaced it ignored the answer (DECISIONS.md, "A snapshot kept from its first piece").
+        # replaced it ignored the answer (DECISIONS.md, "A snapshot kept from its first piece"). Nor
+        # is one replaced while more of it comes, where the host can tell: on a slow way it takes
+        # longer than that (DECISIONS.md, "A snapshot on its way is not replaced").
         for p, sent in list(self._snapshot_sent.items()):
-            sent["silent"] = 0 if p in self._recent_active else sent["silent"] + 1
+            arrived = self._arrived(p) if sent["offset"] == 0 else 0
+            sent["silent"] = 0 if p in self._recent_active or arrived > sent["arrived"] else sent["silent"] + 1
+            sent["arrived"] = max(arrived, sent["arrived"])
             if sent["offset"] == 0 and sent["silent"] >= CATCH_UP_PATIENCE:
                 del self._snapshot_sent[p]
         if not self._bugs.get("checkQuorumNeverResets"):

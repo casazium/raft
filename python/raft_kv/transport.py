@@ -71,7 +71,7 @@ with it: with its syncs slow and a majority depending on it, the leader stepped 
 Entries too go again with every heartbeat until the follower answers. Those that are on their way to it already go without their text ("entries"
 []), as a heartbeat does, and if there are more the message begins after them (_Peer.under_way): on a slow way each copy kept it, and its answers, waiting as long as the first. They go again on
 another connection, if they were dropped from the queue, and once they are there and it has had time to answer (DECISIONS.md, "A new server on a
-slow way is not cut off while a message arrives").
+slow way is not cut off while a message arrives") or has refused them.
 
 "raft" is the version of the protocol the sender speaks (HELLO_VERSION), and it is looked at first,
 since a hello of another version may mean something else by the rest. A peer or client that speaks
@@ -414,6 +414,14 @@ class _Peer:
         if useless:
             self.leave_out(useless)
         return has
+
+    def refused(self, prev: int) -> None:
+        """The peer does not have the entry at `prev`. What came to it of the entries that follow on that is lost: they may go again at once, once it
+        has that entry. Those that are on their way still may be refused too, or not, if this answers one sent before them."""
+        there = self.come() if self.copies else 0
+        for n, c in list(self.copies.items()):
+            if c.prev == prev and c.end is not None and c.end <= there:
+                del self.copies[n]
 
     def leave_out(self, numbers: set[int]) -> None:
         """Takes entries out of the queue that would come before what they follow on: the peer would refuse them, or keep them until that came, and
@@ -1061,6 +1069,8 @@ class Transport:
                     return
                 check_message(frm, msg)
                 self.received += 1
+                if msg["type"] == "AppendEntriesReply" and not msg["success"] and "prevLogIndex" in msg:
+                    peer.refused(msg["prevLogIndex"])
                 self.on_message(frm, msg)
                 if self.flow is not None:
                     await self.flow()

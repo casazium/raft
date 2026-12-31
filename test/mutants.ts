@@ -100,7 +100,7 @@ const COVERAGE: Mutant[] = [
   {
     name: "silence-not-in-a-row",
     path: "src/node.ts",
-    edits: [["sent.silent = this.recentActive.has(p) ? 0 : sent.silent + 1;", "sent.silent = this.recentActive.has(p) ? sent.silent : sent.silent + 1;"]],
+    edits: [["sent.silent = this.recentActive.has(p) || arrived > sent.arrived ? 0 : sent.silent + 1;", "sent.silent = this.recentActive.has(p) ? sent.silent : arrived > sent.arrived ? 0 : sent.silent + 1;"]],
     file: "test/paths.test.ts",
     tests: ["a first piece is kept through nine silent checks, and hearing from its server starts the count again"],
   },
@@ -2325,6 +2325,52 @@ const LOOK: readonly Mutant[] = [
   },
 ];
 
+/** DECISIONS.md, "A snapshot on its way is not replaced". */
+const COMING: readonly Mutant[] = [
+  {
+    name: "coming-piece-replaced",
+    path: "src/node.ts",
+    edits: [["|| arrived > sent.arrived ? 0", "? 0"]],
+    file: "test/catchup.test.ts",
+    tests: ["the first piece of a snapshot that comes is not replaced by a newer one, though its server is silent"],
+  },
+  {
+    name: "coming-piece-kept-for-good",
+    path: "src/node.ts",
+    edits: [["|| arrived > sent.arrived ? 0", "|| arrived > 0 ? 0"]],
+    file: "test/catchup.test.ts",
+    tests: ["the first piece of a snapshot that comes is not replaced by a newer one, though its server is silent"],
+  },
+  {
+    name: "coming-piece-as-much-is-more",
+    path: "src/node.ts",
+    edits: [["|| arrived > sent.arrived ? 0", "|| arrived >= sent.arrived ? 0"]],
+    file: "test/catchup.test.ts",
+    tests: ["the first piece of a snapshot that comes is not replaced by a newer one, though its server is silent"],
+  },
+  {
+    name: "coming-piece-only-the-last-noted",
+    path: "src/node.ts",
+    edits: [["sent.arrived = Math.max(arrived, sent.arrived);", "sent.arrived = arrived;"]],
+    file: "test/catchup.test.ts",
+    tests: ["the first piece of a snapshot that comes is not replaced by a newer one, though its server is silent"],
+  },
+  {
+    name: "coming-piece-is-heard",
+    path: "src/node.ts",
+    edits: [["sent.arrived = Math.max(arrived, sent.arrived);", "if (arrived > sent.arrived) heard++;\n      sent.arrived = Math.max(arrived, sent.arrived);"]],
+    file: "test/catchup.test.ts",
+    tests: ["the first piece of a snapshot that comes is not replaced by a newer one, though its server is silent"],
+  },
+  {
+    name: "coming-piece-asked-of-later-ones",
+    path: "src/node.ts",
+    edits: [["sent.offset === 0 ? this.arrived(p) : 0", "this.arrived(p)"]],
+    file: "test/catchup.test.ts",
+    tests: ["what has come is not asked of a piece after the first, which is never replaced"],
+  },
+];
+
 /** DECISIONS.md, "A new server on a slow way is waited for". */
 const WAITED: readonly Mutant[] = [
   {
@@ -2617,4 +2663,4 @@ const SKIPS: readonly Mutant[] = [
   },
 ];
 
-export const MUTANTS: readonly Mutant[] = [...COVERAGE, ...UNCOVERED, ...APPLY_PAUSES, ...REPORTS, ...ASKED, ...UNCAPTURED, ...SITE, ...LOOK, ...KEPT, ...WAITED, ...AT_WORK, ...SKIPS];
+export const MUTANTS: readonly Mutant[] = [...COVERAGE, ...UNCOVERED, ...APPLY_PAUSES, ...REPORTS, ...ASKED, ...UNCAPTURED, ...SITE, ...LOOK, ...KEPT, ...COMING, ...WAITED, ...AT_WORK, ...SKIPS];

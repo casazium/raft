@@ -28,6 +28,7 @@ class SlowWay:
 
     def __init__(self, upstream: tuple[str, int], rate: int) -> None:
         self.upstream, self.rate = upstream, rate
+        self.passed = 0  # bytes there
         self.open = asyncio.Event()
         self.open.set()
         self.tasks: set[asyncio.Task[Any]] = set()
@@ -60,6 +61,7 @@ class SlowWay:
                 if slow:
                     await asyncio.sleep(len(data) / self.rate)
                     await self.open.wait()
+                    self.passed += len(data)
                 w.write(data)
                 await w.drain()
         except OSError:
@@ -300,6 +302,49 @@ class QueuedTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.3)
             self.assertEqual(self.sent(t, 0, 5), 5)
 
+    async def test_what_was_refused_goes_again_at_once(self) -> None:
+        t = self.made(silence=5.0)
+        p = t.peer(2)
+        p.writer = mock.Mock()
+        self.assertEqual([self.sent(t, 0, 5), self.sent(t, 5, 5), self.sent(t, 10, 2)], [5, 5, 2])
+        now = asyncio.get_running_loop().time()
+        for c, end in zip(p.copies.values(), (100, 200, None)):
+            c.end, c.at = end, now - 60
+        with mock.patch.object(transport, "unacknowledged", return_value=100):
+            p.written = 199
+            self.assertEqual(self.sent(t, 0, 5), 0)
+            p.written = 200
+            self.assertEqual(self.sent(t, 0, 5), 0)  # it is there, and may be being answered
+            p.refused(5)  # not there yet: that was of one before it
+            p.refused(10)  # nor is that, which is queued
+            p.refused(1)  # none follows on that
+            self.assertEqual([c.prev for c in p.copies.values()], [0, 5, 10])
+            p.refused(0)
+            self.assertEqual([c.prev for c in p.copies.values()], [5, 10])
+            self.assertEqual(self.sent(t, 0, 5), 5)
+        with mock.patch.object(transport, "unacknowledged", return_value=0):
+            p.refused(5)
+            self.assertEqual([c.prev for c in p.copies.values()], [0])  # the last is of no use before the first, and went
+
+    async def test_a_refusal_is_heard(self) -> None:
+        a, b = free_ports(2)
+        addrs = {1: ("127.0.0.1", a), 2: ("127.0.0.1", b)}
+        got: list[Any] = []
+        one, two = Transport(1, addrs, lambda _, m: got.append(m)), Transport(2, addrs, lambda *_: None)
+        try:
+            for t in (one, two):
+                await t.start()
+            said = {"type": "AppendEntriesReply", "term": 1, "success": True, "matchIndex": 0, "round": 0}
+            with mock.patch.object(one.peer(2), "refused") as refused:
+                for n, m in enumerate((said | {"prevLogIndex": 3}, said | {"success": False}, said | {"success": False, "prevLogIndex": 4},
+                                       {"type": "RequestVoteReply", "term": 1, "voteGranted": False}), 1):
+                    two.send(1, m)
+                    await until(lambda: len(got) == n)
+                self.assertEqual(refused.mock_calls, [mock.call(4)])  # older versions do not say of what
+        finally:
+            await one.stop()
+            await two.stop()
+
     async def test_what_was_dropped_from_the_queue_goes_again(self) -> None:
         t = self.made(queue_limit=2)
         self.assertEqual([self.sent(t, 0, 1), self.sent(t, 1, 1), self.sent(t, 2, 1)], [1, 1, 1])
@@ -379,7 +424,7 @@ class AddedTest(unittest.IsolatedAsyncioTestCase):
     The way holds some 0.6 MB, which counts as there: 0.6 s of the time that the server has to answer. The rest is for its disk, which has to have it all
     first."""
 
-    async def add(self, threshold: int) -> None:
+    async def add(self, threshold: int, newer: bool = False) -> None:
         a1, a2, slow = free_ports(3)
         h = "127.0.0.1"
         way = SlowWay((h, a2), 50 * MB)
@@ -403,14 +448,21 @@ class AddedTest(unittest.IsolatedAsyncioTestCase):
                 assert one.node is not None
                 way.rate = MB
                 began = asyncio.get_running_loop().time()
+                sent = self.enterContext(mock.patch.object(one.transport, "send", wraps=one.transport.send))
                 self.assertTrue(await one.add_server(2))
                 stats = one.node.stats
+                if newer:
+                    await until(lambda: way.passed > MB)
+                    await one.propose({"k": "k0", "v": "v"})
+                    await one.take_snapshot()
+                    self.assertEqual(stats.catch_up_promotions, 0)
                 await until(lambda: stats.catch_up_promotions + stats.catch_up_aborts > 0, 40)
                 self.assertEqual((stats.catch_up_promotions, stats.catch_up_aborts), (1, 0))
                 self.assertGreater(asyncio.get_running_loop().time() - began, 5)
                 await until(lambda: one.view().voters == (1, 2))
                 self.assertEqual(one.transport.silences, 0)
                 self.assertEqual(one.transport.peer(2).piece is not None, threshold > 0)
+                self.assertLessEqual({c.args[1]["lastIncludedIndex"] for c in sent.call_args_list if c.args[1]["type"] == "InstallSnapshot"}, {15})
             finally:
                 for s in servers:
                     await s.stop()
@@ -420,6 +472,9 @@ class AddedTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_while_a_snapshot_comes(self) -> None:
         await self.add(5)  # the entries before the last snapshot but one are gone
+
+    async def test_while_a_snapshot_comes_and_a_newer_one_is_taken(self) -> None:
+        await self.add(5, True)
 
 
 class ArrivedTest(unittest.IsolatedAsyncioTestCase):

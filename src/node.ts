@@ -345,9 +345,9 @@ export class RaftNode {
    * starts. A transfer keeps its snapshot when a newer one is taken, from its first piece on, or a
    * server slower to receive one than the leader is to compact would start over for ever. It is
    * dropped, so that the next takes the newest, when the server starts over or has not been heard
-   * from for a while (checkQuorum, which counts the checks in `silent`).
+   * from for a while (checkQuorum, which counts the checks in `silent`), nor has more of it come than ever (`arrived`).
    */
-  private snapshotSent = new Map<NodeId, { snapshot: Snapshot; text: string; offset: number; silent: number; skip: boolean }>();
+  private snapshotSent = new Map<NodeId, { snapshot: Snapshot; text: string; offset: number; silent: number; arrived: number; skip: boolean }>();
   /**
    * Pipelining: AppendEntries that arrived before the entries they follow, keyed by prevLogIndex,
    * held until the log reaches them (dissertation 10.2.2). Only from the leader of `earlyTerm`.
@@ -1034,7 +1034,7 @@ export class RaftNode {
     // send first pieces for ever (DECISIONS.md, "A snapshot kept from its first piece").
     if (!sent) {
       if (this.snapshotTextCache?.snapshot !== current) this.snapshotTextCache = { snapshot: current, text: snapshotText(current.data) };
-      sent = { snapshot: current, text: this.snapshotTextCache.text, offset: 0, silent: 0, skip };
+      sent = { snapshot: current, text: this.snapshotTextCache.text, offset: 0, silent: 0, arrived: 0, skip };
       this.snapshotSent.set(peer, sent);
     }
     sent.skip = skip; // as it is now: one that was offered may have come to be needed, by a server that a version without `skip` runs since, and the other way about
@@ -1499,9 +1499,7 @@ export class RaftNode {
     const match = this.matchIndex.get(c.id) ?? 0;
     // A snapshot moves matchIndex only with its last piece, so pieces taken count as progress.
     const moved = match > c.checked || c.pieces;
-    const sent = this.snapshotSent.get(c.id);
-    const piece = sent ? { index: sent.snapshot.lastIncludedIndex, offset: sent.offset } : null;
-    const arrived = this.host.arrived?.(c.id, match, piece) ?? 0;
+    const arrived = this.arrived(c.id);
     const working = this.host.working?.(c.id) ?? false; // asked each time, as it is of the time since
     if (match > c.checked) c.worked = 0; // not for pieces alone: one that starts again takes them again
     if (moved || arrived > c.arrived) {
@@ -1514,6 +1512,13 @@ export class RaftNode {
     c.checked = match;
     c.pieces = false;
     this.host.setTimer('catchUp', this.config.electionTimeoutMinMs);
+  }
+
+  /** How much has come to a server of what it needs next, where the host can tell (Host.arrived). */
+  private arrived(id: NodeId): number {
+    const sent = this.snapshotSent.get(id);
+    const piece = sent ? { index: sent.snapshot.lastIncludedIndex, offset: sent.offset } : null;
+    return this.host.arrived?.(id, this.matchIndex.get(id) ?? 0, piece) ?? 0;
   }
 
   private dropCatchUp(): void {
@@ -1606,9 +1611,13 @@ export class RaftNode {
     // A first piece to a server not heard from for CATCH_UP_PATIENCE checks in a row: it may be down
     // for long, so the next one is of the newest snapshot. One check was too few: the host may hold
     // the piece for this server's own disk, longer than a check, and a leader that then replaced it
-    // ignored the answer (DECISIONS.md, "A snapshot kept from its first piece").
+    // ignored the answer (DECISIONS.md, "A snapshot kept from its first piece"). Nor is one replaced
+    // while more of it comes, where the host can tell: on a slow way it takes longer than that
+    // (DECISIONS.md, "A snapshot on its way is not replaced").
     for (const [p, sent] of this.snapshotSent) {
-      sent.silent = this.recentActive.has(p) ? 0 : sent.silent + 1;
+      const arrived = sent.offset === 0 ? this.arrived(p) : 0;
+      sent.silent = this.recentActive.has(p) || arrived > sent.arrived ? 0 : sent.silent + 1;
+      sent.arrived = Math.max(arrived, sent.arrived);
       if (sent.offset === 0 && sent.silent >= CATCH_UP_PATIENCE) this.snapshotSent.delete(p);
     }
     if (!this.bugs.checkQuorumNeverResets) this.recentActive.clear();

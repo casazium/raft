@@ -3,6 +3,7 @@ the rest against the TypeScript node byte for byte."""
 
 import unittest
 from typing import Any, Optional
+from unittest import mock
 
 from raft_kv import RaftNode
 from raft_kv.node import CATCH_UP_PATIENCE
@@ -385,6 +386,55 @@ class PiecesTest(unittest.TestCase):
         n.on_timer("heartbeat")
         self.assertEqual([(m["lastIncludedIndex"], m["lastIncludedTerm"], m["offset"], m["data"]) for to, m in h.sent
                           if to == 2 and m["type"] == "InstallSnapshot"], [(7, 4, 0, new[:10])])
+
+    def test_a_first_piece_that_comes_is_kept_though_its_server_is_silent(self) -> None:
+        # On a slow way it takes longer to come than a server that is up is silent for.
+        h = Compacting()
+        h.arrived = mock.Mock(return_value=0)  # type: ignore[attr-defined]
+        n = compacting_leader(h)
+        n.on_message(2, {"type": "AppendEntriesReply", "term": 4, "success": False, "matchIndex": 2, "round": 0})
+        compact(n)
+        for come in range(1, 3 * CATCH_UP_PATIENCE):
+            h.arrived.return_value = come  # type: ignore[attr-defined]
+            silent(n, 0)
+        h.arrived.assert_called_with(2, 0, (4, 0))  # type: ignore[attr-defined]
+        silent(n, CATCH_UP_PATIENCE - 2)
+        self.assertIn(2, n._snapshot_sent)
+        silent(n, 0)
+        self.assertNotIn(2, n._snapshot_sent)
+        n.on_timer("heartbeat")
+        self.assertEqual(n._snapshot_sent[2]["snapshot"]["lastIncludedIndex"], 7)
+
+    def test_less_than_ever_came_is_no_more_of_a_piece(self) -> None:
+        h = Compacting()
+        h.arrived = mock.Mock(return_value=50)  # type: ignore[attr-defined]
+        n = compacting_leader(h)
+        n.on_message(2, {"type": "AppendEntriesReply", "term": 4, "success": False, "matchIndex": 2, "round": 0})
+        silent(n, 1)
+        for come in (*range(1, CATCH_UP_PATIENCE - 1), 50):  # sent again after it was cut off, say
+            self.assertIn(2, n._snapshot_sent, come)
+            h.arrived.return_value = come  # type: ignore[attr-defined]
+            silent(n, 0)
+        self.assertNotIn(2, n._snapshot_sent)
+
+    def test_what_comes_to_a_server_is_no_word_from_it(self) -> None:
+        h = Compacting()
+        h.arrived = mock.Mock(return_value=0)  # type: ignore[attr-defined]
+        n = compacting_leader(h)
+        n.on_message(2, {"type": "AppendEntriesReply", "term": 4, "success": False, "matchIndex": 2, "round": 0})
+        silent(n, 1)
+        h.arrived.return_value = 50  # type: ignore[attr-defined]
+        n.on_timer("quorum")  # nobody is heard, though more has come
+        self.assertEqual(n.view().role, "follower")
+
+    def test_what_comes_is_not_asked_of_a_later_piece(self) -> None:
+        h = Compacting()
+        n = compacting_leader(h)
+        n.on_message(2, {"type": "AppendEntriesReply", "term": 4, "success": False, "matchIndex": 2, "round": 0})
+        reply(n, 2, 10)
+        h.arrived = mock.Mock(return_value=0)  # type: ignore[attr-defined]
+        silent(n)
+        self.assertEqual((n._snapshot_sent[2]["offset"], h.arrived.call_count), (10, 0))  # type: ignore[attr-defined]
 
     def test_two_servers_on_different_snapshots_each_get_their_own_snapshot_s_text(self) -> None:
         # Server 2 is part way through the old snapshot when server 3, a spare being added, starts on

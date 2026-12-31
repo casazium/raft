@@ -213,7 +213,7 @@ class Host(Protocol):
     And it may have arrived(to, after, piece): how many bytes have come to that server, since this was first asked, of all up to the end of
     the message it needs next, and nothing past that; 0 if it is not known. That is the message with the entry after index
     `after`, or, if `piece` is not None, the one with the piece of the snapshot of index piece[0] that starts at piece[1]. A server that is
-    being added is not given up on while more of it comes.
+    being added is not given up on while more of it comes, nor is a snapshot whose first piece comes replaced by a newer one.
 
     And it may say if a server is working(to): whether that one has said, since this was last asked, that its disk is at work on what
     it was sent. A server that is being added is waited for longer then."""
