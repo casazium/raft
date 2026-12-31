@@ -68,7 +68,7 @@ from .events import HUNG, TICK, Events, _plain, fields
 from .heard import Heard, heard_in, lost, most
 from .metrics import Health, Histogram, Metric, collect, health, render
 from .node import NodeView, RaftConfig, RaftNode, check_config
-from .session import MAX_MS, Outcome, Sessions, StateMachine, error_text, message, valid_client_id
+from .session import ENDS_PROGRAM, MAX_MS, Outcome, Sessions, StateMachine, error_text, message, valid_client_id
 from .wire import MAX_DEPTH, within_depth
 from .status import Status
 from .storage import OLD_REMEDY, DiskFull, Storage, StorageError, encode_snapshot, received_snapshot
@@ -875,7 +875,9 @@ class Server:
                 return
         except Forbidden as e:
             raise Forbidden(message(str(e))) from None
-        except Exception:
+        except ENDS_PROGRAM:
+            raise
+        except BaseException:
             self._unsay("authorize", None)
             if self._say("authorize", None, "raised"):
                 log.exception("server %s: authorize raised, which refuses the client", self.id, extra=fields("authorize_failed", self.id, op=op))
@@ -925,7 +927,8 @@ class Server:
 
     async def read(self, query: Callable[[Any], Any], timeout: Optional[float] = 5.0) -> Any:
         """Linearizable read: query(state_machine), run once every write committed before the call is
-        applied here. Raises NotLeader, ReadAborted (including on timeout) or ServerStopped.
+        applied here. Raises NotLeader, ReadAborted (including on timeout) or ServerStopped, and what query raises: as
+        QueryFailed if that is a StopIteration, or no Exception.
         """
         fut = self._future()
 
@@ -1369,7 +1372,9 @@ class Server:
             self._sync_for_held()
             self.batches += 1
             self._after_batch()
-        except Exception as e:
+        except ENDS_PROGRAM:
+            raise
+        except BaseException as e:  # of a restore(), say: the state may be half of one and half of another
             self._fail(e)
             return
         if len(self._inbox) < INBOX_MAX:
@@ -1656,8 +1661,8 @@ class Server:
             self._after_sync(p.fut, exc=ProposalLost(f"index {index} went to {'no entry' if entry is None else 'an entry of term ' + str(entry['term'])}"))
         elif out.error is None:
             self._after_sync(p.fut, _json_copy(out.result) if p.copy else out.result)
-        elif p.local and out.exc is not None and not isinstance(out.exc, StopIteration):  # which a future does not take
-            self._after_sync(p.fut, exc=out.exc)
+        elif p.local and out.exc is not None:
+            self._after_sync(p.fut, exc=_for_caller(out.exc, CommandFailed))
         else:
             self._after_sync(p.fut, exc=BY_KIND.get(out.error[0], CommandFailed)(out.error[1]))
 
@@ -1678,7 +1683,9 @@ class Server:
             if self._origin is not None:
                 snap["origin"] = self._origin
             data = encode_snapshot(snap)
-        except Exception as e:
+        except ENDS_PROGRAM:
+            raise
+        except BaseException as e:
             self.snapshot_failure = error_text(e)[:300]
             self._snapshot_again = self.now() + SNAPSHOT_AGAIN
             self._events.snapshot_failed(self.snapshot_failure)
@@ -1795,14 +1802,16 @@ class Server:
                     try:
                         # On the state as it is now, answered once every sync it may rest on is done.
                         self._after_sync(r.fut, r.query(self.state_machine))
-                    except Exception as e:
-                        self._after_sync(r.fut, exc=e)
+                    except ENDS_PROGRAM:
+                        raise
+                    except BaseException as e:
+                        self._after_sync(r.fut, exc=_for_caller(e, QueryFailed))
                 if time.monotonic() >= end:
                     break
             self._sync_for_held()
         except Exception as e:
             self._fail(e)
-        finally:  # a query can end this with what is no Exception, a CancelledError say: its own read alone is lost
+        finally:  # a query can end this with a SystemExit: if the program goes on all the same, its own read alone is lost
             self._answering = bool(self._ready)
             if self._answering:
                 self._loop.call_soon(self._answer_reads)
@@ -2386,7 +2395,9 @@ class Server:
             # completes one (_apply, _read_ready, _fail_all) skips it once it is done.
             async with asyncio.timeout(timeout):
                 return await fut
-        except asyncio.TimeoutError:
+        except asyncio.TimeoutError as e:
+            if fut.done() and not fut.cancelled() and fut.exception() is e:
+                raise  # the program's own, of a query or a command: an answer, and in time
             drop()
             raise on_timeout(f"no answer within {timeout} s") from None
         except asyncio.CancelledError:
@@ -2571,6 +2582,17 @@ async def _finished(w: "concurrent.futures.Future[Any]") -> None:
         await asyncio.shield(asyncio.wrap_future(w))
     except Exception:
         pass
+
+
+def _for_caller(e: BaseException, kind: type[RaftError]) -> Exception:
+    """What the program raised, for the caller in this process: as it is, or as the cause of one of this kind. A future does not take a
+    StopIteration, and one of a subclass ends the coroutine that waits for it, as if it had returned; and what is no Exception is not the
+    caller's: a CancelledError looks as if it was cancelled itself."""
+    if isinstance(e, Exception) and not isinstance(e, StopIteration):
+        return e
+    failed = kind(error_text(e))
+    failed.__cause__ = e
+    return failed
 
 
 def _query(sm: Any, q: Any) -> bytes:

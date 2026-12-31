@@ -149,8 +149,9 @@ gets the first answer. What `call` can raise:
 `query` raises `QueryFailed` (no `query()`, or it raised), `Forbidden` or `ReadAborted` (timeout, or closed meanwhile). In process,
 `propose`, `register`, `propose_in_session` and `read` raise `NotLeader` (with the leader's id and
 address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerStopped`;
-`raft_kv.client` retries those itself. `propose` also raises what `apply()` raised and
-`BadResult`, and, before sending anything, `ValueError` for a command a remote call would get
+`raft_kv.client` retries those itself. `propose` also raises what `apply()` raised, and `read` what its
+query did: as `CommandFailed` and `QueryFailed` if that is a `StopIteration`, or no `Exception`, such as a
+`CancelledError`. `propose` raises `BadResult` too, and, before sending anything, `ValueError` for a command a remote call would get
 `BadRequest` for and `TypeError` for one that is not JSON.
 
 `close()`, or the end of `async with`, ends a `Client` for good: calls under way end at once, and later ones raise `RuntimeError`.

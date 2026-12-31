@@ -7650,7 +7650,7 @@ in 1,993 rounds, and three mistakes of the fuzzer's.
   (Fixed since: "Entries applied a slice at a time".)
 - **One frame of 1.6 MB made of small lists** holds the loop for about 0.1 s as it is parsed.
 - **A waiting that is not computing,** a `time.sleep()` say, and a wrong leader's address: planted by the reviewer, not noticed.
-- **On 3.11 a query in the same process that raises `StopIteration`** stops the server, as before.
+- **On 3.11 a query in the same process that raises `StopIteration`** stops the server, as before. (Fixed since: "What the program raises reaches who asked".)
 
 **Review.** One independent review, in its own copy. Reads stayed linearizable, and none was seen before its sync, in some 36 runs with restarts, transfers, snapshots, failures and cuts. It found:
 
@@ -8262,7 +8262,7 @@ Dated 2026-12-25; the third piece of phase 6 of `PRODUCTION_PLAN.md`.
 
 - A log that grows for as long as nobody puts the state right: it ends as a full disk does.
 - A state between 1 and 2 GiB, which was snapshotted before, is not any more.
-- On 3.11 a `read()` in the same process that raises `StopIteration` stops the server, as before.
+- On 3.11 a `read()` in the same process that raises `StopIteration` stops the server, as before. (Fixed since: "What the program raises reaches who asked".)
 - How often the metrics are asked for. It is on the page, not limited. (Fixed since: "The metrics page is asked no more often than it can bear".)
 - Nobody outside the project has looked at it (phase 7), and there is no address for reports (decision 3).
 
@@ -9339,3 +9339,43 @@ A host may leave `working` out, as the simulator does; the recordings are as the
 **Tests:** 15 in Python and 2 in TypeScript. **Mutants:** 38 in Python and 6 in TypeScript.
 
 **The test on GitHub.** On `acead65`, `test_it_goes_only_while_an_answer_waits` failed on Ubuntu 3.15, against the installed wheel: it held that nothing is said once the held syncs are let go, though a sync of the machine's own may take longer than an election timeout too. With every ninth sync 0.5 s longer it failed in 4 of 4 runs, and in 0 of 4 now: it holds that each word goes while a sync has run for as long as that. `test_how_long_it_says_so_while_it_takes_others_on`, which waited by the real clock, has one of its own.
+
+## What the program raises reaches who asked
+
+2026-12-31. A server calls functions of the program's: queries, `apply()`, `authorize`, `snapshot()` and `restore()`. What they raise is an answer to who asked. Two kinds were not: `StopIteration`, which a future of asyncio does not take, and what is no `Exception`, such as `CancelledError`, `GeneratorExit` or a class of a library's own. A bare `next()` on something empty raises the first; to ask a cancelled future for its result raises the second.
+
+**Measured** on this Mac with real servers, on 3.11 and 3.15:
+
+| raised | by | before | now |
+| --- | --- | --- | --- |
+| `StopIteration` | a query in process, 3.11 | the server stops, and others that wait get `ServerStopped` | `QueryFailed` |
+| | the same, 3.15 | a `RuntimeError` of asyncio's | `QueryFailed` |
+| a subclass of it | a query in process, 3.11 | **returned as the result:** its text | `QueryFailed` |
+| | the same, 3.15 | the `RuntimeError` | `QueryFailed` |
+| `TimeoutError` | a query in process | `ReadAborted`, "no answer within" a time that was not up | as it is |
+| | `apply()`, for a `propose()` in process | `OutcomeUnknown`, though it changed nothing | as it is |
+| no `Exception` | a query, in process or a client's | `ReadAborted` once its time is up | `QueryFailed` at once |
+| | `apply()` | `OutcomeUnknown` once its time is up, though it changed nothing | `CommandFailed` at once |
+| | `authorize` | the client's call times out | `Forbidden`, and the log says that it raised |
+| | `snapshot()` | `take_snapshot()` waits out its time; only asyncio logs it | `SnapshotFailed`, and the log and a metric say so |
+| | `restore()` of a snapshot that came | **the server goes on without that state,** and applies what comes next to the one that it had | it stops, as for any other fault there |
+| | the same at its own start | it goes on with an empty state | it does not |
+
+**The change:** all five take whatever is raised, but `KeyboardInterrupt` and `SystemExit`, which are to end the program and go on up, as before. In process, an `Exception` still reaches the caller as it is, the very object. `StopIteration` and what is no `Exception` come as `QueryFailed` or `CommandFailed`, with the name and the text, and what was raised as the cause: a caller given a `CancelledError` would take itself for cancelled.
+
+**In no session's record.** What an `apply()` raises that is no `Exception` is answered and not recorded, so that a repeat of the command is applied, as before. Older versions have it in no record. If this one had, a repeat that succeeds, as the state may have changed since, would be applied by the servers of the older version, and by one that starts from a snapshot of theirs, and by no other: they would come to different states, for good.
+
+**Around these,** what is no `Exception` is caught too where it would now stop a server that went on before: from a handler or filter of the program's log as the server tells of an event, from the text of what was raised, and from a result that raises as it is written, a lazy dict say, which is `BadResult`.
+
+The TypeScript side has no server, and nothing changes there. Its node, as the one in Python, lets what the host raises go up.
+
+**What it does not cover:**
+
+- **A command said to have failed can be applied after all,** if what was raised is no `Exception`, and a copy of the command that was sent before and given up on comes to the log later. Before, its outcome was said to be unknown.
+- **An `apply()` that raises after it has changed something** leaves that, as before, whatever it raises.
+- **A program that catches a `SystemExit` of its `apply()` and runs the loop on:** the server has skipped that entry, as before.
+- **A handler that raises while the server starts,** what `wall_clock` raises, and what a handler raises on a warning, are as they were ("What a server logs").
+
+**Review.** One independent review, in its own copy, changed the design. At first these errors went into the session's record: it showed with the sessions of both versions that a repeat then brings servers to different states, even once all are new. It found that a handler of the log that raises a `CancelledError` stopped all three servers at the next change of leader, which had gone on before, and that `stop()` did not return then; that a program's own `TimeoutError` was taken for the end of the call's time; and the two ways around `apply()` that are named above, of which one kept a cluster from starting again. It also asked for the cause, and corrected the table.
+
+**Tests:** 11 new in Python, and an older one changed. **Mutants:** 33 new, and 5 older ones changed.

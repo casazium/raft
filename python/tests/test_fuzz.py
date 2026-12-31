@@ -17,7 +17,7 @@ from unittest import mock
 from raft_kv import client
 from raft_kv.clients import Clients
 from raft_kv.node import RaftConfig
-from raft_kv.errors import ReadAborted, ServerStopped
+from raft_kv.errors import QueryFailed, ServerStopped
 from raft_kv.server import Server, _PendingRead
 from raft_kv.session import Sessions
 from raft_kv.tls import Keys
@@ -123,16 +123,12 @@ class FoundTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_query_that_ends_in_no_exception_loses_only_its_own_read(self) -> None:
         # CancelledError is none: the line was never worked through again, and every later read timed out.
-        logged: list[Any] = []
-        asyncio.get_running_loop().set_exception_handler(lambda _, c: logged.append(c["exception"]))
-
         def bad(sm: Any) -> None:
             raise asyncio.CancelledError
 
-        got = await asyncio.gather(self.s.read(bad, 0.3), self.s.read(lambda sm: 1), self.s.read(lambda sm: 2), return_exceptions=True)
-        self.assertEqual((type(got[0]), got[1:]), (ReadAborted, [1, 2]))
+        got = await asyncio.gather(self.s.read(bad, 30), self.s.read(lambda sm: 1), self.s.read(lambda sm: 2), return_exceptions=True)
+        self.assertEqual((type(got[0]), got[1:]), (QueryFailed, [1, 2]))
         self.assertEqual(await self.s.read(lambda sm: 3), 3)
-        self.assertEqual([type(e) for e in logged], [asyncio.CancelledError])
 
     async def test_a_query_asks_for_the_sync_it_rests_on(self) -> None:
         # Worked out after the batch, which had asked for what was held in it, the answer waited for the next batch: up to 50 ms, a heartbeat.

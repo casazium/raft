@@ -16,6 +16,7 @@ import time
 from typing import TYPE_CHECKING, Any, Callable, Concatenate, Optional, ParamSpec
 
 from .errors import Forbidden, RaftError, SessionLimit
+from .session import ENDS_PROGRAM
 from .tls import Ending, Keys, Shown
 from .types import NodeId, _short
 
@@ -87,12 +88,16 @@ def _harmless(f: Callable[Concatenate["Events", P], None]) -> Callable[Concatena
     def g(self: "Events", /, *a: P.args, **k: P.kwargs) -> None:
         try:
             f(self, *a, **k)
-        except Exception:
+        except ENDS_PROGRAM:
+            raise
+        except BaseException:
             if not self.broken:
                 self.broken = True
                 try:
                     log.exception("server %s: could not tell what happened (%s)", self.id, f.__name__)
-                except Exception:
+                except ENDS_PROGRAM:
+                    raise
+                except BaseException:
                     pass  # as in _log
     return g
 
@@ -197,7 +202,9 @@ class Events:
         try:
             more = {k: _plain(v) if isinstance(v, str) else v for k, v in more.items()}
             log.log(level, "server %s: %s", self.id, _plain(text), extra=fields(event, self.id, **more))
-        except Exception:
+        except ENDS_PROGRAM:
+            raise
+        except BaseException:
             pass  # the program's own handler or filter: this server does not stop for its log
 
     # --- Its life

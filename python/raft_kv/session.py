@@ -123,11 +123,12 @@ class StateMachine(Protocol):
 
 class Outcome:
     """What applying an entry came to: a result, or an error (kind, message), and the exception
-    itself when it was raised just now rather than recorded earlier."""
+    itself when it was raised just now rather than recorded earlier. One that is not `recorded` is for who asked alone."""
 
-    __slots__ = ("result", "error", "exc")
+    __slots__ = ("result", "error", "exc", "recorded")
 
-    def __init__(self, result: Any = None, error: Optional[tuple[str, str]] = None, exc: Optional[BaseException] = None) -> None:
+    def __init__(self, result: Any = None, error: Optional[tuple[str, str]] = None, exc: Optional[BaseException] = None, recorded: bool = True) -> None:
+        self.recorded = recorded
         self.result = result
         self.error = error
         self.exc = exc
@@ -151,12 +152,19 @@ def message(s: str) -> str:
     return s if utf8_ready(s) else s.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
+#: What the program's own functions raise to end the program, which goes on up. All else that they raise is an answer, CancelledError and
+#: GeneratorExit too, which are no Exception (DECISIONS.md, "What the program raises reaches who asked").
+ENDS_PROGRAM = (KeyboardInterrupt, SystemExit)
+
+
 def error_text(e: BaseException) -> str:
     """What an exception of the program's says, as message(). Never raises, though str(e) can: for one that holds an integer of over 4,300
     digits, say, which a client can have an apply() that refuses it put there."""
     try:
         return message(f"{type(e).__name__}: {e}")
-    except Exception:
+    except ENDS_PROGRAM:
+        raise
+    except BaseException:
         return f"{type(e).__name__}, whose text cannot be made"
 
 
@@ -243,6 +251,8 @@ class Sessions:
             rec = s[1]
             return Outcome(error=tuple(rec["error"])) if "error" in rec else Outcome(result=rec["ok"])
         out = self._run(entry["command"])
+        if not out.recorded:
+            return out
         s[0] = seq
         s[1] = {"error": list(out.error)} if out.error else {"ok": out.result}
         return out
@@ -268,10 +278,14 @@ class Sessions:
         return True
 
     def _run(self, command: Any) -> Outcome:
+        """What is raised that is no Exception is not recorded. Older versions let it through before they came to that, and what a snapshot of
+        theirs lacks, or a server of theirs, may be in no other's: a repeat of the command would be applied by some of the servers only."""
         try:
             result = self.app.apply(command)
-        except Exception as e:
-            return Outcome(error=("CommandFailed", error_text(e)), exc=e)
+        except ENDS_PROGRAM:
+            raise
+        except BaseException as e:
+            return Outcome(error=("CommandFailed", error_text(e)), exc=e, recorded=isinstance(e, Exception))
         try:
             # The table keeps it 7 levels down in the stored checkpoint (checkpoint, state, snapshot,
             # data, sessions, row, record): deeper, and storage refuses the snapshot, at every
@@ -286,6 +300,10 @@ class Sessions:
             return Outcome(result=json.loads(text))
         except (TypeError, ValueError, RecursionError) as e:
             return Outcome(error=("BadResult", f"applied, but the result is not JSON: {e}"))
+        except ENDS_PROGRAM:
+            raise
+        except BaseException as e:  # a result with code of its own, a lazy dict say
+            return Outcome(error=("BadResult", f"applied, but the result is not JSON: {error_text(e)}"), recorded=isinstance(e, Exception))
 
     def snapshot(self) -> Any:
         # A session without an owner is written as before there were any.
