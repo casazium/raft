@@ -50,20 +50,21 @@ import dataclasses
 import functools
 import json
 import logging
+import contextlib
 import math
 import random as _random
 import sys
 import struct
 import time
 from collections import deque
-from typing import Any, Callable, Collection, Optional, Protocol, Sequence, Union, cast
+from typing import Any, Callable, Collection, Iterator, Optional, Protocol, Sequence, Union, cast
 
 from .clients import ClientLimits, ClientQuota, Clients
 from .errors import (
     BY_KIND, BadRequest, BadResult, ChangeRefused, CommandFailed, SnapshotFailed, Forbidden, NotLeader, OutcomeUnknown, ProposalLost, QueryFailed, RaftError,
     ReadAborted, ServerStopped, SessionExpired, SessionLimit, StaleCommand, WrongSession,
 )
-from .events import TICK, Events, _plain, fields
+from .events import HUNG, TICK, Events, _plain, fields
 from .heard import Heard, heard_in, lost, most
 from .metrics import Health, Histogram, Metric, collect, health, render
 from .node import NodeView, RaftConfig, RaftNode, check_config
@@ -413,7 +414,12 @@ class Server:
         self._takes_behind: set[NodeId] = set()
         #: And those that take "applied" there, and a snapshot of entries that they hold.
         self._takes_applied: set[NodeId] = set()
-        self.transport.takes = ["addresses", "origin", "behind", "applied"]
+        self.transport.takes = ["addresses", "origin", "behind", "applied", "work"]
+        #: And those that take "AtWork", those that have said it since the node last asked (_Host.working), and when this server last did.
+        self._takes_work: set[NodeId] = set()
+        self._at_work: set[NodeId] = set()
+        self._said_work = -math.inf
+        self._disk_did = -math.inf  # when its thread last finished anything
         self.transport.holds = self._held_from
         # The id of the backup's restore that this server's cluster began with, as its snapshots say, or None: any other cluster.
         self._origin: Optional[str] = None
@@ -617,7 +623,7 @@ class Server:
             raise
         if self.disk_thread:
             self._disk = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix=f"raft-disk-{self.id}")
-            self.storage.run_on(self._disk.submit)
+            self.storage.run_on(self._on_disk)
         try:
             snap = persisted["snapshot"] if persisted is not None else None
             if snap is not None:
@@ -1462,6 +1468,9 @@ class Server:
     def _on_message(self, frm: NodeId, msg: Message) -> None:
         if self._foreign(frm):
             return
+        if msg["type"] == "AtWork":
+            self._at_work.add(frm)
+            return
         self.heard_at[frm] = self.now()
         if "behind" in msg:
             self._peers_behind[frm] = msg["behind"] / 1000
@@ -1863,6 +1872,56 @@ class Server:
         return (self.copy_limit is not None and self._sync_running
                 and self._loop.time() - self._sync_started > self.copy_limit)
 
+    def _say_work(self, to: NodeId) -> None:
+        """Tell a leader that this server's disk is at work, as the answer waits for that: if it is adding this server, it gives it up after ten
+        election timeouts, though all is well. It promises nothing, so it may go before the term is on the disk, when no copy can. Said also by
+        voters, which cannot tell that they are none any more. Not for a sync shorter than an election timeout, which costs nothing, nor once the
+        disk is taken to have hung: when it has finished nothing for copy_limit."""
+        assert self._loop is not None
+        now, often = self._loop.time(), self.config.election_timeout_min_ms / 1000
+        if (to in self._takes_work and self._sync_running and now - self._sync_started >= often and now - max(self._sync_started, self._disk_did) <= self._hung_after()
+                and now - self._said_work >= often / 2 and self.transport.hears(to)):
+            self._said_work = now
+            self.transport.send(to, {"type": "AtWork"})
+
+    def _hung_after(self) -> float:
+        return HUNG if self.copy_limit is None else self.copy_limit
+
+    @contextlib.contextmanager
+    def _saying_work(self, to: NodeId) -> Iterator[None]:
+        """The same, while a peer is taken on: its id, and those of others before it, go to the disk before anything from it is read, so there is no answer
+        that would wait. A leader that was just told where this server is (add_server) is one of them."""
+        loop = self._loop
+        assert loop is not None
+        often = self.config.election_timeout_min_ms / 1000
+        had, since = len(self.storage.peers), loop.time()
+        timer: asyncio.TimerHandle
+
+        def say() -> None:
+            nonlocal had, since, timer
+            if len(self.storage.peers) != had:
+                had, since = len(self.storage.peers), loop.time()
+            if self._running and loop.time() - since <= self._hung_after():
+                self.transport.send(to, {"type": "AtWork"})
+            timer = loop.call_later(often / 2, say)
+
+        timer = loop.call_later(often, say)
+        try:
+            yield
+        finally:
+            timer.cancel()
+
+    def _on_disk(self, op: Callable[[], None]) -> "concurrent.futures.Future[None]":
+        """Have the disk's thread do this, and note when it has."""
+        loop, disk = self._loop, self._disk
+        assert loop is not None and disk is not None
+
+        def do() -> None:
+            op()
+            self._disk_did = loop.time()
+
+        return disk.submit(do)
+
     def _start_sync(self) -> None:
         assert self._loop is not None
         loop = self._loop
@@ -1981,7 +2040,8 @@ class Server:
         why = self._check_heard(peer, hello.get("heard")) or self._check_heard(peer, hello.get("since"))
         if why is not None:
             return why
-        why = await self._check_peer(peer, hello.get("dir"))
+        with self._saying_work(peer) if _takes(hello, "work") and peer not in self.storage.peers else contextlib.nullcontext():
+            why = await self._check_peer(peer, hello.get("dir"))
         if why is None:
             self._strangers.pop(peer, None)
             if _takes_addresses(hello):
@@ -1991,6 +2051,10 @@ class Server:
             else:
                 self._takes_behind.discard(peer)
                 self._peers_behind.pop(peer, None)
+            if _takes(hello, "work"):
+                self._takes_work.add(peer)
+            else:
+                self._takes_work.discard(peer)
             if _takes(hello, "applied"):
                 self._takes_applied.add(peer)
             else:
@@ -2438,6 +2502,8 @@ class _Host:
             s._tell(to, msg)
 
         held = bool(s._held) or s._dirty or s._sync_asked > s._sync_done
+        if held:
+            s._say_work(to)
         if held and s._disk_hung():
             s.copies_withheld += 1
         elif (held and msg["term"] == s._durable_term
@@ -2479,6 +2545,11 @@ class _Host:
 
     def arrived(self, to: NodeId, after: int, piece: Optional[tuple[int, int]]) -> int:
         return self._s.transport.arrived(to, after, piece)
+
+    def working(self, to: NodeId) -> bool:
+        said = to in self._s._at_work
+        self._s._at_work.discard(to)
+        return said
 
     def restore(self, snapshot: Snapshot) -> None:
         self._s._restore(snapshot)

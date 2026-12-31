@@ -3212,7 +3212,7 @@ transport's `silence` (1 s with 150-300 ms election timeouts) and redialed it mi
     copy (by design: a copy needs a durable term), and its catch-up was abandoned with 1.3 s syncs
     (1 run). (Since "A new server's first answers on a slow disk": the leader waits ten checks
     after the first, about 1.65 s, which covers syncs up to about 0.8 s; at 1.0 and 1.3 s it is
-    still given up on.) The leader sent it nothing from 0.28 s until its held answers arrived; that the
+    still given up on, until "A new server at work on its disk is waited for".) The leader sent it nothing from 0.28 s until its held answers arrived; that the
     catch-up was abandoned then is inferred (it is counted once in the run's stats, and an
     abandoned server is no longer sent heartbeats).
   - **It does not keep a leader from stepping down** (fixed since, "A snapshot repeated without
@@ -6953,7 +6953,7 @@ now. The first default seed that catches `readStaleAcks` with PreVote and CheckQ
   at most 0.2% more messages.
 - **CheckQuorum off:** there are no quorum checks, so a first piece's snapshot is kept, in memory too, until
   its server answers, however long it is down.
-- **Syncs of 1 s or more at the default timeouts:** a new server is given up on after 1.65 s, as before.
+- **Syncs of 1 s or more at the default timeouts:** a new server is given up on after 1.65 s, as before. (Fixed since: "A new server at work on its disk is waited for".)
 - **Long round trips are only slow.** At the default timeouts, with answers 0.4 s late the snapshot (90 pieces) took
   23 s; 1 s late, it was still coming after 25 s and had not been given up on. Before, both were.
 - **A server slower than the writes:** it installs a snapshot, and each round after that must still end
@@ -8988,7 +8988,7 @@ The same reviewer then checked that, and found nothing unsafe. As the leader sen
 
 **Tests:** 23 in Python and 2 in TypeScript. Two add a real server over a slow way, one by entries and one by a snapshot; without the change in the node both fail. **Mutants:** 39 in Python and 6 in TypeScript; eight older ones were anchored anew.
 
-**The test on GitHub.** On `e283081`, `test_while_a_snapshot_comes` failed on Ubuntu 3.15: the server was given up on. A server that has a snapshot, or entries, answers once they are on its disk, and the test left it some 1.3 s for that. With each sync 0.06 s slower, and 0.2 s or more for each MB of the file, both tests of an added server failed here in the same way, 6 of 6. That the runner's disk was that slow is likely, and not shown. They have election timeouts of 400 ms now, and a way of 1 MB/s, which leaves some 3.8 s: with the two slowest of those disks, 0 of 4 fail. The time that a server has for its disk is as it was ("A new server's first answers on a slow disk").
+**The test on GitHub.** On `e283081`, `test_while_a_snapshot_comes` failed on Ubuntu 3.15: the server was given up on. A server that has a snapshot, or entries, answers once they are on its disk, and the test left it some 1.3 s for that. With each sync 0.06 s slower, and 0.2 s or more for each MB of the file, both tests of an added server failed here in the same way, 6 of 6. That the runner's disk was that slow is likely, and not shown. They have election timeouts of 400 ms now, and a way of 1 MB/s, which leaves some 3.8 s: with the two slowest of those disks, 0 of 4 fail. The time that a server has for its disk is as it was ("A new server's first answers on a slow disk"). (Fixed since: "A new server at work on its disk is waited for".)
 
 ## A server that was held blames nobody
 
@@ -9294,3 +9294,46 @@ The TypeScript side has no client, and nothing changes there.
 **Review.** One independent review, in its own copy, ran over 20,000 rounds of calls, cancels and closes at random against servers that answer, refuse, hang and never read, plain and with TLS: nothing was left, and no command that may have been applied was said not to be. In 460 rounds before the change, 280 left a connection open. It found that with three or more `close()` in overlap a query could raise a bare `CancelledError`, as each put the end of the calls off by a step and the dial ended first; now only the first ends them. It also found that `Admin.close()` still left connections when it was cancelled, and that the table did not name its `attempt_timeout`. The corrections were tested, not reviewed again.
 
 **Tests:** 16 new in Python, and 4 older ones that described what was before were changed. **Mutants:** 15 new. Of the older ones 10 were changed, as their code moved.
+
+## A new server at work on its disk is waited for
+
+2026-12-31. A leader gives up on a server that is being added once it has taken nothing in 10 checks in a row, an election timeout apart: after 1.65 s at the default timeouts. What a server takes it answers for once it is on its disk. So a server was given up on though its disk was at work all the while, and the operator had to add it again, each time going on from what it had.
+
+**Measured** on this Mac, with real servers, 10 MB of entries for the new one to take, and its syncs made slower by the script; it is added again whenever it was given up on. One run each, 14 clusters side by side:
+
+| the new server's disk | before | now |
+| --- | --- | --- |
+| each sync takes 0.5 s | 2.0 s, 1 try | 2.0 s, 1 try |
+| 1.0 s | 4.1 s, 2 tries | 4.1 s, 1 try |
+| 2.0 s | 8.0 s, 5 tries | 8.0 s, 1 try |
+| 3.0 s | 9.0 s, 4 tries | 12.1 s, 1 try |
+| takes 2 MB/s | 5.2 s, 2 tries | 5.2 s, 1 try |
+| takes 1 MB/s | 10.2 s, 5 tries | 10.2 s, 1 try |
+| is well, but for one sync of 2.5 s | 2.6 s, 2 tries | 2.6 s, 1 try |
+| the same, of 4 s | 4.1 s, 3 tries | 4.1 s, 1 try |
+| hangs from the third sync on | given up on after 1.7 s | after 6.5 s |
+
+In these, only the log's syncs were slow. With every sync slow, 1 run each: a server that is added with `add --at`, so that it first takes the others on (below), 7.0 s and 5 tries before, 7.1 s and 1 try now with syncs of 1 s; one that takes a snapshot, with syncs of 2 s, 14.1 s and 9 tries before, 16.1 s and 1 try now.
+
+**The change:**
+
+- **A server says that its disk is at work** when an answer to its leader waits for a sync that has taken an election timeout: a message `AtWork`, with nothing else in it, at most twice in an election timeout. The leader's node asks its host (`Host.working`, in both languages) at each check whether it was said since the last, and if so the count of checks begins anew.
+- **Also while it takes a peer on.** The id of a peer's directory goes to the disk before anything from it is read, one peer after the other, so there is no answer yet that could wait. A server that was not told of before (`add --at`) is dialed first as it is added.
+- **For 200 checks at most** (`CATCH_UP_WORK`), 30 s at the default timeouts, until its log grows. A server that is started again and again, each time before its snapshot is on its disk, says so for good, and takes the same pieces each time.
+- **It promises nothing.** A copy of a held answer cannot go before the server's term is on its disk, as it names it, and that is the first sync of a new server. This can. It goes to no node, counts for no majority, no read and no lease, and a leader does not stay in office for it.
+- **Not from a disk that has hung:** once it has finished nothing for `copy_limit` of the new server, 5 s by default, and also where that is None, it is said no more, and the leader gives up ten checks later.
+- **Older versions are not told.** They would end the connection at a message that they do not know. A server says in its hello that it takes this (`takes`, `"work"`), so the version of the protocol stays. With either of the two older, all is as it was.
+
+A host may leave `working` out, as the simulator does; the recordings are as they were.
+
+**What it does not cover:**
+
+- **The ten rounds.** While others write, a server whose syncs take longer than an election timeout never has a short round, and is given up on after ten, as the dissertation intends: with syncs of 1 s and 5 writes a second, not added in 30 s, before and now. It takes longer until it is given up on: 12.1 s with syncs of 1 s, and 48.1 s with syncs of 4 s, where that was 1.7 s.
+- **A write that takes over 5 s.** What goes to the disk as one, such as a snapshot with the syncs that belong to it, counts as one: a snapshot of 40 MB on a disk that takes 4 MB/s was given up on after 6.8 s, and added at the 3rd try, where it was the 6th (the review's run). A larger `copy_limit` on the new server covers it.
+- **Another cannot be added meanwhile,** as before, and that can now last longer: 5 s more for a server whose disk hangs, and 36 s in all for one that was started again every 2.5 s, where it was 1.7 s.
+- **It can take longer in all:** with syncs of 3 s, 12.1 s instead of 9.0 s. Why was not found out.
+- **A server held otherwise,** as by a state machine that takes long to restore, or with `disk_thread=False`, where the loop itself waits for the disk, says nothing meanwhile.
+
+**Review.** One independent review, in its own copy, found nothing that touches safety, and that older versions of either side are never sent this. It changed the design. At first a server at work was waited for without end: one that was started again every 2.5 s held up all other additions for the 60 s that the review watched. At first, too, nothing was said while a peer is taken on (3 tries with `add --at` and syncs of 1 s); all that is on its way to the disk counted as one sync, so a snapshot with syncs of 2 s was given up on after 8.6 s; and only a server that is no voter by its own log said it, so not one that was removed while it was down, and is added again. And word of it could lower what had come at most, so that the same bytes counted twice. All was run again after the changes, with the review's scripts.
+
+**Tests:** 15 in Python and 2 in TypeScript. **Mutants:** 38 in Python and 6 in TypeScript.

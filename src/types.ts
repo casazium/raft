@@ -293,6 +293,12 @@ export interface Host {
    * more of it comes. A host that cannot tell leaves it out.
    */
   arrived?(to: NodeId, after: number, piece: { index: number; offset: number } | null): number;
+  /**
+   * Whether a server has said, since this was last asked, that its disk is at work on what it was
+   * sent. A server that is being added is waited for longer then. A host that cannot tell
+   * leaves it out.
+   */
+  working?(to: NodeId): boolean;
 }
 
 /** A read-only view of a node, for invariant checkers and visualizers. */

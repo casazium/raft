@@ -31,6 +31,7 @@ VERSION_1 = {
     "TimeoutNow": "leaderId:nat term:nat |",
     "ReadIndex": "id:str term:nat |",
     "ReadIndexReply": "id:str index:index_or_null term:nat |",
+    "AtWork": "|",  # sent only to those whose hello says that they take "work"
 }
 
 

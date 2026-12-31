@@ -452,6 +452,7 @@ python -m raft_kv snapshot 3 --servers ...   # server 3 writes a snapshot to its
 - `remove` is refused unless a majority of the voters that stay take an entry to their disks first. With one of three servers down, or its disk hung, taking out one that is
   well would leave the cluster without a leader until the other is back. `Server.remove_server` does the same; `Server.change_config` does as it is told.
 - Without `--at`, a new server must be in the `addresses` of every server.
+- A new server may have a slow disk: it is waited for while each write to it, with the syncs that belong to it, takes no longer than its `copy_limit` (5 s), and its log grows at least once in 200 election timeouts (30 s), if it and the leader are of 2026-12-31 or later. While others write, it must also keep up: once it has all, what is written meanwhile has to be on its disk within an election timeout.
 - Changes asked for are in the log, with who asked (`admin`), within the limits below: for each client that `admins` names, or for all with `"anyone"`.
 
 In a program, `raft_kv.admin.Admin` does the same.

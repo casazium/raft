@@ -58,6 +58,10 @@ DEFAULT_SNAPSHOT_CHUNK = 1 << 20
 #: enough for a new server's first two syncs at up to about 0.8 s each.
 CATCH_UP_PATIENCE = 10
 
+#: And how many checks without progress are not counted as it says that its disk is at work (Host.working), until its log grows: 30 s
+#: at the default 150 ms (src/node.ts CATCH_UP_WORK).
+CATCH_UP_WORK = 200
+
 DEFAULT_TIMINGS = {
     "election_timeout_min_ms": 150,
     "election_timeout_max_ms": 300,
@@ -237,7 +241,7 @@ class _FollowerRead:
 
 
 class _CatchUp:
-    __slots__ = ("id", "round", "end", "started_at", "checked", "pieces", "arrived", "stalls")
+    __slots__ = ("id", "round", "end", "started_at", "checked", "pieces", "arrived", "stalls", "worked")
 
     def __init__(self, id: NodeId, round: int, end: int, started_at: float, checked: int) -> None:
         self.id = id
@@ -251,6 +255,7 @@ class _CatchUp:
         self.pieces = False
         self.arrived = 0
         self.stalls = 0
+        self.worked = 0  # and in how many it only said that it was at work, since its log last grew
 
 
 class RaftNode:
@@ -1275,7 +1280,9 @@ class RaftNode:
         on a slow disk"). More of what it needs next that comes is progress too, where the host can tell:
         on a slow way one message takes longer than that. Only more than ever came, as what is cut off
         goes again (DECISIONS.md, "A new server on a slow way
-        is waited for")."""
+        is waited for"). Nor is one given up on that says that its disk is at work (DECISIONS.md, "A new server
+        at work on its disk is waited for"), for CATCH_UP_WORK checks at most, as one that starts again and again
+        says so for good."""
         c = self._catch_up
         if self._role != "leader" or c is None:
             return
@@ -1286,9 +1293,16 @@ class RaftNode:
         piece = None if sent is None else (sent["snapshot"]["lastIncludedIndex"], sent["offset"])
         tells = getattr(self._host, "arrived", None)
         arrived = 0 if tells is None else tells(c.id, match, piece)
+        asks = getattr(self._host, "working", None)
+        working = asks is not None and asks(c.id)  # asked each time, as it is of the time since
+        if match > c.checked:
+            c.worked = 0  # not for pieces alone: one that starts again takes them again
         if moved or arrived > c.arrived:
             c.stalls = 0
             c.arrived = arrived
+        elif working and c.worked < CATCH_UP_WORK:
+            c.stalls = 0
+            c.worked += 1
         else:
             c.stalls += 1
             if c.stalls >= CATCH_UP_PATIENCE:

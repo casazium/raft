@@ -200,6 +200,12 @@ export const DEFAULT_SNAPSHOT_CHUNK = 1 << 20;
  */
 export const CATCH_UP_PATIENCE = 10;
 
+/**
+ * And how many checks without progress are not counted as it says that its disk is at work
+ * (Host.working), until its log grows: 30 s at the default 150 ms.
+ */
+export const CATCH_UP_WORK = 200;
+
 export const defaultTimings = {
   electionTimeoutMinMs: 150,
   electionTimeoutMaxMs: 300,
@@ -399,10 +405,11 @@ export class RaftNode {
    * the round ends at (the leader's last index when it began) and the local time it began; and the
    * server's matchIndex at the last progress check, whether it has taken snapshot pieces since, how
    * much of what it needs next had come to it by then at most (Host.arrived), and how many checks in a row
-   * have found no progress.
+   * have found no progress; and in how many it only said that it was at work, since its log last grew.
    */
   private catchUp: {
     id: NodeId; round: number; end: number; startedAt: number; checked: number; pieces: boolean; arrived: number; stalls: number;
+    worked: number;
   } | null = null;
 
   /** Counts since this node object was made. Metrics only: nothing in the protocol reads them. */
@@ -1450,7 +1457,7 @@ export class RaftNode {
     if (this.termAt(this.commitIndex) !== this.currentTerm || this.configIndex > this.commitIndex) return false;
     if (this.bugs.promoteBeforeCaughtUp) return this.promote(id);
     const now = this.host.now();
-    this.catchUp = { id, round: 1, end: this.lastLogIndex(), startedAt: now, checked: -1, pieces: false, arrived: 0, stalls: 0 };
+    this.catchUp = { id, round: 1, end: this.lastLogIndex(), startedAt: now, checked: -1, pieces: false, arrived: 0, stalls: 0, worked: 0 };
     if (!this.nextIndex.has(id)) {
       this.nextIndex.set(id, this.lastLogIndex() + 1);
       this.matchIndex.set(id, 0);
@@ -1483,6 +1490,8 @@ export class RaftNode {
    * up on before it answered (DECISIONS.md, "A new server's first answers on a slow disk"). More of
    * what it needs next that comes is progress too, where the host can tell: on a slow way one message
    * takes longer than that. Only more than ever came, as what is cut off goes again (DECISIONS.md, "A new server on a slow way is waited for").
+   * Nor is one given up on that says that its disk is at work (DECISIONS.md, "A new server at work on its disk is waited for"),
+   * for CATCH_UP_WORK checks at most, as one that starts again and again says so for good.
    */
   private checkCatchUp(): void {
     const c = this.catchUp;
@@ -1493,9 +1502,14 @@ export class RaftNode {
     const sent = this.snapshotSent.get(c.id);
     const piece = sent ? { index: sent.snapshot.lastIncludedIndex, offset: sent.offset } : null;
     const arrived = this.host.arrived?.(c.id, match, piece) ?? 0;
+    const working = this.host.working?.(c.id) ?? false; // asked each time, as it is of the time since
+    if (match > c.checked) c.worked = 0; // not for pieces alone: one that starts again takes them again
     if (moved || arrived > c.arrived) {
       c.stalls = 0;
       c.arrived = arrived;
+    } else if (working && c.worked < CATCH_UP_WORK) {
+      c.stalls = 0;
+      c.worked++;
     } else if (++c.stalls >= CATCH_UP_PATIENCE) return this.abortCatchUp();
     c.checked = match;
     c.pieces = false;

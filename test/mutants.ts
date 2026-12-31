@@ -2371,6 +2371,52 @@ const WAITED: readonly Mutant[] = [
   },
 ];
 
+/** DECISIONS.md, "A new server at work on its disk is waited for". */
+const AT_WORK: readonly Mutant[] = [
+  {
+    name: "catch-up-work-not-waited-for",
+    path: "src/node.ts",
+    edits: [["} else if (working && c.worked < CATCH_UP_WORK) {", "} else if (false) {"]],
+    file: "test/catchup.test.ts",
+    tests: ["a server that says that its disk is at work is waited for, where the host can tell"],
+  },
+  {
+    name: "catch-up-work-asked-of-only-when-nothing-moved",
+    path: "src/node.ts",
+    edits: [["const working = this.host.working?.(c.id) ?? false;", "const working = !moved && (this.host.working?.(c.id) ?? false);"]],
+    file: "test/catchup.test.ts",
+    tests: ["a server that says that its disk is at work is waited for, where the host can tell"],
+  },
+  {
+    name: "catch-up-work-of-another",
+    path: "src/node.ts",
+    edits: [["this.host.working?.(c.id)", "this.host.working?.(this.id)"]],
+    file: "test/catchup.test.ts",
+    tests: ["a server that says that its disk is at work is waited for, where the host can tell"],
+  },
+  {
+    name: "catch-up-work-waited-for-without-end",
+    path: "src/node.ts",
+    edits: [["} else if (working && c.worked < CATCH_UP_WORK) {", "} else if (working) {"]],
+    file: "test/catchup.test.ts",
+    tests: ["a server that says that its disk is at work is waited for, where the host can tell"],
+  },
+  {
+    name: "catch-up-work-counted-for-all-time",
+    path: "src/node.ts",
+    edits: [["if (match > c.checked) c.worked = 0;", ""]],
+    file: "test/catchup.test.ts",
+    tests: ["a server that says that its disk is at work is waited for, where the host can tell"],
+  },
+  {
+    name: "catch-up-work-renewed-by-pieces",
+    path: "src/node.ts",
+    edits: [["if (match > c.checked) c.worked = 0;", "if (moved) c.worked = 0;"]],
+    file: "test/catchup.test.ts",
+    tests: ["pieces taken again and again do not renew how long it may be at work"],
+  },
+];
+
 /** DECISIONS.md, "A server that is far behind takes a snapshot". */
 const SKIPS: readonly Mutant[] = [
   {
@@ -2571,4 +2617,4 @@ const SKIPS: readonly Mutant[] = [
   },
 ];
 
-export const MUTANTS: readonly Mutant[] = [...COVERAGE, ...UNCOVERED, ...APPLY_PAUSES, ...REPORTS, ...ASKED, ...UNCAPTURED, ...SITE, ...LOOK, ...KEPT, ...WAITED, ...SKIPS];
+export const MUTANTS: readonly Mutant[] = [...COVERAGE, ...UNCOVERED, ...APPLY_PAUSES, ...REPORTS, ...ASKED, ...UNCAPTURED, ...SITE, ...LOOK, ...KEPT, ...WAITED, ...AT_WORK, ...SKIPS];

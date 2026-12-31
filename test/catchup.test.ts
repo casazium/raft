@@ -1,7 +1,7 @@
 // Catching up a new server as a non-voting member before it is added (dissertation 4.2.1).
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { CATCH_UP_PATIENCE, RaftNode, defaultTimings, type PlantedBugs, type RaftConfig } from '../src/node.ts';
+import { CATCH_UP_PATIENCE, CATCH_UP_WORK, RaftNode, defaultTimings, type PlantedBugs, type RaftConfig } from '../src/node.ts';
 import type { AppendEntriesReply, Host, Message, NodeId, TimerKind } from '../src/types.ts';
 import { InvariantViolation, Simulator } from '../sim/simulator.ts';
 import { profiles, soak } from '../sim/scenario.ts';
@@ -228,6 +228,40 @@ test('more of the message it needs next is progress, where the host can tell, an
   assert.equal(n.stats.catchUpAborts, 1);
 });
 
+test('a server that says that its disk is at work is waited for, where the host can tell', () => {
+  const r = rig();
+  const n = leader(r);
+  for (const x of ['a', 'b', 'c']) n.propose(x);
+  let works = true;
+  const asked: unknown[] = [];
+  r.host.working = (to) => {
+    asked.push(to);
+    return works;
+  };
+  const checks = (k: number): boolean => {
+    for (let i = 0; i < k; i++) n.onTimer('catchUp');
+    return n.view().catchUp !== null;
+  };
+  assert.equal(n.addServer(3), true);
+  assert.equal(checks(5 * CATCH_UP_PATIENCE), true);
+  assert.deepEqual(asked, Array(5 * CATCH_UP_PATIENCE).fill(3));
+  works = false;
+  assert.equal(checks(CATCH_UP_PATIENCE - 1), true);
+  n.onMessage(3, ack(2));
+  asked.length = 0;
+  assert.equal(checks(1), true);
+  assert.deepEqual(asked, [3], 'asked though it moved: what it said before then is over');
+  assert.equal(checks(CATCH_UP_PATIENCE - 1), true);
+  works = true;
+  assert.equal(checks(1), true, 'the count begins anew');
+  assert.equal(checks(CATCH_UP_WORK - 1), true);
+  assert.equal(checks(CATCH_UP_PATIENCE - 1), true, 'not for good');
+  n.onMessage(3, ack(3));
+  assert.equal(checks(CATCH_UP_WORK + CATCH_UP_PATIENCE), true, 'it made progress');
+  assert.equal(checks(1), false);
+  assert.equal(n.stats.catchUpAborts, 1);
+});
+
 test('a piece of a snapshot that comes is progress for a server being added', () => {
   const r = rig();
   const snapshot = { lastIncludedIndex: 5, lastIncludedTerm: 1, config: [0, 1, 2], data: 'abcdefgh' };
@@ -257,6 +291,32 @@ test('a piece of a snapshot that comes is progress for a server being added', ()
   assert.deepEqual(asked.at(-1), [3, 0, { index: 5, offset: 4 }]);
   assert.equal(checks(CATCH_UP_PATIENCE - 1), true);
   assert.equal(checks(1), false);
+});
+
+test('pieces taken again and again do not renew how long it may be at work', () => {
+  // One that is started again and again, each time before the snapshot is on its disk.
+  const r = rig();
+  const snapshot = { lastIncludedIndex: 5, lastIncludedTerm: 1, config: [0, 1, 2], data: 'abcdefgh' };
+  const n = new RaftNode(0, [0, 1, 2, 3], r.host, { ...cfg(), snapshotChunkSize: 4 }, { currentTerm: 0, votedFor: null, log: [], snapshot });
+  n.start();
+  n.onTimer('election');
+  n.onMessage(1, { type: 'RequestVoteReply', term: 1, voteGranted: true });
+  n.onMessage(1, ack(6));
+  r.host.working = () => true;
+  const checks = (k: number): boolean => {
+    for (let i = 0; i < k; i++) n.onTimer('catchUp');
+    return n.view().catchUp !== null;
+  };
+  assert.equal(n.addServer(3), true);
+  n.onMessage(3, { type: 'AppendEntriesReply', term: 1, success: false, matchIndex: 0, round: 0, prevLogIndex: 6 });
+  assert.equal(checks(1), true);
+  for (let k = 0; k < CATCH_UP_WORK / 4; k++) {
+    for (const offset of [4, 0]) n.onMessage(3, { type: 'InstallSnapshotReply', term: 1, matchIndex: 0, lastIncludedIndex: 5, offset, round: 0 });
+    assert.equal(checks(5), true, `${k}`);
+  }
+  assert.equal(checks(CATCH_UP_PATIENCE - 1), true);
+  assert.equal(checks(1), false);
+  assert.equal(n.stats.catchUpAborts, 1);
 });
 
 test('a catch-up ended by the leader leaving office is counted as dropped, and only then', () => {

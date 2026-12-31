@@ -821,6 +821,75 @@ class CatchUpTest(unittest.TestCase):
         self.assertFalse(self.checks(n, 1))
         self.assertEqual(n.stats.catch_up_aborts, 1)
 
+    def test_one_that_says_that_it_is_at_work_is_waited_for(self) -> None:
+        n, h = self.new()
+        for x in "abc":
+            n.propose(x)
+        asked: list[Any] = []
+        works = True
+
+        def working(to: Any) -> bool:
+            asked.append(to)
+            return works
+
+        h.working = working  # type: ignore[attr-defined]
+        self.assertTrue(n.add_server(3))
+        self.assertTrue(self.checks(n, 5 * node.CATCH_UP_PATIENCE))
+        self.assertEqual(asked, [3] * 5 * node.CATCH_UP_PATIENCE)
+        works = False
+        self.assertTrue(self.checks(n, node.CATCH_UP_PATIENCE - 1))
+        n.on_message(3, ack(2, 2))
+        asked.clear()
+        self.assertTrue(self.checks(n, 1))
+        self.assertEqual(asked, [3])  # though it moved: what it said before then is over
+        self.assertTrue(self.checks(n, node.CATCH_UP_PATIENCE - 1))
+        works = True
+        self.assertTrue(self.checks(n, 1))  # and the count begins anew
+        self.assertTrue(self.checks(n, node.CATCH_UP_WORK - 1))
+        self.assertTrue(self.checks(n, node.CATCH_UP_PATIENCE - 1))  # not for good
+        n.on_message(3, ack(2, 3))
+        self.assertTrue(self.checks(n, node.CATCH_UP_WORK + node.CATCH_UP_PATIENCE))  # it made progress
+        self.assertFalse(self.checks(n, 1))
+        self.assertEqual(n.stats.catch_up_aborts, 1)
+
+    def test_pieces_taken_again_and_again_do_not_renew_how_long_it_may_be_at_work(self) -> None:
+        # One that is started again and again, each time before the snapshot is on its disk.
+        snapshot = {"lastIncludedIndex": 5, "lastIncludedTerm": 1, "config": [0, 1, 2], "data": "abcdefgh"}
+        h = ClockHost()
+        n = RaftNode(0, [0, 1, 2, 3], h, config(snapshot_chunk_size=4), {"currentTerm": 1, "votedFor": None, "log": [], "snapshot": snapshot})
+        n.start()
+        n.on_timer("election")
+        n.on_message(1, {"type": "RequestVoteReply", "term": 2, "voteGranted": True})
+        n.on_message(1, ack(2, 6))
+        h.working = lambda to: True  # type: ignore[attr-defined]
+        self.assertTrue(n.add_server(3))
+        n.on_message(3, {**ack(2, 0), "success": False, "prevLogIndex": 6})
+        self.assertTrue(self.checks(n, 1))
+        for k in range(node.CATCH_UP_WORK // 4):
+            for offset in (4, 0):
+                n.on_message(3, {"type": "InstallSnapshotReply", "term": 2, "matchIndex": 0, "lastIncludedIndex": 5, "offset": offset, "round": 0})
+            assert n._catch_up is not None
+            self.assertTrue(n._catch_up.pieces)
+            self.assertTrue(self.checks(n, 5), k)
+        self.assertTrue(self.checks(n, node.CATCH_UP_PATIENCE - 1))
+        self.assertFalse(self.checks(n, 1))
+        self.assertEqual(n.stats.catch_up_aborts, 1)
+
+    def test_what_came_before_is_no_progress_again_though_it_was_at_work_meanwhile(self) -> None:
+        n, h = self.new()
+        n.propose("a")
+        come, works = 50, False
+        h.arrived = lambda *what: come  # type: ignore[attr-defined]
+        h.working = lambda to: works  # type: ignore[attr-defined]
+        self.assertTrue(n.add_server(3))
+        self.assertTrue(self.checks(n, 1))
+        come, works = 5, True
+        self.assertTrue(self.checks(n, 1))
+        come, works = 50, False
+        self.assertTrue(self.checks(n, node.CATCH_UP_PATIENCE - 1))
+        self.assertFalse(self.checks(n, 1))
+        self.assertEqual(n.stats.catch_up_aborts, 1)
+
     def test_what_came_again_is_no_progress_until_it_answers(self) -> None:
         n, h = self.new()
         for x in "abc":

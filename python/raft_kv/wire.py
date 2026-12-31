@@ -2,7 +2,7 @@
 
 The node trusts its inputs: a message missing a field, or with a string where a term should be,
 raises inside it partway through an update, and the server then stops (fail-stop). So the transport
-drops anything that is not exactly one of the nine message types, with every field of the right
+drops anything that is not exactly one of the ten message types, with every field of the right
 type, and whose leaderId or candidateId is not the connection's sender.
 """
 
@@ -71,6 +71,8 @@ SHAPES: dict[str, tuple[dict[str, _Check], dict[str, _Check]]] = {
     "TimeoutNow": ({"term": _nat, "leaderId": _nat}, {}),
     "ReadIndex": ({"term": _nat, "id": _str}, {}),
     "ReadIndexReply": ({"term": _nat, "id": _str, "index": _index_or_null}, {}),
+    # Between servers, and never seen by a node: one is at work on its disk, which its answers wait for.
+    "AtWork": ({}, {}),
 }
 
 

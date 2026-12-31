@@ -783,7 +783,7 @@ class Transport:
         so a live one is silent this long only if it is stalled or its answers wait on a disk that
         slow (Server sends a copy of a held answer to a leader's AppendEntries or InstallSnapshot,
         but only in a term on its disk, so a server that has just learned a term is silent for its
-        sync). One cut off is redialed once a silence
+        sync, but for the word that its disk is at work, AtWork, once that has taken an election timeout). One cut off is redialed once a silence
         when connecting still works; when it does not, the connect timeout and backoff set the pace.
         One that stops taking what it is sent, just after an answer, is timed from the second look that finds as much waiting for it, and has MUTE times as long.
         What a look is late by is nobody's silence: this server itself did not run, and that time is left out of the counts.
