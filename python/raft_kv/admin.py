@@ -63,6 +63,8 @@ class Admin:
     async def close(self) -> None:
         conns, self._conns = list(self._conns.values()), {}
         for c in conns:
+            c.cut()  # all before the first wait, as whoever closes it may be cancelled there
+        for c in conns:
             await c.close()
 
     async def _ask(self, at: Address, req: dict[str, Any], timeout: float) -> Any:

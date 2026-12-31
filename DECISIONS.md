@@ -9043,7 +9043,7 @@ The TypeScript side has no client, and nothing changes there.
 **What it does not cover:**
 
 - **A server that goes mute with the connection open.** A call leaves it after `attempt_timeout` and 0.5 s, 2.5 s by default. Calls with less time than that never do: with 1 s each, 5 of 5 failed, before this change and after it, though another server would have answered. (Fixed since: "A server that goes mute is left by short calls too".)
-- **A call made when the client is closed,** or going on then, still opens a connection, which stays until `close()` is called again.
+- **A call made when the client is closed,** or going on then, still opens a connection, which stays until `close()` is called again. (Fixed since: "A closed client is closed for good".)
 - **Errors that are not the network's,** as for a port that cannot be: all calls that waited raise one and the same exception object, not one each.
 - **A network that loses the packets** was not tried, only a dial that is held, and with TLS a server that takes the connection and says nothing.
 
@@ -9259,3 +9259,38 @@ The test upgrades a cluster as `README.md`, "Upgrading", says. It asked the lead
 **Review.** One independent review, in its own copy, looked for a fault behind it and found none. Of 1,579 handovers between this version and the older ones, each way, with TLS and leases and without, on a quiet and on a slowed machine, none was too late, and 4 were refused as the other led already; of 212 more under the load above, 2. With the other server stopped for 0.3 to 1.2 s just after the request, the message of GitHub came 4 times, and a later request always worked. The review found that the first fix, which asked for up to 60 s, hid a handover that failed 7 times in 10, and that its own test, with real servers, failed under load (29 of 112). Hence the limit, and a test without servers.
 
 **Tests:** 2 in Python, and the one that failed. **Mutants:** 7.
+
+## A closed client is closed for good
+
+2026-12-31. `Client.close()` closed the connections, and the calls under way took that for a server that had gone: they dialed again and went on until their own time was up. The connection they opened then stayed open, as nobody closes a client twice. A call made after `close()` did the same.
+
+**Measured** on this Mac against one server of the script's, with a call of 1.5 s and an `attempt_timeout` of 0.3 s, closed after 0.1 s:
+
+| the server | call | before | now |
+| --- | --- | --- | --- |
+| does not answer | under way | `OutcomeUnknown` 1.4 s later, the command sent 3 times, a connection left open | `OutcomeUnknown` at once, sent once, none |
+| says it does not lead | under way | the same, sent 29 times | at once, sent twice, none |
+| answers | made after | answered, a connection left open | `RuntimeError`, nothing sent |
+
+Two more ways to leave one open came up. With 18 MB of a command not read by the server, the socket was still open a second after `close()`, and would be until the server read it. And a `close()` that was itself cancelled, as by a timeout around it, left 2 of 3 connections open for good.
+
+**The change** is in `raft_kv/client.py`:
+
+- **`close()` ends the calls under way** as if their time were up at that moment, wherever they wait: `call` raises `OutcomeUnknown` and `query` `ReadAborted`, with "the client was closed".
+- **A later call** raises `RuntimeError`, before anything is sent. It is a fault of the program, so it is none of the errors after which one tries again.
+- **All is cut before `close()` first waits,** so whoever is cancelled there leaves nothing.
+- **What the server has not read** is dropped with the connection, as it was with TLS already.
+- **`Admin.close()`** had the last two faults too, and has the same two changes.
+
+The TypeScript side has no client, and nothing changes there.
+
+**What it does not cover:**
+
+- **A program that used a client again after `close()`,** which worked by accident, now gets the `RuntimeError`.
+- **An answer that comes in the same moment** as the `close()` can be lost, as one that comes with the timeout can. `close()` does not wait for answers; a program that needs them waits for its calls first.
+- **Its sessions** stay in the servers' table until they have been idle, as before.
+- **A server that is not told.** On this Mac, a connection closed with megabytes on their way was at times still open for the server 20 s later, with nothing more to read, though the client's socket was gone. The old client did the same. A server closes such a one when it has been idle for long enough, as any other.
+
+**Review.** One independent review, in its own copy, ran over 20,000 rounds of calls, cancels and closes at random against servers that answer, refuse, hang and never read, plain and with TLS: nothing was left, and no command that may have been applied was said not to be. In 460 rounds before the change, 280 left a connection open. It found that with three or more `close()` in overlap a query could raise a bare `CancelledError`, as each put the end of the calls off by a step and the dial ended first; now only the first ends them. It also found that `Admin.close()` still left connections when it was cancelled, and that the table did not name its `attempt_timeout`. The corrections were tested, not reviewed again.
+
+**Tests:** 16 new in Python, and 4 older ones that described what was before were changed. **Mutants:** 15 new. Of the older ones 10 were changed, as their code moved.

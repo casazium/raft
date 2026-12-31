@@ -14,6 +14,7 @@ from raft_kv.session import Sessions
 from raft_kv.transport import encode, read_frame
 
 from .test_tls import WithServers
+from .test_transport import until
 
 Address = tuple[str, int]
 
@@ -300,29 +301,36 @@ class KeptTest(unittest.IsolatedAsyncioTestCase):
             await self.gives_up(c, "a", 0.1)
             self.assertEqual(await c.call("b", timeout=0.5), "b")
 
-    async def test_a_registration_begun_after_close_ends_with_its_call(self) -> None:
-        self.before = self.slow("register", by=9)
-        c = self.client()
-        call = asyncio.create_task(self.gives_up(c, "a", 0.3))
-        await asyncio.sleep(0.05)
-        await c.close()
-        await call
-        await asyncio.sleep(0.01)
-        self.assertEqual((c._openings, len(c._half)), (set(), 0))
-        await c.close()
+    async def test_a_call_that_finds_a_registration_about_to_end_begins_another(self) -> None:
+        async def late(what: Any) -> Optional[dict[str, Any]]:
+            if self.registered > 1:
+                return None
+            await asyncio.sleep(0.1)
+            return {"error": "ProposalLost"}
+
+        self.before = late
+        c = self.client(retry_pause=0.3)
+        await self.gives_up(c, "a", 0.05)
+        await until(lambda: not any(k.pending for k in c._conns.values()))
+        self.assertEqual(len(c._half), 1)
+        self.assertEqual(await c.call("b", timeout=5), "b")
+        self.assertEqual(self.registered, 2)
 
     async def test_close_ends_a_registration_and_cancels_no_call(self) -> None:
         self.before = self.slow("register", by=9)
-        c = self.client()
-        await self.gives_up(c, "a", 0.05)
-        call = asyncio.create_task(self.gives_up(c, "b", 0.4))
-        await asyncio.sleep(0.05)
-        [opening] = c._openings
-        await c.close()
-        self.assertTrue(opening.cancelled())
-        await call  # it goes on until its time is up
-        await c.close()
-        self.assertEqual(c._openings, set())
+        for waited_for in (True, False):
+            with self.subTest(waited_for=waited_for):
+                c = self.client(retry_pause=5)  # so none ends by itself
+                await self.gives_up(c, "a", 0.05)
+                calls = [asyncio.create_task(self.gives_up(c, "b", 5))] if waited_for else []
+                await asyncio.sleep(0.05)
+                [opening] = c._openings
+                async with asyncio.timeout(1):
+                    await c.close()
+                    self.assertTrue(opening.cancelled())
+                    await asyncio.gather(*calls)  # each gives up, now
+                await asyncio.sleep(0.01)
+                self.assertEqual((c._openings, len(c._half)), (set(), 0))
 
 
 class ClusterTest(WithServers):

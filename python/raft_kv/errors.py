@@ -33,7 +33,7 @@ class ProposalLost(RaftError):
 
 
 class OutcomeUnknown(RaftError):
-    """The command may or may not take effect: a timeout, or the index arrived inside a snapshot."""
+    """The command may or may not take effect: a timeout, a client closed meanwhile, or the index arrived inside a snapshot."""
 
     kind = "OutcomeUnknown"
 
@@ -72,7 +72,7 @@ class BadResult(RaftError):
 
 
 class ReadAborted(RaftError):
-    """The read cannot complete here (leadership or term changed, or a timeout). Retrying it is safe."""
+    """The read cannot complete here (leadership or term changed, a timeout, or a client closed meanwhile). Retrying it is safe."""
 
     kind = "ReadAborted"
 

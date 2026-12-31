@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import unittest
 from typing import Any
@@ -31,12 +32,14 @@ class OneDialTest(unittest.IsolatedAsyncioTestCase):
 
         async def dial(host: str, port: int) -> Any:
             self.dials.append((host, port))
+            nth = len(self.dials)
             if (host, port) in self.held:
                 try:
                     await self.let.wait()
                 except asyncio.CancelledError:
-                    for _ in range(3):  # a dial may take a few steps to end
-                        await asyncio.sleep(0)
+                    for _ in range(9 * nth):  # a dial may take a few steps to end, however often it is told
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await asyncio.sleep(0)
                     raise
             return await real(host, port)
 
@@ -193,21 +196,20 @@ class OneDialTest(unittest.IsolatedAsyncioTestCase):
         one, two = (("127.0.0.1", p) for p in free_ports(2))
         self.held |= {one, two}
         c = self.client(one, two)
-        calls = [asyncio.create_task(c.query("q", timeout=1))]
+        calls = [asyncio.create_task(c.query("q", timeout=5))]
         await self.dialing(1)
         c._target = two
-        calls.append(asyncio.create_task(c.query("q", timeout=1)))
+        calls.append(asyncio.create_task(c.query("q", timeout=5)))
         await self.dialing(2)
         dials = [d.task for d in c._dialing.values()]
         await c.close()
-        self.assertEqual([t.done() for t in calls], [False] * 2)  # it did not wait until they gave up
         self.assertEqual([t.cancelled() for t in dials], [True] * 2)
         self.assertEqual((c._conns, c._dialing), ({}, {}))
-        got = await asyncio.gather(*calls, return_exceptions=True)
-        # They go on trying until their time is up, as one that was sent does.
-        self.assertEqual([type(e) for e in got], [ReadAborted] * 2)
+        async with asyncio.timeout(0.5):
+            got = await asyncio.gather(*calls, return_exceptions=True)
+        self.assertEqual([(type(e), str(e)) for e in got], [(ReadAborted, "the client was closed")] * 2)
 
-    async def test_a_call_begun_during_close_has_a_connection_that_the_next_close_ends(self) -> None:
+    async def test_no_call_goes_on_or_begins_while_close_waits_for_a_dial(self) -> None:
         gone, live = ("127.0.0.1", free_ports(1)[0]), await self.serve()
         for steps in range(4):
             with self.subTest(steps=steps):
@@ -217,17 +219,16 @@ class OneDialTest(unittest.IsolatedAsyncioTestCase):
                 first = asyncio.create_task(c.query("q", timeout=5))
                 await self.dialing(1)
                 closing = asyncio.create_task(c.close())
+                await asyncio.sleep(0)
                 for _ in range(steps):
                     await asyncio.sleep(0)
                 c._target = live
-                self.assertEqual(await c.query("q", timeout=2), live[1])
+                with self.assertRaises(RuntimeError):
+                    await c.query("q", timeout=2)
                 await closing
-                self.assertEqual(await first, live[1])
-                self.assertEqual(self.dials, [gone, live])  # one that both use, or the second would be left open
-                [conn] = c._conns.values()
-                await c.close()
-                assert conn.task is not None
-                self.assertTrue(conn.task.done())
+                with self.assertRaises(ReadAborted):
+                    await first
+                self.assertEqual((self.dials, c._conns, c._dialing), ([gone], {}, {}))
 
 
 class SilentTest(WithServers):

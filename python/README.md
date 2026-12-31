@@ -126,7 +126,7 @@ gets the first answer. What `call` can raise:
   same error.
 - `BadResult`: the command took effect but its result was not JSON-ready (not JSON, a string
   with a lone surrogate, or nested deeper than 505 levels), so it is lost.
-- `OutcomeUnknown`: the timeout ran out; the command may or may not take effect. Its subclass
+- `OutcomeUnknown`: the timeout ran out, or the `Client` was closed meanwhile; the command may or may not take effect. Its subclass
   `SessionExpired`: the session was evicted before this command arrived, so whether an earlier
   copy applied cannot be known. Sessions are evicted only when the table is full (`max_sessions`,
   10,000 by default), least recently used first, and only once idle for `session_idle` (60 s by
@@ -146,12 +146,15 @@ gets the first answer. What `call` can raise:
   a lone surrogate (`"\ud800"`) in the command or the client id, which the log's UTF-8 cannot
   hold; or a request over the server's `frame_bytes`, below.
 
-`query` raises `QueryFailed` (no `query()`, or it raised), `Forbidden` or `ReadAborted` (timeout). In process,
+`query` raises `QueryFailed` (no `query()`, or it raised), `Forbidden` or `ReadAborted` (timeout, or closed meanwhile). In process,
 `propose`, `register`, `propose_in_session` and `read` raise `NotLeader` (with the leader's id and
 address when known), `ProposalLost`, `OutcomeUnknown`, `ReadAborted` or `ServerStopped`;
 `raft_kv.client` retries those itself. `propose` also raises what `apply()` raised and
 `BadResult`, and, before sending anything, `ValueError` for a command a remote call would get
 `BadRequest` for and `TypeError` for one that is not JSON.
+
+`close()`, or the end of `async with`, ends a `Client` for good: calls under way end at once, and later ones raise `RuntimeError`.
+Wait for the calls whose results you need first.
 
 ### Its data directory
 

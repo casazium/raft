@@ -8,7 +8,7 @@ A command goes out in a session (raft_kv.session): the client registers a sessio
 its commands, and retries one with the same number, at whichever server it now believes leads,
 until some server answers it. Retrying is therefore safe however the earlier attempts went, and
 `call` either returns the result, raises the command's own failure (CommandFailed), or raises
-OutcomeUnknown when it gives up: when its timeout runs out, or when the session was evicted
+OutcomeUnknown when it gives up: when its timeout runs out, when the client is closed meanwhile, or when the session was evicted
 (SessionExpired). If the cluster's session table is full of sessions in use, or this client has all it may
 (raft_kv.clients.ClientQuota), it raises SessionLimit, and nothing was applied. Each session holds one command at a time, so the client opens up to `sessions`
 of them and that many calls can be outstanding at once.
@@ -27,8 +27,9 @@ from __future__ import annotations
 import asyncio
 import math
 from collections import deque
+from contextlib import asynccontextmanager
 from functools import partial
-from typing import Any, Optional, Sequence
+from typing import Any, AsyncIterator, Optional, Sequence
 
 from .errors import (
     BY_KIND, BadRequest, BadResult, CommandFailed, OutcomeUnknown, QueryFailed, RaftError, ReadAborted, SessionExpired,
@@ -149,10 +150,15 @@ class _Conn:
             self.pending.pop(rid, None)
             self.sizes.pop(rid, None)
 
-    async def close(self) -> None:
+    def cut(self) -> None:
         self.closed = True
         if self.writer is not None:
             self.writer.close()
+            if self.writer.transport.get_write_buffer_size():
+                self.writer.transport.abort()  # else it stays open until the server reads that, or for good
+
+    async def close(self) -> None:
+        self.cut()
         if self.task is not None:
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
@@ -183,7 +189,7 @@ class _Session:
 
 
 class Client:
-    """Talks to a cluster. Use it from one event loop; close() (or `async with`) when done."""
+    """Talks to a cluster. Use it from one event loop; close() (or `async with`) when done, which ends the calls under way."""
 
     def __init__(
         self,
@@ -210,6 +216,7 @@ class Client:
         self._free: deque[_Session] = deque()  # registered, and no call has them
         self._half: deque[_Session] = deque()  # being registered, and no call waits for them
         self._openings: set[asyncio.Task[Any]] = set()
+        self._calls: set[asyncio.Timeout] = set()  # those of the calls under way
         self._closed = False
         self._slots = asyncio.Semaphore(sessions)
         self._over = asyncio.Lock()  # held by the one that asks again after OverRate: the rest wait in line behind it
@@ -228,16 +235,36 @@ class Client:
         await self.close()
 
     async def close(self) -> None:
+        """For good. The calls under way end now, as if their time were up: `call` raises OutcomeUnknown and `query` ReadAborted."""
+        # All of this before the first wait, as whoever closes it may be cancelled there.
+        if not self._closed:  # once: each time puts the end off by a step, and the dials end meanwhile
+            for t in self._calls:
+                if not t.expired():
+                    t.reschedule(0)  # long past
         self._closed = True
-        # Both taken at once: what a call begins while the rest is awaited is its own, not half closed here.
+        tasks = [d.task for d in self._dialing.values()] + list(self._openings)
+        for task in tasks:
+            task.cancel()
         conns, self._conns = list(self._conns.values()), {}
-        dials, self._dialing = [d.task for d in self._dialing.values()], {}
-        dials += self._openings
-        for t in dials:
-            t.cancel()
-        await asyncio.gather(*dials, return_exceptions=True)
         for c in conns:
-            await c.close()
+            c.cut()
+        await asyncio.gather(*tasks, *(c.close() for c in conns), return_exceptions=True)
+
+    @asynccontextmanager
+    async def _within(self, timeout: float) -> AsyncIterator[None]:
+        """The time a call has, which close() ends."""
+        async with asyncio.timeout(timeout) as t:
+            if self._closed:  # while it waited for its turn
+                raise TimeoutError
+            self._calls.add(t)
+            try:
+                yield
+            finally:
+                self._calls.discard(t)
+
+    def _usable(self) -> None:
+        if self._closed:
+            raise RuntimeError("the client is closed")
 
     def reload_tls(self, tls: Optional[TLS] = None) -> None:
         """Read the certificate files again, or those of `tls` from now on. Connections already open go on, but for those to servers
@@ -253,6 +280,8 @@ class Client:
                 c.reader.transport.abort()
 
     def _gave_up(self, timeout: float) -> str:
+        if self._closed:
+            return "the client was closed"
         return f"no answer within {timeout} s" + (f" (last: {self.last_error})" if self.last_error is not None else "")
 
     # --- Calls -------------------------------------------------------------------
@@ -262,12 +291,14 @@ class Client:
 
         Raises CommandFailed (the state machine raised), BadResult (applied, but the result was
         not JSON, held a lone surrogate or nested deeper than 505 levels), OutcomeUnknown (gave up, or SessionExpired), SessionLimit (no session could be
-        opened; nothing applied), Forbidden (the servers do not let this client; nothing applied), StaleCommand or BadRequest (a client or server bug).
+        opened; nothing applied), Forbidden (the servers do not let this client; nothing applied), StaleCommand or BadRequest (a client or server bug),
+        and RuntimeError if the client is closed already (nothing applied).
         """
+        self._usable()
         async with self._slots:
             s = self._free.popleft() if self._free else self._half.popleft() if self._half else _Session()
             try:
-                async with asyncio.timeout(timeout):
+                async with self._within(timeout):
                     await self._open(s)
                     s.seq += 1
                     return await self._send({"op": "command", "client": s.id, "seq": s.seq, "command": command})
@@ -305,10 +336,10 @@ class Client:
                 await asyncio.wait([o.task])
             finally:
                 o.wanted = False
-                if not o.task.done() and (self._closed or not o.asked):
+                if not o.task.done() and not o.asked:
                     s.opening = None
                     o.task.cancel()
-            if not o.task.cancelled():  # else the client was closed, or it ended as this call came
+            if not o.task.cancelled():  # else it ended as this call came, with none to wait for it
                 o.task.result()  # raises, if it was refused
 
     def _opened(self, s: _Session, o: _Opening, t: "asyncio.Task[Any]") -> None:
@@ -324,9 +355,10 @@ class Client:
 
     async def query(self, query: Any, timeout: float = 10.0) -> Any:
         """A linearizable read, answered by the state machine's query(query). Raises QueryFailed, Forbidden or
-        ReadAborted (gave up)."""
+        ReadAborted (gave up), and RuntimeError if the client is closed already."""
+        self._usable()
         try:
-            async with asyncio.timeout(timeout):
+            async with self._within(timeout):
                 return await self._send({"op": "query", "query": query})
         except TimeoutError:
             raise ReadAborted(self._gave_up(timeout)) from None
@@ -414,6 +446,8 @@ class Client:
         self._target = nxt  # type: ignore[assignment]
 
     async def _conn(self, address: Address) -> _Conn:
+        if self._closed:  # a call may take a step more before it ends
+            raise ConnectionError("the client was closed")
         # One dial at a time per address, whose end is that of all the calls that wait for it. If each dialed for itself after one that
         # failed, those to a machine that is gone would wait in line, connect_timeout each, past the timeouts of their callers
         # (DECISIONS.md, "Calls that wait for one dial"). It is a task of its own: the call that began it may give up before the others.
@@ -436,9 +470,7 @@ class Client:
                 self._conns.pop(address, None)  # half open: the task ends a step from now, and a call may come before
                 d.task.cancel()
                 self._next_target(address)
-        if d.task.cancelled():
-            raise ConnectionError(f"connection to {address}: the client was closed")
-        return d.task.result()
+        return d.task.result()  # not cancelled, as close() ends the call first
 
     def _forget(self, address: Address, t: "asyncio.Task[_Conn]") -> None:
         d = self._dialing.get(address)
