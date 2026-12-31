@@ -12,11 +12,12 @@ import sys
 import tempfile
 import unittest
 from typing import Any, Callable, Coroutine, Optional
+from unittest import mock
 
 from raft_kv import __version__
 from raft_kv.admin import Admin
 from raft_kv.client import Client
-from raft_kv.errors import RaftError
+from raft_kv.errors import ChangeRefused, OutcomeUnknown, RaftError
 
 from .certs import Certs
 from .cluster import PYTHON_DIR, History, ProcCluster, run_with, workload
@@ -43,15 +44,32 @@ class RollTest(Processes):
                         return said
                 await asyncio.sleep(0.05)
 
+    async def leader(self, c: ProcCluster) -> int:
+        """Who leads, once all is well. On a busy machine that can change after `status` exits 0, and then nobody may lead for a moment."""
+        async with asyncio.timeout(60):
+            while True:
+                for s in await self.well(c):
+                    if s["role"] == "leader":
+                        return int(s["id"])
+
+    async def hand_over(self, c: ProcCluster, i: int) -> None:
+        """Has another lead than server i, if that does. The one asked may not take over in time, or lead already: then it is looked at anew. The third
+        time it is a failure: on a machine as busy as can be, about one in a hundred fails."""
+        async with Admin(c.addresses(), tls=c.certs.tls("client/ops") if c.certs else None) as admin, asyncio.timeout(60):
+            for n in itertools.count(1):
+                if await self.leader(c) != i:
+                    return
+                try:
+                    await admin.transfer(next(k for k in c.ids if k != i), 20)
+                except (OutcomeUnknown, ChangeRefused):
+                    if n >= 3:
+                        raise
+
     async def roll(self, c: ProcCluster, package: Optional[str], h: History) -> None:
         """README.md, "Upgrading": the ones that follow first, each once all is well, and the leader once it has handed over."""
-        said = await self.well(c)
-        lead = next(s["id"] for s in said if s["role"] == "leader")
+        lead = await self.leader(c)
         for i in [*(i for i in c.ids if i != lead), lead]:
-            said = await self.well(c)
-            if any(s["id"] == i and s["role"] == "leader" for s in said):
-                async with Admin(c.addresses(), tls=c.certs.tls("client/ops") if c.certs else None) as admin:
-                    await admin.transfer(next(k for k in c.ids if k != i), 20)
+            await self.hand_over(c, i)
             await c.terminate(i)
             c.package[i] = package
             await c.start_server(i)
@@ -87,6 +105,23 @@ class RollTest(Processes):
                     self.assertIsNotNone(await h.read(clients[0], k, timeout=20))
                 self.assert_linearizable(h, c)
                 self.assertEqual(refusals(c), [])
+
+    async def test_one_that_does_not_hand_over_is_asked_again(self) -> None:
+        late, no = OutcomeUnknown("late"), ChangeRefused("no")
+        for leads, answers, asked in (([2], [], 0), ([1, 2], [None], 1), ([1, 2], [no], 1), ([1, 1, 1, 2], [late, no, None], 3), ([1, 1, 2], [None, None], 2)):
+            with mock.patch.object(self, "leader", mock.AsyncMock(side_effect=leads)) as leader, mock.patch.object(Admin, "transfer", mock.AsyncMock(side_effect=answers)) as t:
+                await self.hand_over(ProcCluster(), 1)
+            self.assertEqual((leader.await_count, [a.args for a in t.await_args_list]), (len(leads), [(2, 20)] * asked), (leads, answers))
+        for last in (late, no):
+            with mock.patch.object(self, "leader", mock.AsyncMock(return_value=1)), mock.patch.object(Admin, "transfer", mock.AsyncMock(side_effect=[late, no, last])):
+                with self.assertRaises(type(last)) as e:
+                    await self.hand_over(ProcCluster(), 1)
+                self.assertIs(e.exception, last)  # it says why
+
+    async def test_a_moment_without_a_leader_is_waited_out(self) -> None:
+        said = [[{"id": 1, "role": "follower"}], [{"id": 1, "role": "follower"}, {"id": 2, "role": "leader"}]]
+        with mock.patch.object(self, "well", mock.AsyncMock(side_effect=said)):
+            self.assertEqual(await self.leader(ProcCluster()), 2)
 
 
 class Elsewhere(Client):

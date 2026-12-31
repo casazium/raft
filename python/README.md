@@ -463,6 +463,7 @@ One server at a time, with clients at work throughout. It takes three servers or
 3. **Stop it** (SIGTERM, if your program then calls `Server.stop()`), install the new version, and start it with the same directory and arguments.
 4. **Wait until `status` exits 0 again.** Then the next. In between it says `versions differ`, which is no fault.
 5. **The leader last:** `transfer` to another first, so writes do not wait for an election (measured: 0.06 s or less without a write, and 0.2 to 0.5 s if it is just stopped).
+   If it says that the other did not take over in time, or does not lead, as can be on a busy machine, nothing is lost: see with `status` who leads, and ask again if need be.
    A server that has seconds more to apply than the leader, as one can after a start, is refused as the target, saying for about how long: wait, or name the other.
 
 Until all have the new version, add and remove no server and use nothing new.

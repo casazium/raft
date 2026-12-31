@@ -9243,3 +9243,19 @@ After it: 81 rounds from the same seeds, no finding. The count `told why` shows 
 **Review.** One independent review, in its own copy, compared what the fuzzer reads in a hello with what the server does for 12,000 of them, and ran 44 rounds from other seeds: no false alarm. It found that a second answer was missed if it came only 10 ms later, and one that is not JSON at all; both are looked for now.
 
 **Tests:** 3 in Python: what may be answered, that such rounds find nothing, and that ten wrong answers are found. **Mutants:** 14.
+
+## An upgrade asks again for a handover
+
+2026-12-30. On `74fb529`, which changes only the fuzzer, one job of nine failed: Python 3.11 on Linux, in `test_from_older_versions_to_this_one_and_back`, with "server 1 did not take over in time. It still may, if the word to do so is only late".
+
+The test upgrades a cluster as `README.md`, "Upgrading", says. It asked the leader once to hand over, and took it that whoever led a moment before still did. A leader gives a handover up after its longest election timeout, here 300 ms, so that it does not refuse writes for long, and `transfer` says so. On a busy machine that happens, and so does an election between two looks. Neither is a fault of the servers.
+
+**Measured** on this Mac, 14 of that test at once beside 40 busy loops: 12 of 28 runs failed, 6 as nobody led at that moment and 6 as the server to hand over to led already. The message of the job on GitHub did not come up in them; a test plants it, and see the review.
+
+**The change** is in the test, and one sentence in the guide. The test looks at who leads, asks, and if it is refused or too late, looks again. The third time it fails, with the reason: one that often does not hand over is a fault. `README.md` tells the operator to do the same. After it: 0 of 28.
+
+**What it does not cover:** `transfer` itself still asks once, and leaves it to the operator to ask again. That a roll does hand over is not asked for, as an election may come first. A fault in a small part of the handovers can go unseen, as it could before.
+
+**Review.** One independent review, in its own copy, looked for a fault behind it and found none. Of 1,579 handovers between this version and the older ones, each way, with TLS and leases and without, on a quiet and on a slowed machine, none was too late, and 4 were refused as the other led already; of 212 more under the load above, 2. With the other server stopped for 0.3 to 1.2 s just after the request, the message of GitHub came 4 times, and a later request always worked. The review found that the first fix, which asked for up to 60 s, hid a handover that failed 7 times in 10, and that its own test, with real servers, failed under load (29 of 112). Hence the limit, and a test without servers.
+
+**Tests:** 2 in Python, and the one that failed. **Mutants:** 7.
