@@ -44,6 +44,7 @@ from raft_kv.clients import ClientLimits, ClientQuota
 from raft_kv.node import RaftConfig
 from raft_kv.server import Server
 from raft_kv.tls import Keys, Secure
+from raft_kv.transport import HELLO_MAX
 
 from .certs import Certs
 from .dirs import ready
@@ -374,6 +375,27 @@ def weight(v: Any) -> int:
 # --- A round ------------------------------------------------------------------------------
 
 
+def refused(sent: bytes) -> Optional[int]:
+    """The server that a hello says it is from, if it can be read. Refused by another server, it is told why (DECISIONS.md, "A refused server is
+    told why"); of anyone else a server says nothing."""
+    try:
+        (n,) = struct.unpack_from(">I", sent)
+        hello = json.loads(sent[4:4 + n]) if len(sent) >= 4 + n else None
+    except (struct.error, ValueError, RecursionError):
+        return None
+    if n > HELLO_MAX:
+        return None
+    frm = hello.get("from") if type(hello) is dict else None
+    return frm if type(frm) is int else None
+
+
+def is_refusal(answer: Any, server: int) -> bool:
+    """Whether an answer is what that server is told, and nothing more. (A number of some 980 digits would leave no room for a reason; Gen.hello
+    makes none.)"""
+    start = f"refused server {server}: "
+    return type(answer) is dict and list(answer) == ["refused"] and type(answer["refused"]) is str and answer["refused"].startswith(start) and answer["refused"] != start
+
+
 class Wire:
     """One connection to a server, read as it goes."""
 
@@ -547,9 +569,14 @@ class Round:
                 hello = g.hello(self._version())
                 w.listen()
                 await self._send(w, hello, r)
-                await w.until(lambda: w.ended or w.got, 0.05)
-                if w.got:
-                    self.found(f"{key}: answered a hello alone: {hello[:80]!r} with {w.got[0]}")
+                await w.until(lambda: w.ended or w.got or w.bad, 0.05)
+                frm = None if self.tls or self.port else refused(hello)  # a client's port, or a client's certificate: no server is there to be told
+                if frm is not None and w.got and is_refusal(w.got[0], frm):
+                    self.counts["told why"] += 1
+                    del w.got[0]
+                    await w.until(lambda: w.ended or w.got or w.bad, 0.05)  # nothing is to follow it
+                if w.got or w.bad:
+                    self.found(f"{key}: answered a hello alone: {hello[:80]!r} with {w.got[0] if w.got else w.bad}")
                 return
             stream = b"".join(g.frame(f"{key[-1]}b", ids, limit) for _ in range(r.randrange(1, 25)))
             asked, fatal = judge(stream, limit)

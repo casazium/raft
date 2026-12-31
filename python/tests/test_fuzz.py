@@ -20,7 +20,8 @@ from raft_kv.node import RaftConfig
 from raft_kv.errors import ReadAborted, ServerStopped
 from raft_kv.server import Server, _PendingRead
 from raft_kv.session import Sessions
-from raft_kv.transport import read_frame
+from raft_kv.tls import Keys
+from raft_kv.transport import HELLO_MAX, Transport, encode, read_frame
 
 from . import fuzz
 from .certs import Certs
@@ -219,6 +220,24 @@ class OracleTest(unittest.TestCase):
         for broken in (struct.pack(">I", 0), f(b"{"), f(b"\xff\xff"), f(b"9" * 4301)):
             self.assertEqual(fuzz.judge(good + broken + good, 5000), ([(1, ok)], True), broken[:9])
 
+    def test_who_is_told_why_it_is_refused(self) -> None:
+        def f(text: str) -> bytes:
+            return struct.pack(">I", len(text)) + text.encode()
+
+        for text, server in (('{"raft":1,"from":99,"voters":[1]}', 99), ('{"raft":3,"from":0}', 0), ('{"from":-5}', -5)):
+            self.assertEqual(fuzz.refused(f(text)), server)
+            self.assertEqual(fuzz.refused(f(text) + b"more"), server)
+        hello = f('{"raft":1,"from":99}')
+        for sent in (b"", hello[:3], hello[:-1], struct.pack(">I", len(hello) - 5) + hello[4:], struct.pack(">I", len(hello)) + hello[4:], f('{"raft":1,"client":true}'), f("[99]"), f("99"), f("{"),
+                     f('{"from":true}'), f('{"from":99.0}'), f('{"from":"99"}'), f('{"from":1e400}'), f('{"from":' + "9" * 4301 + "}"),
+                     f('{"from":' + "[" * 200_000 + "}"), b"\x00\x00\x00\x02\xff\xff", f('{"from":99,"x":"' + "x" * HELLO_MAX + '"}')):
+            self.assertIsNone(fuzz.refused(sent), sent[:40])
+        self.assertTrue(fuzz.is_refusal({"refused": "refused server 99: why"}, 99))
+        wrongs: list[Any] = [None, [], {}, "refused server 99: why", {"refused": None}, {"refused": "refused server 99: "}, {"refused": "refused server 9: why"}, {"refused": "so refused server 99: why"},
+                      {"refused": "refused server 99: why", "id": 1}, {"id": 1, "error": "BadRequest"}]
+        for wrong in wrongs:
+            self.assertFalse(fuzz.is_refusal(wrong, 99), str(wrong))
+
     def test_answers_are_paired_with_requests(self) -> None:
         a, b, any_ = (1, {"ok"}), (1, {"BadRequest"}), (1, {"ok", "BadRequest"})
         yes, no = {"id": 1, "ok": None}, {"id": 1, "error": "BadRequest"}
@@ -259,6 +278,68 @@ class FuzzTest(unittest.TestCase):
             self.assertGreater(r.counts["conversation"], 10)
             kinds |= {k for k, n in r.counts.items() if n}
         self.assertLessEqual({"-> ok", "-> BadRequest", "bad hello", "wait"}, kinds)
+
+    def hellos(self, tls: bool, port: bool, n: int = 40) -> fuzz.Round:
+        """Connections that say each no more than a hello of a server that nobody knows."""
+        r = next(r for r in (fuzz.Round(s, "", self.certs) for s in range(1000)) if r.n == 1 and not r.small and (r.tls, r.port) == (tls, port))
+        r.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, r.root, True)
+        r.keys = {who: Keys(self.certs.tls(who), None) for who in fuzz.WHO} if tls else {}
+        text = b'{"raft":1,"from":99,"voters":[1]}'
+
+        def only_hello(key: str) -> bool:
+            """Whether that is what the connection of this key says: speak() draws a user first, then this."""
+            g = random.Random(key)
+            g.randrange(2)
+            return 0.08 <= g.random() < 0.25
+
+        async def go() -> None:
+            await r._start()
+            try:
+                for k in [k for k in map(str, range(1000)) if only_hello(k)][:n]:
+                    await r.speak(k, [])
+            finally:
+                for s in r.servers.values():
+                    await s.stop()
+
+        with mock.patch.object(fuzz.Gen, "hello", lambda *a: struct.pack(">I", len(text)) + text):
+            asyncio.run(go())
+        self.assertEqual(r.counts["bad hello"], n)
+        return r
+
+    def test_a_server_told_why_it_is_refused_is_no_finding(self) -> None:
+        r = self.hellos(tls=False, port=False)
+        self.assertEqual(r.findings, [])
+        self.assertGreater(r.counts["told why"], 30)  # a slow machine may tell one too late to be heard
+        for tls, port in ((False, True), (True, False)):  # where nobody is told
+            r = self.hellos(tls, port, 10)
+            self.assertEqual((r.findings, r.counts["told why"]), ([], 0), (tls, port))
+
+    def test_any_other_answer_to_a_hello_is_found(self) -> None:
+        reject = Transport._reject
+
+        def tells(change: Callable[[dict[str, Any]], list[Any]]) -> Any:
+            async def told(self: Transport, task: Any, reader: Any, writer: Any, hello: dict[str, Any], why: str) -> None:
+                for m in change({"refused": f"refused server {hello['from']}: {why}"}):
+                    writer.write(m if type(m) is bytes else encode(m))
+                    await writer.drain()
+                    await asyncio.sleep(0.01)
+            return mock.patch.object(Transport, "_tell", told)
+
+        def rejects(self: Transport, frm: Any, why: str, writer: Any) -> None:
+            writer.write(encode({"refused": "refused server 99: planted"}))
+            reject(self, frm, why, writer)
+
+        for what, change in (("another server's", lambda m: [{"refused": m["refused"].replace("99", "98", 1)}]), ("more", lambda m: [{**m, "id": 1}]),
+                             ("two at once", lambda m: [encode(m) * 2]), ("a second one, later", lambda m: [m, m]),
+                             ("no JSON", lambda m: [b"\0\0\0\3{x}"]),
+                             ("no JSON after it", lambda m: [m, b"\0\0\0\3{x}"]), ("an answer to a request", lambda m: [{"id": 1, "ok": None}]), ("no reason", lambda m: [{"refused": "refused server 99: "}])):
+            with tells(change):
+                self.assertIn("answered a hello alone", " ".join(self.hellos(False, False, 10).findings), what)
+        with mock.patch.object(Transport, "_reject", rejects):
+            self.assertIn("answered a hello alone", " ".join(self.hellos(False, True, 10).findings), "on the client port")
+        with mock.patch("raft_kv.transport._says", return_value=True):
+            self.assertIn("answered a hello alone", " ".join(self.hellos(True, False, 10).findings), "to a client that says it is a server")
 
     @staticmethod
     def alone(r: fuzz.Round) -> bool:

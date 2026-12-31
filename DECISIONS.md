@@ -9227,3 +9227,19 @@ So that test hardly shows the fault any more. A new one does each time: in it th
 **Review.** One independent review, in its own copy, found no event lost, doubled or misnamed by the change, also with a newer term in the same batch, a catch-up given up and begun again in one, and a log handler that raises. It found that two of the three ways to add a server, by an administrator and with an address, had no test of what is logged, and that a sentence here about handovers was false. Both are corrected.
 
 **Tests:** 2 in Python, one with real servers, and three older ones look at more. **Mutants:** 7; `not_begun_unsaid` was anchored anew, and `catch_up_said_each_round` rewritten.
+
+## A server told why it is refused is no finding
+
+2026-12-30. `python -m tests.fuzz --seed 1 --rounds 1` reported "answered a hello alone" twice. The fuzzer took any answer to a connection that says no more than a bad hello for a fault. Since "A refused server is told why", a server answers one that names the server it is from, so the fuzzer was wrong and not the server.
+
+**Measured:** 80 rounds, in six runs of a minute from seeds 1, 41, 81, 121, 161 and 201: 5 such reports in 4 rounds, all of a hello from a server without an address there, and no other finding. The short run in the tests did not meet one.
+
+**The change** is in the fuzzer alone. It reads the hello it sent. If that names a server, on a port that takes servers and without TLS, one answer is right: `{"refused": "refused server N: ..."}`, with that number, a reason and nothing else. Any other answer is a finding, as before, and so is a second one within 50 ms of it, or one that is not JSON, which it did not look for before. With TLS the fuzzer has only clients' certificates, and on a client port no server is expected, so there nobody may be told anything.
+
+After it: 81 rounds from the same seeds, no finding. The count `told why` shows that the case still occurs.
+
+**What it does not cover:** that such a server *is* told is not asked for here, as on a busy machine the answer can come after the fuzzer has gone; `test_refused` and `test_transport` test that. Nor is the reason itself checked.
+
+**Review.** One independent review, in its own copy, compared what the fuzzer reads in a hello with what the server does for 12,000 of them, and ran 44 rounds from other seeds: no false alarm. It found that a second answer was missed if it came only 10 ms later, and one that is not JSON at all; both are looked for now.
+
+**Tests:** 3 in Python: what may be answered, that such rounds find nothing, and that ten wrong answers are found. **Mutants:** 14.
