@@ -157,7 +157,8 @@ class AtWorkTest(unittest.IsolatedAsyncioTestCase):
 
         def send(to: int, m: Any) -> None:
             if m == AT_WORK:
-                said.append(to)
+                assert two._loop is not None
+                said.append((to, two._sync_running, two._loop.time() - two._sync_started >= 0.2))
             real(to, m)
 
         with mock.patch.object(two.transport, "send", send):
@@ -166,11 +167,9 @@ class AtWorkTest(unittest.IsolatedAsyncioTestCase):
             await until(lambda: len(said) > 3)
             self.gate.set(set())
             await until(lambda: lead.view().voters == (1, 2) and 2 in two.view().voters)
-            n = len(said)
-            self.assertEqual(set(said), {1})
-            for i in range(20):  # syncs that are quick
+            for i in range(20):  # syncs that are quick, or not: that is up to the machine
                 await lead.propose({"k": "a", "v": i})
-        self.assertEqual(len(said), n)
+        self.assertEqual(set(said), {(1, True, True)})
 
     async def test_what_it_said_is_not_heard_from_it_by_anything_else(self) -> None:
         lead = await self.lead()
@@ -208,27 +207,38 @@ class AtWorkTest(unittest.IsolatedAsyncioTestCase):
     async def test_how_long_it_says_so_while_it_takes_others_on(self) -> None:
         await self.lead(server={"copy_limit": 0.6})
         two = self.c.servers[2]
+        now = 100.0
+        due: list[tuple[float, Any]] = []
+
+        def call_later(after: float, what: Any) -> Any:
+            due.append((now + after, what))
+            return mock.Mock(cancel=due.clear)
+
+        def until_(t: float) -> int:
+            """The clock goes on to t; how often it was said on the way."""
+            nonlocal now
+            sent.clear()
+            while due and due[0][0] <= t:
+                now, what = due.pop(0)
+                what()
+            now = t
+            self.assertEqual(set(map(str, sent)), {str((1, AT_WORK))} if sent else set())
+            return len(sent)
+
         sent: list[Any] = []
+        clock = mock.Mock(time=lambda: now, call_later=call_later)
         with mock.patch.object(two.transport, "send", side_effect=lambda to, m: sent.append((to, m))):
-            with two._saying_work(1):
-                await asyncio.sleep(0.1)
-                self.assertEqual(sent, [])
-                await asyncio.sleep(0.25)
-                self.assertEqual(sent[0], (1, AT_WORK))
-                await asyncio.sleep(0.6)
-                n = len(sent)
-                self.assertLessEqual(n, 5)
-                await asyncio.sleep(0.3)
-                self.assertEqual(len(sent), n)  # its disk is taken to have hung
+            with mock.patch.object(two, "_loop", clock), two._saying_work(1):
+                self.assertEqual(until_(100.19), 0)
+                self.assertEqual(until_(100.21), 1)
+                self.assertEqual(until_(100.55), 3)  # twice in an election timeout
+                self.assertLessEqual(until_(100.75), 1)
+                self.assertEqual(until_(102.05), 0)  # its disk is taken to have hung
                 with mock.patch.dict(two.storage.peers, {77: "x"}):  # one of those before it is done
-                    await asyncio.sleep(0.25)
-                    self.assertGreater(len(sent), n)
-            n = len(sent)
-            await asyncio.sleep(0.3)
-            self.assertEqual(len(sent), n)
-            with two._saying_work(1), mock.patch.object(two, "_running", False):
-                await asyncio.sleep(0.3)
-            self.assertEqual(len(sent), n)
+                    self.assertEqual(until_(102.35), 3)
+                    with mock.patch.object(two, "_running", False):
+                        self.assertEqual(until_(102.55), 0)
+            self.assertEqual(until_(110.0), 0)
 
     async def test_only_one_that_takes_it_and_is_new_is_told_so_meanwhile(self) -> None:
         await self.lead()
