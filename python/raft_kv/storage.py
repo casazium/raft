@@ -495,7 +495,7 @@ class Storage:
             return
         self._looking = True
         try:
-            threading.Thread(target=self._look, args=self._held(), name=f"raft-room-{self.node_id}", daemon=True).start()
+            threading.Thread(target=self._look, args=(*self._held(), self.checkpoints), name=f"raft-room-{self.node_id}", daemon=True).start()
         except RuntimeError:  # no thread to be had: another time
             self._looking = False
 
@@ -503,8 +503,9 @@ class Storage:
         """What the last checkpoint takes, the log, and what that comes to before the next one: as much as before the last, or what it has now."""
         return self.checkpoint_bytes, self._size, max(self._size, self._log_before)
 
-    def _look(self, checkpoint: int, log: int, full_log: int) -> None:
-        """A failure is not kept for the operations after it: that it cannot be told is no fault of the disk's."""
+    def _look(self, checkpoint: int, log: int, full_log: int, checkpoints: int) -> None:
+        """What was held is of when this was asked for, after so many checkpoints: one written since took its place, and its log's.
+        A failure is not kept for the operations after it: that it cannot be told is no fault of the disk's."""
         room = None
         try:
             f = os.statvfs(self.path)
@@ -513,7 +514,7 @@ class Storage:
                 room = Room(free, size, max(2 * (checkpoint + full_log), min(ROOM_LOW, size // 10)) + full_log - log, checkpoint, full_log)
         except OSError:
             pass
-        if self._landed == self.checkpoints:  # as it was asked
+        if self.checkpoints == checkpoints:  # as it was asked: none was begun since
             self.room = room
         self._looking = False
 
@@ -544,7 +545,7 @@ class Storage:
             self.dir_id = self._read_identity()
             self.peers = self._read_peers()
             self.heard = self._read_heard()
-            self._look(*self._held())
+            self._look(*self._held(), self.checkpoints)
             return state
         except BaseException:
             self.close()

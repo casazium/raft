@@ -187,6 +187,18 @@ class RoomTest(unittest.TestCase):
             with mock.patch.object(disk, "statvfs", meanwhile):
                 self.assertEqual(self.both(self.look(s)), (4000, 90_000))  # one begun as it was asked
             s.run_on(None)
+
+            def whole(path: str) -> Any:
+                """One begun and done before the answer: the log that was reckoned with is gone."""
+                s.persist({"snapshot": {**snapshot["snapshot"], "lastIncludedIndex": 3}})
+                return real(path)
+
+            s = self.reopened(s)
+            disk.free = 3
+            with mock.patch.object(disk, "statvfs", whole):
+                self.assertEqual(self.both(self.look(s)), (1000, 90_000))
+            self.assertEqual(self.both(self.look(s)), (3000, 90_000))
+            disk.free = 1
             self.assertEqual(self.both(self.look(self.reopened(s))), (1000, 90_000))  # and one never written, of the last time it was open, keeps it from nothing
 
     def wants(self, s: Storage) -> int:
@@ -403,7 +415,9 @@ class ServerTest(_Servers):
 
             await overwrite(200)
             for size, want in ((1_300_000, True), (1_900_000, False)):  # between the two, too little by the log's length at one time and enough at another
-                await overwrite(1)
+                await until(lambda: not s.storage._looking, 5)  # one that was begun before may yet say what the size was
+                s.storage.look_at_room()
+                await until(lambda: not s.storage._looking, 5)
                 seen.clear()
                 before = s.storage.checkpoints
                 await overwrite(200)

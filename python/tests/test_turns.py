@@ -140,13 +140,17 @@ class RulesTest(unittest.TestCase):
         ):
             with self.subTest(kw, since=since, failure=failure):
                 s = self.server("leader", 1, **kw)
-                s._since_snapshot, s.snapshot_failure = since, failure
+                s._since_snapshot, s.snapshot_failure, s._leads_since = since, failure, self.time - 0.61
                 self.sent.clear()
                 with mock.patch.object(s, "_can_spare", lambda i: True):
                     s._on_message(3, ASK)
                 self.assertEqual(self.sent, [] if due else [(3, GIVEN)])
+        s = self.server("leader", 1)
+        s._since_snapshot = 32
+        for led, is_due in ((None, False), (0.59, False), (0.61, True)):  # before, it would have no other lead, and the last one has made way for its own
+            s._leads_since = None if led is None else self.time - led
+            self.assertEqual(s._own_is_due(), is_due, led)
         s.min_snapshot_threshold = 0  # takes none at all
-        s.snapshot_failure = None
         self.assertFalse(s._own_is_due())
 
     def test_a_new_leader_waits_no_longer_than_it_has_to(self) -> None:
@@ -197,10 +201,26 @@ class RulesTest(unittest.TestCase):
                 s._turn_asked = self.time - ago
                 waited: list[bool] = []
                 self.node.take_snapshot.side_effect = lambda: waited.append(s._not_its_turn())
-                s._on_message(2, GIVEN)
+                s._take_turn()  # it may have come to lead since this was queued
                 self.assertEqual(waited, [False] * takes)
-                self.assertGreater(self.queued, 0)  # where an error stops the server, and not the connection
                 self.assertFalse(s._has_turn)
+
+    def test_it_is_taken_in_the_queue(self) -> None:
+        """Where an error stops the server, and not the connection."""
+        s = self.server()
+        s._turn_asked = self.time
+        s._on_message(2, GIVEN)
+        self.assertEqual(self.queued, 1)
+        self.node.take_snapshot.assert_called_once()
+
+    def test_it_is_taken_from_the_leader_alone(self) -> None:
+        """Another says by the same message that it goes without, to one that it takes for the leader still."""
+        for frm, leader, takes in ((2, 2, 1), (3, 2, 0), (2, 3, 0), (3, None, 0)):
+            with self.subTest(frm=frm, leader=leader):
+                s = self.server(leader=leader)
+                s._turn_asked = self.time
+                s._on_message(frm, GIVEN)
+                self.assertEqual(self.node.take_snapshot.call_count, takes)
 
     def test_one_that_could_not_be_taken_leaves_no_turn(self) -> None:
         s = self.server()
@@ -219,6 +239,31 @@ class RulesTest(unittest.TestCase):
         self.assertEqual(s._turn_asked, -math.inf)  # so that an answer on its way makes no second one
         s._on_message(2, GIVEN)
         self.node.take_snapshot.assert_not_called()
+
+    def test_one_that_goes_without_a_turn_says_so(self) -> None:
+        for says, turn, kw in ((True, False, {}), (False, True, {}), (False, False, {"slow": False}), (False, False, {"leader": None}), (False, False, {"leader": 4}),
+                               (False, False, {"role": "leader", "leader": 1})):
+            with self.subTest(kw, turn=turn):
+                s = self.server(log=1.0, **kw)
+                s._has_turn = turn
+                self.sent.clear()
+                with mock.patch.object(s, "_another_first", return_value=False):
+                    self.assertIsNot(s._snapshot(), NO_SNAPSHOT)
+                self.assertEqual(self.sent, [(2, GIVEN)] if says else [])
+
+    def test_so_does_one_that_an_administrator_asked_for(self) -> None:
+        s = self.server(log=0.1)
+        s._snapshot_asked = True
+        self.assertIsNot(s._snapshot(), NO_SNAPSHOT)
+        self.assertEqual(self.sent, [(2, GIVEN)])
+
+    def test_a_leader_that_is_told_so_counts_it(self) -> None:
+        s = self.server("leader", 1)
+        with mock.patch.object(s, "_can_spare", lambda i: False):
+            s._on_message(3, GIVEN)
+        self.assertEqual((s._turns, self.sent), ({3: (1000.0, 130)}, []))
+        self.node.take_snapshot.assert_not_called()
+        self.assertEqual(self.queued, 0)
 
     def test_when_one_is_due(self) -> None:
         for log, share, role, leader, due in (
@@ -282,7 +327,7 @@ class ClusterTest(unittest.IsolatedAsyncioTestCase):
         for s in self.c.servers.values():  # their first is as slow: as after one that was
             await until(lambda: s._takes_turns == {1, 2, 3} - {s.id}, 5)
         v, k, began = "x" * 4000, 0, time.monotonic()
-        # The state has 20 keys, 80 KB, so there is one in 240 KB or less for each server: in some 2 s.
+        # The state has 20 keys, 80 KB, so there is one in 240 KB or less for each server: in some 2.5 s.
         while min(sum(i == j for i, _, _ in self.shots) for j in self.c.ids) < 5:
             self.assertLess(time.monotonic() - began, 60)
             try:
@@ -290,7 +335,7 @@ class ClusterTest(unittest.IsolatedAsyncioTestCase):
             except Exception:  # noqa: BLE001: a change of leader
                 pass
             k += 1
-            await asyncio.sleep(0.03)
+            await asyncio.sleep(0.04)
         # The first of each tells how slow they are; the second may come as soon.
         later = [x for j in self.c.ids for x in [x for x in self.shots if x[0] == j][2:]]
         together = [(a, b) for a in later for b in later if a[0] < b[0] and min(a[2], b[2]) - max(a[1], b[1]) > 0.05]

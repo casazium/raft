@@ -1495,10 +1495,14 @@ class Server:
             self._at_work.add(frm)
             return
         if msg["type"] == "SnapshotTurn":
-            if msg["given"]:
-                self._enqueue(self._take_turn)
-            elif self._node().view().role == "leader" and self.transport.hears(frm) and not self._own_is_due() and self._can_spare(frm):
-                self._turns[frm] = self.now(), self._node().view().last_log_index
+            v = self._node().view()
+            if v.role != "leader":
+                if msg["given"] and frm == v.leader_id:  # not one that goes without, and takes this server for the leader still
+                    self._enqueue(self._take_turn)
+            elif msg["given"]:  # it took one without
+                self._turns[frm] = self.now(), v.last_log_index
+            elif self.transport.hears(frm) and not self._own_is_due() and self._can_spare(frm):
+                self._turns[frm] = self.now(), v.last_log_index
                 self.transport.send(frm, {"type": "SnapshotTurn", "given": True})
             return
         self.heard_at[frm] = self.now()
@@ -1700,6 +1704,7 @@ class Server:
         if not self._snapshot_asked and self.snapshot_failure is None and (self._not_its_turn() or self._another_first()):
             return NO_SNAPSHOT
         self._handing_over, self._turn_asked = None, -math.inf
+        self._say_it_goes()
         began = time.monotonic()
         try:
             snap = self.sessions.snapshot()
@@ -1767,8 +1772,11 @@ class Server:
         return 2 * sum(i != id and (i == self.id or there(i)) for i in voters) > len(voters)
 
     def _own_is_due(self) -> bool:
-        """Whether this leader's own snapshot waits to be taken: then it gives no turn, or its log would be full before it has had one itself."""
-        return self.snapshot_failure is None and self._snapshot_slow() and self._log_full(SNAPSHOT_SPREAD) and self._since_snapshot >= self.min_snapshot_threshold > 0
+        """Whether this leader's own snapshot is due and it could have another lead first, if it can be spared: then it gives no turn, even to one
+        that could be spared, or its log would be full before it has had one itself. Not in its first election timeout, in which it has no other lead (_another_first): the one that led before has just
+        made way for its own."""
+        led = self.now() - self._leads_since if self._leads_since is not None else 0.0
+        return led >= self.config.election_timeout_max_ms / 1000 and self.snapshot_failure is None and self._snapshot_slow() and self._log_full(SNAPSHOT_SPREAD) and self._since_snapshot >= self.min_snapshot_threshold > 0
 
     def _sees_who_is_at_it(self) -> bool:
         """Whether this leader put off its snapshot for as long as it could not be spared, and the others ask it for theirs. Not with a full log,
@@ -1790,6 +1798,12 @@ class Server:
             self._turn_asked = now
             self.transport.send(v.leader_id, {"type": "SnapshotTurn", "given": False})
         return True
+
+    def _say_it_goes(self) -> None:
+        """Tell the leader of a slow snapshot that is taken without a turn, as with a full log: or it might give another one meanwhile."""
+        leader = self._node().view().leader_id if self._snapshot_slow() and not self._has_turn else None
+        if leader is not None and leader != self.id and self._gives_turns(leader):
+            self.transport.send(leader, {"type": "SnapshotTurn", "given": True})
 
     def _take_turn(self) -> None:
         """The leader gave this server a turn: unless it leads itself by now, or took its snapshot without, or the answer is an old one."""

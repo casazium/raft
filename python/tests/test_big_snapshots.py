@@ -303,7 +303,7 @@ class DueTest(unittest.IsolatedAsyncioTestCase):
 
     def test_where_they_are_slow_each_is_due_at_a_moment_of_its_own(self) -> None:
         s = self.server()
-        with mock.patch.object(s, "_another_first", return_value=False), mock.patch.object(s, "_not_its_turn", return_value=False):
+        with mock.patch.object(s, "_another_first", return_value=False), mock.patch.object(s, "_not_its_turn", return_value=False), mock.patch.object(s, "_say_it_goes"):
             s._snapshot()
             self.assertEqual(s._snapshot_share, 1.0)
             shares = set()

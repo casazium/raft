@@ -9591,7 +9591,7 @@ Runs are of each version; some are the review's, and some of before what it chan
 
 - **A server asks its leader for a turn,** once its log has 75% of what `snapshot_expansion` allows, and again as entries are applied, once a heartbeat at most. Only where its snapshots are slow, as before. The leader alone knows how far each of the others is.
 - **The leader says yes if the others can do without it:** it and those that hold all that was committed a heartbeat or two ago are a majority without the one that asks. Each must have been heard within the shortest election timeout. One that was given a turn is not counted until it has acknowledged something newer, or for 5 s, and for four heartbeats at least: until then its lag may not show. With five servers two may be at it.
-- **A leader looks in the same way** before it has another lead for its own snapshot, and while its own is due it gives no turns.
+- **A leader looks in the same way** before it has another lead for its own snapshot, and while its own is due it gives no turns (since the next section: once it could go itself).
 - **A new leader waits for one election before it has another lead,** not for twice as long as a snapshot takes, which was to leave the last leader time for its own: now it can see who is at one. With a full log, or a server of an older version among the voters, it waits as before.
 - **At 100% a server goes without,** so no log grows longer than it did, and nothing waits for a leader that does not answer.
 - **Older servers are not asked.** They would end the connection at a message that they do not know. A server says in its hello that it takes this (`takes`, `"turns"`); under a leader that does not, each goes at a random moment, as before. And nothing is sent to a server that is not connected, as it would wait for the next connection, and that may be to an older version.
@@ -9603,7 +9603,7 @@ Runs are of each version; some are the review's, and some of before what it chan
 - **More snapshots,** as a turn may come at 75% already, where it was at 87% on average: 20 in 45 s where there were 16 or 17. With five servers the leader changed 15 or 16 times, where it was 9 to 11.
 - **One of three down, or two servers.** Nobody can be spared, so each goes at 100%, with its stop.
 - **The change of leader** before a leader's own, of some 0.1 s.
-- **Snapshots that a leader does not know of:** one taken at 100%, or under the leader before it, shows only by its server's lag, a heartbeat or two after the next entry is committed.
+- **Snapshots that a leader does not know of:** one taken under the leader before it (and, until the next section, one at 100%) shows only by its server's lag, a heartbeat or two after the next entry is committed.
 - **Few and large writes.** With 5 a second of 60 KB and a state of 1 MB nothing is gained or lost. And where `snapshot_threshold` entries have more bytes than `snapshot_expansion` allows, a log is full before a snapshot is due, so nobody asks.
 - **`snapshot_expansion=None`:** all still come to theirs at the same entry.
 
@@ -9614,3 +9614,34 @@ Runs are of each version; some are the review's, and some of before what it chan
 **Tests:** `python/tests/test_turns.py`. One runs three real servers whose snapshots take 0.4 s, until each has had five. On the parent commit two or more pairs were at it together in 4 of 4 runs, and in 10 of 13 of the review's; now it passes in 42 of 42, 14 at a time.
 
 **Mutants:** 50 new, all caught; 8 older ones were anchored anew.
+
+## A leader that is due gives turns until it can go itself
+
+Dated 2027-01-01. CI on "Slow snapshots take turns" failed in two of its jobs. On Ubuntu with 3.15 two pairs of slow snapshots were at it together in the test with three servers, where one pair is let pass.
+
+**Cause.** The servers came due at about the same time. The leader had another lead and asked that one for its turn, but that one was due too. So it gave none, and waited for one election before it had another lead, mostly the first again. In one traced run they handed over to and fro in this way from 75% of the log to 100%, where all go without a turn, one on top of the other. That rule, that a due leader goes first, came after the review. My runs of the test had not shown it: they wrote a little faster.
+
+**Measured:** the test, at four paces of its writes and with the loop held for 20 to 120 ms at one write in 20, 7 runs of each. It failed in 4 of 28 before and in none of 28 now, and of the 15 snapshots in a run 5 to 14 were taken with a full log, now 4 to 7 (three of them are each server's first). At full load (`snapshot_expansion=4`, 6 or 7 runs of each, the review's among them) writes stopped for 5.5 to 6.2 s, for 5.7 to 7.1 before, and for 6.3 to 7.4 without turns. The other rows of that table that were run again are as they were: 2.6 and 2.7 s.
+
+**The change:**
+
+- **A due leader gives turns in its first election timeout,** in which it has no other lead anyway. So the one that made way for its own gets it.
+- **A server that goes without a turn says so to the leader,** which counts it as one that has one. It is the same message, `SnapshotTurn` with `given`, the other way round; so a server takes a turn from its own leader alone. Before, a leader knew of it only once the server could be seen to lag, and could give another a turn meanwhile.
+
+**What it does not cover:** a snapshot that began under the leader before is still not known to the next one. And if all come due at once with little time between 75% and 100%, some go at 100%. Nor does a due leader that the others need give a turn to one that could be spared, as where a third is always behind: that one goes at 100%, at the latest.
+
+**Review.** One independent review, in its own copy. The test with three servers failed in none of 50 runs, under load, with the process held, and on both Pythons. It found that a server's word that it goes without could be taken for a turn, by one that had led until then and had just asked for its own. A server now takes one from its own leader alone.
+
+**Tests:** five more in `test_turns.py`, and the one with three servers writes more slowly, as CI did. **Mutants:** 9 new, all caught; 8 older ones were anchored anew.
+
+## A look at the disk that a snapshot overtook
+
+Dated 2027-01-01. In the same run of CI, on macOS with 3.11, `test_a_disk_is_as_full_before_a_snapshot_as_after` failed: a server said for a moment that its disk had room enough, where it had not.
+
+**Cause.** There were two. A server asks for the free room on a thread of its own, and reckons with the log and the checkpoint of when it asked. If a whole snapshot was written before the answer came, the log was cut meanwhile, and so the free room was that of after it, and what it is measured by that of before. The answer was dropped only if a snapshot was still being written. And the test changed the size of its disk without waiting for a look that was under way, so the next answer could be of the size before.
+
+**Measured** with one look in five held up for up to 60 ms: 6 of 6 runs failed. With the test alone mended 5 of 6 did, and with the server too, none of 6.
+
+**The change:** an answer is kept only if no snapshot was begun since it was asked for. The test waits for a look of the new size.
+
+**Mutants:** 1 new, caught; 4 older ones were anchored anew. **Review:** the same as of the section above, which found nothing here.
