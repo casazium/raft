@@ -9645,3 +9645,13 @@ Dated 2027-01-01. In the same run of CI, on macOS with 3.11, `test_a_disk_is_as_
 **The change:** an answer is kept only if no snapshot was begun since it was asked for. The test waits for a look of the new size.
 
 **Mutants:** 1 new, caught; 4 older ones were anchored anew. **Review:** the same as of the section above, which found nothing here.
+
+## A test that missed its bug if the first election was split
+
+Dated 2027-01-01. CI on `ed4f4b0` passed but for one mutant, `server_at_its_disk_taken_for_gone`, which lived.
+
+**Cause.** The mutant counts a server as gone that a new leader has not heard from, and the test is caught out by it only if that leader never heard from the third server at all. Followers say nothing to each other, so it mostly has not. But if the first election is split, as on a machine that is slow for a moment, one of them has asked the other for its vote, and then the mutant changes nothing that the test can see. That it was a split election on CI is not seen in its log: it is the one way found.
+
+**Measured** with that earlier word put in by hand: the mutant lived in 4 of 4 runs, and with the change in none of 4. Without the mutant the test passed in all 8 of each.
+
+**The change,** to the test alone: the new leader forgets what it heard from the third before it is elected. No new mutant: the old one shows it. No independent review.

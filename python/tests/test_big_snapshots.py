@@ -542,6 +542,7 @@ class HandOverTest(WithServers):
 
         with mock.patch.object(Storage, "sync_fd", side_effect=sync):
             await lead.propose({"k": "a", "v": 1})
+            two.heard_at.pop(three.id, None)  # it may have been heard in the first election, if that was split
             self.assertTrue(await lead.transfer_leadership(two.id))
             await until(lambda: two.view().role == "leader" and lead.id in two.heard_at)
             two.storage.checkpoint_took = 60.0
