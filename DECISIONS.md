@@ -9489,3 +9489,17 @@ On 3.11 the new ones failed in none of 14 runs of each kind. In other runs of th
 **Review.** One independent review, in its own copy. The first version of the rate's test no longer saw requests wait 1.2 or 1.5 s where they may wait 1, which the old one did, and no other test there does. The one of the hung disk still failed in 6 of 108 runs, mostly as no copy was withheld before server 1 lost its office, and took any error of a proposal for a lost office. The one of the rate failed in 7 of 48 when held more. And that of the reports hid the error of a proposal that fails. All are changed as above.
 
 **Mutants:** 1 new, a longer wait for the rate. It and the 15 older ones that name these tests are caught.
+
+## A test that gave its client 50 ms to connect and ask
+
+Dated 2026-12-31. `test_nor_does_it_wait_in_line_for_the_rate` failed once, with the installed wheel, in the full run for the change above ("0 != 1": the server had been asked for no session). Only the test changes.
+
+**Measured.** Its call gave up after 50 ms, and the test took it that the client had connected and asked by then. A call that gives up before that asks nothing, as it should. With the process stopped at random for 50 to 150 ms it failed in 1 of 48 runs, and now in none of 48. With a connection that takes 60 ms more to make it failed in 10 of 10, with the same words, and now in none, nor at 500 ms.
+
+**The change.** No step rests on a short time. The test waits until the server has been asked, or until the request is in line for the rate, and then moves the call's own deadline to now, so that it gives up as by its timeout. The server refuses when the test tells it to. That a registration leaves the line at once is counted in steps of the loop.
+
+**What it does not cover.** At least four others in the same file fail now and then if the process is stopped like that, in 48 runs of the file on the code before: `test_a_registration_that_is_refused_is_told_and_tried_again` 11 times, `test_a_registration_is_not_sent_again_for_a_call_that_is_gone` 3, `test_close_ends_a_registration_and_cancels_no_call` 2, and `test_a_registration_done_with_no_call_waiting_is_ready_for_any` once. They are as they were.
+
+**Review.** One independent review, in its own copy. The first version waited up to 5 s for a registration to be gone, and so no longer saw one that took a second to leave the line, which the old test did and no other in the file does. And it found two of the four tests above.
+
+**Mutants:** 1 new, a registration that is slow to leave the line. It and the 2 older ones that name the test are caught, 3 of 3 times each.

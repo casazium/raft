@@ -266,26 +266,46 @@ class KeptTest(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(self.registered, 4)
 
     async def test_nor_does_it_wait_in_line_for_the_rate(self) -> None:
+        refuse = asyncio.Event()
+
         async def over(what: Any) -> Optional[dict[str, Any]]:
-            await asyncio.sleep(0.1)
+            await refuse.wait()
             return {"error": "OverRate", "message": "wait"}
+
+        async def time_is_up(call: "asyncio.Task[None]") -> None:  # each at its moment, and not by the clock: that may be before it has asked
+            (t,) = c._calls
+            t.reschedule(asyncio.get_running_loop().time())
+            await call
+
+        async def gone() -> None:  # at once: counted in steps of the loop, which a machine that is held does not make more
+            for _ in range(10):
+                await asyncio.sleep(0)
+            self.assertEqual((c._openings, len(c._half)), (set(), 0))
 
         self.before = over
         c = self.client(retry_pause=0.01)
-        await self.gives_up(c, "a", 0.05)
+        call = asyncio.create_task(self.gives_up(c, "a", 60))
+        await until(lambda: self.registered == 1)
+        await time_is_up(call)
+        self.assertEqual((len(c._openings), len(c._half)), (1, 1))  # its answer is still taken
         async with c._over:  # another call's
-            await asyncio.sleep(0.2)
-            self.assertEqual(c._openings, set())
-            await self.gives_up(c, "b", 0.05)
-            await asyncio.sleep(0.01)
-            self.assertEqual((c._openings, len(c._half)), (set(), 0))
+            refuse.set()
+            await until(lambda: not c._openings)
+            self.assertEqual(len(c._half), 0)
+            call = asyncio.create_task(self.gives_up(c, "b", 60))
+            await until(lambda: bool(c._over._waiters))
+            await time_is_up(call)
+            await gone()
         self.assertEqual(self.registered, 1)
-        call = asyncio.create_task(self.gives_up(c, "d", 0.3))
-        await asyncio.sleep(0.05)
+        refuse.clear()
+        call = asyncio.create_task(self.gives_up(c, "d", 60))
+        await until(lambda: self.registered == 2)
         async with c._over:  # it is asked, and is in line when it gives up
-            await call
-            await asyncio.sleep(0.01)
-            self.assertEqual((c._openings, len(c._half)), (set(), 0))
+            refuse.set()
+            await until(lambda: bool(c._over._waiters))
+            await time_is_up(call)
+            await gone()
+        self.assertEqual(self.registered, 2)
 
     async def test_nor_does_it_keep_the_others_at_a_dial(self) -> None:
         c = Client([("127.0.0.1", 1), self.at])
