@@ -682,15 +682,22 @@ class ServersTest(_Servers):
 
     async def test_a_slow_sync_is_said(self) -> None:
         s = await self.alone()
+        await until(lambda: not s._sync_running)  # the election's own, which the disk may be slow at
+        self.assertEqual([r for r in self.log.of("disk_slow") if r["seconds"] < s.config.election_timeout_min_ms / 1000], [])
         real = s.storage.sync_fd
 
         def slow(fd: int, mode: str) -> None:
-            time.sleep(0.4)
+            time.sleep(0.5)
             real(fd, mode)
 
         with mock.patch.object(type(s.storage), "sync_fd", staticmethod(slow)):
-            await s.propose({"k": "a", "v": 1})
-        self.assertGreaterEqual((await self.said("disk_slow"))["seconds"], 0.4)
+            for i in range(10):
+                self.log.all.clear()
+                await s.propose({"k": "a", "v": i})
+                await until(lambda: self.log.of("disk_slow", "loop_held"))
+                if not self.log.of("loop_held"):  # then the time it was held is not the disk's, and there may be none to say: once more
+                    break
+        self.assertGreaterEqual(self.log.of("disk_slow")[0]["seconds"], 0.4)
 
     async def test_a_loop_that_was_held_is_said_and_no_peer_is_blamed(self) -> None:
         lead, others = await self.three()

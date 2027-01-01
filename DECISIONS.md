@@ -9655,3 +9655,17 @@ Dated 2027-01-01. CI on `ed4f4b0` passed but for one mutant, `server_at_its_disk
 **Measured** with that earlier word put in by hand: the mutant lived in 4 of 4 runs, and with the change in none of 4. Without the mutant the test passed in all 8 of each.
 
 **The change,** to the test alone: the new leader forgets what it heard from the third before it is elected. No new mutant: the old one shows it. No independent review.
+
+## A test of a slow sync that a held process failed
+
+Dated 2027-01-01. On GitHub's macOS with 3.15, with the installed wheel, `test_a_slow_sync_is_said` failed once in CI on `2776d6c`: no slow sync was said in 5 s. Only the test changes.
+
+**Cause.** A server that was itself held for an election timeout, 150 ms here, does not put that time on its disk: it says that it was held, and counts the sync from then on. That is meant. So if the process is held during the one slow sync of the test, less is said of it or nothing, and no other sync comes. That the process was held on CI is not shown by its log: it is the one way found to the same failure.
+
+**Measured** with the event loop held for 0.25 to 1 s during that sync, at five moments, 4 runs each: the old test failed in 19 of 20, and the new one in none. Undisturbed both pass.
+
+**The change.** If the server says that it was held, the test makes another slow write, ten at most. With no word of that, the first must be said, with at least 0.4 s of its 0.5: a hold too short to be said may take a little of it. And the test waits for the sync of the election first, which is not to be said if it was quick.
+
+**Review.** One independent review, in its own copy, with the process stopped at random in 38 runs and none failed. It found that the first version, as the old test, failed if the disk took 0.2 s for the sync of the election (4 of 5), and that it no longer saw a server that calls every sync slow. Both are mended. A process that is stopped for over 5 s still fails it.
+
+**Mutants:** none new; the one that names the test, `slow_sync_unsaid`, is caught, with the loop held too.
