@@ -14,7 +14,8 @@ import sys
 import tempfile
 import unittest
 import urllib.request
-from typing import Any, Callable, Optional
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator, Callable, Optional
 
 from raft_kv.client import Client
 from raft_kv.errors import CommandFailed
@@ -137,27 +138,44 @@ class GuideTest(unittest.IsolatedAsyncioTestCase):
             os.chmod(os.path.join(root, "bin", name), 0o755)
         self.machines.append(m)
 
-    async def sh(self, m: int, command: str, code: int = 0, cwd: str = ".") -> str:
-        """Runs a command on a machine, and returns what it said."""
+    async def sh(self, m: int, command: str, code: int = 0, cwd: str = ".", within: float = 60) -> str:
+        """Runs a command on a machine, and returns what it said. If it fails, or takes longer, the test does, and says what the command and every
+        server said last: one that waits for the cluster, at the desk, does not show which of them is why."""
         root = os.path.join(self.root, str(m))
         env = {**os.environ, "PATH": f"{root}/bin:{os.environ['PATH']}", "MACHINE": root}
         if PYTHON_DIR in map(os.path.abspath, sys.path):  # these tests' raft_kv, unless it is an installed one
             env["PYTHONPATH"] = PYTHON_DIR
-        with tempfile.TemporaryFile("w+") as out:  # not a pipe, which the servers that it starts would keep open
+        with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as out:  # not a pipe, which the servers that it starts would keep open
             p = await asyncio.create_subprocess_exec("sh", "-euc", self.here(command, m), stdout=out, stderr=out, env=env, cwd=os.path.join(root, cwd), start_new_session=True)
             try:
-                async with asyncio.timeout(60):
-                    got = await p.wait()
+                async with asyncio.timeout(within):
+                    got: Optional[int] = await p.wait()
             except TimeoutError:
-                got = -1
+                got = None
             finally:
                 if p.returncode is None:  # and what it runs in the foreground
                     os.killpg(p.pid, signal.SIGKILL)
                     await p.wait()
             out.seek(0)
             said = out.read()
-        self.assertEqual(got, code, f"on machine {m}: {command}\n{said}\n{self.journal(m)[-3000:]}")
+        if got != code:
+            if got is None:
+                said += f"\nstopped after {within} s"
+            self.give_up(f"{got} != {code}: on machine {m}: {command}\n{said[-10000:]}")
         return said
+
+    def give_up(self, why: str) -> None:
+        """Fails, and says what each server said last."""
+        self.fail("\n".join([why, *(f"--- machine {m}:\n{self.journal(m)[-3000:]}" for m in self.machines)]))
+
+    @asynccontextmanager
+    async def in_time(self, seconds: float) -> AsyncIterator[None]:
+        """Fails if what is done in it takes longer, as above."""
+        try:
+            async with asyncio.timeout(seconds):
+                yield
+        except TimeoutError:
+            self.give_up(f"not so within {seconds} s")
 
     async def do(self, m: int, section: str, what: str, *change: tuple[str, str], cwd: str = ".") -> str:
         """Runs the commands of a section that have `what` in them, changed as the text beside them says."""
@@ -169,8 +187,12 @@ class GuideTest(unittest.IsolatedAsyncioTestCase):
         return await self.sh(m, command, cwd=cwd)
 
     def journal(self, m: int) -> str:
+        return self.read(os.path.join(self.root, str(m), "journal"))
+
+    def read(self, path: str) -> str:
+        """What a file holds: nothing, if there is none."""
         try:
-            with open(os.path.join(self.root, str(m), "journal")) as f:
+            with open(path, encoding="utf-8", errors="replace") as f:
                 return f.read()
         except FileNotFoundError:
             return ""
@@ -211,12 +233,18 @@ class GuideTest(unittest.IsolatedAsyncioTestCase):
         with open(name, "w") as f:
             f.write(text)
 
-    async def well(self, m: int = DESK, command: str = "/opt/counter/admin status") -> str:
-        return await self.sh(m, f"until {command} > said; do sleep 0.1; done; cat said")
+    async def well(self, m: int = DESK, command: str = "/opt/counter/admin status", within: float = 60) -> str:
+        """Waits until a command succeeds, and returns what it said then. If it does not, what it said last is in the message, and not that of
+        a try which was cut short."""
+        try:
+            return await self.sh(m, f"rm -f said; until {command} > said.now; do mv said.now said; sleep 0.1; done; cat said.now", within=within)
+        except AssertionError as e:
+            last = self.read(os.path.join(self.root, str(m), "said"))[-3000:]
+            raise AssertionError(f"{e}\n--- it was told last:\n{last}") from None
 
     async def told(self, is_so: Callable[[list[dict[str, Any]]], bool]) -> None:
         """Waits until what the servers that answer say is so."""
-        async with asyncio.timeout(30):
+        async with self.in_time(30):
             while not is_so([s for s in json.loads(await self.sh(DESK, "/opt/counter/admin status --json || true")) if "role" in s]):
                 await asyncio.sleep(0.1)
 
@@ -376,8 +404,8 @@ class GuideTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({k: unit[k] for k in ("User", "Restart", "RestartPreventExitStatus", "RestartForceExitStatus", "RequiresMountsFor")},
                          {"User": "counter", "Restart": "on-failure", "RestartPreventExitStatus": "3", "RestartForceExitStatus": "SIGHUP", "RequiresMountsFor": "/var/lib/counter"})
 
-    async def logged(self, m: int, text: str, times: int = 1) -> None:
-        async with asyncio.timeout(20):
+    async def logged(self, m: int, text: str, times: int = 1, within: float = 20) -> None:
+        async with self.in_time(within):
             while self.journal(m).count(text) < times:
                 await asyncio.sleep(0.05)
 
@@ -385,6 +413,21 @@ class GuideTest(unittest.IsolatedAsyncioTestCase):
         """Runs the program on machine m until it ends by itself, and returns what it exits with."""
         unit = dict(re.findall(r"^(\w+)=(.*)$", self.files["/etc/systemd/system/counter.service"], re.M))
         return int((await self.sh(m, f"set +e; {unit['ExecStart']} >> journal 2>&1; echo $?")).split()[-1])
+
+    async def test_a_cluster_that_is_not_up_in_time_says_why(self) -> None:
+        for m in (1, DESK):
+            self.machine(m)
+        await self.sh(1, "printf 'its port is taken\\377\\n' > $MACHINE/journal")  # and a byte that is no text
+        with self.assertRaises(AssertionError) as e:  # as `admin status`, it says that only after a while, and is mostly cut short
+            await self.well(command="(sleep 0.3; echo server 1 is down; exit 1)", within=2)
+        for part in ("None != 0: on machine 9: rm", "stopped after 2 s", "told last:\nserver 1 is down", "machine 1:\nits port is taken", "machine 9:\n"):
+            self.assertIn(part, str(e.exception))
+        self.assertEqual(await self.well(command="(test -e tried || { touch tried; echo no; exit 1; }; echo yes)"), "yes\n")
+        with self.assertRaisesRegex(AssertionError, "not so within 0.1 s\n--- machine 1:\nits port is taken"):
+            await self.logged(1, "its port is free", within=0.1)
+        with self.assertRaisesRegex(AssertionError, "3 != 0: on machine 1(.|\n)*machine 1:\nits port is taken"):
+            await self.sh(1, "exit 3")
+        self.assertEqual(await self.sh(1, "echo no; exit 3", code=3), "no\n")
 
     async def test_what_a_server_ends_with(self) -> None:
         """1 if it could not start, which systemd tries again, and 3 if it ran and stopped for a fault, which it does not."""
@@ -462,7 +505,7 @@ class GuideTest(unittest.IsolatedAsyncioTestCase):
             await self.sh(DESK, "/opt/counter/certificate server 1", cwd="counter-ca")
             await self.certificate(1, 1)
             await self.do(1, "Certificates", "sudo systemctl reload counter\n")
-            async with asyncio.timeout(10):
+            async with self.in_time(10):
                 while self.alerts(1, 2, 3) != want:
                     await asyncio.sleep(0.1)
         for old, new in (("365", "20"), ("20", "365")):
@@ -476,7 +519,7 @@ class GuideTest(unittest.IsolatedAsyncioTestCase):
                 serial = (await self.sh(DESK, "openssl x509 -noout -serial -in client-web.pem", cwd="counter-ca")).strip().partition("=")[2]
         for m in (1, 2, 3):
             await self.sh(m, f"echo serial {serial} >> /etc/counter/revoked; sudo systemctl reload counter")
-        async with asyncio.timeout(10):
+        async with self.in_time(10):
             while self.alerts(1, 2, 3):
                 await asyncio.sleep(0.1)
         async with self.client("web", 1, 2, 3) as c:
@@ -495,7 +538,7 @@ class GuideTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.alerts(1, 2), set())
         lead = self.leader(await self.sh(DESK, "/opt/counter/admin status || true"))
         await self.sh(lead, "sudo systemctl stop counter")
-        async with asyncio.timeout(20):
+        async with self.in_time(20):
             while "NoLeader" not in self.alerts(3 - lead):
                 await asyncio.sleep(0.1)
 

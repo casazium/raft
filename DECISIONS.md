@@ -9195,7 +9195,7 @@ Of the rest: the text of an offer that nobody asks for any more was kept for the
 - **Some 8 suites at once** pick all 20,000 ports between them. One that begins then is told that there are not so many free; those that run go round among their own. A long run of the fuzzer uses them up too, at 2 to 6 a round.
 - **The file deleted while tests run:** those that begin later do not see what the others hold.
 - **Anything else that takes a port by its number,** as before.
-- **That the test of the guide failed for this,** then and once before: its message does not say why the cluster was not up.
+- **That the test of the guide failed for this,** then and once before: its message does not say why the cluster was not up. (It does since: "Tests that gave a client too little time".)
 
 **Review.** One independent review, in its own copy: no claim was lost in a whole suite in four processes, and the new tests did not fail in 360 runs, up to four at once. (With six at once, two tests of the next version failed once each in 48 runs, as they counted on ports that another copy could have: rewritten, none in 200 with eight at once.) It found that the first version opened its file with the first port, so the fuzzer's first round found a file left behind, 4 of 4 times, and that two older tests, which look at the first ports, failed beside a suite that had been there, 10 of 10. Now the file is opened at the import, and those two tests look only at ports that are their process's own. A test did not notice if a process let go of its ports with the next ones that it picked, and any failure of a lock was called a port that is taken: both are fixed.
 
@@ -9498,7 +9498,7 @@ Dated 2026-12-31. `test_nor_does_it_wait_in_line_for_the_rate` failed once, with
 
 **The change.** No step rests on a short time. The test waits until the server has been asked, or until the request is in line for the rate, and then moves the call's own deadline to now, so that it gives up as by its timeout. The server refuses when the test tells it to. That a registration leaves the line at once is counted in steps of the loop.
 
-**What it does not cover.** At least four others in the same file fail now and then if the process is stopped like that, in 48 runs of the file on the code before: `test_a_registration_that_is_refused_is_told_and_tried_again` 11 times, `test_a_registration_is_not_sent_again_for_a_call_that_is_gone` 3, `test_close_ends_a_registration_and_cancels_no_call` 2, and `test_a_registration_done_with_no_call_waiting_is_ready_for_any` once. They are as they were.
+**What it does not cover.** At least four others in the same file fail now and then if the process is stopped like that, in 48 runs of the file on the code before: `test_a_registration_that_is_refused_is_told_and_tried_again` 11 times, `test_a_registration_is_not_sent_again_for_a_call_that_is_gone` 3, `test_close_ends_a_registration_and_cancels_no_call` 2, and `test_a_registration_done_with_no_call_waiting_is_ready_for_any` once. They are as they were. (Fixed since: "Tests that gave a client too little time".)
 
 **Review.** One independent review, in its own copy. The first version waited up to 5 s for a registration to be gone, and so no longer saw one that took a second to leave the line, which the old test did and no other in the file does. And it found two of the four tests above.
 
@@ -9669,3 +9669,27 @@ Dated 2027-01-01. On GitHub's macOS with 3.15, with the installed wheel, `test_a
 **Review.** One independent review, in its own copy, with the process stopped at random in 38 runs and none failed. It found that the first version, as the old test, failed if the disk took 0.2 s for the sync of the election (4 of 5), and that it no longer saw a server that calls every sync slow. Both are mended. A process that is stopped for over 5 s still fails it.
 
 **Mutants:** none new; the one that names the test, `slow_sync_unsaid`, is caught, with the loop held too.
+
+## Tests that gave a client too little time
+
+Dated 2027-01-01. "A test that gave its client 50 ms to connect and ask" left at least four more like it in `test_kept.py`. And the long test of the operations guide, `test_the_cluster_is_set_up_kept_and_restored`, had failed twice with nothing to say why. Only tests change.
+
+**Measured**, the whole of `test_kept.py` each time:
+
+| | runs that failed before | now |
+| --- | --- | --- |
+| the process stopped at random for 50 to 150 ms | 12 of 64 | 0 of 64 |
+| for 150 to 500 ms | 28 of 30 | 0 of 30 |
+| a connection takes 60 ms, 150 ms or 500 ms more to make, one run each | 3 of 3, in 3, 4 and 6 tests | 0 of 3 |
+
+Eight tests failed in one way or another: the four, and four that were not known.
+
+**The change.** No step of eleven tests rests on a short time. The server of the test holds its answer until the test lets it go. A call gives up when its time is moved to now, once the server was asked, or once the call waits for what it is to wait for. One test needs the client to be in its pause before it tries again, and ends that pause itself.
+
+**The test of the guide.** With a port of one server taken by another program it fails as it did those two times: 60 s, and an empty message. Ten at once on this Mac passed, so a busy machine alone is not why. That fits the cause supposed then, two suites that picked one port, which no longer happens ("A port stays with the test that picked it"). It is not proven. Should it fail again, it now says what it was told last, and what each server said last.
+
+**Review.** One independent review, in its own copy, which changed the tests. It planted 40 faults in the client. The first version no longer saw 8 that the old tests did, and 3 of those no other client test did either: as nothing in it took long any more, a registration sent again after 0.25 s, or 0.2 s after no call wanted it, passed, and so did a ready session that waits 0.7 s. And with one fault it hung. Now a registration is held for 0.5 s, the tests look again 0.3 s later for what should not come, and measure the quickest of several calls and closes, which a held process does not change. They see all that the old ones did, and one more: a command that is sent again after its call gave up. Five of the 40 are seen by neither. Of the guide's message the review found that it was blank in about half of the cases, as the file was emptied for each try, and that the other waits of that test still said nothing. Both are mended.
+
+**What it does not cover.** A process held for several seconds, or a connection that takes over 1 s, `connect_timeout`, was not tried.
+
+**Mutants:** 9 new, 5 in the client and 4 in the message. They and the 26 older ones that name `test_kept.py` are caught.
