@@ -8333,7 +8333,7 @@ At a million keys one snapshot takes longer than the shortest election timeout, 
   - It asks once, and waits for two election timeouts, in which a transfer that someone else began may end first. If nobody took over it takes the snapshot all the same. At once if there is nobody to ask, if a new server is being caught up (which a hand-over would end), after one that failed, or if it was asked for.
   - A new leader waits before it does the same, for an election timeout or twice what a snapshot takes: the last leader is likely to be at its own just then.
   - How long one takes is what the last one took. Before the first since a start it is taken to be 100 MB/s of the checkpoint. (That was the time on the event loop alone. Since "A leader whose disk is slow has another lead before a snapshot" the disk's counts too.)
-- **Not all at once.** Where snapshots are slow each is due at 75 to 100% of `snapshot_expansion`, at random, as two of three servers at it at the same time commit nothing.
+- **Not all at once.** Where snapshots are slow each is due at 75 to 100% of `snapshot_expansion`, at random, as two of three servers at it at the same time commit nothing. (Since "Slow snapshots take turns" the leader says when.)
 - **It keeps about as many bytes of entries as the snapshot has:** past that the snapshot is the less to send.
 - `handing_over` in the log says when, and to whom.
 
@@ -9447,9 +9447,9 @@ Before, no leader changed in any of them. The longest gap is some 1.1 s in all o
 
 **What it does not cover:**
 
-- **Two servers, or one of three down.** Nothing is gained there, and as snapshots come at 75 to 100% of `snapshot_expansion` there are a few more of them: 7 in 45 s where there were 6, each with its stop.
+- **Two servers, or one of three down.** Nothing is gained there, and as snapshots come at 75 to 100% of `snapshot_expansion` there are a few more of them: 7 in 45 s where there were 6, each with its stop. (Since "Slow snapshots take turns" they come at 100% there.)
 - **The first snapshot since a start,** of which nothing is known but its size: writes stop once for the leader's, and once for those of the others, which come at the same entry.
-- **Two servers at it at once.** Three servers commit nothing while two of them write a snapshot. The moments are drawn at random, and the leader does not wait for another that is at its own as it hands over. That is most of what is left after the first. It is more likely the more of its time the disk spends on snapshots, in these runs a good part.
+- **Two servers at it at once.** Three servers commit nothing while two of them write a snapshot. The moments are drawn at random, and the leader does not wait for another that is at its own as it hands over. That is most of what is left after the first. It is more likely the more of its time the disk spends on snapshots, in these runs a good part. (Fixed since, where the disks have the time: "Slow snapshots take turns".)
 - **One stall is taken for a slow disk** until that server's next snapshot: a leader that did not need to may have another lead once. With 5% of the syncs taking 0.3 s, leaders changed 3 and 8 times in two runs, and never before; writes stopped for 17.2 and 20.1 s, and 19.7 and 20.2 s before.
 - **A longer log.** While a new leader waits, its log can grow to about twice what makes a snapshot due: after a stall of 8 s, with a state of 0.2 MB, to 4.0 times the checkpoint, where it was 2.1 (`snapshot_expansion=2`). The warning of a full disk reckons with a log that is cut when it is due.
 - **A follower that is much slower than the others** is heard, so leaders change though a majority may need the one that hands over.
@@ -9568,3 +9568,49 @@ Nothing goes on sooner: writes that need that disk wait for it. What goes is an 
 - It also found three planted faults that no test saw: the rest of a short write lost, an error swallowed, and the last sync in the lesser mode.
 
 **Mutants:** 33 new, those three among them, all caught; 7 older ones were anchored anew.
+
+## Slow snapshots take turns
+
+Dated 2027-01-01. While two servers of three write a snapshot, no write is answered. Each took its own at a random moment ("A leader whose disk is slow has another lead before a snapshot"), so it happened again and again. And it is not over with the snapshot: a server at one then has to write what came meanwhile, and until it has, it is no help either. That was the larger part of what was lost.
+
+**Measured** on this Mac: real servers in one process, a state of 4 MB, disks slowed to 4 MB/s, so 1 s for a snapshot, writes of 10 KB, runs of 45 s, election timeouts from 150 ms where not said otherwise. "Stopped" is the sum of the gaps over 0.15 s between answers. In all of them 2.0 s is that of the first snapshots after the disks become slow, before and now.
+
+| | runs | stopped before | now |
+| --- | --- | --- | --- |
+| three servers, 1 MB/s written, `snapshot_expansion=2` | 9 and 9 | 2.5 to 5.9 s, 4.2 on average | 2.5 to 2.7 s |
+| the same, election timeouts from 1000 ms | 2 | 3.8 and 4.1 s | 2.5 to 3.2 s |
+| the same, five servers | 5 | 3.4 to 4.9 s | 2.5 to 2.7 s |
+| the same, one of the three down | 3 | 10.8 s | 9.8 s |
+| three, as much written as they take, `snapshot_expansion=4` | 4 | 5.8 to 7.6 s | 5.2 to 7.0 s |
+| three, as much written as they take, `snapshot_expansion=2` | 2 | 12.6 and 14.3 s | 12.3 to 14.2 s |
+| the first, on quick disks | 1 | 0 | 0 |
+
+Runs are of each version; some are the review's, and some of before what it changed.
+
+**The change,** in the Python server; the TypeScript side has none:
+
+- **A server asks its leader for a turn,** once its log has 75% of what `snapshot_expansion` allows, and again as entries are applied, once a heartbeat at most. Only where its snapshots are slow, as before. The leader alone knows how far each of the others is.
+- **The leader says yes if the others can do without it:** it and those that hold all that was committed a heartbeat or two ago are a majority without the one that asks. Each must have been heard within the shortest election timeout. One that was given a turn is not counted until it has acknowledged something newer, or for 5 s, and for four heartbeats at least: until then its lag may not show. With five servers two may be at it.
+- **A leader looks in the same way** before it has another lead for its own snapshot, and while its own is due it gives no turns.
+- **A new leader waits for one election before it has another lead,** not for twice as long as a snapshot takes, which was to leave the last leader time for its own: now it can see who is at one. With a full log, or a server of an older version among the voters, it waits as before.
+- **At 100% a server goes without,** so no log grows longer than it did, and nothing waits for a leader that does not answer.
+- **Older servers are not asked.** They would end the connection at a message that they do not know. A server says in its hello that it takes this (`takes`, `"turns"`); under a leader that does not, each goes at a random moment, as before. And nothing is sent to a server that is not connected, as it would wait for the next connection, and that may be to an older version.
+
+**What it does not cover:**
+
+- **Disks without the time for it.** Above, with all that they take and `snapshot_expansion=2`, a server is at its snapshot and behind for longer than a third of the time between two, so no order helps.
+- **The first snapshot since the disk is slow,** or since a start: it is not known to be slow.
+- **More snapshots,** as a turn may come at 75% already, where it was at 87% on average: 20 in 45 s where there were 16 or 17. With five servers the leader changed 15 or 16 times, where it was 9 to 11.
+- **One of three down, or two servers.** Nobody can be spared, so each goes at 100%, with its stop.
+- **The change of leader** before a leader's own, of some 0.1 s.
+- **Snapshots that a leader does not know of:** one taken at 100%, or under the leader before it, shows only by its server's lag, a heartbeat or two after the next entry is committed.
+- **Few and large writes.** With 5 a second of 60 KB and a state of 1 MB nothing is gained or lost. And where `snapshot_threshold` entries have more bytes than `snapshot_expansion` allows, a log is full before a snapshot is due, so nobody asks.
+- **`snapshot_expansion=None`:** all still come to theirs at the same entry.
+
+**Review.** One independent review, in its own copy, found nothing worse than on the parent commit, and changed four things. A server could be sent the new message though it is older: where a leader stopped and came back as an older version, what was queued for it went to that one, which ended the connection. So nobody is asked who is not connected. With few writes a second server was given a turn while the first was at its snapshot, 3 times in 193 turns, as four heartbeats were taken to be enough for its lag to show. In a cluster with nothing to do a server that was down counted as there. And five of the 20 bugs that it planted lived; they are caught now. The first numbers of the table were too good for the old version's spread, and have its runs in them.
+
+**After the review** the test with three servers failed once in a full run, and then in 5 of 28 with many at once: two snapshots together, as before the change. A new leader whose own was due waited for twice as long as one takes, and gave the others turns meanwhile, until its log was full and it took its own without, on top of theirs. Hence that a due leader goes first, and does not wait for longer than it has to. Since then it failed in none of 42.
+
+**Tests:** `python/tests/test_turns.py`. One runs three real servers whose snapshots take 0.4 s, until each has had five. On the parent commit two or more pairs were at it together in 4 of 4 runs, and in 10 of 13 of the review's; now it passes in 42 of 42, 14 at a time.
+
+**Mutants:** 50 new, all caught; 8 older ones were anchored anew.

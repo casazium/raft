@@ -32,6 +32,7 @@ VERSION_1 = {
     "ReadIndex": "id:str term:nat |",
     "ReadIndexReply": "id:str index:index_or_null term:nat |",
     "AtWork": "|",  # sent only to those whose hello says that they take "work"
+    "SnapshotTurn": "given:bool |",  # the same with "turns"
 }
 
 

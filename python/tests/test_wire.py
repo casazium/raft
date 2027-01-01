@@ -39,7 +39,7 @@ class WireTest(unittest.TestCase):
 
     def test_every_recorded_message_passes(self) -> None:
         msgs = sent()
-        self.assertEqual({m["type"] for _, m in msgs}, set(SHAPES) - {"AtWork"})  # every type of a node's seen at least once
+        self.assertEqual({m["type"] for _, m in msgs}, set(SHAPES) - {"AtWork", "SnapshotTurn"})  # every type of a node's seen at least once
         for frm, m in msgs:
             check_message(frm, m)
         self.assertGreater(len(msgs), 10000)
@@ -58,7 +58,7 @@ class WireTest(unittest.TestCase):
 
     def test_malformed_messages_are_refused(self) -> None:
         msgs = sent()
-        one = {t: next((f, m) for f, m in msgs if m["type"] == t) for t in SHAPES if t != "AtWork"}
+        one = {t: next((f, m) for f, m in msgs if m["type"] == t) for t in SHAPES if t not in ("AtWork", "SnapshotTurn")}
         refused = 0
         for t, (frm, m) in one.items():
             for k in list(m):

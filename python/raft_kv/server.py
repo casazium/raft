@@ -103,8 +103,13 @@ SNAPSHOT_AGAIN = 60.0
 SNAPSHOT_RATE = 100e6
 #: Syncs of the log that a change of leader takes about as long as: no leader hands over for a checkpoint that its disk writes in less.
 HAND_OVER_SYNCS = 4
-#: Where snapshots are slow each server takes its next one after this much to all of the log that snapshot_expansion allows, at random.
+#: Where snapshots are slow each server takes its next one after this much to all of the log that snapshot_expansion allows: from there on
+#: when the leader gives it a turn, or if that is of an older version, at random.
 SNAPSHOT_SPREAD = 0.75
+#: Heartbeats for which a server that was given a turn counts as at its snapshot at least, and seconds for which it does at most, if it has
+#: acknowledged nothing newer: from then on it can be seen to lag, or nothing is written that would wait.
+TURN_HEARTBEATS = 4
+TURN_MOST = 5.0
 #: With more than this many committed entries still to apply, a leader places no more commands, and
 #: APPLY_LONG is the slice: well under an election timeout, as the loop is held for all of it.
 APPLY_BEHIND = 64
@@ -416,11 +421,18 @@ class Server:
         self._takes_behind: set[NodeId] = set()
         #: And those that take "applied" there, and a snapshot of entries that they hold.
         self._takes_applied: set[NodeId] = set()
-        self.transport.takes = ["addresses", "origin", "behind", "applied", "work"]
+        self.transport.takes = ["addresses", "origin", "behind", "applied", "work", "turns"]
         #: And those that take "AtWork", those that have said it since the node last asked (_Host.working), and when this server last did.
         self._takes_work: set[NodeId] = set()
         self._at_work: set[NodeId] = set()
         self._said_work = -math.inf
+        #: And those that take "SnapshotTurn"; when this server last asked for a turn, if it has not had it, and whether it is taking it; and as
+        #: a leader, when it last gave each server one, and its own last entry then, and its commit index a heartbeat or two ago and since (loop time, index).
+        self._takes_turns: set[NodeId] = set()
+        self._turn_asked = -math.inf
+        self._has_turn = False
+        self._turns: dict[NodeId, tuple[float, int]] = {}
+        self._committed_at = ((-math.inf, 0), (-math.inf, 0))
         self._disk_did = -math.inf  # when its thread last finished anything
         self.transport.holds = self._held_from
         # The id of the backup's restore that this server's cluster began with, as its snapshots say, or None: any other cluster.
@@ -1406,6 +1418,8 @@ class Server:
         self._events.seen(v)
         self._give_way()
         self._offer_snapshots()
+        if self.now() - self._committed_at[1][0] >= self.config.heartbeat_interval_ms / 1000:
+            self._committed_at = self._committed_at[1], (self.now(), v.commit_index)
         if v.role != "leader":
             self._leads_since = None
             if self._handing_over is not None and v.leader_id is not None:
@@ -1479,6 +1493,13 @@ class Server:
             return
         if msg["type"] == "AtWork":
             self._at_work.add(frm)
+            return
+        if msg["type"] == "SnapshotTurn":
+            if msg["given"]:
+                self._enqueue(self._take_turn)
+            elif self._node().view().role == "leader" and self.transport.hears(frm) and not self._own_is_due() and self._can_spare(frm):
+                self._turns[frm] = self.now(), self._node().view().last_log_index
+                self.transport.send(frm, {"type": "SnapshotTurn", "given": True})
             return
         self.heard_at[frm] = self.now()
         if "behind" in msg:
@@ -1676,9 +1697,9 @@ class Server:
         that the log is not cut. Tried again only after a while, as it holds the event loop."""
         if self.snapshot_failure is not None and not self._snapshot_asked and self.now() < self._snapshot_again:
             return NO_SNAPSHOT
-        if not self._snapshot_asked and self.snapshot_failure is None and self._another_first():
+        if not self._snapshot_asked and self.snapshot_failure is None and (self._not_its_turn() or self._another_first()):
             return NO_SNAPSHOT
-        self._handing_over = None
+        self._handing_over, self._turn_asked = None, -math.inf
         began = time.monotonic()
         try:
             snap = self.sessions.snapshot()
@@ -1727,12 +1748,65 @@ class Server:
         voters, now, since = self._node().view().voters, self.now(), self._leads_since or 0.0
         return 2 * sum(now - max(self.heard_at.get(i, 0.0), since) < wait for i in voters if i != self.id) <= len(voters)
 
+    def _log_full(self, share: float = 1.0) -> bool:
+        """Whether the log has all the bytes that snapshot_expansion allows, or this share of them."""
+        return self.snapshot_expansion is None or self.storage.log_bytes >= share * self.snapshot_expansion * self.storage.checkpoint_bytes
+
+    def _can_spare(self, id: NodeId) -> bool:
+        """Whether writes go on if server `id` takes a snapshot now: this leader and those that hold all that was committed a heartbeat or two
+        ago are a majority without it. Not one that was not heard of late, nor one that was given a turn and may still be at its snapshot."""
+        node, now, config = self._node(), self.now(), self.config
+        held, (_, committed) = node.progress(), self._committed_at[0]
+
+        def there(i: NodeId) -> bool:
+            at, last = self._turns.get(i, (-math.inf, 0))
+            return (held.get(i, 0) >= committed and now - self.heard_at.get(i, -math.inf) < config.election_timeout_min_ms / 1000
+                    and now - at >= (TURN_HEARTBEATS * config.heartbeat_interval_ms / 1000 if held.get(i, 0) > last else TURN_MOST))
+
+        voters = node.view().voters
+        return 2 * sum(i != id and (i == self.id or there(i)) for i in voters) > len(voters)
+
+    def _own_is_due(self) -> bool:
+        """Whether this leader's own snapshot waits to be taken: then it gives no turn, or its log would be full before it has had one itself."""
+        return self.snapshot_failure is None and self._snapshot_slow() and self._log_full(SNAPSHOT_SPREAD) and self._since_snapshot >= self.min_snapshot_threshold > 0
+
+    def _sees_who_is_at_it(self) -> bool:
+        """Whether this leader put off its snapshot for as long as it could not be spared, and the others ask it for theirs. Not with a full log,
+        which is not put off for that."""
+        return not self._log_full() and all(i == self.id or self._gives_turns(i) for i in self._node().view().voters)
+
+    def _not_its_turn(self) -> bool:
+        """Whether to put off a slow snapshot that is due, as writes would wait for it: two servers of three at theirs, or still writing what came
+        meanwhile, commit nothing. A leader sees that for itself, and any other asks it, as entries are applied and once a heartbeat at most. No
+        longer than until the log is full."""
+        if self._has_turn or self._log_full() or not self._snapshot_slow():
+            return False
+        v, now = self._node().view(), self.now()
+        if v.role == "leader":
+            return self._handing_over is None and not self._can_spare(self.id)
+        if v.leader_id is None or not self._gives_turns(v.leader_id):
+            return False
+        if now - self._turn_asked >= self.config.heartbeat_interval_ms / 1000:
+            self._turn_asked = now
+            self.transport.send(v.leader_id, {"type": "SnapshotTurn", "given": False})
+        return True
+
+    def _take_turn(self) -> None:
+        """The leader gave this server a turn: unless it leads itself by now, or took its snapshot without, or the answer is an old one."""
+        if self._node().view().role == "leader" or self.now() - self._turn_asked > self.config.election_timeout_min_ms / 1000:
+            return
+        self._has_turn = True
+        try:
+            self._node().take_snapshot()
+        finally:
+            self._has_turn = False
+
     def _another_first(self) -> bool:
         """Whether to put off a snapshot that is due, as this server leads and it would be slow: no write is answered while a leader
         takes one, and with a follower that does, they go on. So another server is asked to lead first, once; if none does in time, or
         there is none to ask, the snapshot is taken as it is; so it is if only the disk is slow and writes would wait for this server's all the
         same, with another leading. The one that led before is likely to be taking its own just now, so a new leader leaves it the time to; but
-        for a slow disk, which may be well again, only until the log is overlong."""
+        for a slow disk, which may be well again, only until the log is overlong; and not if it can see that nobody is at one."""
         if not self._snapshot_slow() or self._node().view().role != "leader":
             return False
         v, now, patience = self._node().view(), self.now(), self.config.election_timeout_max_ms / 1000
@@ -1745,7 +1819,7 @@ class Server:
             wait = max(patience, 2 * ((self._snapshot_took or 0) + disk))
             if not self._snapshot_holds() and self._needed(wait):
                 return False
-            if now - self._leads_since < wait:
+            if now - self._leads_since < (patience if self._sees_who_is_at_it() else wait):
                 return True
             self._handing_over, self._asked_to_lead = now + 2 * patience, False
         if now >= self._handing_over:
@@ -1771,7 +1845,7 @@ class Server:
             self._events.handing_over(to)
 
     def _handed_over(self) -> None:
-        """Another leads: the snapshot that waited for that is taken now, or this server might lead again before it is."""
+        """Another leads: the snapshot that waited for that is taken now, once that one gives this server a turn, or this server might lead again before it is."""
         if self._handing_over is not None and self._node().view().role != "leader":
             self._handing_over = None
             self._node().take_snapshot()
@@ -1783,7 +1857,7 @@ class Server:
         self.sessions.restore(snap["data"])  # its own from here on: the node and the storage keep the text alone
         self._restore_took = time.perf_counter() - began
         self._addresses_restored(snap)
-        self._since_snapshot = 0
+        self._since_snapshot, self._turn_asked = 0, -math.inf
         self.snapshot_failure = None
         self._applied_term = snap["lastIncludedTerm"]
         self._events.restored = snap["lastIncludedIndex"]
@@ -1799,10 +1873,18 @@ class Server:
             return
         if self._snapshot_share == 1.0 and self._snapshot_slow():  # the disk had not done the last one when that was taken
             self._snapshot_share = _random.uniform(SNAPSHOT_SPREAD, 1.0)
-        if self.storage.log_bytes >= self._snapshot_share * self.snapshot_expansion * self.storage.checkpoint_bytes:
+        if self._log_full(self._snapshot_share) or self._snapshot_share < 1.0 and self._log_full(SNAPSHOT_SPREAD) and self._turns_given():
             self.config.snapshot_threshold = max(self.min_snapshot_threshold, self._since_snapshot)
         else:
             self.config.snapshot_threshold = sys.maxsize
+
+    def _turns_given(self) -> bool:
+        v = self._node().view()
+        return v.role == "leader" or v.leader_id is not None and self._gives_turns(v.leader_id)
+
+    def _gives_turns(self, id: NodeId) -> bool:
+        """Whether server `id` knows of turns. Not if it is not connected: what is sent would wait for the next connection, and that may be to an older version on its directory."""
+        return id in self._takes_turns and self.transport.hears(id)
 
     def _read_ready(self, token: int) -> None:
         r = self._reads.pop(token, None)
@@ -2104,6 +2186,7 @@ class Server:
             else:
                 self._takes_behind.discard(peer)
                 self._peers_behind.pop(peer, None)
+            (self._takes_turns.add if _takes(hello, "turns") else self._takes_turns.discard)(peer)
             if _takes(hello, "work"):
                 self._takes_work.add(peer)
             else:

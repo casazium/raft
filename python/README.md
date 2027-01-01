@@ -243,8 +243,9 @@ Wait for the calls whose results you need first.
   follower, so writes wait for a change of leader rather than for the snapshot. So it does if its disk took
   longer to write the last one than `election_timeout_min_ms`, and than four syncs of its log, as a leader answers
   no write until its own disk has the snapshot; but not if the others that answer are no majority without it. If none takes over it
-  takes it all the same. Such servers snapshot at 75 to 100% of `snapshot_expansion`, at random, so that
-  they do not all do so at once; with `snapshot_expansion=None` they may. So with a large state, or a slow disk, the leader
+  takes it all the same. Such servers take turns: from 75% of `snapshot_expansion` on each asks the
+  leader, which says yes while the others that keep up are a majority, and at 100% it goes without. With `snapshot_expansion=None` there are
+  no turns, and all may do so at once; with a leader of before 2027 each goes at 75 to 100%, at random. So with a large state, or a slow disk, the leader
   changes now and then, and `propose()` on one server ends in `NotLeader`: use the client, or ask who leads.
 - A server that is sent a snapshot, as one that was down for long or is new, answers nothing while it takes it in: about 0.5 s for 100 MB in
   a million keys, and 1.2 to 1.3 s for a million small objects. The others go on. The state machine's `restore(data)` may keep `data` as its own.

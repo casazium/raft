@@ -71,8 +71,10 @@ SHAPES: dict[str, tuple[dict[str, _Check], dict[str, _Check]]] = {
     "TimeoutNow": ({"term": _nat, "leaderId": _nat}, {}),
     "ReadIndex": ({"term": _nat, "id": _str}, {}),
     "ReadIndexReply": ({"term": _nat, "id": _str, "index": _index_or_null}, {}),
-    # Between servers, and never seen by a node: one is at work on its disk, which its answers wait for.
+    # Between servers, and never seen by a node: one is at work on its disk, which its answers wait for; and one asks its leader whether
+    # it may take a snapshot now, or is told that it may.
     "AtWork": ({}, {}),
+    "SnapshotTurn": ({"given": _bool}, {}),
 }
 
 
