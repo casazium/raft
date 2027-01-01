@@ -313,6 +313,25 @@ class QuotaTest(WithServers):
         await until(lambda: s.clients._who["a"].turns._value == 1 and s.clients._turns._value == 1)
 
     async def test_a_client_over_its_rate_waits_and_another_does_not(self) -> None:
+        root = self.root
+        for n in range(5):  # again if the machine was held meanwhile: then it does not show who waited for what
+            self.root = os.path.join(root, str(n))
+            asked: list[float] = []
+            real = _Line.go
+
+            async def go(line: _Line, conn: Any, most: float, asked: list[float] = asked) -> bool:
+                asked.append(most)
+                return await real(line, conn, most)
+
+            with mock.patch.object(_Line, "go", go):
+                quick = await self.over_its_rate()
+            self.assertEqual(set(asked), {1.0})  # how long each may wait: what was answered below cannot tell, if the machine was held
+            if quick < 0.6:
+                return
+        self.fail(f"not 40 waited, or those had a turn, or another client waited too, in 5 of 5 runs, the last time for {quick:.2f} s")
+
+    async def over_its_rate(self) -> float:
+        """One client asks for more than its rate; how long until another has its answers, or for ever if not 40 waited, or those had a turn."""
         s = await self.one(client_quota=ClientQuota(rate=20, requests=1), client_limits=ClientLimits(requests=2))
         evil = [await self.conn("evil") for _ in range(3)]
         t = time.monotonic()
@@ -320,25 +339,29 @@ class QuotaTest(WithServers):
             for c in evil:
                 for i in range(20):
                     c.w.write(encode({"id": i, "op": "query", "query": "a"}))
-            await until(lambda: s.clients.paced == 40)
-            # Those that wait have no turn, their client's or everybody's.
-            await until(lambda: (s.clients._who["evil"].turns._value, s.clients._turns._value) == (1, 2), 0.5)
+            try:
+                await until(lambda: s.clients.paced == 40, 2)  # fewer if the machine was held as they came
+                # Those that wait have no turn, their client's or everybody's.
+                await until(lambda: (s.clients._who["evil"].turns._value, s.clients._turns._value) == (1, 2), 0.5)
+            except AssertionError:
+                return math.inf
             good = await self.conn("good")
             for _ in range(10):
                 self.assertEqual((await good.ask())["ok"], 7)
             quick = time.monotonic() - t
             got: list[Any] = [await c.answer() for c in evil for _ in range(20)]
         took = time.monotonic() - t
-        self.assertLess(quick, 0.6)
-        self.assertTrue(0.8 < took < 2, took)
-        # 20 at once, 20 in the second they may wait, and a few more as that went by; each of the rest is told.
+        self.assertTrue(0.8 < took < 5, took)
+        # 20 at once, 20 in the second they may wait, and as many more as the rate allows while that goes by; each of the rest is told.
         done = sum("ok" in x for x in got)
-        self.assertTrue(38 <= done <= 41, done)
+        self.assertTrue(38 <= done <= 21 + 20 * took, (done, took))
         self.assertEqual({x["message"] for x in got if x.get("error") == "OverRate"}, {"evil asks more than 20 requests a second"})
         self.assertEqual(sorted(x["id"] for x in got), sorted([*range(20)] * 3))
-        self.assertEqual(len(said.output), 1)
-        self.assertIn("evil asks more than 20 requests a second: they wait (client_quota: rate)", said.output[0])
+        rate = [x for x in said.output if "client_quota" in x]
+        self.assertEqual(len(rate), 1)
+        self.assertIn("evil asks more than 20 requests a second: they wait (client_quota: rate)", rate[0])
         self.assertEqual(s.clients._who["evil"].waits._value, 1024)
+        return quick
 
     async def test_a_request_with_little_time_is_in_line_for_half_of_it_and_refused_no_sooner_for_that(self) -> None:
         # Refused as soon as it had waited, one with a timeout of a microsecond could be asked as fast as the server could refuse.

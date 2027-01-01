@@ -9463,3 +9463,29 @@ Before, no leader changed in any of them. The longest gap is some 1.1 s in all o
 **After the review,** a full run failed in `test_no_leader_takes_a_slow_one_and_every_write_is_answered`, for what the last of those four had led to. The leader at first took a server for gone if it was heard an election timeout before the others. But one whose disk is at work as a leader is elected says nothing to that one until its new term is on the disk, and with slow disks that is common, so the leader took snapshots itself that another could have led through. With 1% of the syncs 0.1 to 0.9 s longer that test failed in 14 of 21 runs, and in none of 21 on the parent commit; with the rule as it is above, in none of 21.
 
 **Tests:** 8 new in Python and one that has more cases. One runs three real servers with slow checkpoints: before, the leader took all three of its snapshots as leader (3 of 3 runs), and now none is taken by a leader but the first. **Mutants:** 31 new, and 4 older ones anchored anew.
+
+## Three tests that a machine held for a moment failed
+
+Dated 2026-12-31. In a full run on this Mac three tests failed once each in the first half of the suite: on 3.15 those of a client's rate and of a follower whose disk hung, and with the installed wheel the first again and that of what a leader and its followers report. All passed when the half was run again. The server is as it was; only the tests change.
+
+**Measured** on 3.15, old and new side by side, 21 runs of each, with the process of the tests stopped (SIGSTOP) at random: "held" is for 0.1 to 0.5 s, after 0.05 to 0.8 s each, and "held more" for 0.1 to 0.7 s, after 0.02 to 0.5 s.
+
+| test | held: failed before | now | held more: failed before | now |
+| --- | --- | --- | --- | --- |
+| `test_a_client_over_its_rate_waits_and_another_does_not` | 6 | 0 | 10 | 0 |
+| `test_a_follower_whose_disk_hung_keeps_no_leader_in_office` | 0 | 0 | 2 | 0 |
+| `test_a_leader_and_its_followers_say_where_each_stands` | 0 | 0 | 1 | 0 |
+
+On 3.11 the new ones failed in none of 14 runs of each kind. In other runs of the old ones the second failed up to 10 times in 72 when held, and the third 11 times in 96 when held more. Load alone, 28 busy loops beside 16 runs at once, failed none of them in 24 runs.
+
+**The changes:**
+
+- **The rate.** The test took it that no more than 41 of 60 requests are let go, and that another client has its answers after 0.6 s. But a rate allows more the longer it takes, so it now reckons with the time that went by. That alone would no longer see that a request waits longer than it should, so the test also looks at how long each is told to wait. If the other client took longer than 0.6 s, or the requests that wait were not seen to wait without a turn, all is done again with a new server, 5 times at most.
+- **The hung disk.** Server 1 is to lead, and to stay in office for a second. If another was elected first, if 1 lost its office in that second or before the hung server withheld a copy, or if the second took over 1.5, the test begins again with a new cluster, 3 times at most, and then fails with the reason. An error from a server that still leads is not taken for that.
+- **The reports** are of one election. The cluster has election timeouts of 1 to 2 s, not 0.15 to 0.3, and if the first leader no longer leads in the first term, by what the nodes say and not by the numbers under test, it begins again, 5 times at most. To begin again alone was not enough: with the old timeouts 2 of 24 runs, held more, had a second election in all 5 clusters.
+
+**What it does not cover:** a fault that is there each time fails each attempt, but one that comes and goes is seen less often where a test begins again. In the review a server that wrongly sent no copies, half of the time, failed the old test in 7 of 12 runs and the new one in 2 of 12. Other tests have limits by the clock too.
+
+**Review.** One independent review, in its own copy. The first version of the rate's test no longer saw requests wait 1.2 or 1.5 s where they may wait 1, which the old one did, and no other test there does. The one of the hung disk still failed in 6 of 108 runs, mostly as no copy was withheld before server 1 lost its office, and took any error of a proposal for a lost office. The one of the rate failed in 7 of 48 when held more. And that of the reports hid the error of a proposal that fails. All are changed as above.
+
+**Mutants:** 1 new, a longer wait for the rate. It and the 15 older ones that name these tests are caught.

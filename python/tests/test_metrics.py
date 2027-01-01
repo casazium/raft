@@ -22,6 +22,7 @@ from raft_kv import RaftConfig
 from raft_kv import status as status_module
 from raft_kv.client import Client
 from raft_kv.clients import OPS, ClientLimits, Clients, _Request
+from raft_kv.errors import RaftError
 from raft_kv.metrics import SECONDS, Health, Histogram, Metric, collect, render
 from raft_kv.server import LATE_EVERY, CommandFailed, Server, ServerStopped
 from raft_kv.status import Status
@@ -234,11 +235,23 @@ class ReportsTest(_Servers):
         self.assertEqual(s.health(), Health(False, False, ("not running",)))
 
     async def test_a_leader_and_its_followers_say_where_each_stands(self) -> None:
-        lead, others = await self.three()
-        for i in range(20):
-            await lead.propose({"k": "a", "v": i})
-        n = lead.view().last_log_index
-        await until(lambda: all(s.view().last_applied == n for s in others) and all(m == n for m in lead.node.progress().values()))  # type: ignore[union-attr]
+        for _ in range(5):  # again if a second election came, as one does if the machine is held: the counts are those of one
+            lead, others = await self.three(config={"election_timeout_min_ms": 1000, "election_timeout_max_ms": 2000})
+            try:
+                for i in range(20):
+                    await lead.propose({"k": "a", "v": i})
+                n = lead.view().last_log_index
+                await until(lambda: lead.view().role != "leader" or (all(s.view().last_applied == n for s in others) and all(m == n for m in lead.node.progress().values())))  # type: ignore[union-attr]
+            except RaftError:
+                if lead.view().role == "leader":
+                    raise
+            if lead.view().role == "leader" and all(s.view().term == 1 for s in (lead, *others)):
+                break
+            for s in (lead, *others):
+                await s.stop()
+                shutil.rmtree(f"{self.root}/{s.id}")
+        else:
+            self.fail("a second election in 5 of 5 clusters")
         m = self.of(lead)
         self.assertEqual({r: m[f'raft_role{{role="{r}"}}'] for r in ("leader", "follower", "candidate")}, {"leader": 1, "follower": 0, "candidate": 0})
         self.assertEqual((m["raft_running"], m["raft_term"], m["raft_voters"], m["raft_voter"], m["raft_leader_known"], m["raft_leaderless_seconds"]),
