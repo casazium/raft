@@ -9329,7 +9329,7 @@ A host may leave `working` out, as the simulator does; the recordings are as the
 **What it does not cover:**
 
 - **The ten rounds.** While others write, a server whose syncs take longer than an election timeout never has a short round, and is given up on after ten, as the dissertation intends: with syncs of 1 s and 5 writes a second, not added in 30 s, before and now. It takes longer until it is given up on: 12.1 s with syncs of 1 s, and 48.1 s with syncs of 4 s, where that was 1.7 s.
-- **A write that takes over 5 s.** What goes to the disk as one, such as a snapshot with the syncs that belong to it, counts as one: a snapshot of 40 MB on a disk that takes 4 MB/s was given up on after 6.8 s, and added at the 3rd try, where it was the 6th (the review's run). A larger `copy_limit` on the new server covers it.
+- **A write that takes over 5 s.** What goes to the disk as one, such as a snapshot with the syncs that belong to it, counts as one: a snapshot of 40 MB on a disk that takes 4 MB/s was given up on after 6.8 s, and added at the 3rd try, where it was the 6th (the review's run). A larger `copy_limit` on the new server covers it. (Fixed since: "A snapshot is written in parts".)
 - **Another cannot be added meanwhile,** as before, and that can now last longer: 5 s more for a server whose disk hangs, and 36 s in all for one that was started again every 2.5 s, where it was 1.7 s.
 - **It can take longer in all:** with syncs of 3 s, 12.1 s instead of 9.0 s. Why was not found out.
 - **A server held otherwise,** as by a state machine that takes long to restore, or with `disk_thread=False`, where the loop itself waits for the disk, says nothing meanwhile.
@@ -9456,7 +9456,7 @@ Before, no leader changed in any of them. The longest gap is some 1.1 s in all o
 - **Pauses shorter than the shortest election timeout,** which may be long if that was set to be.
 - **A server alone.** With `snapshot_expansion=None` all come to theirs at the same entry; there leaders changed 36 times in 45 s of nothing but snapshots, for 16.8 writes a second and not 9.0 (one run).
 - **`propose()` in process** ends in `NotLeader` at a change of leader, now also where only the disk is slow.
-- **A checkpoint that takes longer than `copy_limit`** (5 s) is still taken for a disk that hangs.
+- **A checkpoint that takes longer than `copy_limit`** (5 s) is still taken for a disk that hangs. (Since "A snapshot is written in parts" a follower's is not called hung, in the log and where readiness is asked. Who leads goes by the 5 s as before.)
 
 **Review.** One independent review, in its own copy, found nothing that touches safety, and the table and the explanation of what is left as they were. It showed three cases that had become worse, which changed the design. After a stall of 8 s a new leader waited for twice that, and its log grew to 62 times the checkpoint, not 2. With `disk_thread=False` the disk's time was added to that of the loop, so on a disk with syncs of 20 to 30 ms leaders changed two to seven times as often, and a quarter fewer writes were answered. And the usual sync was the average since the start, so that a disk that was quick for long and is slow now had leaders change 36 to 42 times for nothing. It also showed that they changed for nothing where the others need the leader. All four were run again with its script: 4.0 times the checkpoint; no more changes than before; and none in the last two. Three of the 15 bugs that it planted lived, and are caught now.
 
@@ -9517,3 +9517,54 @@ Dated 2026-12-31. On GitHub's macOS with 3.15, with the installed wheel, `test_h
 **Review.** One independent review, in its own copy: the new test catches all that the old one did, of 22 faults tried. An average that only rises was seen by neither, and is now.
 
 **Mutants:** 1 new, that average. It and the 4 older ones that name the test are caught, 2 of 2 times each.
+
+## A snapshot is written in parts
+
+Dated 2026-12-31. A server whose disk took longer than `copy_limit`, 5 s, to write one snapshot was taken to have a disk that hangs, though it worked: an ERROR in the log, the alert `DiskHangs`, "not ready", and a new server given up on. A snapshot went to the disk as one, so nothing could tell the two apart.
+
+**Measured** on this Mac, with election timeouts of 300 to 600 ms, 1 run each of old and new side by side. First 40 MB on a disk slowed to 4 MB/s, so 10 s:
+
+| | before | now |
+| --- | --- | --- |
+| a new server is sent the snapshot | added after 10.2 s at the 2nd try; called hung, 4.9 s not ready | after 10.4 s at the 1st; neither |
+| two servers of three are up, the follower writes it | writes stop for 10.0 s; called hung, 4.9 s not ready | 10.6 s; neither |
+| five servers, 1 leads and is cut off from 3 and 5, 4 writes it | writes go on after 6.0 s | the same |
+
+Then a disk of 200 MB/s where each sync takes long by itself, two servers of three up, the follower writes its first snapshot since the start:
+
+| | before | now |
+| --- | --- | --- |
+| 40 MB, 0.3 s a sync | writes stop for 0.8 s | 1.4 s |
+| 10 MB, 1.5 s a sync | 4.6 s, the leader stays | 6.1 s, the leader stays |
+
+If the log's syncs are as slow, or from the second snapshot on, there is no difference: three in a row at 1.5 and 2 s a sync took 4.6 and 6.1 s each, before and now.
+
+Nothing goes on sooner: writes that need that disk wait for it. What goes is an alarm for nothing.
+
+**The change:**
+
+- **A follower's snapshot that is likely to take over 2.5 s is written in parts** of about a second each, every one synced before the next. How long it is likely to take is known from the last one, and how much longer this one is. If none was written since the start, it is taken to be long.
+- **Not on a disk where a sync of next to nothing takes 0.25 s or more.** There each part would only make it longer, and it is written as one. The last sync of a snapshot, of its directory, shows that the next time; before any, the log's usual sync does. And a first part of 64 KB is tried: if that took as long, the rest is one.
+- **32 parts at most** of the length it starts with, none under 1 MB but the last. After a part that took no longer than 0.5 s, the next has twice as much.
+- **The last part is synced as before,** in the storage's own mode, and only then has the file its name: what a crash leaves is as it was.
+- **A disk is taken to hang if it has done nothing for `copy_limit`** while a sync waits. Each part counts, as does each write before the sync. This is for the log, readiness, and a new server's word that it is at work.
+- **Who leads goes by the whole sync, as before.** Past 5 s a follower's copies stop, and a leader sends nothing: others may go on without that disk. So a leader also writes its own as one, as all its writes wait for it, and it is said of a leader that its disk hangs by the same rule by which it gives way.
+- **`raft_disk_silent_seconds`,** new, is what the alert `DiskHangs` looks at now. `raft_sync_running_seconds` is as it was.
+
+**What it does not cover:**
+
+- **A leader's snapshot of over 5 s** is still called a disk that hangs. Mostly another leads before it is taken ("A leader whose disk is slow has another lead before a snapshot").
+- **A disk both slow and with slow syncs,** of 0.25 s or more, writes as one, so a snapshot of over 5 s is called a hang there as before.
+- **The part that is tried costs one sync more,** once after a start, if the log did not show before that syncs are slow.
+- **A part that takes over 5 s** is still taken for a hang, as on a disk that becomes far slower in the middle.
+- **Older servers do not have the new metric,** so the alert says nothing of them: `OPERATIONS.md` has what to do meanwhile.
+
+**Tests:** `python/tests/test_parts.py`, and one more case in `test_events.py`.
+
+**Review.** One independent reviewer, in its own copy, twice, and both times it changed the design:
+
+- **The first version** had parts for every file of over 1 MB, smaller ones after a slow part, and counted them for who leads too. With a second a sync, a snapshot of 4 MB took 40 s instead of 2. And with five servers, as in the first table's last row, writes stopped for 10.5 s where it was 5.9, and for 20.8 s with 80 MB.
+- **The second** chose the parts by the last snapshot's time alone, which the parts themselves made longer. With 1.5 s a sync each snapshot of 10 MB took 13 to 23 s instead of 4.6, and each cost the leader its office. Hence the look at what a sync takes by itself. It also left a leader that gave way with nothing said of it, and a part had no upper limit where the log's syncs were slow.
+- It also found three planted faults that no test saw: the rest of a short write lost, an error swallowed, and the last sync in the lesser mode.
+
+**Mutants:** 33 new, those three among them, all caught; 7 older ones were anchored anew.

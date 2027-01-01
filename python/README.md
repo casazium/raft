@@ -211,7 +211,7 @@ Wait for the calls whose results you need first.
   answers, a leader's snapshot past what its disk has) waits for it. A held reply to the leader
   sends a copy at once that promises only what is on the disk, so the leader still hears from
   it, until the sync has run for `copy_limit` seconds (5.0 by default; None for no limit): past
-  that the disk is taken to have hung, and the leader hears nothing, so a majority without it
+  that the disk may have hung, and the leader hears nothing, so a majority without it
   can elect another (DECISIONS.md, "A follower whose disk hung"). A leader whose own sync has
   run past `copy_limit` sends nothing at once (heartbeats included), so its followers elect
   another (DECISIONS.md, "A leader whose disk hung"). `disk_thread=False` does them on the event loop, which is about 10% faster with `fsync`
@@ -455,7 +455,7 @@ python -m raft_kv snapshot 3 --servers ...   # server 3 writes a snapshot to its
 - `remove` is refused unless a majority of the voters that stay take an entry to their disks first. With one of three servers down, or its disk hung, taking out one that is
   well would leave the cluster without a leader until the other is back. `Server.remove_server` does the same; `Server.change_config` does as it is told.
 - Without `--at`, a new server must be in the `addresses` of every server.
-- A new server may have a slow disk: it is waited for while each write to it, with the syncs that belong to it, takes no longer than its `copy_limit` (5 s), and its log grows at least once in 200 election timeouts (30 s), if it and the leader are of 2026-12-31 or later. While others write, it must also keep up: once it has all, what is written meanwhile has to be on its disk within an election timeout.
+- A new server may have a slow disk: it is waited for while each write to it, or each part of a snapshot that takes long, with the syncs that belong to it, takes no longer than its `copy_limit` (5 s), and its log grows at least once in 200 election timeouts (30 s), if it and the leader are of 2026-12-31 or later. While others write, it must also keep up: once it has all, what is written meanwhile has to be on its disk within an election timeout.
 - Changes asked for are in the log, with who asked (`admin`), within the limits below: for each client that `admins` names, or for all with `"anyone"`.
 
 In a program, `raft_kv.admin.Admin` does the same.
@@ -606,7 +606,7 @@ is in it. It takes 100 connections a second, after 16 at once. The next 100 wait
 | elections that should not be | `raft_election_timeouts_total` and `raft_leader_changes_total` rising; then `raft_loop_late_seconds` and `raft_sync_seconds` for why |
 | a server that is down | its own page does not answer, and `raft_peer_connected` is 0 on the others |
 | one that hangs, or is cut off | `raft_peer_silent_seconds` rising on the leader; if its own page answers, it is the network |
-| a slow disk | `raft_sync_seconds` on that server; `raft_sync_running_seconds` rising if it hangs |
+| a slow disk | `raft_sync_seconds` on that server; `raft_disk_silent_seconds` rising if it hangs |
 | a disk that fills | `raft_disk_free_bytes` under `raft_disk_wanted_bytes`: room for two snapshots of all that the last one and the log hold once that is at its longest, and 1 GiB, or a tenth of a disk under 10 GiB, at the least |
 | a certificate to renew | `raft_certificate_left_seconds` under 30 days (2,592,000), or less for certificates that live for less than 90, by `file`: `cert`, `ca` or `client_ca`; and `raft_client_certificate_left_seconds`, of the clients that connect |
 | a follower that is behind | `raft_peer_lag_entries` on the leader |
@@ -641,7 +641,7 @@ Without `JsonLines` the message says the same, and a record's `raft` attribute h
 | `handing_over` | a leader whose own snapshot is due, and slow, asks another to lead first |
 | `gives_way` | a server that was elected with seconds more to apply than another asks that one to lead: it could answer nothing before that |
 | `peer_gone`, `peer_silent`, `peer_back` | no connection to a peer; one on which nothing comes; and the end of either |
-| `disk_slow`, `disk_hung`, `disk_answers`, `loop_held` | a sync as long as an election timeout; one past `copy_limit`; and this process itself doing nothing for that long |
+| `disk_slow`, `disk_hung`, `disk_answers`, `loop_held` | a sync as long as an election timeout; one past `copy_limit` with nothing done by the disk meanwhile, or on a leader; and this process itself doing nothing for that long |
 | `disk_filling`, `disk_untold` | the disk has less free than `raft_disk_wanted_bytes`: at once, with each half of the rest gone, and once a day; or how much it has cannot be told, once |
 | `admin` | who asked from outside for a change of members or leader, or for a snapshot |
 | `peer_refused`, `client_refused`, `client_limited`, `connection_refused`, `tls_refused`, `authorize_failed` | who was not let in, or not allowed, and why |

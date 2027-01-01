@@ -163,8 +163,9 @@ def collect(s: "Server") -> list[Metric]:
     one("raft_checkpoint_seconds", "histogram", "How long the disk took to write a checkpoint.", d.checkpoint_seconds)
     one("raft_sync_seconds", "histogram", "How long the disk took to sync the log.", d.sync_seconds)
     one("raft_sync_running_seconds", "gauge", "How long the sync now running has run, with what it waits for; 0 if none does.", s.sync_running(now))
+    one("raft_disk_silent_seconds", "gauge", "How long the sync now running has waited with nothing done by the disk, or on a leader has run; 0 if none does.", s.disk_silent(now))
     one("raft_held_effects", "gauge", "Messages and answers held until a sync is done.", s.held)
-    one("raft_disk_hung_withheld_total", "counter", "Messages not sent as the disk was taken to have hung.", s.copies_withheld + s.sends_withheld)
+    one("raft_disk_hung_withheld_total", "counter", "Messages not sent as a sync had run past copy_limit.", s.copies_withheld + s.sends_withheld)
 
     # --- The event loop and what waits for it
     one("raft_loop_late_seconds", "histogram", "How late a timer due every 0.1 s ran: how long something held the event loop.", s.loop_late)
@@ -209,6 +210,6 @@ def health(s: "Server", ready_lag: int) -> Health:
     behind = committed - v.last_applied
     if behind > ready_lag:
         why.append(f"{behind} entries behind")
-    if s._disk_hung():
+    if s.copy_limit is not None and s.disk_silent(s.now()) > s.copy_limit:
         why.append("its disk does not answer")
     return Health(True, not why, tuple(why))

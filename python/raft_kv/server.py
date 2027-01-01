@@ -288,7 +288,7 @@ class Server:
             raise ValueError("copy_limit must be a positive number of seconds, or None")
         #: A held answer sends a copy (_Host._send_reply) only while the sync now running (with
         #: whatever was queued ahead of it on the disk thread) has run less than this many
-        #: seconds; past it the disk is taken to have hung. Otherwise a
+        #: seconds; past it the disk may have hung. Otherwise a
         #: follower whose disk hung kept its leader in office for as long as it hung, even when a
         #: majority without that leader could elect another (DECISIONS.md, "A follower whose disk
         #: hung"). A leader sends nothing at once (_Host.send) past it either: its heartbeats kept
@@ -625,6 +625,8 @@ class Server:
             raise
         if self.disk_thread:
             self._disk = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix=f"raft-disk-{self.id}")
+            self.storage.part_done = self._did_work
+            self.storage.in_parts = lambda: self.node is None or self.node.view().role != "leader"  # whose writes all wait for it, and each part takes a sync
             self.storage.run_on(self._on_disk)
         try:
             snap = persisted["snapshot"] if persisted is not None else None
@@ -1903,10 +1905,20 @@ class Server:
             self._start_sync()
 
     def _disk_hung(self) -> bool:
-        """The sync now running has run past copy_limit: the disk is taken to have hung."""
+        """The sync now running has run past copy_limit: this server no longer keeps a leader in office, itself or another, whether the disk has
+        hung or is slow: others may go on without it."""
         assert self._loop is not None
         return (self.copy_limit is not None and self._sync_running
                 and self._loop.time() - self._sync_started > self.copy_limit)
+
+    def disk_silent(self, now: float) -> float:
+        """For how long the sync now running has waited with nothing done by the disk: a snapshot that takes long is written a
+        part at a time, but for a leader's. Past copy_limit, or 5 s without one, it is taken to have hung. On a leader, for how long the sync has
+        run: past copy_limit it gives way, whatever the disk does."""
+        if not self._sync_running:
+            return 0.0
+        leads = self.node is not None and self.node.view().role == "leader"
+        return now - (self._sync_started if leads else max(self._sync_started, self._disk_did))
 
     def _say_work(self, to: NodeId) -> None:
         """Tell a leader that this server's disk is at work, as the answer waits for that: if it is adding this server, it gives it up after ten
@@ -1949,14 +1961,19 @@ class Server:
 
     def _on_disk(self, op: Callable[[], None]) -> "concurrent.futures.Future[None]":
         """Have the disk's thread do this, and note when it has."""
-        loop, disk = self._loop, self._disk
-        assert loop is not None and disk is not None
+        disk, did = self._disk, self._did_work
+        assert disk is not None
 
         def do() -> None:
             op()
-            self._disk_did = loop.time()
+            did()
 
         return disk.submit(do)
+
+    def _did_work(self) -> None:
+        """The disk has done something: called on its thread."""
+        assert self._loop is not None
+        self._disk_did = self._loop.time()
 
     def _start_sync(self) -> None:
         assert self._loop is not None

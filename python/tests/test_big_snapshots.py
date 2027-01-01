@@ -483,9 +483,9 @@ class HandOverTest(WithServers):
     async def test_with_a_slow_disk_only_the_first_is_taken_by_a_leader(self) -> None:
         real = Storage._new_generation
 
-        def slow(st: Storage, gen: int, frame: bytes) -> int:
+        def slow(st: Storage, gen: int, frame: bytes, part: Optional[int] = None) -> int:
             time.sleep(1.2 * self.elections[0] / 1000)  # on the disk's thread: the loop goes on
-            return real(st, gen, frame)
+            return real(st, gen, frame, part)
 
         with mock.patch.object(Storage, "_new_generation", slow):
             await self.cluster(3)

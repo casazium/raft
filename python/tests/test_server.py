@@ -1753,11 +1753,11 @@ class BackgroundSyncTest(unittest.IsolatedAsyncioTestCase):
         blocked = threading.Event()
         release = threading.Event()
 
-        def ckpt(st: Storage, gen: int, frame: bytes) -> None:
+        def ckpt(st: Storage, gen: int, frame: bytes, in_parts: bool) -> None:
             if threading.current_thread().name.startswith("raft-disk-3"):
                 blocked.set()
                 release.wait()
-            real_ckpt(st, gen, frame)
+            real_ckpt(st, gen, frame, in_parts)
 
         patcher = mock.patch.object(Storage, "_checkpoint", ckpt)
         patcher.start()

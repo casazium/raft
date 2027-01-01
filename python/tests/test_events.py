@@ -71,6 +71,7 @@ class Stand:
         self.election_timeouts = 0
         self.lost: Optional[float] = None
         self.sync: Optional[float] = None  # since when one runs
+        self.did = 0.0  # when the disk last did something
         self.copy_limit: Optional[float] = 5.0
         self.failure: Optional[BaseException] = None
         self.config = types.SimpleNamespace(election_timeout_min_ms=150)
@@ -102,6 +103,9 @@ class Stand:
 
     def sync_running(self, now: float) -> float:
         return 0.0 if self.sync is None else now - self.sync
+
+    def disk_silent(self, now: float) -> float:
+        return 0.0 if self.sync is None else now - max(self.sync, self.did)
 
     def seen(self, **view: Any) -> list[Record]:
         """The events of a batch that left the node so."""
@@ -275,6 +279,12 @@ class RulesTest(unittest.TestCase):
                 s.e.synced(s.sync)
                 self.one(s.log.all, "disk_answers", "WARNING", seconds=round(after + 1, 3))
                 s.sync = None
+        # One that does something now and then does not hang, however long the sync takes.
+        s.copy_limit, s.sync = 5.0, s.t
+        for _ in range(4):
+            s.did = s.t
+            self.assertEqual(s.run(4), [])
+        self.one(s.run(2), "disk_hung", "ERROR")
 
     def test_what_seemed_slow_while_this_server_was_held_is_not_said_of_another(self) -> None:
         for first in (True, False):  # whether the tick is the first to run after it, or the disk's answer and the transport's watch
@@ -861,7 +871,7 @@ class SoakTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(was, {f for f in logs if f[0] != "slow disk" or f in was})
 
     def test_nothing_is_found_where_nothing_was(self) -> None:
-        page = {"raft_leader_known": 1.0, "raft_leaderless_seconds": 0.0, "raft_sync_running_seconds": 0.0, "raft_disk_hung_withheld_total": 4.0}
+        page = {"raft_leader_known": 1.0, "raft_leaderless_seconds": 0.0, "raft_disk_silent_seconds": 0.0, "raft_disk_hung_withheld_total": 4.0}
         quiet: dict[int, list[Record]] = {1: [], 2: [], 3: []}
         pages: dict[int, soak.Page] = {1: page, 2: page, 3: page}
         self.assertEqual(soak.from_logs(quiet), set())
@@ -871,5 +881,5 @@ class SoakTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(soak.from_pages({1: alone, 2: "refused", 3: "refused"}, pages, quiet), {("down", 2), ("down", 3)})
         # A slow disk hides nothing, as a slow machine has one at any time; a hung one is why its server follows nobody.
         self.assertEqual(soak.from_pages({1: alone, 2: page, 3: page}, pages, {**quiet, 1: [{"event": "disk_slow"}]}), {("slow disk", 1), ("cut off", 1)})
-        hung: soak.Page = {**page, "raft_leader_known": 0.0, "raft_leaderless_seconds": 9.0, "raft_sync_running_seconds": 6.0}
+        hung: soak.Page = {**page, "raft_leader_known": 0.0, "raft_leaderless_seconds": 9.0, "raft_disk_silent_seconds": 6.0}
         self.assertEqual(soak.from_pages({1: hung, 2: page, 3: page}, pages, quiet), {("hung disk", 1)})

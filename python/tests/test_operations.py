@@ -67,7 +67,7 @@ ALERTS: dict[str, tuple[str, str, Optional[Callable[[Pages], bool]]]] = {
     "NoLeader": ("max(raft_leader_known) == 0", "30s", lambda ps: max(p["raft_leader_known"] for p in ps) == 0),
     "ServerDown": ('up{job="counter"} == 0', "1m", None),
     "ServerNotHeard": ("raft_peer_lag_entries unless on (instance, peer) raft_peer_silent_seconds <= 10", "1m", lambda ps: any(map(unheard, ps))),
-    "DiskHangs": ("raft_sync_running_seconds > 5", "", lambda ps: any(p["raft_sync_running_seconds"] > 5 for p in ps)),
+    "DiskHangs": ("raft_disk_silent_seconds > 5", "", lambda ps: any(p["raft_disk_silent_seconds"] > 5 for p in ps)),
     "DiskFilling": ("raft_disk_free_bytes < raft_disk_wanted_bytes", "", lambda ps: any(p["raft_disk_free_bytes"] < p["raft_disk_wanted_bytes"] for p in ps)),
     "SnapshotFails": ("raft_snapshot_failing == 1", "5m", lambda ps: any(p["raft_snapshot_failing"] == 1 for p in ps)),
     "FollowerBehind": ("raft_peer_lag_entries > 10000", "5m", lambda ps: any(k.startswith("raft_peer_lag_entries") and v > 10000 for p in ps for k, v in p.items())),

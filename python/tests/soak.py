@@ -57,7 +57,7 @@ def from_pages(pages: dict[int, Page], before: dict[int, Page], logs: dict[int, 
             continue
         then = before[i]
         withheld = p["raft_disk_hung_withheld_total"] - (0 if isinstance(then, str) else then["raft_disk_hung_withheld_total"])
-        if p["raft_sync_running_seconds"] > 5 or withheld > 0:
+        if p["raft_disk_silent_seconds"] > 5 or withheld > 0:
             out.add(("hung disk", i))
         elif any(r.get("event") == "disk_slow" for r in logs[i]):
             out.add(("slow disk", i))

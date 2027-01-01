@@ -82,9 +82,9 @@ class ClusterNameStorageTest(unittest.TestCase):
         done: list[str] = []
         real = Storage._replace
 
-        def replace(s: Storage, path: str, frame: bytes) -> None:
+        def replace(s: Storage, path: str, frame: bytes, part: Optional[int] = None) -> None:
             done.append(os.path.basename(path))
-            real(s, path, frame)
+            real(s, path, frame, part)
 
         with mock.patch.object(Storage, "_replace", replace):
             for _ in range(2):  # again, it is named already: nothing to do

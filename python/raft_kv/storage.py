@@ -58,7 +58,7 @@ the newest checkpoint and deletes them again. A log-N+1 found without checkpoint
 crash before that directory sync, so it is empty (records go into it only after persist() returns),
 and opening deletes it; one that is not empty did not come from a crash, and opening refuses. A crash
 between the rename and the directory sync can also leave both new names in place but not durable,
-so opening syncs the directory once before anything is written. A checkpoint costs two syncs, and
+so opening syncs the directory once before anything is written. A checkpoint costs two syncs, one more for each part but the last of one that takes long, and
 a snapshot is durable when its checkpoint is done (when persist() returns, inline), which can be earlier
 than the Host contract requires, which is allowed: it lands every record before it too, so what
 survives a crash is still a prefix of the records, in order.
@@ -92,7 +92,7 @@ import threading
 import time
 import zlib
 from dataclasses import dataclass
-from typing import Any, Callable, Iterator, Optional, TypeVar, cast
+from typing import Any, Callable, Iterator, Optional, TypeVar, Union, cast
 
 from .heard import Heard
 from .metrics import Histogram
@@ -294,11 +294,44 @@ def _sync_dir(path: str, mode: str) -> None:
         os.close(fd)
 
 
-def _write_all(fd: int, data: bytes) -> None:
+def _write_all(fd: int, data: Union[bytes, memoryview]) -> None:
     view = memoryview(data)
     while view:
         n = os.write(fd, view)
         view = view[n:]
+
+
+#: A checkpoint that is likely to take no longer than WHOLE seconds is written as one, and so is one on a disk where a sync of next to
+#: nothing takes SYNC_SLOW: each part costs a sync, and would only make it longer.
+WHOLE = 2.5
+SYNC_SLOW = 0.25
+#: Otherwise it is in this many parts at most, none shorter than PART bytes but the last, and a first one of PART_TRIED, which shows what
+#: a sync takes. After a part that took no longer than PART_QUICK seconds the next has twice as much.
+PARTS = 32
+PART = 1 << 20
+PART_TRIED = 1 << 16
+PART_QUICK = 0.5
+
+
+def _write_parts(fd: int, data: bytes, part: int, done: Callable[[], None]) -> None:
+    """Write data about `part` bytes at a time, calling done() as each part is on the disk: written as one, a disk that is slow could not be
+    told from one that hangs (DECISIONS.md, "A snapshot is written in parts"). The last one is left to the caller's sync."""
+    view = memoryview(data)
+
+    def synced(n: int) -> float:
+        nonlocal view
+        began = time.monotonic()
+        _write_all(fd, view[:n])
+        _full_sync(fd, "fsync")
+        done()
+        view = view[n:]
+        return time.monotonic() - began
+
+    if len(view) > part and synced(PART_TRIED) < SYNC_SLOW:
+        while len(view) > part:
+            if synced(part) <= PART_QUICK:
+                part *= 2
+    _write_all(fd, view)
 
 
 def read_frames(data: bytes) -> tuple[list[bytes], int, Optional[str]]:
@@ -431,6 +464,12 @@ class Storage:
         self.checkpoint_seconds = Histogram()
         #: How long the last checkpoint took, or None before the first; a disk operation sets it, and it may be read meanwhile.
         self.checkpoint_took: Optional[float] = None
+        self._checkpoint_was = 0  # how long that one was, in bytes
+        self._dir_sync_took = 0.0  # its last sync, which has next to nothing to write
+        #: Whether a checkpoint that is likely to take long is written in parts: asked as it is handed over.
+        self.in_parts: Callable[[], bool] = lambda: False
+        #: Called as each part is on the disk, on the thread that writes it.
+        self.part_done: Callable[[], None] = lambda: None
         #: How long a sync of the log takes, of late: the average of the last SYNCS_OF_LATE or so. The disk's too.
         self.sync_usual = 0.0
         #: This directory's id (IDENTITY), and the directory id each peer has sent (PEERS); set by open().
@@ -1026,7 +1065,8 @@ class Storage:
             self._log_before, self._size = self._size, 0
             self.checkpoint_bytes = len(frame)
             self.checkpoints += 1
-            self._io(lambda: self._checkpoint(gen, frame))
+            in_parts = self.in_parts()
+            self._io(lambda: self._checkpoint(gen, frame, in_parts))
         else:
             frame = encode_frame(_dumps(record))
             self._state = _fold(self._state, record)  # a ValueError, changing nothing, if it does not meet the log
@@ -1094,38 +1134,49 @@ class Storage:
 
     # --- Generations -----------------------------------------------------------
 
-    def _checkpoint(self, gen: int, frame: bytes) -> None:
+    def _checkpoint(self, gen: int, frame: bytes, in_parts: bool) -> None:
+        part = self._first_part(len(frame)) if in_parts else len(frame)
         began = time.monotonic()
-        new_fd = self._new_generation(gen, frame)
+        new_fd = self._new_generation(gen, frame, part)
         os.close(self._log_fd)
         self._log_fd = new_fd
         self._remove_older(gen)
         self._landed += 1
-        self.checkpoint_took = time.monotonic() - began
+        self.checkpoint_took, self._checkpoint_was = time.monotonic() - began, len(frame)
         self.checkpoint_seconds.add(self.checkpoint_took)
 
-    def _new_generation(self, gen: int, frame: bytes) -> int:
+    def _first_part(self, size: int) -> int:
+        """How much of a checkpoint of this size to write first, by what the last one took: about a second's worth, or all. Before
+        any, a sync of the log tells what one takes."""
+        if (self.sync_usual if self.checkpoint_took is None else self._dir_sync_took) >= SYNC_SLOW:
+            return size
+        likely = math.inf if self.checkpoint_took is None else self.checkpoint_took * max(1.0, size / self._checkpoint_was)
+        return size if likely <= WHOLE else max(PART, math.ceil(size / min(likely, PARTS)))
+
+    def _new_generation(self, gen: int, frame: bytes, part: Optional[int] = None) -> int:
         """Create log-gen, write checkpoint-gen (frame) by atomic replace, and make both durable with
-        one directory sync: two syncs in all. Returns the new log's descriptor."""
+        one directory sync: two syncs in all, but for the parts of a large one. Returns the new log's descriptor."""
         log_fd = self._open_log(gen, create=True)
         try:
-            self._replace(self._file("checkpoint", gen), frame)
+            self._replace(self._file("checkpoint", gen), frame, part)
         except BaseException:
             os.close(log_fd)
             raise
         return log_fd
 
-    def _replace(self, final: str, frame: bytes) -> None:
-        """Write a file holding one frame by atomic replace, and make it durable: two syncs."""
+    def _replace(self, final: str, frame: bytes, part: Optional[int] = None) -> None:
+        """Write a file holding one frame by atomic replace, and make it durable: two syncs, and one for each part but the last, if it is to be written in parts."""
         tmp = final + ".tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, _MODE)
         try:
-            _write_all(fd, frame)
+            _write_parts(fd, frame, part or len(frame), self.part_done)
             _full_sync(fd, self.sync_mode)
         finally:
             os.close(fd)
         os.replace(tmp, final)
+        began = time.monotonic()
         _sync_dir(self.path, self.sync_mode)
+        self._dir_sync_took = time.monotonic() - began
 
     def _open_log(self, gen: int, create: bool) -> int:
         """Open log-gen for appending; with create, a new file, made durable by the caller's directory sync."""

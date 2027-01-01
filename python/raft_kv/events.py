@@ -426,7 +426,7 @@ class Events:
             self._held_at = now
             self.say(logging.WARNING, "loop_held", f"did nothing for {late:.1f} s: its process was stopped or had no processor, or something held its event loop",
                      seconds=round(late, 3))
-        running = self._since(now - s.sync_running(now), now)
+        running = self._since(now - s.disk_silent(now), now)
         if not self._hung and running > (HUNG if s.copy_limit is None else s.copy_limit):
             self._hung = True
             self.say(logging.ERROR, "disk_hung", f"its disk has not answered a sync for {running:.1f} s: it neither votes, confirms nor leads until it does", "disk hung",

@@ -242,7 +242,7 @@ groups:
   - {alert: NoLeader, expr: 'max(raft_leader_known) == 0', for: 30s, labels: {severity: page}}
   - {alert: ServerDown, expr: 'up{job="counter"} == 0', for: 1m, labels: {severity: page}}
   - {alert: ServerNotHeard, expr: 'raft_peer_lag_entries unless on (instance, peer) raft_peer_silent_seconds <= 10', for: 1m, labels: {severity: page}}
-  - {alert: DiskHangs, expr: 'raft_sync_running_seconds > 5', labels: {severity: page}}
+  - {alert: DiskHangs, expr: 'raft_disk_silent_seconds > 5', labels: {severity: page}}
   - {alert: DiskFilling, expr: 'raft_disk_free_bytes < raft_disk_wanted_bytes', labels: {severity: page}}
   - {alert: SnapshotFails, expr: 'raft_snapshot_failing == 1', for: 5m, labels: {severity: page}}
   - {alert: FollowerBehind, expr: 'raft_peer_lag_entries > 10000', for: 5m, labels: {severity: look}}
@@ -253,6 +253,8 @@ groups:
   - {alert: LeaderChanges, expr: 'increase(raft_leader_changes_total[1h]) > 3', labels: {severity: look}}
   - {alert: SessionsRefused, expr: 'increase(raft_sessions_refused_total[10m]) > 0', labels: {severity: look}}
 ```
+
+`DiskHangs` needs servers of 2026-12-31 or later: older ones have no `raft_disk_silent_seconds`. Until all are upgraded, have `raft_sync_running_seconds > 5` beside it, which also fires for a snapshot that takes that long on a disk that works.
 
 (`ServerNotHeard` goes by the leader alone, which is who has `raft_peer_lag_entries`, of each other member: servers that follow do not talk to each other, so between them silence is no fault. A full table of sessions is none either: the oldest make room. With
 several clusters in one Prometheus, name the job in every rule. An upgrade may set off `LeaderChanges`, and `ServerDown` if it keeps a server down for over a minute.)

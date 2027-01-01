@@ -264,12 +264,12 @@ class FilesTest(unittest.TestCase):
         for stop in range(1, 9):
             d, n = self.at(f"cut{stop}"), 0
 
-            def replace(st: Storage, final: str, frame: bytes) -> None:
+            def replace(st: Storage, final: str, frame: bytes, part: Optional[int] = None) -> None:
                 nonlocal n
                 n += 1
                 if n == stop:
                     raise KeyboardInterrupt
-                real(st, final, frame)
+                real(st, final, frame, part)
 
             with mock.patch.object(Storage, "_replace", replace):
                 try:
@@ -436,10 +436,10 @@ class SnapshotNowTest(PlainServers):
         real, gate = Storage._checkpoint, asyncio.Event()
         loop, slow = asyncio.get_running_loop(), []
 
-        def checkpoint(st: Storage, gen: int, frame: bytes) -> None:
+        def checkpoint(st: Storage, gen: int, frame: bytes, in_parts: bool) -> None:
             slow.append(gen)
             asyncio.run_coroutine_threadsafe(gate.wait(), loop).result(10)
-            real(st, gen, frame)
+            real(st, gen, frame, in_parts)
 
         with mock.patch.object(Storage, "_checkpoint", checkpoint):
             t = asyncio.create_task(one.take_snapshot(timeout=10))
