@@ -9503,3 +9503,17 @@ Dated 2026-12-31. `test_nor_does_it_wait_in_line_for_the_rate` failed once, with
 **Review.** One independent review, in its own copy. The first version waited up to 5 s for a registration to be gone, and so no longer saw one that took a second to leave the line, which the old test did and no other in the file does. And it found two of the four tests above.
 
 **Mutants:** 1 new, a registration that is slow to leave the line. It and the 2 older ones that name the test are caught, 3 of 3 times each.
+
+## A test that a sync held for a moment failed
+
+Dated 2026-12-31. On GitHub's macOS with 3.15, with the installed wheel, `test_how_long_a_sync_takes_is_known_of_late` failed once in CI on `02f6c15`: after 200 quick syncs and one of 20 ms the usual time was 10.2 ms, where the test allows less than 10. Only the test changes.
+
+**Measured.** One sync counts for a 16th, so that one took 0.09 to 0.16 s and not 0.02: most likely the machine was held as the test slept. With that sync held for 0.16 s, or for 0.5, the old test fails in 5 of 5 runs each, and the new one in none.
+
+**The change.** The test has a clock of its own, which each sync moves on by what it is to take. So it knows the average exactly, where it had only bounds. It also sees now that a slow time is forgotten.
+
+**What it does not cover.** In a server at work a sync that is held does count, for a 16th: that is meant, as the disk may be why.
+
+**Review.** One independent review, in its own copy: the new test catches all that the old one did, of 22 faults tried. An average that only rises was seen by neither, and is now.
+
+**Mutants:** 1 new, that average. It and the 4 older ones that name the test are caught, 2 of 2 times each.

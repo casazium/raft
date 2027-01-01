@@ -334,23 +334,29 @@ class DueTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(s._snapshot_slow() and s._snapshot_holds())  # whatever the disk does
 
     def test_how_long_a_sync_takes_is_known_of_late(self) -> None:
+        now = [100.0]  # not the real clock: one sync that a busy machine held would count as a slow disk
+
+        def syncs(st: Storage, n: int, took: float) -> None:
+            def sync(fd: int, mode: str) -> None:
+                now[0] += took
+
+            with mock.patch.object(Storage, "sync_fd", sync), mock.patch.object(time, "monotonic", lambda: now[0]):
+                for _ in range(n):
+                    st.sync()
+
         st = self.server().storage
         self.assertEqual(st.sync_usual, 0.0)
-        wait = 0.0
-        with mock.patch.object(Storage, "sync_fd", side_effect=lambda *a: time.sleep(wait)):
-            for _ in range(200):
-                st.sync()
-            self.assertLess(st.sync_usual, 0.005)
-            wait = 0.02
-            st.sync()
-            self.assertLess(st.sync_usual, 0.01)  # one says little
-            for _ in range(40):
-                st.sync()
-        self.assertGreater(st.sync_usual, 0.015)  # though the quick ones are far more
+        syncs(st, 200, 0.001)
+        self.assertAlmostEqual(st.sync_usual, 0.001)
+        syncs(st, 1, 0.02)
+        self.assertAlmostEqual(st.sync_usual, 0.001 + 0.019 / 16)  # one says little
+        syncs(st, 40, 0.02)
+        self.assertAlmostEqual(st.sync_usual, 0.02 - 0.019 * (15 / 16) ** 41)  # 0.0187, though the quick ones are far more
+        syncs(st, 200, 0.001)
+        self.assertAlmostEqual(st.sync_usual, 0.001, 6)  # and a slow time is forgotten
         st = self.server().storage
-        with mock.patch.object(Storage, "sync_fd", side_effect=lambda *a: time.sleep(wait)):
-            st.sync()
-        self.assertGreaterEqual(st.sync_usual, 0.02)  # the first is all that is known
+        syncs(st, 1, 0.02)
+        self.assertAlmostEqual(st.sync_usual, 0.02)  # the first is all that is known
 
     def test_when_a_log_is_overlong(self) -> None:
         s = self.server()
