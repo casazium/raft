@@ -7,12 +7,14 @@ import os
 import random
 import shutil
 import tempfile
+import threading
 import time
 import unittest
 from typing import Any, Callable, Optional
 from unittest import mock
 
 from raft_kv import RaftConfig, RaftNode
+from raft_kv import storage as storage_module
 from raft_kv.server import SNAPSHOT_RATE, SNAPSHOT_SPREAD, Server
 from raft_kv.storage import Storage, encode_snapshot
 from raft_kv.types import NO_SNAPSHOT, Encoded, snapshot_text
@@ -319,6 +321,91 @@ class DueTest(unittest.IsolatedAsyncioTestCase):
             s._set_snapshot_threshold()
             self.assertEqual(s.config.snapshot_threshold == 40, due, size)
 
+    def test_a_snapshot_is_slow_if_the_disk_takes_longer_than_an_election_timeout(self) -> None:
+        s = self.server()
+        s._snapshot_took = 0.05
+        for disk, usual, slow in ((None, 0.0, False), (0.299, 0.0, False), (0.301, 0.0, True),
+                                  (0.5, 0.124, True), (0.5, 0.126, False)):  # a change of leader would take four syncs, and as long
+            with self.subTest(disk=disk, usual=usual):
+                s.storage.checkpoint_took, s.storage.sync_usual = disk, usual
+                self.assertEqual(s._snapshot_slow(), slow)
+                self.assertFalse(s._snapshot_holds())
+        s._snapshot_took = 0.2
+        self.assertTrue(s._snapshot_slow() and s._snapshot_holds())  # whatever the disk does
+
+    def test_how_long_a_sync_takes_is_known_of_late(self) -> None:
+        st = self.server().storage
+        self.assertEqual(st.sync_usual, 0.0)
+        wait = 0.0
+        with mock.patch.object(Storage, "sync_fd", side_effect=lambda *a: time.sleep(wait)):
+            for _ in range(200):
+                st.sync()
+            self.assertLess(st.sync_usual, 0.005)
+            wait = 0.02
+            st.sync()
+            self.assertLess(st.sync_usual, 0.01)  # one says little
+            for _ in range(40):
+                st.sync()
+        self.assertGreater(st.sync_usual, 0.015)  # though the quick ones are far more
+        st = self.server().storage
+        with mock.patch.object(Storage, "sync_fd", side_effect=lambda *a: time.sleep(wait)):
+            st.sync()
+        self.assertGreaterEqual(st.sync_usual, 0.02)  # the first is all that is known
+
+    def test_when_a_log_is_overlong(self) -> None:
+        s = self.server()
+        s.storage.checkpoint_bytes, s.min_snapshot_threshold = 1000, 32
+        for expansion, since, log, overlong in ((4.0, 64, 8000, True), (4.0, 63, 8000, False), (4.0, 64, 7999, False), (None, 64, 0, True), (None, 63, 10**9, False)):
+            with self.subTest(expansion=expansion, since=since, log=log):
+                s.snapshot_expansion, s._since_snapshot, s.storage._size = expansion, since, log
+                self.assertEqual(s._log_overlong(), overlong)
+
+    def test_how_long_the_disk_took_for_the_last_one_is_known(self) -> None:
+        s = self.server()
+        self.assertIsNone(s.storage.checkpoint_took)
+        record = {"snapshot": {"lastIncludedIndex": 0, "lastIncludedTerm": 0, "config": [1, 2, 3], "data": None}}
+        real = storage_module._full_sync
+        for wait, least, most in ((0.1, 0.2, 2.0), (0.0, 0.0, 0.2)):  # two syncs each; the last one alone counts
+            def sync(fd: int, mode: str = "full", wait: float = wait) -> None:
+                time.sleep(wait)
+                real(fd, mode)
+
+            with mock.patch.object(storage_module, "_full_sync", side_effect=sync):
+                s.storage.persist(record)
+            took = s.storage.checkpoint_took
+            assert took is not None
+            self.assertTrue(least <= took < most, took)
+        ops: list[Callable[[], None]] = []
+        s.storage.run_on(ops.append)
+        s.storage.persist(record)
+        self.assertEqual(s.storage.checkpoint_took, took)  # until the disk is done
+        ops.pop()()
+        self.assertNotEqual(s.storage.checkpoint_took, took)
+        s.storage.run_on(None)
+
+    def test_the_next_is_due_at_a_moment_of_its_own_though_the_disk_was_not_done_when_the_last_was_taken(self) -> None:
+        s = self.server()
+        with mock.patch.object(s, "_disk", object()), mock.patch.object(s, "_another_first", return_value=False):
+            s._snapshot()
+            s._set_snapshot_threshold()
+            self.assertEqual(s._snapshot_share, 1.0)  # as far as is known, it is quick
+            s.storage.checkpoint_took = 1.0
+            s._set_snapshot_threshold()
+            share = s._snapshot_share
+            self.assertTrue(SNAPSHOT_SPREAD <= share < 1.0, share)
+            for _ in range(20):
+                s._set_snapshot_threshold()
+                self.assertEqual(s._snapshot_share, share)  # not drawn again with each entry, or it would soon be the least
+            drawn = set()
+            for _ in range(20):
+                s._snapshot_share = 1.0
+                s._set_snapshot_threshold()
+                drawn.add(s._snapshot_share)
+            self.assertGreater(len(drawn), 10)  # and not the same for all servers
+            s.storage.checkpoint_took = 0.0
+            s._snapshot()
+            self.assertEqual(s._snapshot_share, 1.0)  # its disk is well again
+
     def test_what_is_kept_weighs_as_much_as_the_snapshot(self) -> None:
         s = self.server()
         weight = len(encode_snapshot(s.sessions.snapshot()).json)
@@ -361,7 +448,7 @@ class HandOverTest(WithServers):
         return {i: s.state_machine.taken_as for i, s in self.servers.items()}  # type: ignore[attr-defined]
 
     def slow(self) -> Any:
-        return mock.patch.object(Server, "_snapshot_slow", return_value=True)
+        return mock.patch.object(Server, "_snapshot_holds", return_value=True)
 
     def leads_for(self, s: Server) -> float:
         return -1 if s._leads_since is None else s.now() - s._leads_since
@@ -386,6 +473,77 @@ class HandOverTest(WithServers):
         for r in asked:
             self.assertNotEqual(r["peer"], r["server"])
         self.assertTrue(all(s.failure is None for s in self.servers.values()))
+
+    async def test_with_a_slow_disk_only_the_first_is_taken_by_a_leader(self) -> None:
+        real = Storage._new_generation
+
+        def slow(st: Storage, gen: int, frame: bytes) -> int:
+            time.sleep(1.2 * self.elections[0] / 1000)  # on the disk's thread: the loop goes on
+            return real(st, gen, frame)
+
+        with mock.patch.object(Storage, "_new_generation", slow):
+            await self.cluster(3)
+            c = self.client()
+            i = 0
+            began = time.monotonic()
+            while min(map(len, self.roles().values())) < 3:
+                await c.call({"k": "a", "v": i}, timeout=10)
+                i += 1
+                self.assertLess(time.monotonic() - began, 60)
+        # It cannot know before how slow its disk is. Those that lead later have had their first.
+        self.assertLessEqual(sum(self.roles().values(), []).count("leader"), 1, self.roles())
+        self.assertGreaterEqual(len(self.log.of("handing_over")), 2)
+
+    async def test_a_leader_that_the_others_need_takes_it_if_only_its_disk_is_slow(self) -> None:
+        lead = await self.cluster(3)
+        two, three = (i for i in self.servers if i != lead.id)
+        v = lead.view()
+        with mock.patch.object(lead, "now", return_value=1000.0):
+            for voters, led_for, ago, needed in (
+                    (3, 60.0, {two: 0.0, three: 0.0}, False), (3, 60.0, {two: 0.0, three: 1.9}, False), (3, 60.0, {two: 0.0, three: 2.1}, True),
+                    (3, 60.0, {two: 0.0}, True), (3, 60.0, {two: 0.0, lead.id: 0.0, 9: 0.0}, True),
+                    (3, 1.9, {two: 0.0}, False), (3, 1.9, {two: 0.0, three: 50.0}, False), (3, 2.1, {two: 0.0, three: 50.0}, True),  # it may be at its disk
+                    (4, 60.0, {two: 0.0, three: 0.0}, True), (4, 60.0, {two: 0.0, three: 0.0, 9: 0.0}, False), (2, 0.0, {two: 0.0}, True)):
+                of = {2: [lead.id, two], 3: [lead.id, two, three], 4: [lead.id, two, three, 9]}[voters]
+                with (self.subTest(voters=voters, led_for=led_for, ago=ago), mock.patch.object(lead, "heard_at", {i: 1000.0 - t for i, t in ago.items()}),
+                      mock.patch.object(lead, "_leads_since", 1000.0 - led_for), mock.patch.object(lead._node(), "view", return_value=mock.Mock(wraps=v, voters=of))):
+                    self.assertEqual(lead._needed(2.0), needed)
+        most = lead.config.election_timeout_max_ms / 1000
+        with mock.patch.object(lead, "_snapshot_slow", return_value=True), mock.patch.object(lead, "_log_overlong", return_value=False):
+            lead.storage.checkpoint_took = 3 * most
+            for holds, needed, put_off in ((False, True, False), (False, False, True), (True, True, True)):
+                with (self.subTest(holds=holds, needed=needed), mock.patch.object(lead, "_snapshot_holds", return_value=holds),
+                      mock.patch.object(lead, "_needed", return_value=needed) as asked):
+                    lead._handing_over, lead._leads_since = None, -1e9
+                    self.assertEqual(lead._another_first(), put_off)
+                    if not holds:
+                        asked.assert_called_once_with(6 * most)  # for as long as it would wait
+            with mock.patch.object(lead, "_snapshot_holds", return_value=False), mock.patch.object(lead, "_needed", return_value=True):
+                lead._handing_over = lead.now() + 60
+                self.assertTrue(lead._another_first())  # one that was asked is still waited for
+
+    async def test_a_server_at_its_disk_when_another_is_elected_is_not_taken_for_gone(self) -> None:
+        lead = await self.cluster(3)
+        await self.write(lead, 5)
+        two, three = (self.servers[i] for i in self.servers if i != lead.id)
+        held, real = threading.Event(), Storage.sync_fd
+        self.addCleanup(held.set)
+
+        def sync(fd: int, mode: str) -> None:
+            if threading.current_thread().name.startswith(f"raft-disk-{three.id}"):
+                held.wait(30)
+            real(fd, mode)
+
+        with mock.patch.object(Storage, "sync_fd", side_effect=sync):
+            await lead.propose({"k": "a", "v": 1})
+            self.assertTrue(await lead.transfer_leadership(two.id))
+            await until(lambda: two.view().role == "leader" and lead.id in two.heard_at)
+            two.storage.checkpoint_took = 60.0
+            with mock.patch.object(two, "_log_overlong", return_value=False):
+                await asyncio.sleep(1.5 * two.config.election_timeout_min_ms / 1000)
+                self.assertTrue(two._another_first())
+                self.assertIsNone(two._handing_over)  # it waits, as the other may be at its snapshot
+            held.set()
 
     async def test_a_quick_one_is_taken_by_the_leader(self) -> None:
         lead = await self.cluster(3)
@@ -453,6 +611,19 @@ class HandOverTest(WithServers):
                 lead._snapshot_took, lead._leads_since, lead._handing_over = took, now - leads_for, None
                 self.assertTrue(lead._another_first())  # put off either way
                 self.assertEqual(lead._handing_over is not None, asks, (took, leads_for))
+            # What the disk took counts too, alone or with the rest.
+            for loop, disk, leads_for, asks in ((None, 1.0, 1.99, False), (None, 1.0, 2.01, True), (0.5, 1.0, 2.99, False), (0.5, 1.0, 3.01, True)):
+                lead._snapshot_took, lead._leads_since, lead._handing_over = loop and loop * most, now - leads_for * most, None
+                lead.storage.checkpoint_took = disk * most
+                self.assertTrue(lead._another_first())
+                self.assertEqual(lead._handing_over is not None, asks, (loop, disk, leads_for))
+            # But for the disk only until the log is overlong: it may be well again.
+            with mock.patch.object(lead, "_log_overlong", return_value=True):
+                for loop, disk, leads_for, asks in ((None, 9.0, 0.99, False), (None, 9.0, 1.01, True), (1.0, 9.0, 1.99, False), (1.0, 9.0, 2.01, True)):
+                    lead._snapshot_took, lead._leads_since, lead._handing_over = loop and loop * most, now - leads_for * most, None
+                    lead.storage.checkpoint_took = disk * most
+                    self.assertTrue(lead._another_first())
+                    self.assertEqual(lead._handing_over is not None, asks, (loop, disk, leads_for))
             # Due in the batch in which it was elected, before anything has noted that.
             lead._leads_since = lead._handing_over = None
             self.assertTrue(lead._another_first())

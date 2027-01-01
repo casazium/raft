@@ -234,15 +234,17 @@ Wait for the calls whose results you need first.
   snapshots, and 0 still turns them off; `snapshot_expansion=None` snapshots every
   `snapshot_threshold` entries instead. The log on disk, its entries in memory, and the replay
   after a restart grow to at most about 4 times the snapshot. (A snapshot that is put off, below, lets
-  them grow a little longer.) To do this the server changes
+  them grow longer, with a slow disk to about twice that.) To do this the server changes
   `snapshot_threshold` in `server.config`, its own copy of the `RaftConfig` it was given, which
   reads `sys.maxsize` while the log is short of the limit.
 - A server answers nothing while it takes a snapshot: about 0.4 s for 100 MB in a million keys. When one is
   due that would take over half of what a leader can be silent for (`election_timeout_min_ms` less a
   heartbeat), a leader first asks another server to lead (`handing_over` in the log), and takes it as a
-  follower, so writes wait for a change of leader rather than for the snapshot. If none takes over it
+  follower, so writes wait for a change of leader rather than for the snapshot. So it does if its disk took
+  longer to write the last one than `election_timeout_min_ms`, and than four syncs of its log, as a leader answers
+  no write until its own disk has the snapshot; but not if the others that answer are no majority without it. If none takes over it
   takes it all the same. Such servers snapshot at 75 to 100% of `snapshot_expansion`, at random, so that
-  they do not all do so at once; with `snapshot_expansion=None` they may. So with a large state the leader
+  they do not all do so at once; with `snapshot_expansion=None` they may. So with a large state, or a slow disk, the leader
   changes now and then, and `propose()` on one server ends in `NotLeader`: use the client, or ask who leads.
 - A server that is sent a snapshot, as one that was down for long or is new, answers nothing while it takes it in: about 0.5 s for 100 MB in
   a million keys, and 1.2 to 1.3 s for a million small objects. The others go on. The state machine's `restore(data)` may keep `data` as its own.

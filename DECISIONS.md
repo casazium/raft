@@ -8332,7 +8332,7 @@ At a million keys one snapshot takes longer than the shortest election timeout, 
 - **A leader has another lead first.** When a snapshot is due that would take over half of what a leader can be silent for (the shortest election timeout less a heartbeat), it asks the server that holds the most, of those last heard at about the same time, and takes the snapshot once that one leads. So writes wait for a hand-over, mostly under 0.1 s, not for the snapshot.
   - It asks once, and waits for two election timeouts, in which a transfer that someone else began may end first. If nobody took over it takes the snapshot all the same. At once if there is nobody to ask, if a new server is being caught up (which a hand-over would end), after one that failed, or if it was asked for.
   - A new leader waits before it does the same, for an election timeout or twice what a snapshot takes: the last leader is likely to be at its own just then.
-  - How long one takes is what the last one took. Before the first since a start it is taken to be 100 MB/s of the checkpoint.
+  - How long one takes is what the last one took. Before the first since a start it is taken to be 100 MB/s of the checkpoint. (That was the time on the event loop alone. Since "A leader whose disk is slow has another lead before a snapshot" the disk's counts too.)
 - **Not all at once.** Where snapshots are slow each is due at 75 to 100% of `snapshot_expansion`, at random, as two of three servers at it at the same time commit nothing.
 - **It keeps about as many bytes of entries as the snapshot has:** past that the snapshot is the less to send.
 - `handing_over` in the log says when, and to whom.
@@ -9419,3 +9419,47 @@ A host without `arrived`, as the simulator is, sees no change, and the recording
 **Review.** One independent review, in its own copy, found nothing that touches safety, and the causes and the table as they are here. It planted a bug that no test caught: what comes to a server counted as a word from it, so that a leader that hears from nobody stayed. There is a test for that now, in both languages. It added three of the limits above, corrected the 19 s, and found that false refusals, sent on purpose every 10 ms, cost one repeat and no more.
 
 **Tests:** 7 new in Python and 2 in TypeScript. That entries are let go after a refusal is tested in the transport alone, not with real servers. One adds a real server while a newer snapshot is taken: without the change it fails 3 of 3. Under the load of the first paragraph the older test and that one now fail in 0 of 364 runs. **Mutants:** 16 in Python and 6 in TypeScript; one older one in each was anchored anew.
+
+## A leader whose disk is slow has another lead before a snapshot
+
+Dated 2026-12-31. A leader answers a write once its own disk has it, and while the disk writes a snapshot, nothing after it gets there. A leader whose snapshot takes long has another lead first ("Snapshots that do not stop writes"), but "long" was only how long it holds the event loop. So with a small state on a slow disk the leader took each snapshot itself, at the same entry as all the others, and writes stopped for as long as the disk took.
+
+**Measured** on this Mac: real servers in one process, three where not said otherwise, four writers of 10 KB values, `snapshot_expansion=2`, runs of 45 s. The disks are made slower by the script: so many MB/s, or so long for each sync. "Stopped" is the sum of the gaps over 0.15 s between answers.
+
+| state, disk, shortest election timeout | runs | stopped before | now | leaders changed, now |
+| --- | --- | --- | --- | --- |
+| 4 MB, 4 MB/s, 150 ms | 3 | 6.3 s | 3.1 to 4.8 s | 5 or 6 times |
+| 4 MB, 4 MB/s, 1000 ms | 2 | 6.3 s | 3.5 and 4.1 s | 5 and 6 times |
+| 2 MB, 2 MB/s, 150 ms | 3 | 9.6 to 10.7 s | 3.5 to 4.6 s | 10 to 12 times |
+| the first, five servers | 1 | 5.3 s | 3.1 s | 6 times |
+| the first, two servers, or one of three down | 1 each | 6.3 s | 7.3 and 7.4 s | 0 |
+| 4 MB, as fast as it is | 1 | 0 | 0 | 0 |
+
+Before, no leader changed in any of them. The longest gap is some 1.1 s in all of the slow ones, before and now: that of the first snapshot (below), which with that of the followers after it is some 2.1 s of what is left.
+
+**The change,** in the Python server; the TypeScript side has none:
+
+- **The disk's time counts.** The storage keeps how long the last checkpoint took (`checkpoint_took`). If that is over the shortest election timeout, the next is slow: the leader asks another to lead first, and each server takes its own at 75 to 100% of `snapshot_expansion`.
+- **Not where a change of leader takes as long.** That waits for syncs too, some four one after the other. With 0.1 s for each sync and a state of 0.2 MB, a snapshot stopped writes for 0.44 s and a change of leader for 0.42 s, so at first leaders changed for nothing. A checkpoint is slow only if it took more than four syncs of the log (`HAND_OVER_SYNCS`), by the average of the last 16 or so (`sync_usual`).
+- **Not where the others cannot do without this server.** If those that are there are no majority without it, as with two servers or with one of three down, writes wait for its disk whoever leads, so it takes the snapshot as it is. A server is taken for gone if this leader has heard nothing from it for as long as it leaves the last one time (the last point here). If the snapshot holds the event loop for long too, another leads first all the same, as before.
+- **The moment of the next is drawn once the disk is done.** It was drawn as the state is encoded, when nobody knows yet how long the disk will take, so the second snapshots came at the same entry too.
+- **A new leader leaves the last one time for its own** by both times, not that of the loop alone. For the disk's only until its log is twice as long as makes a snapshot due: the disk may be well again.
+
+**What it does not cover:**
+
+- **Two servers, or one of three down.** Nothing is gained there, and as snapshots come at 75 to 100% of `snapshot_expansion` there are a few more of them: 7 in 45 s where there were 6, each with its stop.
+- **The first snapshot since a start,** of which nothing is known but its size: writes stop once for the leader's, and once for those of the others, which come at the same entry.
+- **Two servers at it at once.** Three servers commit nothing while two of them write a snapshot. The moments are drawn at random, and the leader does not wait for another that is at its own as it hands over. That is most of what is left after the first. It is more likely the more of its time the disk spends on snapshots, in these runs a good part.
+- **One stall is taken for a slow disk** until that server's next snapshot: a leader that did not need to may have another lead once. With 5% of the syncs taking 0.3 s, leaders changed 3 and 8 times in two runs, and never before; writes stopped for 17.2 and 20.1 s, and 19.7 and 20.2 s before.
+- **A longer log.** While a new leader waits, its log can grow to about twice what makes a snapshot due: after a stall of 8 s, with a state of 0.2 MB, to 4.0 times the checkpoint, where it was 2.1 (`snapshot_expansion=2`). The warning of a full disk reckons with a log that is cut when it is due.
+- **A follower that is much slower than the others** is heard, so leaders change though a majority may need the one that hands over.
+- **Pauses shorter than the shortest election timeout,** which may be long if that was set to be.
+- **A server alone.** With `snapshot_expansion=None` all come to theirs at the same entry; there leaders changed 36 times in 45 s of nothing but snapshots, for 16.8 writes a second and not 9.0 (one run).
+- **`propose()` in process** ends in `NotLeader` at a change of leader, now also where only the disk is slow.
+- **A checkpoint that takes longer than `copy_limit`** (5 s) is still taken for a disk that hangs.
+
+**Review.** One independent review, in its own copy, found nothing that touches safety, and the table and the explanation of what is left as they were. It showed three cases that had become worse, which changed the design. After a stall of 8 s a new leader waited for twice that, and its log grew to 62 times the checkpoint, not 2. With `disk_thread=False` the disk's time was added to that of the loop, so on a disk with syncs of 20 to 30 ms leaders changed two to seven times as often, and a quarter fewer writes were answered. And the usual sync was the average since the start, so that a disk that was quick for long and is slow now had leaders change 36 to 42 times for nothing. It also showed that they changed for nothing where the others need the leader. All four were run again with its script: 4.0 times the checkpoint; no more changes than before; and none in the last two. Three of the 15 bugs that it planted lived, and are caught now.
+
+**After the review,** a full run failed in `test_no_leader_takes_a_slow_one_and_every_write_is_answered`, for what the last of those four had led to. The leader at first took a server for gone if it was heard an election timeout before the others. But one whose disk is at work as a leader is elected says nothing to that one until its new term is on the disk, and with slow disks that is common, so the leader took snapshots itself that another could have led through. With 1% of the syncs 0.1 to 0.9 s longer that test failed in 14 of 21 runs, and in none of 21 on the parent commit; with the rule as it is above, in none of 21.
+
+**Tests:** 8 new in Python and one that has more cases. One runs three real servers with slow checkpoints: before, the leader took all three of its snapshots as leader (3 of 3 runs), and now none is taken by a leader but the first. **Mutants:** 31 new, and 4 older ones anchored anew.

@@ -261,6 +261,9 @@ def received_snapshot(text: str) -> tuple[Any, Encoded]:
 #: 100-byte appends on the internal SSD: 4.7 ms per F_FULLFSYNC, 0.02 ms per fsync.
 SYNC_MODES = ("full", "fsync")
 
+#: Syncs that the usual time of one is an average of, more or less.
+SYNCS_OF_LATE = 16
+
 #: What to do with a directory found to be an older copy of itself.
 OLD_REMEDY = ("If the directory it was copied from is still there, start the server on that one. If not, remove the server from "
               "the cluster and add the machine under a new id, on a new directory")
@@ -426,6 +429,10 @@ class Storage:
         #: How long the disk took for each sync of the log, and each checkpoint.
         self.sync_seconds = Histogram()
         self.checkpoint_seconds = Histogram()
+        #: How long the last checkpoint took, or None before the first; a disk operation sets it, and it may be read meanwhile.
+        self.checkpoint_took: Optional[float] = None
+        #: How long a sync of the log takes, of late: the average of the last SYNCS_OF_LATE or so. The disk's too.
+        self.sync_usual = 0.0
         #: This directory's id (IDENTITY), and the directory id each peer has sent (PEERS); set by open().
         self.dir_id = ""
         #: The name of the cluster this directory belongs to (IDENTITY), or None; set by open().
@@ -1051,7 +1058,9 @@ class Storage:
         def op() -> None:
             began = time.monotonic()
             Storage.sync_fd(self._log_fd, self.sync_mode)
-            self.sync_seconds.add(time.monotonic() - began)
+            took = time.monotonic() - began
+            self.sync_seconds.add(took)
+            self.sync_usual += (took - self.sync_usual) / min(SYNCS_OF_LATE, sum(self.sync_seconds.counts))
             _write_all(self._log_fd, mark)
 
         return self._io(op)
@@ -1092,7 +1101,8 @@ class Storage:
         self._log_fd = new_fd
         self._remove_older(gen)
         self._landed += 1
-        self.checkpoint_seconds.add(time.monotonic() - began)
+        self.checkpoint_took = time.monotonic() - began
+        self.checkpoint_seconds.add(self.checkpoint_took)
 
     def _new_generation(self, gen: int, frame: bytes) -> int:
         """Create log-gen, write checkpoint-gen (frame) by atomic replace, and make both durable with

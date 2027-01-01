@@ -101,6 +101,8 @@ STATUS_CLIENTS = 20
 SNAPSHOT_AGAIN = 60.0
 #: Bytes a second at which a server that has taken no snapshot since it started expects to take one.
 SNAPSHOT_RATE = 100e6
+#: Syncs of the log that a change of leader takes about as long as: no leader hands over for a checkpoint that its disk writes in less.
+HAND_OVER_SYNCS = 4
 #: Where snapshots are slow each server takes its next one after this much to all of the log that snapshot_expansion allows, at random.
 SNAPSHOT_SPREAD = 0.75
 #: With more than this many committed entries still to apply, a leader places no more commands, and
@@ -1701,15 +1703,34 @@ class Server:
         return data
 
     def _snapshot_slow(self) -> bool:
-        """Whether a snapshot is likely to hold the event loop for long enough that a leader could lose its office."""
+        """Whether a snapshot is likely to hold the event loop for long enough that a leader could lose its office, or the disk for longer
+        than an election timeout: no write is answered until the leader's own disk has it, so writes would wait for as long. Not if a
+        change of leader, which waits for syncs too, would have them wait no less."""
+        disk = self.storage.checkpoint_took or 0.0
+        return self._snapshot_holds() or disk > max(self.config.election_timeout_min_ms / 1000, HAND_OVER_SYNCS * self.storage.sync_usual)
+
+    def _snapshot_holds(self) -> bool:
+        """The first of the two."""
         took = self._snapshot_took if self._snapshot_took is not None else self.storage.checkpoint_bytes / SNAPSHOT_RATE
         return took > (self.config.election_timeout_min_ms - self.config.heartbeat_interval_ms) / 2000
+
+    def _log_overlong(self) -> bool:
+        """Whether twice as much was logged since the last snapshot as makes one due."""
+        return self._since_snapshot >= 2 * self.min_snapshot_threshold and (
+            self.snapshot_expansion is None or self.storage.log_bytes >= 2 * self.snapshot_expansion * self.storage.checkpoint_bytes)
+
+    def _needed(self, wait: float) -> bool:
+        """Whether the others are no majority without this leader: those heard from in the last `wait` seconds, or all if it has led for no
+        longer. One whose disk is at work as a leader is elected says nothing to it, not even a copy, until its new term is on that disk."""
+        voters, now, since = self._node().view().voters, self.now(), self._leads_since or 0.0
+        return 2 * sum(now - max(self.heard_at.get(i, 0.0), since) < wait for i in voters if i != self.id) <= len(voters)
 
     def _another_first(self) -> bool:
         """Whether to put off a snapshot that is due, as this server leads and it would be slow: no write is answered while a leader
         takes one, and with a follower that does, they go on. So another server is asked to lead first, once; if none does in time, or
-        there is none to ask, the snapshot is taken as it is. The one that led before is likely to be taking its own just now, so a new
-        leader leaves it the time to."""
+        there is none to ask, the snapshot is taken as it is; so it is if only the disk is slow and writes would wait for this server's all the
+        same, with another leading. The one that led before is likely to be taking its own just now, so a new leader leaves it the time to; but
+        for a slow disk, which may be well again, only until the log is overlong."""
         if not self._snapshot_slow() or self._node().view().role != "leader":
             return False
         v, now, patience = self._node().view(), self.now(), self.config.election_timeout_max_ms / 1000
@@ -1718,7 +1739,11 @@ class Server:
                 return False
             if self._leads_since is None:
                 self._leads_since = now
-            if now - self._leads_since < max(patience, 2 * (self._snapshot_took or 0)):
+            disk = 0.0 if self._log_overlong() else self.storage.checkpoint_took or 0.0
+            wait = max(patience, 2 * ((self._snapshot_took or 0) + disk))
+            if not self._snapshot_holds() and self._needed(wait):
+                return False
+            if now - self._leads_since < wait:
                 return True
             self._handing_over, self._asked_to_lead = now + 2 * patience, False
         if now >= self._handing_over:
@@ -1770,6 +1795,8 @@ class Server:
         snapshot_expansion times the checkpoint's, and not before."""
         if self.snapshot_expansion is None or self.min_snapshot_threshold <= 0:
             return
+        if self._snapshot_share == 1.0 and self._snapshot_slow():  # the disk had not done the last one when that was taken
+            self._snapshot_share = _random.uniform(SNAPSHOT_SPREAD, 1.0)
         if self.storage.log_bytes >= self._snapshot_share * self.snapshot_expansion * self.storage.checkpoint_bytes:
             self.config.snapshot_threshold = max(self.min_snapshot_threshold, self._since_snapshot)
         else:
